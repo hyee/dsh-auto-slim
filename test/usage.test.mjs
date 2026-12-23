@@ -391,7 +391,7 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   const report = await tracker.report('root-1')
   assert.deepEqual(Object.keys(report), [
     'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent',
-    'judges', 'unavailable', 'range', 'warnings',
+    'council', 'judges', 'unavailable', 'range', 'warnings',
   ])
 
   const rootExpected = {
@@ -1006,6 +1006,7 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
     byModel: [],
     byEffort: [],
     byAgent: [],
+    council: [],
     judges: [],
     unavailable: [],
     range: {

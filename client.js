@@ -90,19 +90,49 @@ window.__ModuleLoader__.load({
       paste: ['只粘贴脱敏后的插件 JSON。仅在本页统计，不读取旧配置文件，也不会导入或写入。', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.'],
       inspect: ['预览并清空输入', 'Preview and clear input'], invalid: ['无法识别配置。请检查 JSON（最多 128 KiB）。', 'Unrecognized configuration. Check the JSON (128 KiB max).'],
       count: ['方案数', 'Presets'], fixedCount: ['固定模型角色数', 'Fixed routes'], fallbackCount: ['备选数', 'Fallbacks'],
+      progress: ['委派进度', 'Delegation progress'], seatName: ['席位', 'Seat'], synthesis: ['议会合成', 'Council synthesis'],
+      waiting: ['等待中', 'Waiting'], judging: ['判断中', 'Judging'], starting: ['启动中', 'Starting'], running: ['执行中', 'Running'],
+      retrying: ['重试中', 'Retrying'], switching: ['切换备选', 'Switching models'], completed: ['已完成', 'Completed'],
+      taskFailed: ['失败', 'Failed'], cancelled: ['已取消', 'Cancelled'], unreconciled: ['未对账', 'Unreconciled'],
+      attemptPrefix: ['第 ', 'Attempt '], attemptSuffix: [' 次尝试', ''], waited: ['曾等待', 'Waited'], judged: ['已判断', 'Judged'],
+      whyCapacity: ['没有可用名额', 'No capacity available'], whyTimeout: ['等待名额超时', 'Timed out waiting for capacity'],
+      whyJudge: ['判断超时', 'Judging timed out'], whyAborted: ['任务已中止', 'Task stopped'],
+      whyCancel: ['未能确认取消', 'Cancellation not confirmed'], whyStart: ['未能启动', 'Could not start'],
+      whyStartUnknown: ['启动结果不明确', 'Start not confirmed'], whyModel: ['模型不可用', 'Model unavailable'],
+      whyRoute: ['无法确认模型选择', 'Could not verify the model selection'], whyEffort: ['无法应用推理强度', 'Could not apply reasoning effort'],
+      whyLedger: ['无法核实任务记录', 'Could not verify the task record'], whySave: ['未能确认保存任务记录', 'Task record save not confirmed'],
+      whyResult: ['无法核实任务结果', 'Could not verify the result'], whyDuplicate: ['任务已被接收', 'Task already accepted'],
+      whyBusy: ['前一次尝试尚未结束', 'An earlier attempt has not finished'], whyRetry: ['不允许重试', 'Retry not allowed'],
+      whyContinue: ['无法继续此任务', 'Cannot continue this task'], whyIdentity: ['任务与代理记录不符', 'Agent and task records do not match'],
+      whyConfig: ['请检查委派设置', 'Check delegation settings'], whyDisabled: ['相关角色或议会未启用', 'Role or council disabled'],
+      whyRequest: ['请求不符合要求', 'Invalid request'], whyScope: ['超出允许范围', 'Outside the allowed scope'],
+      whyOffline: ['相关服务不可用', 'Service unavailable'], whyLimit: ['输入过长', 'Input too long'],
+      whyEmpty: ['没有可用结果', 'No usable result'], whyPreflight: ['启动前检查未通过', 'Preflight check failed'],
+      whyFailed: ['任务未能完成', 'Task could not be completed'], whySeat: ['席位未能完成任务', 'Seat could not finish its task'],
+      whySynthesis: ['未能合成议会结论', 'Could not synthesize council results'], whyClosed: ['任务已关闭', 'Task closed'],
+      whyBefore: ['派发前失败', 'Failed before dispatch'], whyCancelledBefore: ['派发前取消', 'Cancelled before dispatch'],
+      whyHidden: ['未提供详细原因', 'No further details available'],
       usage: ['Token 用量', 'Tokens'], usageTitle: ['会话 Token 用量', 'Session token usage'],
       usageRefresh: ['刷新用量', 'Refresh usage'], usageLoading: ['正在读取用量…', 'Loading usage…'],
       usageFailed: ['无法读取会话用量，请重试。', 'Could not load usage. Try again.'],
       staleUsage: ['刷新失败，以下仍是上次读取的用量。', 'Refresh failed. Showing the last available usage.'],
       usageEmpty: ['暂无上报的用量。', 'No usage reported yet.'], noMatches: ['没有匹配的分组。', 'No matching groups.'],
       totals: ['总用量', 'Total tokens'], rootTotals: ['主会话', 'Main session'], subagentTotals: ['子代理', 'Subagents'],
-      inputTokens: ['输入', 'Input'], outputTokens: ['输出', 'Output'], calls: ['调用次数', 'Calls'],
+      inputTokens: ['未缓存输入', 'Uncached input'], outputTokens: ['输出', 'Output'], calls: ['已上报调用', 'Reported calls'],
+      reasoningTokens: ['推理 Token', 'Reasoning tokens'], reasoningReportedCalls: ['上报推理的调用', 'Reasoning reported'],
       cacheRead: ['缓存读取', 'Cache read'], cacheWrite: ['缓存写入', 'Cache write'], cacheHitRate: ['缓存命中率', 'Cache hit rate'],
       groupBy: ['用量分组', 'Group usage by'], byModel: ['模型', 'Model'], byEffort: ['推理强度', 'Effort'], byAgent: ['代理', 'Agent'],
-      filter: ['筛选分组', 'Filter groups'], usageHint: ['输出已含推理。展开分组查看明细，筛选不改变总用量。', 'Output includes reasoning. Expand a group for details. Filters do not change totals.'],
+      filter: ['筛选分组', 'Filter groups'], usageHint: ['输出已含推理，推理用量仅列已上报部分。无可用输入时不计算命中率。筛选不改变总用量。', 'Output includes reasoning. Only reported reasoning is shown. Cache hit rate needs input tokens. Filters do not change totals.'],
       judges: ['Auto 判断调用', 'Auto judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Shown separately, excluded from session totals.'],
       unreported: ['未上报', 'Not reported'], usageWarnings: ['部分记录无法统计，请以已上报的用量为准。', 'Some records could not be included. Only reported usage is shown.'],
-      councilOnly: ['仅议会', 'Council only'], councilNote: ['议会明细已计入相应代理，不重复累计。', 'Council usage is already included under the corresponding agents.'],
+      coverage: ['统计范围与缺报', 'Coverage and gaps'], noRange: ['未提供统计范围。', 'Coverage unavailable.'],
+      rangeNote: ['仅沿已发现的会话关系统计。会话数与缺报数只涵盖可读的主会话和子代理，未发现的会话不在此列。', 'Only discovered session links are checked. Session and missing-report counts cover readable logs for the main session and its subagents.'],
+      sessionCount: ['纳入会话', 'Included sessions'], subagentCount: ['其中子代理', 'Subagents'],
+      activeSessionCount: ['有用量上报', 'With usage'], idleSessionCount: ['无用量上报', 'Without usage'],
+      assistantWithoutUsage: ['缺少有效用量的助手消息', 'Assistant messages without usage'],
+      excludedNonSubagentCount: ['排除的非子代理', 'Excluded non-subagents'], unreadable: ['不可读', 'Unreadable'],
+      external: ['外部执行', 'External'], 'missing-log': ['缺少日志', 'Missing logs'], unavailableLogs: ['未纳入日志', 'Unavailable logs'],
+      councilOnly: ['仅议会', 'Council only'], councilNote: ['仅列已确认的席位与独立合成器，用量已计入对应代理。由主模型合成时计入主会话。', 'Confirmed seats and the independent synthesizer are already counted under their agents. Main-model synthesis stays in the main session.'],
     }
     const dictionary = i => Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, v[i]]))
 
@@ -127,14 +157,20 @@ window.__ModuleLoader__.load({
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
+.das.progress{box-sizing:border-box;flex:none;width:calc(100% - 2 * var(--dsh-composer-side-clearance,12px) - 4 * var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,900px) - 4 * var(--dsh-composer-dock-inset,8px));margin-inline:auto;padding:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu,var(--base));box-shadow:var(--dsw-elevation-panel,0 0 0 1px var(--line));backdrop-filter:var(--dsw-menu-backdrop-filter,none);font-size:13px;line-height:1.5}
+.das.progress details>summary{display:flex;align-items:center;gap:9px;list-style:none;margin:0;padding:8px 12px;border-radius:inherit}.das.progress summary::-webkit-details-marker{display:none}.das.progress summary:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 2px 4px 0;flex:none}.das.progress details[open]>summary:after{transform:rotate(225deg);margin-bottom:-4px}
+.das.progress strong{font-weight:550}.das.progress summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.das.progress summary:hover{color:var(--accent)}.das.progress ul{list-style:none;margin:0 12px;padding:3px 0 6px;border-top:1px solid var(--line);max-height:min(160px,24dvh);overflow-y:auto;overscroll-behavior:contain}.das.progress li{padding:4px 0}.das.progress [data-stage=running]{color:var(--accent)}
+.das.progress [data-stage=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-stage=unreconciled]{color:var(--dsw-alias-state-warning-primary,#99620c)}.das.progress [data-stage=completed]{color:var(--muted)}
+@container (max-width:430px){.das.progress summary strong{display:none}.das.progress details>summary{gap:6px;padding-inline:9px}}
 .das.usage{box-sizing:border-box;width:100%;max-width:960px;margin-inline:auto;padding:18px clamp(12px,3%,32px) 32px;gap:18px;font-variant-numeric:tabular-nums;align-content:start}
 .das.usage .panel{padding:18px}.das.usage .hero{display:grid;grid-template-columns:2fr 1fr 1fr;align-items:end;gap:16px}.das.usage .hero strong{display:block;font-size:18px;line-height:1.25;margin-top:3px;font-weight:550}.das.usage .hero>div:first-child strong{font-size:clamp(25px,5cqi,40px);letter-spacing:-.035em}
 .das.usage .meter{display:flex;height:6px;gap:2px;border-radius:6px;overflow:hidden;background:var(--line)}.das.usage .meter span{background:var(--accent)}.das.usage .meter span+span{background:var(--dsw-alias-state-success-primary,#258778)}
-.das.usage dl{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:0}.das.usage dt{font-size:12px;color:var(--muted)}.das.usage dd{margin:3px 0 0;font-size:14px}
+.das.usage dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0}.das.usage dt{font-size:12px;color:var(--muted)}.das.usage dd{margin:3px 0 0;font-size:14px}.das.usage .hero>div strong.muted{font-size:15px;font-weight:500;letter-spacing:normal}
+.das.usage .coverage summary small{display:inline-block;margin-inline-start:12px}.das.usage .gap{display:flex;justify-content:space-between;align-items:baseline;gap:8px;background:var(--soft);border-radius:8px;padding:6px 10px;font-size:13px}
 .das.usage .segment{display:flex;gap:4px;padding:4px;border-radius:12px;background:var(--dsw-alias-bg-module-platform,var(--soft))}.das.usage .segment button{flex:auto;background:transparent;border:0}.das.usage .segment button[aria-pressed=true]{background:var(--base);color:var(--accent);box-shadow:0 1px 4px #0001;font-weight:600}.das.usage input[type=search]{margin:0}
 .das.usage .ledger{padding-block:4px}.das.usage .entry{padding:13px 0}.das.usage .entry+.entry{border-top:1px solid var(--line)}.das.usage .entry>summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:center}.das.usage .entry>summary:after{content:'+';color:var(--muted);font:18px monospace}.das.usage .entry[open]>summary:after{content:'−'}.das.usage .entry>summary strong{font-weight:600}.das.usage .entry>summary span{overflow-wrap:anywhere}.das.usage .entry .meter{height:3px;margin-top:6px}.das.usage .entry .meter span{flex:none}.das.usage .entry[open]{padding-bottom:18px}
-@container (max-width:640px){.das.usage dl{grid-template-columns:repeat(3,minmax(0,1fr))}.das.usage .hero{grid-template-columns:1fr 1fr;gap:10px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .segment{flex-basis:100%}.das.usage .panel{padding-inline:12px}}
-@container (max-width:340px){.das.usage dl{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage .entry>summary{gap:6px}.das.usage .segment button{padding-inline:4px}}
+@container (max-width:640px){.das.usage dl{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage .hero{grid-template-columns:1fr 1fr;gap:10px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .segment{flex-basis:100%}.das.usage .panel{padding-inline:12px}}
+@container (max-width:340px){.das.usage .entry>summary{gap:6px}.das.usage .segment button{padding-inline:4px}}
 `
       document.head.appendChild(style)
     }
@@ -777,37 +813,193 @@ window.__ModuleLoader__.load({
       return props.sessionOptions?.id && props.sessionOptions.id === props.sessionId ? h(SessionControls, props) : null
     }
 
+    const liveStages = ['waiting', 'judging', 'starting', 'running', 'retrying', 'fallback']
+    const stages = [...liveStages, 'completed', 'failed', 'cancelled', 'unreconciled']
+    const councilRoles = ['council', ...seats.map(id => `councillor-${id}`)]
+    // Closed groups, not a pattern: even an apparently well-formed unknown error can carry private text.
+    const reasons = new Map(Object.entries({
+      whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY',
+      whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT',
+      whyJudge: 'EFFORT_JUDGE_TIMEOUT',
+      whyAborted: 'aborted cancelled CHILD_ABORTED COUNCIL_ABORTED DISPATCH_ABORTED EFFORT_ABORTED',
+      whyCancel: 'cancel-unconfirmed ABORT_UNVERIFIED CANCEL_CONFIRMATION_FAILED',
+      whyStart: 'activation-rejected start-failed ACTIVATION_RESULT_REJECTED ACTIVATION_START_FAILED COUNCIL_SEATS_NOT_STARTED SEAT_NOT_STARTED',
+      whyStartUnknown: 'started-before-reject START_REJECTED_UNRECONCILED ACTIVATION_RESULT_UNVERIFIED',
+      whyModel: 'NO_ADAPTER UNKNOWN_MODEL ROLE_ROUTE_UNAVAILABLE COUNCIL_PARENT_ROUTE_UNAVAILABLE',
+      whyRoute: 'CHILD_ROUTE_CHANGED CHILD_ROUTE_UNVERIFIABLE MODEL_CAPABILITY_UNKNOWN ROLE_PARENT_ROUTE_INVALID ROLE_ROUTE_INVALID',
+      whyEffort: 'CHILD_EFFORT_CHANGE_FAILED CHILD_EFFORT_CHANGE_UNAVAILABLE EFFORT_NOT_APPLIED EFFORT_PREFLIGHT_FAILED UNSUPPORTED_REASONING_EFFORT',
+      whyLedger: 'ledger-error registry-claim-failed storage-unavailable COUNCIL_LEDGER_REFUSED LEDGER_REFUSED REGISTRY_CLAIM_FAILED REGISTRY_FORGET_FAILED REGISTRY_INVALID REGISTRY_RESERVE_FAILED REGISTRY_TASK_LOST TASK_LEDGER_CLOSED TASK_LEDGER_UNAVAILABLE CHILD_LOOKUP_FAILED CHILD_NOT_FOUND USAGE_SESSION_UNREADABLE',
+      whySave: 'persistence PERSISTENCE_UNCONFIRMED TASK_LEDGER_PERSISTENCE',
+      whyResult: 'completion-unverified observation-unavailable unreconciled COMPLETION_UNVERIFIED COUNCIL_SEAT_UNVERIFIED COUNCIL_SYNTHESIS_UNVERIFIED EVENT_OBSERVATION_UNAVAILABLE RESULT_UNVERIFIED SIDE_EFFECTS_OBSERVED SIDE_EFFECTS_UNVERIFIED TASK_UNRECONCILED TERMINAL_UNVERIFIED',
+      whyDuplicate: 'duplicate CHILD_ALREADY_CLAIMED COUNCIL_DUPLICATE_REQUEST TASK_ALREADY_CLAIMED TASK_DUPLICATE',
+      whyBusy: 'attempt-active CHILD_TASK_ACTIVE TASK_IN_PROGRESS',
+      whyRetry: 'retry-denied TASK_RETRY_DENIED',
+      whyContinue: 'continuation-denied CHILD_CONTINUATION_REFUSED CHILD_CONTINUATION_UNAVAILABLE TASK_CONTINUATION_DENIED TASK_NOT_ACTIVE',
+      whyIdentity: 'child-id-mismatch CHILD_ID_MISMATCH CHILD_PARENT_MISMATCH CHILD_ROLE_MISMATCH TASK_MISMATCH',
+      whyConfig: 'CONFIG_UNAVAILABLE COUNCIL_CONFIG_INVALID COUNCIL_CONFIG_UNAVAILABLE COUNCIL_SEATS_INVALID COUNCIL_SEAT_CONFIG_INVALID COUNCIL_SYNTHESIZER_INVALID ROLE_CONFIG_INVALID ROLE_NOT_CONFIGURED ROLE_SCHEME_MISSING UNKNOWN_ROLE',
+      whyDisabled: 'COUNCIL_DISABLED ROLE_CONFIG_DISABLED ROLE_DISABLED',
+      whyRequest: 'invalid invalid-activation invalid-selection INVALID_ACTIVATION INVALID_ARGUMENT INVALID_PARENT INVALID_SELECTION TASK_REQUEST_INVALID COUNCIL_INVALID_ARGUMENT COUNCIL_INVALID_PARENT INHERIT_CONTEXT_UNSUPPORTED',
+      whyScope: 'SCOPE_CONFLICT SCOPE_ESCALATION TASK_GATED',
+      whyOffline: 'COUNCIL_DISPOSED COUNCIL_SERVICES_UNAVAILABLE DISPATCHER_DISPOSED SERVICES_UNAVAILABLE',
+      whyLimit: 'INPUT_LIMIT COUNCIL_SYNTHESIS_INPUT_LIMIT',
+      whyEmpty: 'COUNCIL_NO_VALID_OPINIONS COUNCIL_SYNTHESIS_EMPTY EMPTY_COMPLETION',
+      whyPreflight: 'preflight-failed COUNCIL_SYNTHESIS_PREFLIGHT_FAILED PREFLIGHT_FAILED SEAT_PREFLIGHT_FAILED',
+      whyFailed: 'child-error not-completed CHILD_ERROR CHILD_NOT_COMPLETED COUNCIL_FAILED DISPATCH_FAILED',
+      whySeat: 'COUNCIL_CHILD_FAILED COUNCIL_SEAT_WORKER_FAILED SEAT_ATTEMPT_FAILED SEAT_FAILED',
+      whyBefore: 'failed-before-dispatch', whyCancelledBefore: 'cancelled-before-dispatch',
+      whySynthesis: 'COUNCIL_SYNTHESIS_FAILED', whyClosed: 'closed', whyHidden: 'redacted',
+    }).flatMap(([key, values]) => values.split(' ').map(code => [code, key])))
+    function roleTitle(role, t) {
+      if (roles.includes(role)) return t(role)
+      return role === 'council' ? t('synthesis') : `${t('seatName')} ${role.slice('councillor-'.length)}`
+    }
+    function progressDetails(item, t) {
+      const parts = []
+      if (Number.isSafeInteger(item.attempt) && item.attempt > 1) parts.push(`${t('attemptPrefix')}${item.attempt}${t('attemptSuffix')}`)
+      if (Number.isSafeInteger(item.fallbackIndex) && item.fallbackIndex > 0) parts.push(`${t('fallback')} ${item.fallbackIndex}`)
+      if (item.waited === true && item.stage !== 'waiting') parts.push(t('waited'))
+      if (item.judged === true && item.stage !== 'judging') parts.push(t('judged'))
+      const why = ['failed', 'cancelled', 'unreconciled'].includes(item.stage) && reasons.get(item.reasonCode)
+      if (why) parts.push(`${t(why)} (${item.reasonCode})`)
+      return parts.length ? h('small', null, ` · ${parts.join(' · ')}`) : null
+    }
+    const live = item => liveStages.includes(item.stage)
+    function ProgressDock({ sessionId, session, usePage, t }) {
+      const epoch = usePage(state => state.epoch)
+      const [snapshot, setSnapshot] = React.useState({})
+      // The parent can wake the reader; only the progress endpoint can name a running child.
+      const running = session?.running === true
+      const eligible = typeof sessionId === 'string' && !!sessionId.trim() && session?.sessionId === sessionId &&
+        !session.removed && (!session.blank || running) && (!session.openState || session.openState === 'open')
+      React.useEffect(() => {
+        if (!eligible) { setSnapshot({}); return }
+        const page = typeof document !== 'undefined' ? document : null
+        const interval = 1800
+        let pending, timer, failures = 0
+        function stop() {
+          clearTimeout(timer)
+          pending?.abort()
+          pending = null
+        }
+        function failed() {
+          stop()
+          setSnapshot({}) // Never leave a stale Running label on screen.
+          failures++
+          if (running || failures <= 3) timer = setTimeout(read, Math.min(30000, interval * 2 ** failures))
+        }
+        async function read() {
+          if (page?.hidden || page?.visibilityState === 'hidden') {
+            stop()
+            setSnapshot({})
+            return
+          }
+          if (pending) return
+          clearTimeout(timer)
+          const request = new AbortController()
+          pending = request
+          timer = setTimeout(failed, 9000)
+          try {
+            const response = await fetch(`api/dsh-auto-slim/progress?sessionId=${encodeURIComponent(sessionId)}`, {
+              signal: request.signal, method: 'GET', mode: 'same-origin', cache: 'no-store',
+            })
+            if (!response.ok) throw new Error()
+            const data = await response.json()
+            if (pending !== request) return
+            if (data.sessionId !== sessionId || !Array.isArray(data.items)) throw new Error()
+            const items = data.items.filter(item => typeof item?.id === 'string' && item.id.trim() &&
+              stages.includes(item.stage) && (roles.includes(item.role) || councilRoles.includes(item.role)))
+            if (new Set(items.map(item => item.id)).size !== items.length) throw new Error()
+            clearTimeout(timer)
+            pending = null
+            failures = 0
+            setSnapshot({ sessionId, epoch, items })
+            if (running || items.some(live)) timer = setTimeout(read, interval)
+          } catch {
+            if (pending === request) failed()
+          }
+        }
+        page?.addEventListener('visibilitychange', read)
+        window.addEventListener?.('focus', read)
+        void read()
+        return () => {
+          page?.removeEventListener('visibilitychange', read)
+          window.removeEventListener?.('focus', read)
+          stop()
+        }
+      }, [sessionId, epoch, eligible, running])
+      if (!eligible || snapshot.sessionId !== sessionId || snapshot.epoch !== epoch || !snapshot.items?.length) return null
+      const items = snapshot.items
+      const title = item => `${roleTitle(item.role, t)} · ${t(item.stage === 'failed' ? 'taskFailed' : item.stage === 'fallback' ? 'switching' : item.stage)}`
+      const problem = items.find(item => item.stage === 'failed' || item.stage === 'unreconciled')
+      const first = items.find(live) ?? problem ?? items[0]
+      const second = problem && problem !== first ? problem : items.find(item => item !== first)
+      const headline = [first, second].filter(Boolean).map(title).join(' / ')
+      return h('section', { className: 'das progress', 'aria-label': t('progress'), 'data-auto-slim-progress': '' },
+        h('details', null, h('summary', null, h('strong', null, t('progress')),
+          h('span', { role: 'status' }, headline), items.length > 2 && h('small', null, `+${items.length - 2}`)),
+        h('ul', { tabIndex: 0 }, items.map((item, index) => h('li', {
+          key: `${item.role}:${index}`, 'data-role': item.role, 'data-stage': item.stage,
+        }, title(item), progressDetails(item, t))))))
+    }
+
     // conversation.view mounts only the selected tab. A request belongs to
     // this occurrence, never the global settings controller or a timer.
     const breakdowns = ['byModel', 'byEffort', 'byAgent']
-    const fields = ['inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'cacheHitRate', 'calls']
+    const fields = ['inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'cacheHitRate', 'calls', 'reasoningTokens', 'reasoningReportedCalls']
     const number = new Intl.NumberFormat('en-US')
     const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 })
     const amount = (value, rate = false) => Number.isFinite(value) ? (rate ? percent : number).format(value) : '—'
+    const reported = bucket => Number.isSafeInteger(bucket.calls) && bucket.calls > 0
     function Metrics({ t, bucket }) {
+      if (!reported(bucket)) return note(t('usageEmpty'))
+      function metric(field) {
+        if (field === 'reasoningTokens' && !(bucket.reasoningReportedCalls > 0)) return t('unreported')
+        if (field === 'reasoningReportedCalls') return `${amount(bucket.reasoningReportedCalls)} / ${amount(bucket.calls)}`
+        return amount(bucket[field], field === 'cacheHitRate')
+      }
       return h('dl', null, fields.map(field => h('div', { key: field }, h('dt', null, t(field)),
-        h('dd', null, amount(bucket[field], field === 'cacheHitRate')))))
+        h('dd', null, metric(field)))))
+    }
+    function Coverage({ data, t }) {
+      const range = data.range
+      const unavailable = data.unavailable
+      const count = key => Number.isSafeInteger(range?.[key]) && range[key] >= 0 ? amount(range[key]) : '—'
+      const cell = (key, value) => h('div', { key }, h('dt', null, t(key)), h('dd', null, value))
+      return h('section', { className: 'coverage subsection', 'aria-label': t('coverage'), 'data-auto-slim-coverage': '' },
+        !range ? note(t('noRange')) : h('details', null,
+          h('summary', null, h('strong', null, t('coverage')),
+            h('small', null, `${t('sessionCount')} · ${count('sessionCount')}`),
+            range.assistantWithoutUsage > 0 && h('small', null, `${t('unreported')} × ${count('assistantWithoutUsage')}`),
+            list(unavailable).length > 0 && h('small', null, `${t('unavailableLogs')} × ${unavailable.length}`)),
+          h('div', { className: 'stack' }, note(t('rangeNote')),
+            h('dl', null, ['sessionCount', 'subagentCount', 'activeSessionCount', 'idleSessionCount'].map(key => cell(key, count(key)))),
+            h('div', { className: 'gap' }, t('assistantWithoutUsage'), h('strong', null, count('assistantWithoutUsage'))),
+            h('dl', null, cell('excludedNonSubagentCount', count('excludedNonSubagentCount')),
+              ['unreadable', 'external', 'missing-log'].map(key => cell(key, Array.isArray(unavailable) ?
+                amount(unavailable.filter(record => record?.reason === key).length) : '—'))))))
     }
     function Overview({ data, t }) {
       return h('div', { className: 'panel stack lead' },
         h('div', { className: 'hero' }, ['totals', 'rootTotals', 'subagentTotals'].map(key =>
-          h('div', { key }, h('small', null, t(key)), h('strong', null, amount(data[key].totalTokens))))),
-        data.totals.totalTokens > 0 && h('div', { className: 'meter', 'aria-hidden': true },
+          h('div', { key }, h('small', null, t(key)), reported(data[key]) ? h('strong', null, amount(data[key].totalTokens))
+            : h('strong', { className: 'muted' }, t('unreported'))))),
+        reported(data.totals) && data.totals.totalTokens > 0 && h('div', { className: 'meter', 'aria-hidden': true },
           h('span', { style: { flex: data.rootTotals.totalTokens } }),
           h('span', { style: { flex: data.subagentTotals.totalTokens } })),
-        h(Metrics, { t, bucket: data.totals }), note(t('usageHint')))
+        h(Metrics, { t, bucket: data.totals }), note(t('usageHint')), h(Coverage, { data, t }))
     }
     function Ledger({ t, entries, total, group }) {
       return h('div', { className: 'panel ledger', 'aria-label': t(group), role: 'group' }, entries.map((bucket, i) => {
         const key = `${group}:${bucket.label}:${i}`
-        const missing = group === 'judges' && bucket.unreported > 0
-        if (missing && !bucket.totalTokens) {
-          return h('div', { key, className: 'entry row' }, h('span', { className: 'grow' }, bucket.label),
-            h('small', null, `${t('unreported')} × ${amount(bucket.unreported)}`))
+        const label = group === 'council' ? roleTitle(bucket.label, t) : bucket.label
+        const missing = Number.isSafeInteger(bucket.unreported) && bucket.unreported > 0
+        if (!reported(bucket)) {
+          return h('div', { key, className: 'entry row' }, h('span', { className: 'grow' }, label),
+            h('small', null, missing ? `${t('unreported')} × ${amount(bucket.unreported)}` : t('unreported')))
         }
         return h('details', { key, className: 'entry' },
           h('summary', null,
-            h('span', null, bucket.label,
+            h('span', null, label,
               missing && h('small', null, ` · ${t('unreported')} × ${amount(bucket.unreported)}`),
               total > 0 && h('span', { className: 'meter', 'aria-hidden': true },
                 h('span', { style: { width: `${Math.min(100, 100 * bucket.totalTokens / total)}%` } }))),
@@ -820,19 +1012,21 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('')
       const [onlyCouncil, setOnlyCouncil] = React.useState(false)
       const text = query.trim().toLowerCase()
-      const items = data[group]
-      const council = group === 'byAgent' ? items.filter(item => /(?:^|[\s:/_-])(?:council|councillor|synthesizer)(?:$|[\s:/_-])/i.test(item.label)) : []
-      const filtered = (onlyCouncil && council.length ? council : items).filter(item => item.label.toLowerCase().includes(text))
+      // Agent names are free text. Only the server's dedicated breakdown can identify seats.
+      const council = group === 'byAgent' ? list(data.council).filter(item => councilRoles.includes(item?.label)) : []
+      const drillDown = group === 'byAgent' && onlyCouncil
+      const filtered = (drillDown ? council : data[group]).filter(item => item.label.toLowerCase().includes(text) ||
+        (drillDown && roleTitle(item.label, t).toLowerCase().includes(text)))
       return h('div', { className: 'stack' },
         row(h('div', { className: 'segment', role: 'group', 'aria-label': t('groupBy') },
           breakdowns.map(name => button(t(name), () => { setGroup(name); setQuery(''); setOnlyCouncil(false) },
             { key: name, 'aria-pressed': group === name }))),
         h('input', { className: 'grow', type: 'search', placeholder: t('filter'), 'aria-label': t('filter'),
           value: query, onChange: e => setQuery(e.target.value) })),
-        council.length > 0 && row(h('label', { className: 'check' }, h('input', { type: 'checkbox',
+        (council.length > 0 || drillDown) && row(h('label', { className: 'check', 'data-auto-slim-council': '' }, h('input', { type: 'checkbox',
           checked: onlyCouncil, onChange: e => setOnlyCouncil(e.target.checked) }), t('councilOnly')), note(t('councilNote'))),
-        filtered.length ? h(Ledger, { t, entries: filtered, group, total: data.totals.totalTokens })
-          : h('p', { className: 'note', role: 'status' }, t(text ? 'noMatches' : 'usageEmpty')))
+        filtered.length ? h(Ledger, { t, entries: filtered, group: drillDown ? 'council' : group, total: data.totals.totalTokens })
+          : h('p', { className: 'note', role: 'status' }, t(text || drillDown ? 'noMatches' : 'usageEmpty')))
     }
     function UsageView({ sessionId, usePage, t }) {
       const epoch = usePage(state => state.epoch)
@@ -869,7 +1063,7 @@ window.__ModuleLoader__.load({
         void load(false)
         return () => active.current?.abort()
       }, [sessionId, epoch])
-      return h('section', { className: 'das usage stack', 'aria-label': t('usageTitle'), 'aria-busy': !!pending },
+      return h('section', { className: 'das usage stack', 'aria-label': t('usageTitle'), 'aria-busy': !!pending, 'data-auto-slim-usage': '' },
         row(h('div', { className: 'grow' }, h('span', { className: 'meta' }, 'AUTO SLIM'), h('h2', null, t('usageTitle'))),
           button(t('usageRefresh'), () => load(true), { disabled: !!pending })),
         pending && h('p', { role: 'status', className: 'note' }, t('usageLoading')),
@@ -898,6 +1092,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
           name: 'conversation.input.model.pane', key: effortPane, locale: ns, inject: injectMenu,
         }, props => h(ModelMenu, { ...props, detail: true })))
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'auto-slim-progress', order: 10, locale: ns, inject: editor.inject,
+        }, ProgressDock))
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
         }, UsageView))

@@ -4,11 +4,13 @@
  * model="inherit" oracle/designer roles with manual effort and prompt markers,
  * plus librarian's allowed model-visible tools, then starts real `spawn` and
  * `orchestrator` children from one parent session. It verifies per-role
- * routing, tool policy and prompt isolation, and checks cancellation with a
- * paused mock stream. All model calls are local.
+ * routing, tool policy and prompt isolation, checks cancellation with a
+ * paused mock stream, and verifies the loaded plugin's public progress
+ * snapshot for a real in-flight then completed child in an isolated parent
+ * session. All model calls are local.
  */
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -28,9 +30,14 @@ const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const SIGNAL_WAIT_MS = 500
 const LATE_WAIT_MS = 200
+const PROGRESS_WAIT_MS = 4_000
 const SCOPED_ROLE = 'fixer'
 const EFFORT_LOW = 'low'
 const EFFORT_HIGH = 'high'
+const PROGRESS_STAGES = new Set([
+  'waiting', 'judging', 'starting', 'running', 'retrying', 'fallback',
+  'completed', 'failed', 'cancelled', 'unreconciled',
+])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
 const READONLY_TOOLS = ['read', 'glob', 'grep']
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council']
@@ -215,7 +222,9 @@ export async function probeSpawn(ctx, hostRequire) {
   let orchestratorToolAvailable = false
   let cancellation = null
   let continuation = null
+  let progress = null
   let parentHandle
+  let progressParentHandle
   let parent
   let parentSessionId
   let parentPrivateText
@@ -754,10 +763,199 @@ export async function probeSpawn(ctx, hostRequire) {
       }
     }
 
+    const progressItemsSummary = (value) => {
+      const items = Array.isArray(value?.items) ? value.items : []
+      return items.map(item => ({
+        role: typeof item?.role === 'string' ? item.role : null,
+        stage: typeof item?.stage === 'string' ? item.stage : null,
+      }))
+    }
+    const verifyProgress = async () => {
+      const failureMark = failures.length
+      const report = {
+        pass: false,
+        sessionId: null,
+        otherSessionId: null,
+        checks: {
+          getterLoadedFromPackage: false,
+          trackerMounted: false,
+          snapshotShape: false,
+          runningObserved: false,
+          completedObserved: false,
+          stableId: false,
+          otherSessionEmpty: false,
+        },
+        snapshots: { running: null, completed: null, other: null },
+        error: null,
+      }
+      let gate
+      let progressReads = 0
+      try {
+        const profileContext = (typeof ctx.get === 'function' ? ctx.get('profileContext') : undefined) ?? ctx.profileContext
+        const profileDir = profileContext?.dir
+        const loadedPackageName = entry?.options?.name
+        if (typeof profileDir !== 'string' || profileDir.length === 0) {
+          throw new Error('progress: cannot locate the isolated profile directory for the loaded package')
+        }
+        if (typeof loadedPackageName !== 'string' || loadedPackageName.length === 0) {
+          throw new Error('progress: cannot identify the loaded plugin package')
+        }
+        const loadedEntryFile = realpathSync(join(profileDir, 'node_modules', loadedPackageName, 'lib', 'host-entry.js'))
+        const loadedEntry = await import(pathToFileURL(loadedEntryFile).href)
+        const getProgressTracker = loadedEntry.getProgressTracker
+        if (typeof getProgressTracker !== 'function') {
+          throw new Error('progress: loaded package lib/host-entry.js does not export getProgressTracker(ctx)')
+        }
+        if (entry?.moduleNamespace?.getProgressTracker !== getProgressTracker) {
+          throw new Error('progress: entry module getProgressTracker is not the loaded package function')
+        }
+        report.checks.getterLoadedFromPackage = true
+        const tracker = getProgressTracker(entry.fiber?.ctx) ?? getProgressTracker(ctx)
+        if (tracker === null || typeof tracker !== 'object' || typeof tracker.snapshot !== 'function') {
+          throw new Error('progress: getProgressTracker(ctx) returned no tracker with snapshot(sessionId)')
+        }
+        report.checks.trackerMounted = true
+
+        const read = async (sessionId) => {
+          const snapshot = await tracker.snapshot(sessionId)
+          if (snapshot === null || typeof snapshot !== 'object') {
+            throw new Error(`progress: snapshot(${JSON.stringify(sessionId)}) is not an object`)
+          }
+          if (snapshot.sessionId !== sessionId) {
+            throw new Error(`progress: snapshot sessionId did not match ${JSON.stringify(sessionId)}`)
+          }
+          if (!Array.isArray(snapshot.items)) {
+            throw new Error(`progress: snapshot(${JSON.stringify(sessionId)}) items is not an array`)
+          }
+          snapshot.items.forEach((item, index) => {
+            if (item === null || typeof item !== 'object') throw new Error(`progress: item ${index} is not an object`)
+            if (typeof item.id !== 'string' || item.id.length === 0) throw new Error(`progress: item ${index} has no stable id`)
+            if (typeof item.role !== 'string' || item.role.length === 0) throw new Error(`progress: item ${index} has no role`)
+            if (!PROGRESS_STAGES.has(item.stage)) throw new Error(`progress: item ${index} has a stage outside the contract`)
+          })
+          progressReads += 1
+          return snapshot
+        }
+        const waitSnapshot = async (label, sessionId, predicate) => {
+          const deadline = Date.now() + PROGRESS_WAIT_MS
+          let last
+          for (;;) {
+            last = await read(sessionId)
+            if (predicate(last)) return last
+            if (Date.now() >= deadline) break
+            await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
+          }
+          throw new Error(`progress: ${label} snapshot did not settle within ${PROGRESS_WAIT_MS} ms (${JSON.stringify(progressItemsSummary(last))})`)
+        }
+
+        const progressParentSessionId = `spawn-probe-progress-parent-${randomUUID()}`
+        report.sessionId = progressParentSessionId
+        progressParentHandle = await withTimeout(agents.create({
+          sessionId: progressParentSessionId,
+          agentOptions: { provider: MOCK_PROVIDER, model: MODEL_A },
+          meta: { cwd: process.cwd() },
+        }), CREATE_TIMEOUT_MS, 'progress parent agent creation')
+        const progressParent = progressParentHandle.agent
+        const progressTools = progressParent.ctx?.tools
+        let progressOrchestrator
+        try {
+          progressOrchestrator = progressTools?.get('orchestrator', progressParent) ?? progressTools?.get('orchestrator')
+        } catch (error) {
+          throw new Error(`progress: orchestrator tool lookup: ${errorMessage(error)}`)
+        }
+        if (progressOrchestrator === undefined || typeof progressTools?.execute !== 'function') {
+          throw new Error('progress: orchestrator tool is not mounted on the isolated parent')
+        }
+        const requestId = `progress-${randomUUID()}`
+        const args = {
+          role: ROLE,
+          prompt: `progress probe ${requestId}. Reply with ok.`,
+          description: 'spawn-probe-progress',
+        }
+        const controller = new AbortController()
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        gate = {
+          skipSessionId: progressParentSessionId,
+          sessionId: undefined,
+          entered: entered.promise,
+          awaitRelease: release.promise,
+          markEntered(sessionId) { gate.sessionId = sessionId; entered.resolve() },
+          release: release.resolve,
+        }
+        gates.push(gate)
+        gateQueue.push(gate)
+        const executePromise = progressTools.execute({
+          calls: [{ type: 'tool-call', id: requestId, name: 'orchestrator', arguments: JSON.stringify(args) }],
+          signal: controller.signal,
+          agent: progressParent,
+        }).then(value => ({ value }), error => ({ error }))
+        pendingToolExecutions.push(executePromise)
+        const gateWait = Promise.race([
+          gate.entered,
+          executePromise.then(outcome => {
+            throw new Error(`progress: orchestrator settled before a real child request (${outcome.error === undefined ? 'no gate' : errorMessage(outcome.error)})`)
+          }),
+        ])
+        await withTimeout(gateWait, TURN_TIMEOUT_MS, 'progress child request gate')
+        if (typeof gate.sessionId !== 'string' || gate.sessionId.length === 0 || gate.sessionId === progressParentSessionId) {
+          throw new Error('progress: gate did not pause a real child request')
+        }
+        const running = await waitSnapshot('running', progressParentSessionId, (snapshot) => {
+          const matches = snapshot.items.filter(item => item.role === ROLE)
+          return matches.length === 1 && matches[0].stage === 'running' ? snapshot : false
+        })
+        const runningItem = running.items.find(item => item.role === ROLE)
+        const runningId = runningItem?.id
+        report.checks.runningObserved = runningItem?.stage === 'running'
+        report.snapshots.running = { count: running.items.length, items: progressItemsSummary(running) }
+        expect(report.checks.runningObserved, `progress: in-flight ${ROLE} item stage ${JSON.stringify(runningItem?.stage)}, expected running`)
+
+        release.resolve()
+        const outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, 'progress orchestrator result')
+        if (outcome.error !== undefined) throw new Error(`progress: orchestrator execute failed: ${errorMessage(outcome.error)}`)
+        const toolResult = outcome.value?.results?.[0]?.result
+        if (toolResult === undefined) throw new Error('progress: orchestrator returned no tool result')
+        if (toolResult.isError === true) throw new Error(`progress: orchestrator tool error: ${errorMessage(toolResult.error)}`)
+        await withTimeout(progressParent.whenIdle(), TURN_TIMEOUT_MS, 'progress parent idle')
+
+        const completed = await waitSnapshot('completed', progressParentSessionId, (snapshot) => {
+          const matches = snapshot.items.filter(item => item.role === ROLE)
+          return matches.length === 1 && matches[0].stage === 'completed' ? snapshot : false
+        })
+        const completedItem = completed.items.find(item => item.role === ROLE)
+        report.checks.completedObserved = completedItem?.stage === 'completed'
+        report.snapshots.completed = { count: completed.items.length, items: progressItemsSummary(completed) }
+        expect(report.checks.completedObserved, `progress: settled ${ROLE} item stage ${JSON.stringify(completedItem?.stage)}, expected completed`)
+        report.checks.stableId = typeof runningId === 'string' && runningId === completedItem?.id
+        expect(report.checks.stableId, 'progress: running and completed snapshots do not share the same stable item id')
+
+        const otherSessionId = `spawn-probe-progress-other-${randomUUID()}`
+        report.otherSessionId = otherSessionId
+        const other = await read(otherSessionId)
+        report.checks.otherSessionEmpty = other.sessionId === otherSessionId && other.items.length === 0
+        report.snapshots.other = { count: other.items.length, items: progressItemsSummary(other) }
+        expect(report.checks.otherSessionEmpty, `progress: unrelated session snapshot has ${other.items.length} item(s), expected 0`)
+      } catch (error) {
+        report.error = errorMessage(error)
+        failures.push(report.error.startsWith('progress:') ? report.error : `progress: ${report.error}`)
+      } finally {
+        if (gate !== undefined) {
+          gate.release()
+          dropGate(gate)
+        }
+      }
+      report.checks.snapshotShape = progressReads > 0
+      report.pass = report.error === null && failures.length === failureMark
+        && Object.values(report.checks).every(value => value === true)
+      return report
+    }
+
     const routeA = await updateRole(MODEL_A, 'default')
     expectRoute(routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, 'role route A')
     await spawnAndInspect('a', routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
     await runOrchestrator('a', { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }, { readOnly: true })
+    progress = await verifyProgress()
     const routeB = await updateRole(MODEL_B, 'max')
     expectRoute(routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, 'role route B')
     await spawnAndInspect('b', routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
@@ -1145,6 +1343,9 @@ export async function probeSpawn(ctx, hostRequire) {
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'parent dispose') } catch (error) { failures.push(`probe-spawn parent dispose: ${errorMessage(error)}`) }
     }
+    if (progressParentHandle !== undefined) {
+      try { await withTimeout(progressParentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'progress parent dispose') } catch (error) { failures.push(`probe-spawn progress parent dispose: ${errorMessage(error)}`) }
+    }
     for (const [name, dispose] of [
       ['evidence', offEvidence],
       ['raw-start', offRawStart],
@@ -1166,11 +1367,13 @@ export async function probeSpawn(ctx, hostRequire) {
     orchestrator: { toolAvailable: orchestratorToolAvailable, executions: orchestratorExecutions },
     cancellation,
     continuation,
+    progress,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
       'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools, designer keeps non-read tools without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch (no write, command or delegation tools).',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
       'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
+      'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',
     ],
     failures,
   }

@@ -1,26 +1,27 @@
 #!/usr/bin/env node
 // Manual rc.4 browser check. Pipe ONE private loopback login URL on stdin;
 // never pass it in argv. No stored browser profile, traces, screenshots or logs.
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 
-const origin = 'http://127.0.0.1:4080'
+export const origin = 'http://127.0.0.1:4080'
 const endpoint = '/api/dsh-auto-slim/session'
-const hero = '[data-conversation-variant="main"][data-content-phase="hero"][data-conversation-session]:visible'
+export const hero = '[data-conversation-variant="main"][data-content-phase="hero"][data-conversation-session]:visible'
 const trigger = `${hero} [data-composer-card] button[aria-haspopup="menu"]:has([data-model-id])`
 const menu = '[data-model-menu] .das.menu'
 const toggle = `${menu} button[role="switch"]`
 const detail = `${menu} button[data-model-menu-pane="auto-slim-effort"]`
 const picker = `${menu} select`
-const newSession = 'button:is([aria-label="新建会话"],[aria-label="New session"]):visible'
+export const newSession = 'button:is([aria-label="新建会话"],[aria-label="New session"]):visible'
 const policy = ['dynamic', 'default', 'follow']
 const report = { ok: false, stage: 'input', gets: 0, posts: 0, usage: 0, restored: false }
 
-function check(value) {
+export function check(value) {
   if (!value) throw new Error()
 }
 
-function loginURL() {
+export function loginURL() {
   check(!process.stdin.isTTY && process.argv.length === 2)
   const line = readFileSync(0, 'utf8').replace(/\r?\n$/, '')
   check(line.startsWith(`${origin}/?`) && !/[\s\\]/.test(line))
@@ -41,6 +42,48 @@ function loadChromium() {
     try { return require(name).chromium } catch { /* try the next local install */ }
   }
   throw new Error()
+}
+
+export async function launchProbe() {
+  const executablePath = [process.env.CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(path => path && existsSync(path))
+  const browser = await loadChromium().launch({ headless: true, executablePath,
+    args: ['--disable-background-networking', '--disable-sync', '--disable-component-update', '--no-first-run'] })
+  try {
+    const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en-US', viewport: { width: 1440, height: 960 } })
+    context.setDefaultTimeout(12000)
+    const page = await context.newPage()
+    return { browser, page }
+  } catch (error) {
+    await browser.close().catch(() => {})
+    throw error
+  }
+}
+
+export async function openBlankSession(page, report) {
+  report.stage = 'new-session'
+  await page.locator(newSession).last().click()
+  report.stage = 'blank-session'
+  const blank = page.locator(hero)
+  const id = () => blank.getAttribute('data-conversation-session')
+  // New Session may first show a workspace-less home. Use the workspace's
+  // own New Session action, not a session tree row or the workspace picker.
+  const unbound = page.locator('[data-conversation-variant="main"][data-content-phase="hero"]:not([data-conversation-session]):visible')
+  await blank.or(unbound).waitFor()
+  if (await unbound.isVisible()) {
+    report.stage = 'workspace-new-session'
+    const selector = 'button:is([aria-label^="New session in " i],[aria-label$="中新建会话"])'
+    const workspace = page.locator(`[data-row-key^="workspace:"]:has(${selector}):visible`).first()
+    await workspace.hover()
+    report.stage = 'workspace-click'
+    if (await unbound.isVisible()) await workspace.locator(selector).click()
+    report.workspaceNew = true
+  }
+  report.stage = 'session-id'
+  await blank.waitFor()
+  const session = await id()
+  check(session)
+  return { blank, id, session }
 }
 
 async function diagnostics(page) {
@@ -82,30 +125,11 @@ async function probe(page, url) {
   report.stage = 'login'
   const navigation = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 })
   check(navigation?.ok())
-  report.stage = 'new-session'
-  await page.locator(newSession).last().click()
-  report.stage = 'blank-session'
-  const blank = page.locator(hero)
-  const id = () => blank.getAttribute('data-conversation-session')
-  // New Session may first show a workspace-less home. Use the workspace's
-  // own New Session action, not a session tree row or the workspace picker.
-  const unbound = page.locator('[data-conversation-variant="main"][data-content-phase="hero"]:not([data-conversation-session]):visible')
-  await blank.or(unbound).waitFor()
-  if (await unbound.isVisible()) {
-    report.stage = 'workspace-new-session'
-    const selector = 'button:is([aria-label^="New session in " i],[aria-label$="中新建会话"])'
-    const workspace = page.locator(`[data-row-key^="workspace:"]:has(${selector}):visible`).first()
-    await workspace.hover()
-    report.stage = 'workspace-click'
-    if (await unbound.isVisible()) await workspace.locator(selector).click()
-    report.workspaceNew = true
-  }
-  report.stage = 'session-id'
-  await blank.waitFor()
+  const opened = await openBlankSession(page, report)
+  const { blank, id } = opened
+  session = opened.session
   report.stage = 'model-trigger'
   await page.locator(trigger).waitFor()
-  session = await id()
-  check(session)
   // rc.4 can reuse the automatic startup blank for New Session. Never open
   // a sidebar history row, and stop on any transition away from the hero.
   async function verifyBlank() {
@@ -232,24 +256,33 @@ async function probe(page, url) {
   check(report.restored)
 }
 
-let browser, page
-try {
-  const url = loginURL()
-  report.stage = 'browser'
-  const executablePath = [process.env.CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(path => path && existsSync(path))
-  browser = await loadChromium().launch({ headless: true, executablePath,
-    args: ['--disable-background-networking', '--disable-sync', '--disable-component-update', '--no-first-run'] })
-  const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en-US', viewport: { width: 1440, height: 960 } })
-  context.setDefaultTimeout(12000)
-  page = await context.newPage()
-  await probe(page, url)
-  report.stage = 'complete'
-  report.ok = true
-} catch {
-  if (page) await diagnostics(page).catch(() => {})
-  process.exitCode = 1
-} finally {
-  if (browser) await browser.close().catch(() => {})
-  console.log(JSON.stringify(report))
+async function main() {
+  let browser, page
+  try {
+    const url = loginURL()
+    report.stage = 'browser'
+    const launched = await launchProbe()
+    browser = launched.browser
+    page = launched.page
+    await probe(page, url)
+    report.stage = 'complete'
+    report.ok = true
+  } catch {
+    if (page) await diagnostics(page).catch(() => {})
+    process.exitCode = 1
+  } finally {
+    if (browser) await browser.close().catch(() => {})
+    console.log(JSON.stringify(report))
+  }
 }
+
+function invokedDirectly() {
+  if (process.argv[1] === undefined) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (invokedDirectly()) await main()

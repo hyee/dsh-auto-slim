@@ -53,6 +53,8 @@ const stubState = {
   registry: null,
   dispatcher: null,
   usageTracker: null,
+  progress: null,
+  progressRejects: false,
   sessions: null,
   council: null,
   ledger: null,
@@ -72,6 +74,8 @@ function resetStubState() {
   stubState.registry = null
   stubState.dispatcher = null
   stubState.usageTracker = null
+  stubState.progress = null
+  stubState.progressRejects = false
   stubState.sessions = null
   stubState.council = null
   stubState.ledger = null
@@ -238,6 +242,61 @@ export function createUsageTracker(ctx) {
 }
 `
 
+const PROGRESS_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+const trackers = new WeakMap()
+export function createProgressTracker(ctx, options) {
+  state.events.push('createProgressTracker')
+  state.calls.createProgressTracker = { ctx, options }
+  if (state.failOn === 'createProgressTracker') throw new Error('createProgressTracker failed')
+  const tracker = {
+    onProgress(event) {
+      state.events.push('progress.onProgress')
+      state.calls.progressProgressEvent = event
+      if (state.failOn === 'progress.onProgress') throw new Error('progress.onProgress failed')
+      if (state.progressRejects === true) return Promise.reject(new Error('progress.onProgress rejected'))
+      return undefined
+    },
+    onLedgerEvent(event) {
+      state.events.push('progress.onLedgerEvent')
+      state.calls.progressLedgerEvent = event
+      if (state.failOn === 'progress.onLedgerEvent') throw new Error('progress.onLedgerEvent failed')
+      if (state.progressRejects === true) return Promise.reject(new Error('progress.onLedgerEvent rejected'))
+      return undefined
+    },
+    snapshot(sessionId) {
+      state.calls.progressSnapshot = sessionId
+      return { sessionId, items: [] }
+    },
+    dispose() {
+      if (trackers.get(ctx) === tracker) trackers.delete(ctx)
+      state.events.push('progress.dispose')
+      if (state.failOn === 'progress.dispose') throw new Error('progress.dispose failed')
+    },
+  }
+  trackers.set(ctx, tracker)
+  state.progress = tracker
+  return tracker
+}
+export function getProgressTracker(ctx) {
+  return trackers.get(ctx)
+}
+state.getProgressTracker = getProgressTracker
+`
+
+const PROGRESS_API_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+export function mountProgressApi(connection, progress) {
+  state.events.push('mountProgressApi')
+  state.calls.mountProgressApi = { connection, progress }
+  if (state.failOn === 'mountProgressApi') throw new Error('mountProgressApi failed')
+  return function disposeProgressApi() {
+    state.events.push('progressApi.dispose')
+    if (state.failOn === 'progressApi.dispose') throw new Error('progressApi.dispose failed')
+  }
+}
+`
+
 const COUNCIL_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
 export function createCouncil(ctx, store, registry, options) {
@@ -307,6 +366,8 @@ const STUB_URLS = new Map(Object.entries({
   './usage.js': USAGE_STUB,
   './council.js': COUNCIL_STUB,
   './session-settings.js': SESSION_SETTINGS_STUB,
+  './progress.js': PROGRESS_STUB,
+  './progress-api.js': PROGRESS_API_STUB,
 }).map(([specifier, source]) => [specifier, 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')]))
 
 let hostEntryPromise
@@ -477,7 +538,7 @@ function runHostGate({ args = [], hostRoot } = {}) {
 
 test('publishes only runtime files and keeps private, host engine, MIT license and NOTICE', () => {
   assert.equal(manifest.private, true)
-  assert.equal(manifest.version, '0.1.0-alpha.4')
+  assert.equal(manifest.version, '0.1.0-alpha.5')
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.engines?.dsh, '0.3.0-rc.4')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
@@ -530,6 +591,8 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(hostEntry.getConfigStore, indexEntry.getConfigStore)
   assert.equal(hostEntry.selectRoute, indexEntry.selectRoute)
   assert.equal(typeof hostEntry.getUsageTracker, 'function')
+  assert.equal(typeof hostEntry.getProgressTracker, 'function')
+  assert.equal(hostEntry.getProgressTracker, stubState.getProgressTracker)
   assert.equal(typeof hostEntry.getSessionSettings, 'function')
   assert.equal(typeof hostEntry.getTaskLedger, 'function')
   assert.equal(hostEntry.getTaskLedger, stubState.getTaskLedger)
@@ -794,6 +857,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.deepEqual(stubState.events, [
     'createSessionSettings',
     'createUsageTracker',
+    'createProgressTracker',
     'createTaskLedger',
     'mountMainEffort',
     'createTaskRegistry',
@@ -823,9 +887,16 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.notEqual(tracker, null)
   assert.equal(hostEntry.getUsageTracker(host.ctx), tracker)
   assert.equal(hostEntry.getUsageTracker({}), undefined)
+  const progressTracker = stubState.progress
+  assert.notEqual(progressTracker, null)
+  assert.equal(hostEntry.getProgressTracker(host.ctx), progressTracker)
+  assert.equal(hostEntry.getProgressTracker({}), undefined)
+  assert.equal(stubState.calls.createProgressTracker.ctx, host.ctx)
+  assert.equal(stubState.calls.createProgressTracker.options, undefined)
   const ledgerCall = stubState.calls.createTaskLedger
   assert.equal(ledgerCall.ctx, host.ctx)
   assert.equal(typeof ledgerCall.options.recordEvent, 'function')
+  assert.equal(typeof ledgerCall.options.onProgress, 'function')
   assert.equal(hostEntry.getTaskLedger(host.ctx), stubState.ledger)
 
   const mainEffortCall = stubState.calls.mountMainEffort
@@ -846,6 +917,9 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(dispatcherCall.options.ledger, stubState.ledger)
   assert.equal(dispatcherCall.options.recordEvent, ledgerCall.options.recordEvent)
   assert.equal(dispatcherCall.options.mainTasks, mainTasks)
+  const onProgress = dispatcherCall.options.onProgress
+  assert.equal(typeof onProgress, 'function')
+  assert.notEqual(onProgress, ledgerCall.options.onProgress)
   const councilCall = stubState.calls.createCouncil
   assert.equal(councilCall.ctx, host.ctx)
   assert.equal(councilCall.store, sessions)
@@ -855,6 +929,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(councilCall.options.ledger, stubState.ledger)
   assert.equal(councilCall.options.recordEvent, ledgerCall.options.recordEvent)
   assert.equal(councilCall.options.mainTasks, mainTasks)
+  assert.equal(councilCall.options.onProgress, onProgress)
   const mountCall = stubState.calls.mountOrchestrator
   assert.equal(mountCall.ctx, host.ctx)
   assert.equal(mountCall.store, sessions)
@@ -874,6 +949,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.deepEqual(stubState.events, [
     'createSessionSettings',
     'createUsageTracker',
+    'createProgressTracker',
     'createTaskLedger',
     'mountMainEffort',
     'createTaskRegistry',
@@ -886,17 +962,19 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'registry.dispose',
     'disposeMainEffort',
     'ledger.close',
+    'progress.dispose',
     'tracker.dispose',
     'sessions.disposeSessions',
   ])
   assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
   assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
   assert.equal(hostEntry.getUsageTracker(host.ctx), undefined)
+  assert.equal(hostEntry.getProgressTracker(host.ctx), undefined)
   assert.equal(hostEntry.getSessionSettings(host.ctx), undefined)
   assert.equal(hostEntry.getTaskLedger(host.ctx), undefined)
 
   await dispose()
-  assert.equal(stubState.events.length, 16)
+  assert.equal(stubState.events.length, 18)
 })
 
 test('host diagnostics publish whitelisted events and report only real config revisions', async () => {
@@ -1045,7 +1123,7 @@ test('a rejected promise returned by ctx.emit is handled, not left as an unhandl
   await dispose()
 })
 
-test('host apply registers the usage and session routes only through the optional connection service', async () => {
+test('host apply registers the usage, session and progress routes only through the optional connection service', async () => {
   resetStubState()
   const hostEntry = await loadHostEntry()
   const host = createEntryContext()
@@ -1061,6 +1139,9 @@ test('host apply registers the usage and session routes only through the optiona
   const sessionApiCall = stubState.calls.mountSessionApi
   assert.equal(sessionApiCall.connection, child.connection)
   assert.equal(sessionApiCall.sessions, stubState.sessions)
+  const progressApiCall = stubState.calls.mountProgressApi
+  assert.equal(progressApiCall.connection, child.connection)
+  assert.equal(progressApiCall.progress, stubState.progress)
 
   const request = new Request('http://localhost/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1')
   const response = await child.route.fetch(request)
@@ -1070,12 +1151,14 @@ test('host apply registers the usage and session routes only through the optiona
   assert.equal(stubState.calls.report.options.signal, request.signal)
   assert.equal(response.headers.get('cache-control'), 'no-store')
 
-  assert.equal(child.effects.length, 2)
+  assert.equal(child.effects.length, 3)
   for (const cleanup of child.effects) await cleanup?.()
   assert.equal(child.disposedRoutes(), 1)
   assert.equal(stubState.events.includes('sessionApi.dispose'), true)
+  assert.equal(stubState.events.includes('progressApi.dispose'), true)
   await dispose()
   assert.equal(hostEntry.getUsageTracker(host.ctx), undefined)
+  assert.equal(hostEntry.getProgressTracker(host.ctx), undefined)
   assert.equal(hostEntry.getSessionSettings(host.ctx), undefined)
 })
 
@@ -1084,12 +1167,13 @@ test('host apply cleans up created runtime parts when a factory fails', async ()
   const cases = [
     ['createSessionSettings', ['createSessionSettings']],
     ['createUsageTracker', ['createSessionSettings', 'createUsageTracker', 'sessions.disposeSessions']],
-    ['createTaskLedger', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['mountMainEffort', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createTaskRegistry', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createDispatcher', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createCouncil', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['mountOrchestrator', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'mountOrchestrator', 'council.dispose', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createProgressTracker', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createTaskLedger', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['mountMainEffort', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'mountMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createTaskRegistry', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'disposeMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createDispatcher', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createCouncil', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['mountOrchestrator', ['createSessionSettings', 'createUsageTracker', 'createProgressTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'mountOrchestrator', 'council.dispose', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']],
   ]
   for (const [failOn, expectedEvents] of cases) {
     resetStubState()
@@ -1104,9 +1188,41 @@ test('host apply cleans up created runtime parts when a factory fails', async ()
   }
 })
 
+test('host entry contains throwing and rejecting progress observers', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const dispose = await hostEntry.apply(host.ctx, {})
+  const onProgress = stubState.calls.createDispatcher.options.onProgress
+  const onLedgerProgress = stubState.calls.createTaskLedger.options.onProgress
+  const unhandled = []
+  const onUnhandled = reason => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const signal = { parentId: 'p1', taskId: 't1', role: 'explorer', stage: 'waiting' }
+    stubState.failOn = 'progress.onProgress'
+    assert.doesNotThrow(() => onProgress(signal))
+    assert.deepEqual(stubState.calls.progressProgressEvent, signal)
+    stubState.failOn = undefined
+    stubState.progressRejects = true
+    assert.doesNotThrow(() => onProgress(signal))
+    assert.doesNotThrow(() => onLedgerProgress({ type: 'attempt.judge', taskId: 't1' }))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(unhandled, [])
+    stubState.failOn = 'progress.onLedgerEvent'
+    stubState.progressRejects = false
+    assert.doesNotThrow(() => onLedgerProgress({ type: 'attempt.judge', taskId: 't2' }))
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    stubState.failOn = undefined
+    stubState.progressRejects = false
+  }
+  await dispose()
+})
+
 test('host apply continues reverse-order teardown when a disposer throws', async () => {
   const hostEntry = await loadHostEntry()
-  for (const failOn of ['unmount', 'council.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']) {
+  for (const failOn of ['unmount', 'council.dispose', 'disposeMainEffort', 'ledger.close', 'progress.dispose', 'tracker.dispose', 'sessions.disposeSessions']) {
     resetStubState()
     const host = createEntryContext()
     const dispose = await hostEntry.apply(host.ctx, {})
@@ -1117,6 +1233,7 @@ test('host apply continues reverse-order teardown when a disposer throws', async
     assert.deepEqual(stubState.events, [
       'createSessionSettings',
       'createUsageTracker',
+      'createProgressTracker',
       'createTaskLedger',
       'mountMainEffort',
       'createTaskRegistry',
@@ -1129,15 +1246,17 @@ test('host apply continues reverse-order teardown when a disposer throws', async
       'registry.dispose',
       'disposeMainEffort',
       'ledger.close',
+      'progress.dispose',
       'tracker.dispose',
       'sessions.disposeSessions',
     ])
     assert.equal([...host.listeners.values()].every(set => set.size === 0), true, failOn)
     assert.equal(hostEntry.getConfigStore(host.ctx), undefined, failOn)
     assert.equal(hostEntry.getUsageTracker(host.ctx), undefined, failOn)
+    assert.equal(hostEntry.getProgressTracker(host.ctx), undefined, failOn)
     assert.equal(hostEntry.getSessionSettings(host.ctx), undefined, failOn)
     await assert.rejects(dispose(), failure)
-    assert.equal(stubState.events.length, 16)
+    assert.equal(stubState.events.length, 18)
   }
 })
 

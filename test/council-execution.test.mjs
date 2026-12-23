@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
-import { createTaskLedger } from '../lib/task-ledger.js'
+import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 
 const CWD = '/repo'
 
@@ -379,6 +379,7 @@ function createEnvironment({
   wrapLedger,
   mainTasks,
   collectEvents = false,
+  onProgress,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const snapshot = config ?? councilSnapshot()
@@ -416,6 +417,7 @@ function createEnvironment({
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(activeLedger === undefined ? {} : { ledger: activeLedger }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
+    ...(onProgress === undefined ? {} : { onProgress }),
   })
   return {
     parent: parentAgent,
@@ -1628,4 +1630,425 @@ test('createCouncil validates optional diagnostics, ledger and main-task options
     () => createCouncil(env.ctx, env.store, env.registry, { mainTasks: {} }),
     /mainTasks/,
   )
+  assert.throws(
+    () => createCouncil(env.ctx, env.store, env.registry, { onProgress: 'nope' }),
+    /onProgress/,
+  )
+})
+
+// ── supplementary progress signals (capacity waits and pre-ledger failures) ──
+
+function waitFor(predicate, label = 'condition', timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (predicate()) {
+        resolve()
+        return
+      }
+      if (Date.now() > deadline) {
+        reject(new Error(`timed out waiting for ${label}`))
+        return
+      }
+      setTimeout(tick, 2)
+    }
+    tick()
+  })
+}
+
+function diagnosticsWithoutDynamicFields(events) {
+  return events.map((event) => {
+    const { at, childId, ...rest } = event
+    return rest
+  })
+}
+
+test('onProgress reports real capacity waits and dequeue starts, never a fabricated running state', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 1000,
+    }),
+    host: { limit: 1, initialRunning: 1 },
+    onProgress: event => { progress.push(event) },
+  })
+  const execution = env.council.execute(env.parent, { question: 'wait progress' })
+  await waitFor(() => progress.filter(event => event.stage === 'waiting').length === 3, 'three waiting events')
+  assert.equal(env.host.starts.length, 0)
+  env.host.freeExternal()
+  const result = await execution
+  assert.equal(result.status, 'ready_for_main')
+
+  const waiting = progress.filter(event => event.stage === 'waiting')
+  const starting = progress.filter(event => event.stage === 'starting')
+  assert.deepEqual(waiting.map(event => event.role), ['councillor-alpha', 'councillor-beta', 'councillor-gamma'])
+  assert.deepEqual(starting.map(event => event.role), ['councillor-alpha', 'councillor-beta', 'councillor-gamma'])
+  assert.equal(progress.some(event => event.stage === 'failed' || event.stage === 'cancelled'), false)
+  assert.equal(progress.some(event => event.stage === 'running'), false)
+  for (const event of [...waiting, ...starting]) {
+    assert.deepEqual(Object.keys(event).sort(), ['attempt', 'parentId', 'role', 'stage', 'taskId'])
+    assert.equal(event.parentId, 'parent-1')
+    assert.equal(event.attempt, 1)
+    assert.equal(typeof event.taskId, 'string')
+  }
+  // Non-first queued seats already carry their final logical task identity
+  // although no ledger attempt exists for them yet.
+  for (const id of ['alpha', 'beta', 'gamma']) {
+    const seatResult = result.seats.find(entry => entry.id === id)
+    const seatEvents = progress.filter(event => event.role === `councillor-${id}`)
+    assert.equal(seatEvents.length, 2)
+    assert.deepEqual(seatEvents.map(event => event.stage), ['waiting', 'starting'])
+    assert.equal(seatEvents.every(event => event.taskId === seatResult.taskId), true)
+  }
+})
+
+test('onProgress emits nothing for immediate admission and ledger-owned lifecycle states', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 1000,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 4 },
+    createLedger: true,
+    collectEvents: true,
+    onProgress: event => { progress.push(event) },
+  })
+  const execInfo = { callId: 'progress-immediate-call', rootCallId: 'progress-root' }
+  try {
+    const result = await env.council.execute(env.parent, { question: 'immediate admission' }, undefined, execInfo)
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(progress.length, 0)
+    assert.equal(env.diagnostics.some(event => event.type === 'task.recorded'), true)
+    assert.equal(env.diagnostics.some(event => event.type === 'attempt.terminal'), true)
+
+    // A replay is a ledger gate, not a new progress event over the active task.
+    const replay = await env.council.execute(env.parent, { question: 'immediate admission' }, undefined, execInfo)
+    assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
+    assert.equal(progress.length, 0)
+  } finally {
+    await env.ledger.close()
+  }
+})
+
+test('onProgress ends a timed-out wait with a fixed failure code instead of leaving it waiting', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 20,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 1, initialRunning: 1 },
+    onProgress: event => { progress.push(event) },
+  })
+  const result = await env.council.execute(env.parent, { question: 'timeout progress' })
+  assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
+  const waiting = progress.filter(event => event.stage === 'waiting')
+  const failed = progress.filter(event => event.stage === 'failed')
+  assert.deepEqual(waiting.map(event => event.role), ['councillor-alpha', 'councillor-beta'])
+  assert.deepEqual(failed.map(event => event.role), ['councillor-alpha', 'councillor-beta'])
+  for (const event of failed) {
+    assert.equal(event.reasonCode, 'ADMISSION_TIMEOUT')
+    assert.equal(event.attempt, 1)
+    assert.equal(event.parentId, 'parent-1')
+  }
+  for (const id of ['alpha', 'beta']) {
+    const seat = result.seats.find(entry => entry.id === id)
+    const last = progress.filter(event => event.role === `councillor-${id}`).at(-1)
+    assert.equal(last.stage, 'failed')
+    assert.equal(last.taskId, seat.taskId)
+  }
+})
+
+test('onProgress defers a pre-opened first-seat timeout to the ledger and closes later seat waits itself', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 20,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 1, initialRunning: 1 },
+    createLedger: true,
+    collectEvents: true,
+    onProgress: event => { progress.push(event) },
+  })
+  try {
+    const result = await env.council.execute(env.parent, { question: 'ledger-fenced timeout' })
+    assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const beta = result.seats.find(entry => entry.id === 'beta')
+    assert.deepEqual(
+      progress.filter(event => event.stage === 'waiting').map(event => event.role),
+      ['councillor-alpha', 'councillor-beta'],
+    )
+    assert.deepEqual(
+      progress.filter(event => event.stage === 'failed').map(event => event.role),
+      ['councillor-beta'],
+    )
+    assert.equal(progress.some(event => event.role === 'councillor-alpha' && event.stage === 'failed'), false)
+    assert.equal(
+      env.diagnostics.some(event => event.type === 'dispatch.gated'
+        && event.taskId === alpha.taskId
+        && event.reason === 'ADMISSION_TIMEOUT'),
+      true,
+    )
+    const betaFailure = progress.find(event => event.role === 'councillor-beta' && event.stage === 'failed')
+    assert.equal(betaFailure.taskId, beta.taskId)
+    assert.equal(betaFailure.reasonCode, 'ADMISSION_TIMEOUT')
+    assert.equal(betaFailure.attempt, 1)
+    assert.equal(progress.filter(event => event.role === 'councillor-beta').at(-1).stage, 'failed')
+  } finally {
+    await env.ledger.close()
+  }
+})
+
+test('onProgress reports queued cancellation with a safe code and ends each wait', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 5000,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 1, initialRunning: 1 },
+    onProgress: event => { progress.push(event) },
+  })
+  const controller = new AbortController()
+  const execution = env.council.execute(env.parent, { question: 'cancel wait' }, controller.signal)
+  await waitFor(() => progress.filter(event => event.stage === 'waiting').length === 2, 'two waiting events')
+  controller.abort()
+  const result = await execution
+  assert.equal(result.status, 'aborted')
+  assert.deepEqual(
+    progress.filter(event => event.stage === 'waiting').map(event => event.role),
+    ['councillor-alpha', 'councillor-beta'],
+  )
+  const cancelled = progress.filter(event => event.stage === 'cancelled')
+  assert.deepEqual(cancelled.map(event => event.role), ['councillor-alpha', 'councillor-beta'])
+  for (const event of cancelled) {
+    assert.equal(event.reasonCode, 'COUNCIL_ABORTED')
+    assert.equal(event.attempt, 1)
+  }
+  for (const id of ['alpha', 'beta']) {
+    assert.equal(progress.filter(event => event.role === `councillor-${id}`).at(-1).stage, 'cancelled')
+  }
+  assert.equal(progress.some(event => event.stage === 'failed'), false)
+})
+
+test('onProgress defers a pre-opened first-seat cancel to the ledger and cancels later waits itself', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 5000,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 1, initialRunning: 1 },
+    createLedger: true,
+    collectEvents: true,
+    onProgress: event => { progress.push(event) },
+  })
+  const controller = new AbortController()
+  const execution = env.council.execute(env.parent, { question: 'ledger cancel wait' }, controller.signal)
+  await waitFor(() => progress.filter(event => event.stage === 'waiting').length === 2, 'two waiting events')
+  controller.abort()
+  try {
+    const result = await execution
+    assert.equal(result.status, 'aborted')
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const beta = result.seats.find(entry => entry.id === 'beta')
+    assert.deepEqual(
+      progress.filter(event => event.stage === 'waiting').map(event => event.role),
+      ['councillor-alpha', 'councillor-beta'],
+    )
+    assert.deepEqual(
+      progress.filter(event => event.stage === 'cancelled').map(event => event.role),
+      ['councillor-beta'],
+    )
+    assert.equal(progress.some(event => event.role === 'councillor-alpha' && event.stage === 'cancelled'), false)
+    assert.equal(
+      env.diagnostics.some(event => event.type === 'dispatch.gated'
+        && event.taskId === alpha.taskId
+        && event.attemptId === 'a1'
+        && event.state === 'cancelled'
+        && event.reason === 'COUNCIL_ABORTED'),
+      true,
+    )
+    const betaCancel = progress.find(event => event.role === 'councillor-beta' && event.stage === 'cancelled')
+    assert.equal(betaCancel.taskId, beta.taskId)
+    assert.equal(betaCancel.reasonCode, 'COUNCIL_ABORTED')
+    assert.equal(betaCancel.attempt, 1)
+    assert.equal(progress.filter(event => event.role === 'councillor-beta').at(-1).stage, 'cancelled')
+  } finally {
+    await env.ledger.close()
+  }
+})
+
+test('onProgress reports early unavailable capacity as failure without inventing a wait', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 50,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 4 },
+    onProgress: event => { progress.push(event) },
+  })
+  env.ctx.subagents.capacityOf = () => { throw new Error('capacity probe unavailable') }
+  const result = await env.council.execute(env.parent, { question: 'capacity unavailable' })
+  assert.equal(result.code, 'COUNCIL_CAPACITY_BLOCKED')
+  assert.equal(progress.some(event => event.stage === 'waiting'), false)
+  const failed = progress.filter(event => event.stage === 'failed')
+  assert.deepEqual(failed.map(event => event.role), ['councillor-alpha', 'councillor-beta'])
+  for (const event of failed) {
+    assert.equal(event.reasonCode, 'CAPACITY_UNAVAILABLE')
+    assert.equal(event.attempt, undefined)
+  }
+})
+
+test('onProgress identifies independent synthesizer capacity refusal with role council', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: false,
+      admissionWaitMs: 500,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 4 },
+    onProgress: event => { progress.push(event) },
+  })
+  let seatEnds = 0
+  let blockSynthesis = false
+  const baseCapacity = env.ctx.subagents.capacityOf.bind(env.ctx.subagents)
+  env.ctx.subagents.capacityOf = agent => blockSynthesis
+    ? { running: 1, limit: 1 }
+    : baseCapacity(agent)
+  env.events.on('subagent/end', () => {
+    seatEnds += 1
+    if (seatEnds >= 2) blockSynthesis = true
+  })
+  const result = await env.council.execute(env.parent, { question: 'synthesis capacity refusal' })
+  assert.equal(result.code, 'COUNCIL_CAPACITY_BLOCKED')
+  assert.equal(progress.some(event => event.stage === 'waiting'), false)
+  const failed = progress.filter(event => event.stage === 'failed')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].role, 'council')
+  assert.equal(failed[0].parentId, 'parent-1')
+  assert.equal(failed[0].reasonCode, 'COUNCIL_CAPACITY_BLOCKED')
+  assert.equal(failed[0].attempt, undefined)
+  assert.equal(failed[0].taskId, stableTaskId('council-synthesis', result.councilRunId))
+})
+
+test('onProgress closes a retry admission timeout that has no new ledger attempt', async () => {
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 40,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      limit: 1,
+      start(spec) {
+        const text = spec.prompt[0].text
+        if (text.includes('Council seat alpha')) return delayedActivation(spec.childId, 'ALPHA RAW', 5, 'error')
+        if (text.includes('Council seat beta')) return delayedActivation(spec.childId, 'BETA OK', 120)
+        throw new Error('unexpected start')
+      },
+    },
+    createLedger: true,
+    collectEvents: true,
+    onProgress: event => { progress.push(event) },
+  })
+  try {
+    const result = await env.council.execute(env.parent, { question: 'retry wait progress' })
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const beta = result.seats.find(entry => entry.id === 'beta')
+    assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
+    assert.equal(alpha.attempts, 1)
+    assert.equal(alpha.code, 'ADMISSION_TIMEOUT')
+    assert.equal(beta.status, 'completed')
+    const alphaEvents = progress.filter(event => event.role === 'councillor-alpha')
+    assert.deepEqual(alphaEvents.map(event => [event.stage, event.attempt]), [['waiting', 2], ['failed', 2]])
+    assert.equal(alphaEvents.every(event => event.taskId === alpha.taskId), true)
+    assert.equal(alphaEvents.at(-1).reasonCode, 'ADMISSION_TIMEOUT')
+    const betaEvents = progress.filter(event => event.role === 'councillor-beta')
+    assert.deepEqual(betaEvents.map(event => [event.stage, event.attempt]), [['waiting', 1], ['starting', 1]])
+    assert.equal(betaEvents.every(event => event.taskId === beta.taskId), true)
+    // The retry never opened a ledger attempt, so only the supplementary
+    // progress signal can close its wait; the public timed-out gate diagnostic
+    // remains unchanged and carries no attempt 2 identity.
+    assert.equal(env.diagnostics.some(event => event.attemptId === 'a2'), false)
+    assert.equal(
+      env.diagnostics.some(event => event.type === 'dispatch.gated'
+        && event.taskId === alpha.taskId
+        && event.reason === 'ADMISSION_TIMEOUT'
+        && event.attemptId === undefined),
+      true,
+    )
+    assert.equal(env.diagnostics.some(event => event.taskId === alpha.taskId && event.type === 'task.recorded'), true)
+  } finally {
+    await env.ledger.close()
+  }
+})
+
+test('onProgress failures and rejections cannot change council results or public diagnostics', async () => {
+  const config = councilSnapshot({
+    useMain: true,
+    synthesizer: null,
+    admissionWaitMs: 15,
+    seats: { gamma: seat({ enabled: false }) },
+  })
+  const execInfo = { callId: 'progress-isolation-call', rootCallId: 'progress-root' }
+  const control = createEnvironment({
+    config,
+    host: { limit: 1, initialRunning: 1 },
+    collectEvents: true,
+  })
+  const expected = await control.council.execute(control.parent, { question: 'isolation' }, undefined, execInfo)
+  const expectedDiagnostics = diagnosticsWithoutDynamicFields(control.diagnostics)
+
+  const syncProgress = []
+  const throwing = createEnvironment({
+    config,
+    host: { limit: 1, initialRunning: 1 },
+    collectEvents: true,
+    onProgress(event) {
+      syncProgress.push(event)
+      throw new Error('progress callback exploded')
+    },
+  })
+  const actualThrowing = await throwing.council.execute(throwing.parent, { question: 'isolation' }, undefined, execInfo)
+  assert.equal(syncProgress.length > 0, true)
+  assert.deepEqual(actualThrowing, expected)
+  assert.deepEqual(diagnosticsWithoutDynamicFields(throwing.diagnostics), expectedDiagnostics)
+
+  let rejections = 0
+  const rejecting = createEnvironment({
+    config,
+    host: { limit: 1, initialRunning: 1 },
+    collectEvents: true,
+    onProgress() {
+      rejections += 1
+      return Promise.reject(new Error('progress callback rejected'))
+    },
+  })
+  const actualRejecting = await rejecting.council.execute(rejecting.parent, { question: 'isolation' }, undefined, execInfo)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(rejections > 0, true)
+  assert.deepEqual(actualRejecting, expected)
+  assert.deepEqual(diagnosticsWithoutDynamicFields(rejecting.diagnostics), expectedDiagnostics)
 })

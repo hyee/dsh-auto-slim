@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
-import { createTaskLedger } from '../lib/task-ledger.js'
+import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { rolePrompt } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
@@ -296,6 +296,7 @@ function environment({
   ledger,
   recordEvent,
   mainTasks,
+  onProgress,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
@@ -324,6 +325,7 @@ function environment({
     ...(ledger === undefined ? {} : { ledger }),
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
+    ...(onProgress === undefined ? {} : { onProgress }),
   })
   return {
     parent: parentAgent,
@@ -4137,4 +4139,278 @@ test('ledger: invalid construction options and missing required ledger methods a
     () => createDispatcher(env.ctx, env.store, env.registry, { mainTasks: {} }),
     /mainTasks/,
   )
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { onProgress: 'not-a-function' }),
+    /onProgress/,
+  )
+})
+
+// ── supplementary progress signals (pre-ledger failures only) ───────────────
+
+function progressDiagnostics(events) {
+  return events.map((event) => {
+    const { at, ...rest } = event
+    return rest
+  })
+}
+
+test('onProgress reports a pre-attempt capacity refusal without duplicating a ledger attempt', async (t) => {
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: ledgerConfig(),
+    host: { capacity: () => ({ running: 2, limit: 2 }) },
+    ledger,
+    onProgress: event => { progress.push(event) },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'No capacity task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-progress-capacity'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(ledger.begins.length, 0)
+  assert.deepEqual(progress, [{
+    parentId: 'parent-1',
+    taskId: result.taskId,
+    role: 'explorer',
+    stage: 'failed',
+    reasonCode: 'NO_CAPACITY',
+  }])
+})
+
+test('onProgress reports a pre-attempt role route refusal with a fixed code', async () => {
+  const progress = []
+  const env = environment({
+    config: makeConfig({}, false),
+    onProgress: event => { progress.push(event) },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Disabled config task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-progress-route'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'ROLE_CONFIG_DISABLED')
+  const requestId = stableTaskId('dispatch-request', 'parent-1', 'root-call-1', 'call-progress-route', 'spawn')
+  assert.deepEqual(progress, [{
+    parentId: 'parent-1',
+    taskId: stableTaskId('dispatch-task', 'parent-1', requestId, 'spawn', 'explorer'),
+    role: 'explorer',
+    stage: 'failed',
+    reasonCode: 'ROLE_ROUTE_UNAVAILABLE',
+  }])
+})
+
+test('onProgress reports a cancelled first dispatch before any ledger attempt', async () => {
+  const progress = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => { progress.push(event) },
+  })
+  const controller = new AbortController()
+  controller.abort()
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Cancelled before start.',
+    description: 'd',
+  }, controller.signal, EXEC_INFO.spawn('call-progress-cancel'))
+
+  assert.equal(result.status, 'aborted')
+  const requestId = stableTaskId('dispatch-request', 'parent-1', 'root-call-1', 'call-progress-cancel', 'spawn')
+  assert.deepEqual(progress, [{
+    parentId: 'parent-1',
+    taskId: stableTaskId('dispatch-task', 'parent-1', requestId, 'spawn', 'explorer'),
+    role: 'explorer',
+    stage: 'cancelled',
+    reasonCode: 'aborted',
+  }])
+})
+
+test('onProgress emits nothing for a normal ledger-owned dispatch', async (t) => {
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: ledgerConfig(),
+    ledger,
+    onProgress: event => { progress.push(event) },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Normal task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-progress-normal'))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(progress.length, 0)
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'succeeded'])
+})
+
+test('onProgress ignores duplicate active and replayed requests so active tasks are not overwritten', async (t) => {
+  const progress = []
+  const started = deferred()
+  const terminal = deferred()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+    ledger,
+    onProgress: event => { progress.push(event) },
+  })
+  const args = { role: 'explorer', prompt: 'task', description: 'd' }
+  const info = EXEC_INFO.spawn('call-progress-active')
+
+  const firstExecution = env.dispatcher.execute(env.parent, args, undefined, info)
+  await withTimeout(started.promise, 'start')
+  const duplicate = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
+  assert.equal(progress.length, 0)
+
+  terminal.resolve({ output: [{ type: 'text', text: 'original done' }], stopReason: 'completed' })
+  const first = await withTimeout(firstExecution, 'original execution')
+  assert.equal(first.status, 'completed')
+  assert.equal(progress.length, 0)
+
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(replay.status, 'failed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(progress.length, 0)
+})
+
+test('onProgress does not report a refused continuation over the original task state', async (t) => {
+  let capacity = { running: 0, limit: 2 }
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: { capacity: () => capacity },
+    ledger,
+    onProgress: event => { progress.push(event) },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-progress-first'))
+  assert.equal(first.status, 'completed')
+  capacity = { running: 2, limit: 2 }
+
+  const busy = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId: first.childId,
+    prompt: 'Increment while full.',
+  }, undefined, EXEC_INFO.spawn('call-progress-continue'))
+  assert.equal(busy.status, 'failed')
+  assert.equal(busy.code, 'NO_CAPACITY')
+  assert.equal(progress.length, 0)
+})
+
+test('onProgress reports a retry refused for capacity with its 1-based attempt number', async (t) => {
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  let capacityCalls = 0
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'bad' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'good', effort: 'high' }],
+      }),
+    }),
+    host: {
+      capacity: () => {
+        capacityCalls += 1
+        return capacityCalls === 1 ? { running: 0, limit: 2 } : { running: 2, limit: 2 }
+      },
+    },
+    llm: { catalog: (provider, model) => model !== 'bad' },
+    ledger,
+    onProgress: event => { progress.push(event) },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Retry capacity task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-progress-retry-capacity'))
+
+  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(progress.length, 1)
+  assert.deepEqual(progress[0], {
+    parentId: 'parent-1',
+    taskId: result.taskId,
+    role: 'explorer',
+    stage: 'failed',
+    reasonCode: 'NO_CAPACITY',
+    attempt: 2,
+  })
+})
+
+test('onProgress failures and rejections cannot change dispatcher results or diagnostics', async (t) => {
+  const config = ledgerConfig()
+  const args = { role: 'explorer', prompt: 'No capacity.', description: 'd' }
+  const info = EXEC_INFO.spawn('call-progress-isolation')
+  const host = { capacity: () => ({ running: 2, limit: 2 }) }
+
+  const expectedDiagnostics = []
+  const control = environment({
+    config,
+    host,
+    ledger: createRecordingLedger(t),
+    recordEvent: event => expectedDiagnostics.push(event),
+  })
+  const expected = await control.dispatcher.execute(control.parent, args, undefined, info)
+  assert.equal(expected.code, 'NO_CAPACITY')
+
+  const thrownDiagnostics = []
+  let thrownCalls = 0
+  const throwing = environment({
+    config,
+    host,
+    ledger: createRecordingLedger(t),
+    recordEvent: event => thrownDiagnostics.push(event),
+    onProgress() {
+      thrownCalls += 1
+      throw new Error('progress callback exploded')
+    },
+  })
+  const actualThrown = await throwing.dispatcher.execute(throwing.parent, args, undefined, info)
+  assert.equal(thrownCalls > 0, true)
+  assert.deepEqual(actualThrown, expected)
+  assert.deepEqual(progressDiagnostics(thrownDiagnostics), progressDiagnostics(expectedDiagnostics))
+
+  const rejectedDiagnostics = []
+  let rejectedCalls = 0
+  const rejecting = environment({
+    config,
+    host,
+    ledger: createRecordingLedger(t),
+    recordEvent: event => rejectedDiagnostics.push(event),
+    onProgress() {
+      rejectedCalls += 1
+      return Promise.reject(new Error('progress callback rejected'))
+    },
+  })
+  const actualRejected = await rejecting.dispatcher.execute(rejecting.parent, args, undefined, info)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(rejectedCalls > 0, true)
+  assert.deepEqual(actualRejected, expected)
+  assert.deepEqual(progressDiagnostics(rejectedDiagnostics), progressDiagnostics(expectedDiagnostics))
 })

@@ -17,8 +17,8 @@ const catalog = { ok: true, value: {
 
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
-function fixture(t, value = defaultConfig()) {
-  let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
+  let slot, section, menu, pane, dock, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
   const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
@@ -47,7 +47,8 @@ function fixture(t, value = defaultConfig()) {
       hooks[index] = { deps, cleanup: callback() }
     },
   }
-  runInNewContext(script, { window: { __ModuleLoader__: { load: entry => modules.push(entry) } }, fetch, AbortController })
+  window.__ModuleLoader__ = { load: entry => modules.push(entry) }
+  runInNewContext(script, { window, fetch, AbortController, setTimeout, clearTimeout, ...globals })
   assert.equal(modules.length, 1)
   assert.equal(modules[0].id, 'dsh-auto-slim')
   const plugin = modules[0].factory(name => { assert.equal(name, 'react'); return React })
@@ -79,6 +80,15 @@ function fixture(t, value = defaultConfig()) {
       return section({ ...face, t: k => dictionaries[language][k], usePage: selector => selector(face.hooks.page.getSnapshot()) })
     },
     failures: [], requests,
+    progress(sessionId, session = {}, language = 'en') {
+      assert.ok(dock, 'progress is registered above the composer')
+      nodes = []
+      cursor = 200 // the composer stays mounted independently of the selected view
+      const injected = dock.options.inject(sessionId)
+      return dock.component({ ...injected, sessionId, session: { sessionId, running: false, ...session },
+        t: key => dictionaries[language][key], usePage: selector => selector(injected.hooks.page.getSnapshot()) })
+    },
+    closeDock() { for (const hook of hooks.splice(200)) hook?.cleanup?.() },
     usage(sessionId, language = 'en') {
       nodes = []
       cursor = 0
@@ -135,10 +145,11 @@ function fixture(t, value = defaultConfig()) {
       bind: () => key => dictionaries.zh[key],
     },
     slots: {
-      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.input.model.pane', 'conversation.view'].includes(name)); register() },
+      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.input.model.pane', 'conversation.input.dock', 'conversation.view'].includes(name)); register() },
       register(options, component) {
         if (options.name === 'settings.section') { slot = options; section = component }
         else if (options.name === 'conversation.view') usage = { options, component }
+        else if (options.name === 'conversation.input.dock') dock = { options, component }
         else if (options.name === 'conversation.input.model.pane') pane = { options, component }
         else menu = { options, component }
         return () => {}
@@ -744,6 +755,187 @@ test('menu shows application failures and pending verification until a new level
   assert.doesNotMatch(JSON.stringify(host.menuView), /Pending verification|Could not apply/)
 })
 
+const textOf = node => typeof node === 'object' ? node?.children?.map(textOf).join('') ?? '' : String(node)
+
+test('progress dock names only confirmed roles and stages, never infers execution from the parent', async t => {
+  const host = fixture(t)
+  const sessionId = 'main /?'
+  const view = language => host.progress(sessionId, { running: true, lastAgentError: 'private' }, language)
+  assert.equal(view(), null)
+  const [read] = host.requests
+  assert.equal(read.url, 'api/dsh-auto-slim/progress?sessionId=main%20%2F%3F')
+  assert.equal(read.init.method, 'GET')
+  assert.equal(read.init.mode, 'same-origin')
+  assert.equal(read.init.cache, 'no-store')
+  read.reply({ sessionId, items: [
+    { id: 'private', role: 'designer', stage: 'waiting' }, { id: 'b', role: 'oracle', stage: 'judging' },
+    { id: 'c', role: 'councillor-alpha', stage: 'starting' }, { id: 'd', role: 'fixer', stage: 'running' },
+    { id: 'e', role: 'private', stage: 'running' }, { id: 'f', role: 'observer', stage: 'tool/call' },
+  ] })
+  await setImmediate()
+  assert.equal(view()['aria-label'], 'Delegation progress')
+  const rows = () => host.find('ul').children.map(textOf)
+  assert.deepEqual(rows(), ['Designer · Waiting', 'Oracle · Judging', 'Seat alpha · Starting', 'Fixer · Running'])
+  assert.doesNotMatch(JSON.stringify(view('zh')), /private|tool\/call/)
+  assert.deepEqual(rows(), ['设计 · 等待中', '顾问 · 判断中', '席位 alpha · 启动中', '实现 · 执行中'])
+  assert.equal(host.requests.length, 1, 'opening a chat does not fetch usage')
+})
+
+test('progress separates multiple attempts, known past steps and unconfirmed outcomes', async t => {
+  const host = fixture(t)
+  const view = language => host.progress('A', {}, language)
+  view()
+  host.requests[0].reply({ sessionId: 'A', items: [
+    { id: '1', role: 'librarian', stage: 'completed', attempt: 3, fallbackIndex: 2, judged: true, waited: true },
+    { id: '2', role: 'council', stage: 'unreconciled', reasonCode: 'private' },
+    { id: '3', role: 'councillor-epsilon', stage: 'cancelled' },
+    { id: '4', role: 'designer', stage: 'retrying', attempt: 2 },
+    { id: '5', role: 'observer', stage: 'fallback', fallbackIndex: 1 },
+    { id: '6', role: 'explorer', stage: 'failed', reasonCode: 'private', message: 'private', attempt: 'private' },
+  ] })
+  await setImmediate()
+  const dock = view('zh')
+  assert.doesNotMatch(JSON.stringify(dock), /private|执行中/)
+  const headline = textOf(host.find('summary'))
+  assert.match(headline, /失败|未对账/)
+  assert.match(headline, /设计 · 重试中/, 'older failures do not crowd current work out of the summary')
+  const rows = host.find('ul').children.map(textOf)
+  assert.ok(rows.includes('议会合成 · 未对账'))
+  assert.ok(rows.includes('席位 epsilon · 已取消'))
+  assert.ok(rows.includes('设计 · 重试中 · 第 2 次尝试'))
+  assert.ok(rows.includes('审查 · 切换备选 · 备选 1'))
+  assert.ok(rows.includes('文献检索 · 已完成 · 第 3 次尝试 · 备选 2 · 曾等待 · 已判断'))
+  assert.match(textOf(view()), /Council synthesis · Unreconciled/)
+})
+
+test('progress explains allowed reasons without echoing exceptions, unsupported codes or guessed causes', async t => {
+  const host = fixture(t)
+  const view = language => host.progress('A', {}, language)
+  view()
+  const reasons = [
+    ['failed', 'ADMISSION_TIMEOUT', '等待名额超时'], ['failed', 'no-capacity', '没有可用名额'],
+    ['failed', 'start-failed', '未能启动'], ['failed', 'UNKNOWN_MODEL', '模型不可用'],
+    ['unreconciled', 'TASK_LEDGER_UNAVAILABLE', '无法核实任务记录'],
+    ['cancelled', 'CHILD_ABORTED', '任务已中止'], ['failed', 'SEAT_FAILED', '席位未能完成任务'],
+    ['failed', 'failed-before-dispatch', '派发前失败'], ['cancelled', 'cancelled-before-dispatch', '派发前取消'],
+  ]
+  host.requests[0].reply({ sessionId: 'A', items: [...reasons,
+    ['failed', 'private'], ['unreconciled', 'constructor'], ['running', 'LEDGER_REFUSED'], ['cancelled', ['CHILD_ERROR']],
+  ].map(([stage, reasonCode], index) => ({ id: String(index), role: 'oracle', stage, reasonCode, message: 'private' })) })
+  await setImmediate()
+  assert.doesNotMatch(JSON.stringify(view('zh')), /private|constructor|LEDGER_REFUSED|CHILD_ERROR/)
+  const rows = host.find('ul').children.map(textOf)
+  for (const [, code, explanation] of reasons) {
+    assert.ok(rows.some(row => row.includes(code) && row.includes(explanation)), code)
+  }
+  assert.match(textOf(view('en')), /Timed out waiting for capacity/)
+})
+
+test('progress reads only a visible bound session, aborts on hide or switch, and rejects stale results', async t => {
+  const window = new EventTarget()
+  const document = Object.assign(new EventTarget(), { hidden: true, querySelector: () => true })
+  const host = fixture(t, undefined, { window, document })
+  const visibility = hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')) }
+  const focus = () => window.dispatchEvent(new Event('focus'))
+  const running = sessionId => ({ sessionId, items: [{ id: '1', role: 'fixer', stage: 'running' }] })
+  host.progress('A')
+  focus()
+  assert.equal(host.requests.length, 0)
+  visibility(false)
+  focus()
+  assert.equal(host.requests.length, 1, 'focus while a read is pending must not duplicate it')
+  host.progress('B')
+  assert.ok(host.requests[0].init.signal.aborted)
+  host.requests[1].reply(running('A'))
+  await setImmediate()
+  assert.equal(host.progress('B'), null, 'wrong-session reply is never visible')
+  focus()
+  host.requests[2].reply(running('B'))
+  host.requests[0].reply(running('A'))
+  await setImmediate()
+  assert.match(textOf(host.progress('B')), /Fixer · Running/)
+  visibility(true)
+  assert.equal(host.progress('B'), null, 'the last running label must not reappear on wake')
+  visibility(false)
+  visibility(true)
+  assert.ok(host.requests[3].init.signal.aborted)
+  visibility(false)
+  host.events.get('connection/reset')()
+  assert.equal(host.progress('B'), null)
+  assert.ok(host.requests[4].init.signal.aborted)
+  host.closeDock()
+  assert.ok(host.requests[5].init.signal.aborted)
+  focus()
+  visibility(false)
+  for (const session of [{ blank: true }, { sessionId: 'C' }, { removed: true }, { openState: 'loading' }]) host.progress('B', session)
+  host.progress('')
+  assert.equal(host.requests.length, 6)
+})
+
+test('progress polls active work only, backs off without stale execution, and stops for unreconciled work', async t => {
+  const timers = new Map()
+  const clock = {
+    setTimeout(fn, delay) { const id = {}; timers.set(id, { fn, delay }); return id },
+    clearTimeout(id) { timers.delete(id) },
+  }
+  const advance = () => {
+    assert.equal(timers.size, 1, 'one future read or request deadline')
+    const [[id, task]] = timers
+    timers.delete(id)
+    task.fn()
+    return task.delay
+  }
+  const host = fixture(t, undefined, clock)
+  const view = running => host.progress('A', { running })
+  async function reply(stage) {
+    host.requests.at(-1).reply({ sessionId: 'A', items: stage ? [{ id: '1', role: 'oracle', stage }] : [] })
+    await setImmediate()
+  }
+  view(false)
+  await reply()
+  assert.equal(view(false), null)
+  assert.equal(timers.size, 0)
+  view(true)
+  assert.equal(host.requests.length, 2, 'parent starts: refresh even without current items')
+  await reply('judging')
+  const period = advance()
+  assert.ok(period >= 1000 && period <= 3000)
+  await reply('running')
+  assert.match(textOf(view(true)), /Running/)
+  view(false)
+  await reply('running')
+  assert.match(textOf(view(false)), /Running/, 'a child can outlive the parent turn')
+  advance()
+  host.requests.at(-1).fail({ message: 'private' })
+  await setImmediate()
+  assert.doesNotMatch(JSON.stringify(view(false)), /Running|private/)
+  const backoff = advance()
+  assert.ok(backoff > period)
+  advance() // the new read stalls until its deadline
+  assert.ok(host.requests.at(-1).init.signal.aborted)
+  assert.ok(advance() > backoff)
+  await reply('unreconciled')
+  assert.match(textOf(view(false)), /Unreconciled/)
+  assert.equal(timers.size, 0)
+  view(true)
+  await reply('waiting')
+  host.closeDock()
+  assert.equal(timers.size, 0)
+  assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
+})
+
+test('progress never publishes contradictory or unidentified tasks as running', async t => {
+  const host = fixture(t)
+  const progress = () => host.progress('A')
+  progress()
+  host.requests[0].reply({ sessionId: 'A', items: [
+    { role: 'oracle', stage: 'running' }, { id: '', role: 'designer', stage: 'running' },
+    { id: 'conflict', role: 'fixer', stage: 'running' }, { id: 'conflict', role: 'fixer', stage: 'failed' },
+  ] })
+  await setImmediate()
+  assert.equal(progress(), null)
+})
+
 function usageReport(label = 'Model A') {
   const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5, cacheHitRate: 0.5 }
   return {
@@ -807,11 +999,71 @@ test('usage handles malformed responses and reports a missing cache rate without
   assert.doesNotMatch(recovered, /internal details/)
 })
 
+test('usage distinguishes explicit zeros from absent reports, including mixed judge and reasoning coverage', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const zero = { calls: 2, totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0,
+    cacheHitRate: null, reasoningTokens: 0, reasoningReportedCalls: 1 }
+  const absent = { ...zero, calls: 0, reasoningReportedCalls: 0 }
+  const data = { ...usageReport(), totals: zero, rootTotals: zero, subagentTotals: absent,
+    byModel: [{ ...zero, reasoningReportedCalls: 0, label: 'Reported model' }], byAgent: [], byEffort: [],
+    judges: [{ ...zero, label: 'Judge Zero', unreported: 3 }, { ...absent, label: 'Judge Missing', unreported: 2 }] }
+  host.requests[0].reply(data)
+  await setImmediate()
+  const view = textOf(host.usage('A'))
+  assert.match(view, /Total tokens0Main session0SubagentsNot reported/)
+  assert.match(textOf(host.find('dl')), /Cache hit rate—/)
+  assert.match(textOf(host.find('dl')), /Reasoning tokens0Reasoning reported1 \/ 2/)
+  assert.match(textOf(host.find('dl', null, 1)), /Reasoning tokensNot reported/)
+  const judge = host.find('summary', null, 1)
+  assert.equal(textOf(judge.children[0]), 'Judge Zero · Not reported × 3')
+  assert.equal(textOf(judge.children[1]), '0')
+  assert.match(view, /Judge MissingNot reported × 2$/)
+  const refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, totals: absent, rootTotals: absent, byModel: [], judges: [] })
+  await refresh
+  const missing = textOf(host.usage('A', 'zh'))
+  assert.match(missing, /总用量未上报主会话未上报子代理未上报/)
+  assert.doesNotMatch(missing, /输入0|输出0|推理0|命中率0%/)
+})
+
+test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
+  const host = fixture(t)
+  const view = language => host.usage('A', language)
+  view()
+  const data = usageReport()
+  data.range = { sessionCount: 6, subagentCount: 5, activeSessionCount: 2, idleSessionCount: 4,
+    excludedNonSubagentCount: 7, assistantWithoutUsage: 3, private: 'private' }
+  data.unavailable = ['unreadable', 'external', 'missing-log', 'unreadable'].map(reason => ({ reason,
+    sessionId: 'private', parentSessionId: 'private', name: 'private', label: 'private' }))
+  data.warnings = ['private']
+  host.requests[0].reply(data)
+  await setImmediate()
+  const tree = view()
+  assert.doesNotMatch(JSON.stringify(tree), /private/)
+  const coverage = textOf(host.find('section', 'Coverage and gaps'))
+  assert.match(coverage, /Only discovered session links/)
+  assert.match(coverage, /Included sessions6Subagents5With usage2Without usage4/)
+  assert.match(coverage, /Excluded non-subagents7/)
+  assert.match(coverage, /Assistant messages without usage3/)
+  assert.match(coverage, /Unreadable2External1Missing logs1/)
+  assert.match(textOf(view('zh')), /统计范围与缺报.*不可读2外部执行1缺少日志1/)
+  assert.equal(host.requests.length, 1)
+})
+
 test('usage group filters and council drill-down are local; unreported judge usage is not zero', async t => {
   const host = fixture(t)
   const view = language => JSON.stringify(host.usage('S', language))
   view()
-  host.requests[0].reply(usageReport())
+  const data = usageReport()
+  const zero = { calls: 1, totalTokens: 0, reasoningReportedCalls: 0, reasoningTokens: 0 }
+  data.council = [
+    { ...data.subagentTotals, label: 'councillor-alpha', unreported: 1 },
+    { ...zero, label: 'councillor-beta', calls: 0, unreported: 2 },
+    { ...zero, label: 'council', unreported: 0 },
+    { ...zero, label: 'private', unreported: 0 },
+  ]
+  host.requests[0].reply(data)
   await setImmediate()
   const initial = view()
   assert.match(initial, /Total tokens.*872.*470.*402/)
@@ -825,10 +1077,39 @@ test('usage group filters and council drill-down are local; unreported judge usa
   host.click('Agent')
   assert.match(view(), /root.*council-alpha/)
   host.find('label').children[0].onChange({ target: { checked: true } })
-  assert.doesNotMatch(view(), /"root"/)
-  assert.match(view(), /872.*council-alpha/)
+  assert.doesNotMatch(view(), /"root"|"council-alpha"|private/)
+  assert.match(view(), /872.*Seat alpha.*Not reported × 1.*402/)
+  assert.match(view(), /Seat beta.*Not reported × 2.*Council synthesis.*"0"/)
+  assert.match(view('zh'), /席位 alpha.*席位 beta.*议会合成/)
+  host.find('input', '筛选分组').onChange({ target: { value: 'alpha' } })
+  assert.doesNotMatch(view(), /Seat beta|Council synthesis/)
+  assert.match(view(), /872.*Seat alpha.*Judge R/)
   host.find('input', 'Filter groups').onChange({ target: { value: 'absent' } })
   assert.match(view(), /No matching groups/)
   assert.equal(host.requests.length, 1)
   assert.equal(host.writes.length, 0)
+})
+
+test('usage council-only filters never fall back to ordinary agents on refresh', async t => {
+  const host = fixture(t)
+  const view = () => textOf(host.usage('A'))
+  view()
+  const data = usageReport()
+  host.requests[0].reply({ ...data, council: [{ ...data.subagentTotals, label: 'councillor-alpha', unreported: 0 }] })
+  await setImmediate()
+  view()
+  host.click('Agent')
+  view()
+  host.find('input', null, 1).onChange({ target: { checked: true } })
+  assert.match(view(), /Seat alpha/)
+  const refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, council: [] })
+  await refresh
+  const empty = view()
+  assert.doesNotMatch(empty, /council-alpha|root/)
+  assert.match(empty, /No matching groups/)
+  host.find('input', null, 1).onChange({ target: { checked: false } })
+  assert.match(view(), /council-alpha/)
+  assert.throws(() => host.find('label'), /missing label/, 'a council-like name does not enable the council filter')
+  assert.equal(host.requests.length, 2)
 })

@@ -1026,3 +1026,286 @@ test('storageDomain is resolved through ctx.get when available, without touching
   assert.equal(await memory.observe({ taskId: 'x', attemptId: 'a1', state: 'admitted' }), false)
   await memory.close()
 })
+
+test('private progress facts follow persisted attempt writes while public diagnostics stay unchanged', async () => {
+  const storage = createStorage()
+  const publicEvents = []
+  const progressEvents = []
+  const ledger = createTaskLedger(ctxFor(storage), {
+    recordEvent: event => publicEvents.push(event),
+    onProgress: event => progressEvents.push(event),
+  })
+  const taskId = 'task-progress'
+  const scopeSecret = 'C:/private/secret.ts'
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId,
+    requestId: 'req-1',
+    parentId: 'parent-1',
+    role: 'fixer',
+    revision: 3,
+    scopeKeys: [scopeSecret],
+    stage: 'main',
+  }), { ok: true, attemptId: 'a1' })
+  assert.deepEqual(progressEvents, [{
+    type: 'attempt.begin',
+    taskId,
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'parent-1',
+    role: 'fixer',
+    retry: false,
+    continuation: false,
+  }])
+
+  assert.deepEqual(await ledger.judgeOnce(
+    { taskId, revision: 3, sessionId: 'parent-1' },
+    async () => ({ ok: true, effort: 'high' }),
+  ), { ok: true, effort: 'high' })
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.judge', taskId, attemptId: 'a1', parentId: 'parent-1',
+  })
+
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.state',
+    taskId,
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'parent-1',
+    role: 'fixer',
+    state: 'admitted',
+  })
+
+  const childId = 'child-real-1'
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'dispatched', childId }), true)
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.state',
+    taskId,
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'parent-1',
+    role: 'fixer',
+    state: 'dispatched',
+    childId,
+  })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'running' }), true)
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.state',
+    taskId,
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'parent-1',
+    role: 'fixer',
+    state: 'running',
+    childId,
+  })
+  assert.equal(await ledger.observe({
+    taskId, attemptId: 'a1', state: 'failed', childId, reason: 'child-error',
+  }), true)
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.state',
+    taskId,
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'parent-1',
+    role: 'fixer',
+    state: 'failed',
+    childId,
+    reason: 'child-error',
+  })
+  assert.equal(progressEvents.length, 6)
+
+  // Refused, stale, duplicate and unknown-attempt observations never emit.
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'failed', childId }), false)
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a9', state: 'running' }), false)
+  assert.equal(await ledger.observe({ taskId: 'task-missing', attemptId: 'a1', state: 'admitted' }), false)
+  assert.equal(progressEvents.length, 6)
+
+  // Existing public diagnostics keep their exact sanitized fields.
+  for (const event of publicEvents) {
+    assert.equal(Object.hasOwn(event, 'parentId'), false)
+    assert.equal(Object.hasOwn(event, 'role'), false)
+    assert.equal(Object.hasOwn(event, 'scopeKeys'), false)
+  }
+  assert.equal(JSON.stringify(publicEvents).includes('secret.ts'), false)
+  assert.equal(JSON.stringify(progressEvents).includes('secret.ts'), false)
+  await ledger.close()
+})
+
+test('private progress failures, gate refusals and reopen facts are emitted without raw errors', async () => {
+  // Attempt-creation persistence failure.
+  const storage = createStorage()
+  const progressEvents = []
+  const ledger = createTaskLedger(ctxFor(storage), { onProgress: event => progressEvents.push(event) })
+  storage.control.failPutAfter = 0
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'task-persist', requestId: 'r1', parentId: 'p2', role: 'fixer',
+  }), { ok: false, reason: 'persistence' })
+  assert.deepEqual(progressEvents, [{
+    type: 'attempt.gate', taskId: 'task-persist', parentId: 'p2', role: 'fixer',
+    reason: 'persistence', nextAttempt: 1,
+  }])
+  assert.equal(ledger.failed, true)
+  await ledger.close()
+
+  // Observation persistence failure (no child yet and after a recorded child).
+  const noChildStorage = createStorage()
+  const noChildEvents = []
+  const noChildLedger = createTaskLedger(ctxFor(noChildStorage), {
+    onProgress: event => noChildEvents.push(event),
+  })
+  assert.deepEqual(await noChildLedger.beginAttempt({
+    taskId: 'task-write', requestId: 'r1', parentId: 'p1', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  noChildStorage.control.failPutAfter = 0
+  assert.equal(await noChildLedger.observe({ taskId: 'task-write', attemptId: 'a1', state: 'admitted' }), false)
+  assert.deepEqual(noChildEvents.at(-1), {
+    type: 'attempt.write-failure',
+    taskId: 'task-write',
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'p1',
+    role: 'fixer',
+    state: 'admitted',
+    cause: 'persistence',
+  })
+  await noChildLedger.close()
+
+  const childStorage = createStorage()
+  const childEvents = []
+  const childLedger = createTaskLedger(ctxFor(childStorage), {
+    onProgress: event => childEvents.push(event),
+  })
+  assert.deepEqual(await childLedger.beginAttempt({
+    taskId: 'task-write-child', requestId: 'r1', parentId: 'p1', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await childLedger.observe({ taskId: 'task-write-child', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await childLedger.observe({
+    taskId: 'task-write-child', attemptId: 'a1', state: 'dispatched', childId: 'child-w',
+  }), true)
+  childStorage.control.failPutAfter = 0
+  assert.equal(await childLedger.observe({ taskId: 'task-write-child', attemptId: 'a1', state: 'running' }), false)
+  assert.deepEqual(childEvents.at(-1), {
+    type: 'attempt.write-failure',
+    taskId: 'task-write-child',
+    attemptId: 'a1',
+    attempt: 1,
+    parentId: 'p1',
+    role: 'fixer',
+    state: 'running',
+    childId: 'child-w',
+    cause: 'persistence',
+  })
+  await childLedger.close()
+
+  // Duplicate gate refusal carries the last real attempt/state.
+  const duplicateStorage = createStorage()
+  const duplicateEvents = []
+  const duplicateLedger = createTaskLedger(ctxFor(duplicateStorage), {
+    onProgress: event => duplicateEvents.push(event),
+  })
+  assert.deepEqual(await duplicateLedger.beginAttempt({
+    taskId: 'task-dup', requestId: 'r1', parentId: 'p1', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await duplicateLedger.observe({ taskId: 'task-dup', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await duplicateLedger.observe({
+    taskId: 'task-dup', attemptId: 'a1', state: 'dispatched', childId: 'child-d',
+  }), true)
+  assert.equal(await duplicateLedger.observe({
+    taskId: 'task-dup', attemptId: 'a1', state: 'failed', childId: 'child-d', reason: 'child-error',
+  }), true)
+  duplicateEvents.length = 0
+  assert.deepEqual(await duplicateLedger.beginAttempt({
+    taskId: 'task-dup', requestId: 'r1', parentId: 'p1', role: 'fixer',
+  }), { ok: false, reason: 'duplicate' })
+  assert.deepEqual(duplicateEvents, [{
+    type: 'attempt.gate',
+    taskId: 'task-dup',
+    parentId: 'p1',
+    role: 'fixer',
+    reason: 'duplicate',
+    attempt: 1,
+    state: 'failed',
+    lastReason: 'child-error',
+  }])
+  await duplicateLedger.close()
+
+  // Reopening a domain with an unfinished attempt reports an unreconciled gate.
+  const medium = createMedium()
+  const firstStorage = createStorage(medium)
+  const first = createTaskLedger(ctxFor(firstStorage), {})
+  assert.deepEqual(await first.beginAttempt({
+    taskId: 'task-reopen', requestId: 'r1', parentId: 'p1', role: 'explorer', revision: 1,
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await first.observe({ taskId: 'task-reopen', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await first.observe({
+    taskId: 'task-reopen', attemptId: 'a1', state: 'dispatched', childId: 'child-r',
+  }), true)
+  assert.equal(await first.observe({ taskId: 'task-reopen', attemptId: 'a1', state: 'running' }), true)
+  await first.close()
+
+  const reopenedStorage = createStorage(medium)
+  const reopenedEvents = []
+  const reopened = createTaskLedger(ctxFor(reopenedStorage), {
+    onProgress: event => reopenedEvents.push(event),
+  })
+  assert.deepEqual(await reopened.beginAttempt({
+    taskId: 'task-reopen', requestId: 'r2', parentId: 'p1', role: 'explorer',
+  }), { ok: false, reason: 'unreconciled' })
+  assert.deepEqual(reopenedEvents, [{
+    type: 'attempt.gate',
+    taskId: 'task-reopen',
+    parentId: 'p1',
+    role: 'explorer',
+    reason: 'unreconciled',
+    attempt: 1,
+    state: 'running',
+  }])
+  await reopened.close()
+})
+
+test('throwing or rejecting private progress listeners never alter ledger results', async () => {
+  const storage = createStorage()
+  const publicEvents = []
+  const progressEvents = []
+  let mode = 'throw'
+  const ledger = createTaskLedger(ctxFor(storage), {
+    recordEvent: event => publicEvents.push(event),
+    onProgress(event) {
+      progressEvents.push(event)
+      if (mode === 'throw') throw new Error('SECRET_PROGRESS_SINK')
+      if (mode === 'reject') return Promise.reject(new Error('SECRET_PROGRESS_SINK'))
+      return undefined
+    },
+  })
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: 'task-sink', requestId: 'r1', parentId: 'p1', role: 'fixer',
+    }), { ok: true, attemptId: 'a1' })
+    mode = 'reject'
+    assert.equal(await ledger.observe({ taskId: 'task-sink', attemptId: 'a1', state: 'admitted' }), true)
+    mode = 'throw'
+    assert.deepEqual(await ledger.judgeOnce(
+      { taskId: 'task-sink', revision: 1, sessionId: 'p1' },
+      async () => ({ ok: true, effort: 'low' }),
+    ), { ok: true, effort: 'low' })
+    assert.equal(await ledger.observe({
+      taskId: 'task-sink', attemptId: 'a1', state: 'dispatched', childId: 'child-s',
+    }), true)
+    mode = 'reject'
+    assert.equal(await ledger.observe({ taskId: 'task-sink', attemptId: 'a1', state: 'succeeded' }), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+  assert.equal(progressEvents.length, 5)
+  assert.equal(publicEvents.filter(event => event.type === 'task.recorded').length, 1)
+  assert.equal(publicEvents.filter(event => event.type === 'auto.judge.used').length, 1)
+  assert.equal(JSON.stringify(progressEvents).includes('SECRET_PROGRESS_SINK'), false)
+  assert.throws(() => createTaskLedger(ctxFor(storage), { onProgress: 'nope' }), TypeError)
+  await ledger.close()
+})
