@@ -177,13 +177,19 @@ test('standalone small questions stay low regardless of previous effort', () => 
   assert.equal(isStandaloneSmallQuestion('你好'), true)
   assert.equal(isStandaloneSmallQuestion('谢谢！'), true)
   assert.equal(isStandaloneSmallQuestion('顺便问一下现在几点了？'), true)
+  assert.equal(isStandaloneSmallQuestion('顺便问一下现在几点了？只答一句话，不调用工具。'), true)
+  assert.equal(isStandaloneSmallQuestion('顺便问一下今天星期几？只答一句，不调用工具。'), true)
+  assert.equal(isStandaloneSmallQuestion('顺便谢谢你，只回一句不用谢即可。'), true)
+  assert.equal(isStandaloneSmallQuestion('对了，今天天气怎么样？顺便帮我改一下 login.js'), false)
   assert.equal(isStandaloneSmallQuestion('对了，今天天气怎么样？'), true)
   assert.equal(isStandaloneSmallQuestion('by the way, what time is it?'), true)
+  assert.equal(isStandaloneSmallQuestion('by the way, what time is it? Answer in one sentence, no tools.'), true)
   assert.equal(isStandaloneSmallQuestion('帮我看看 src/a.js 为什么报错'), false)
   assert.equal(isStandaloneSmallQuestion('hello'), true)
   assert.equal(isStandaloneSmallQuestion(42), false)
 
   assert.equal(localEffort('顺便问一下几点了', { previousEffort: 'max' }), 'low')
+  assert.equal(localEffort('顺便问一下现在几点了？只答一句话，不调用工具。', { previousEffort: 'max' }), 'low')
   assert.equal(localEffort('谢谢', { previousEffort: 'high' }), 'low')
   assert.equal(localEffort('你好！', { previousEffort: 'max' }), 'low')
 })
@@ -331,7 +337,8 @@ test('model mode prepares one judge call and streams the minimal request without
   assert.deepEqual(result, { effort: 'high' })
   assert.equal(fake.prepareCalls.length, 1)
   const prepare = fake.prepareCalls[0]
-  assert.deepEqual(Object.keys(prepare.config).sort(), ['maxTokens', 'model', 'provider'])
+  assert.deepEqual(Object.keys(prepare.config).sort(), ['maxTokens', 'model', 'provider', 'reasoningEffort'])
+  assert.equal(prepare.config.reasoningEffort, 'off')
   assert.equal(prepare.config.provider, 'target-provider')
   assert.equal(prepare.config.model, 'target-model')
   assert.equal(Number.isInteger(prepare.config.maxTokens), true)
@@ -351,7 +358,7 @@ test('model mode prepares one judge call and streams the minimal request without
   assert.equal(streamOptions.signal instanceof AbortSignal, true)
   assert.equal(Object.hasOwn(streamOptions, 'sessionId'), false)
   assert.equal(Object.getOwnPropertySymbols(streamOptions).length, 0)
-  assert.equal(Object.hasOwn(streamOptions, 'reasoningEffort'), false)
+  assert.equal(streamOptions.reasoningEffort, 'off')
 
   const promptText = `${streamOptions.system}\n${message.content[0].text}`
   assert.equal(/\b(?:default|auto)\b/i.test(promptText), false)
@@ -495,8 +502,9 @@ test('onJudge prefers the explicit sessionId while the judge request stays sessi
     'model', 'provider', 'sessionId', 'taskId', 'usage',
   ])
   assert.deepEqual(Object.keys(fake.prepareCalls[0].config).sort(), [
-    'maxTokens', 'model', 'provider',
+    'maxTokens', 'model', 'provider', 'reasoningEffort',
   ])
+  assert.equal(fake.prepareCalls[0].config.reasoningEffort, 'off')
   const streamOptions = fake.streamCalls[0]
   assert.equal(Object.hasOwn(streamOptions, 'sessionId'), false)
   assert.equal(Object.getOwnPropertySymbols(streamOptions).length, 0)
@@ -1379,6 +1387,58 @@ function cardOptions(overrides = {}) {
   }
 }
 
+test('judge and task card prefer reasoningEffort off and retry once when unsupported', async () => {
+  const seen = []
+  const fake = createJudgeLlm({
+    replies: ['high'],
+    prepareCall(config, signal) {
+      seen.push(config)
+      if (config.reasoningEffort === 'off') {
+        const err = new Error('off unsupported')
+        err.code = 'UNSUPPORTED_REASONING_EFFORT'
+        throw err
+      }
+      return {
+        config: { provider: config.provider, model: config.model },
+        stream: () => (async function * () {
+          yield { type: 'text-delta', text: 'high' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }
+    },
+  })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'judge-off-fallback',
+      task: 'Investigate the race condition across src/a.js and src/b.js.',
+    }),
+  })
+  assert.deepEqual(result, { effort: 'high' })
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].reasoningEffort, 'off')
+  assert.equal(Object.hasOwn(seen[1], 'reasoningEffort'), false)
+
+  const cardSeen = []
+  const cardFake = createJudgeLlm({
+    replies: ['Fix login race'],
+    prepareCall(config) {
+      cardSeen.push(config)
+      return {
+        config: { provider: config.provider, model: config.model },
+        stream: () => (async function * () {
+          yield { type: 'text-delta', text: 'Fix login race' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }
+    },
+  })
+  const card = await updateTaskCard(cardOptions({ llm: cardFake.llm }))
+  assert.equal(card, 'Fix login race')
+  assert.equal(cardSeen.length, 1)
+  assert.equal(cardSeen[0].reasoningEffort, 'off')
+})
+
 test('updateTaskCard is off by default and makes no model call', async () => {
   for (const config of [
     { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
@@ -1427,7 +1487,8 @@ test('updateTaskCard redacts bounded input, sends no tools or sessionId, and rep
   assert.equal(result, 'Fix login timeout in src/session.js')
   assert.equal(fake.prepareCalls.length, 1)
   const prepare = fake.prepareCalls[0]
-  assert.deepEqual(Object.keys(prepare.config).sort(), ['maxTokens', 'model', 'provider'])
+  assert.deepEqual(Object.keys(prepare.config).sort(), ['maxTokens', 'model', 'provider', 'reasoningEffort'])
+  assert.equal(prepare.config.reasoningEffort, 'off')
   assert.equal(prepare.config.maxTokens, 160)
   assert.equal(prepare.config.provider, 'target-provider')
   assert.equal(prepare.config.model, 'target-model')
