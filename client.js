@@ -13,6 +13,8 @@ window.__ModuleLoader__.load({
     const seats = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
     const cap = 3
     const maxPrompt = 8000
+    const defaultAdmissionWaitMs = 30000
+    const maxAdmissionWaitMs = 2147483647
     const labels = {
       nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
@@ -88,7 +90,7 @@ window.__ModuleLoader__.load({
       helpIds: ['每行填写一个允许的服务 ID。留空禁用外部服务，不改变宿主权限。', 'One allowed service ID per line. An empty list disables external services. Host limits still apply.'],
       helpCouncil: ['仅在明确要求时召开议会。会议开始时固定席位与合成设置，中途修改不影响本次会议。', 'Council meets only on explicit request. Seats and synthesis settings are fixed at the start.'],
       helpCouncilEnable: ['允许下次明确要求时召开议会。关闭不会改变已开始的会议。', 'Allow the next meeting on request. Turning this off does not change a meeting in progress.'],
-      helpAdmissionWait: ['议会等待空闲席位的最长时间（毫秒），范围 1–2147483647，默认 30000（30 秒）。修改仅影响下一场。截止只结束未准入等待，不停止进行中的席位。', 'Max wait for a free council seat in ms (1–2147483647, default 30000 / 30 s). Changes affect only the next meeting. Timeout ends waiting, not active seats.'],
+      helpAdmissionWait: [`议会等待空闲席位的最长时间（毫秒），范围 1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs}（30 秒）。修改仅影响下一场。截止只结束未准入等待，不停止进行中的席位。`, `Max wait for a free council seat in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} / 30 s). Changes affect only the next meeting. Timeout ends waiting, not active seats.`],
       helpSeat: ['选择参与下次会议的只读席位。每次会议需要 2 至 5 席，各自提供意见。', 'Include this read-only seat in the next meeting. Choose 2 to 5 seats for separate opinions.'],
       helpUseMain: ['主模型核验各席意见并合成结论。暂时禁用独立合成器，保留其设置。', 'The main model checks and combines replies. Disable the independent synthesizer but keep its settings.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
@@ -150,7 +152,9 @@ window.__ModuleLoader__.load({
       timeout: ['判断超时（毫秒）', 'Timeout (ms)'], timeoutError: ['请输入 100 至 60000 之间的整数毫秒数。', 'Enter a whole number from 100 to 60000 ms.'],
       failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
       admissionWait: ['席位等待上限（毫秒）', 'Seat wait limit (ms)'],
-      admissionWaitHint: ['默认 30000（30 秒），范围 1–2147483647。仅影响下一场；超时只结束等待，不停止进行中的席位。', 'Default 30000 (30 s), range 1–2147483647. Next meeting only; timeout ends waiting, not active seats.'],
+      admissionWaitHint: [`默认 ${defaultAdmissionWaitMs}（30 秒），范围 1–${maxAdmissionWaitMs}。仅影响下一场；超时只结束等待，不停止进行中的席位。`, `Default ${defaultAdmissionWaitMs} (30 s), range 1–${maxAdmissionWaitMs}. Next meeting only; timeout ends waiting, not active seats.`],
+      admissionWaitError: [`请输入 1 至 ${maxAdmissionWaitMs} 之间的整数毫秒数。`, `Enter a whole number from 1 to ${maxAdmissionWaitMs} ms.`],
+      duplicateFallback: ['同一供应商和模型已存在（保留首个强度）。', 'Duplicate provider and model route (first effort is kept).'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
       meeting: ['仅在明确要求时召开。更改从下次会议生效，已开始的会议保持原设置。', 'Only convened on request. Changes apply to the next meeting, not one in progress.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
@@ -276,7 +280,7 @@ window.__ModuleLoader__.load({
         for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
       }
       const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copy(raw.auto ?? {}) }
-      const council = { enabled: true, useMain: false, mainEffort: 'inherit', ...copy(raw.council ?? {}) }
+      const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, useMain: false, mainEffort: 'inherit', ...copy(raw.council ?? {}) }
       council.seats ??= {}
       for (const [i, id] of seats.entries()) {
         council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
@@ -374,6 +378,9 @@ window.__ModuleLoader__.load({
       if (!Number.isInteger(auto.timeoutMs) || auto.timeoutMs < 100 || auto.timeoutMs > 60000) {
         issues.push({ role: 'automation', reason: 'timeoutError' })
       }
+      if (!Number.isInteger(council.admissionWaitMs) || council.admissionWaitMs < 1 || council.admissionWaitMs > maxAdmissionWaitMs) {
+        issues.push({ role: 'council', reason: 'admissionWaitError' })
+      }
       if (config.enabled && auto.mode === 'model' && auto.judgeModel !== 'model') {
         const reason = routeError(catalog, auto.judgeModel, 'default')
         if (reason) issues.push({ role: 'judge', reason })
@@ -405,10 +412,16 @@ window.__ModuleLoader__.load({
         if (a.prompt.length > maxPrompt) issues.push({ scheme, role, reason: 'promptLimit' })
         const active = config.enabled && scheme.id === config.activeScheme && a.enabled
         const routes = [a.model, ...a.fallbacks]
+        const seenRoutes = new Set()
         routes.forEach((route, i) => {
           const reason = routeError(catalog, route, i ? route.effort : a.effort)
           // Never persist half-built model references, even in another preset.
           if (reason && (active || reason === 'incomplete')) issues.push({ scheme, role, i, reason })
+          if (route && route !== 'inherit' && route.provider && route.model) {
+            const key = JSON.stringify([route.provider, route.model])
+            if (seenRoutes.has(key)) issues.push({ scheme, role, i, reason: 'duplicateFallback' })
+            else seenRoutes.add(key)
+          }
         })
       }
       return issues
@@ -711,9 +724,9 @@ window.__ModuleLoader__.load({
           note(t('meeting')),
           h('fieldset', { className: 'stack', disabled: !enabled },
             h('label', null, t('admissionWait'), h('input', {
-              type: 'number', min: 1, max: 2147483647, step: 1,
+              type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1,
               'aria-label': t('admissionWait'), ...describe(disabledHint || t('helpAdmissionWait')),
-              value: council.admissionWaitMs ?? 30000,
+              value: council.admissionWaitMs,
               onChange: e => edit(c => { c.council.admissionWaitMs = e.target.value === '' ? '' : Number(e.target.value) }),
             })),
             note(t('admissionWaitHint')),

@@ -12,7 +12,9 @@ const catalog = { ok: true, value: {
     { id: 'a', name: 'A', reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'auto', name: 'Auto' }] } },
     { id: 'b', name: 'B', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
     { id: 'plain', name: 'Non-reasoning model' },
-  ] }], failures: [], routableProviders: ['p'],
+  ] }, { id: 'q', name: 'Other', models: [
+    { id: 'c', name: 'C' },
+  ] }], failures: [], routableProviders: ['p', 'q'],
 } }
 
 // Minimal synchronous function-component renderer. Re-render explicitly after
@@ -555,10 +557,17 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
     host.render()
-    host.change('Provider', 'p', i + 1)
-    host.change('Model', 'a', i + 1)
+    host.change('Provider', i === 2 ? 'q' : 'p', i + 1)
+    host.change('Model', ['a', 'plain', 'c'][i], i + 1)
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
+  assert.equal(host.page().issues.length, 0)
+  host.change('Provider', 'p', 3)
+  host.change('Model', 'b', 3)
+  assert.equal(host.page().issues[0].reason, 'duplicateFallback')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.change('Provider', 'q', 3)
+  host.change('Model', 'c', 3)
   await host.click('Save changes')
   const [original, edited] = host.snapshot.value.schemes
   assert.equal(original.specialists.explorer.model, 'inherit')
@@ -690,6 +699,26 @@ test('council accepts 2–5 active seats and checks each selected model and effo
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.seats.delta.effort, 'dynamic')
   assert.equal(host.snapshot.value.council.seats.epsilon.enabled, true)
+})
+
+test('council admissionWaitMs defaults cleanly, rejects invalid values and saves valid ms', async t => {
+  const host = fixture(t)
+  host.render()
+  assert.equal(host.page().config.council.admissionWaitMs, 30000)
+  const input = host.find('input', 'Seat wait limit (ms)')
+  assert.equal(input.value, 30000)
+  assert.match(input['aria-description'], /1–2147483647.*30000/i)
+  for (const invalid of ['', '0', '-1', '1.5', '2147483648']) {
+    host.change('Seat wait limit (ms)', invalid)
+    assert.equal(host.page().issues.some(issue => issue.reason === 'admissionWaitError'), true, `invalid=${invalid}`)
+    assert.equal(host.find('button', 'Save changes').disabled, true, `invalid=${invalid}`)
+  }
+  host.change('Seat wait limit (ms)', '45000')
+  assert.equal(host.page().issues.length, 0)
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.council.admissionWaitMs, 45000)
+  host.render('zh')
+  assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /1–2147483647.*30000/)
 })
 
 test('main synthesis can choose its own effort and keeps disabled independent data until restore', async t => {
@@ -832,10 +861,17 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
     host.render()
-    host.change('Provider', 'p', i + 1)
-    host.change('Model', 'a', i + 1)
+    host.change('Provider', i === 2 ? 'q' : 'p', i + 1)
+    host.change('Model', ['a', 'plain', 'c'][i], i + 1)
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
+  assert.equal(host.page().issues.length, 0)
+  host.change('Provider', 'p', 3)
+  host.change('Model', 'b', 3)
+  assert.equal(host.page().issues.some(issue => issue.reason === 'duplicateFallback'), true)
+  host.change('Provider', 'q', 3)
+  host.change('Model', 'c', 3)
+  assert.equal(host.page().issues.length, 0)
   await host.click('Save changes')
   assert.deepEqual(host.writes[0].ops.map(op => op.path), [['schemes']])
   const [edited, other] = host.snapshot.value.schemes

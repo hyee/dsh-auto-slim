@@ -344,7 +344,7 @@ test('roleRoutes resolves inherited and fixed primary routes with raw effort pol
   )
 })
 
-test('roleRoutes appends up to three valid unique fallbacks and skips invalid entries', () => {
+test('roleRoutes appends up to three valid provider+model-unique fallbacks and skips invalid entries', () => {
   const config = configFor('oracle', {
     model: { provider: 'p0', model: 'm0' },
     effort: 'high',

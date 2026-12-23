@@ -652,6 +652,18 @@ test('the default admission wait is large and invalid values fail before any chi
   const refused = await invalid.council.execute(invalid.parent, { question: 'invalid wait' })
   assert.equal(refused.status, 'failed')
   assert.equal(refused.code, 'COUNCIL_CONFIG_INVALID')
+
+  const tooLarge = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 2147483648,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+  })
+  const refusedLarge = await tooLarge.council.execute(tooLarge.parent, { question: 'too large wait' })
+  assert.equal(refusedLarge.status, 'failed')
+  assert.equal(refusedLarge.code, 'COUNCIL_CONFIG_INVALID')
   assert.equal(invalid.host.starts.length, 0)
   assert.equal(invalid.registry.calls.reserve.length, 0)
 })

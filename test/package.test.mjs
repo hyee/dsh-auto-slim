@@ -538,7 +538,7 @@ function runHostGate({ args = [], hostRoot } = {}) {
 
 test('publishes only runtime files and keeps private, host engine, MIT license and NOTICE', () => {
   assert.equal(manifest.private, true)
-  assert.equal(manifest.version, '0.1.0-alpha.5')
+  assert.equal(manifest.version, '0.1.0-alpha.6')
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.engines?.dsh, '0.3.0-rc.4')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
