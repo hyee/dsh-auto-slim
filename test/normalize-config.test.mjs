@@ -20,6 +20,33 @@ import * as upstream from '../upstream/config.js'
 
 const clone = (value) => JSON.parse(JSON.stringify(value))
 
+const UPSTREAM_ROLE_IDS = [...upstream.AGENT_IDS]
+const DEFAULT_ASSIGNMENT = {
+  enabled: true,
+  model: 'inherit',
+  effort: 'default',
+  fallbacks: [],
+  externalTools: 'all',
+}
+
+/**
+ * Compare legacy semantics against upstream: drop the appended librarian role
+ * from our normalized output and explicitly fill old-role defaults where the
+ * new normalizer fills an empty/missing specialists map.
+ */
+function oldRoleParityView(config, { fillMissingOldRoles = false } = {}) {
+  const view = clone(config)
+  for (const scheme of view.schemes) {
+    delete scheme.specialists.librarian
+    if (fillMissingOldRoles) {
+      for (const role of UPSTREAM_ROLE_IDS) {
+        if (!(role in scheme.specialists)) scheme.specialists[role] = clone(DEFAULT_ASSIGNMENT)
+      }
+    }
+  }
+  return view
+}
+
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
@@ -42,7 +69,7 @@ function fullAssignment(overrides = {}) {
   }
 }
 
-/** Upstream-shaped configs (no non-upstream extras) for exact parity checks. */
+/** Upstream-shaped configs (no non-upstream extras) for old-role parity checks. */
 function parityFixtures() {
   return [
     ['empty config', {}],
@@ -132,6 +159,7 @@ function parityFixtures() {
 }
 
 test('empty or non-object input yields the upstream schema with documented defaults', () => {
+  assert.deepEqual(AGENT_IDS, ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian'])
   const expectedSpecialists = {}
   for (const agent of AGENT_IDS) {
     expectedSpecialists[agent] = {
@@ -165,15 +193,143 @@ test('empty or non-object input yields the upstream schema with documented defau
   }
   assert.deepEqual(defaultConfig(), expected)
   assert.notEqual(defaultConfig(), defaultConfig())
+  assert.deepEqual(defaultConfig().schemes[0].specialists.librarian, DEFAULT_ASSIGNMENT)
   assert.equal(MAX_FALLBACKS, 3)
 })
 
-test('known-field repairs match upstream/config.js output', () => {
+test('old five roles and remaining values match upstream after dropping librarian', () => {
   for (const [name, raw] of parityFixtures()) {
     const expected = upstream.normalizeConfig(clone(raw))
     const actual = normalizeConfig(clone(raw))
-    assert.deepEqual(actual, expected, name)
-    assert.deepEqual(activeSchemeOf(actual), upstream.activeSchemeOf(expected), name)
+    assert.deepEqual(
+      oldRoleParityView(actual),
+      oldRoleParityView(expected, { fillMissingOldRoles: true }),
+      name,
+    )
+    assert.equal(activeSchemeOf(actual)?.id, upstream.activeSchemeOf(expected)?.id, name)
+  }
+})
+
+test('fills all six specialist defaults when specialists is missing or malformed', () => {
+  for (const specialists of [undefined, null, 'bad', [], 7, {}]) {
+    const scheme = { id: 'legacy', name: 'Legacy' }
+    if (specialists !== undefined) scheme.specialists = specialists
+    const config = normalizeConfig({ activeScheme: 'legacy', schemes: [scheme] })
+    const roleMap = config.schemes[0].specialists
+    assert.deepEqual(Object.keys(roleMap).sort(), [...AGENT_IDS].sort(), String(specialists))
+    for (const role of AGENT_IDS) {
+      assert.deepEqual(roleMap[role], DEFAULT_ASSIGNMENT, `${role}: ${String(specialists)}`)
+    }
+  }
+  for (const input of [undefined, null, 'bad', 42, [], { schemes: 'bad' }]) {
+    const config = normalizeConfig(input)
+    assert.deepEqual(Object.keys(config.schemes[0].specialists).sort(), [...AGENT_IDS].sort())
+  }
+})
+
+test('preserves every existing field of the five legacy roles and appends librarian', () => {
+  const roles = {
+    explorer: {
+      enabled: true,
+      model: { provider: 'p', model: 'm' },
+      effort: 'high',
+      prompt: 'explorer guidance',
+      fallbacks: [{ provider: 'p2', model: 'm2', effort: 'low' }],
+      externalTools: ['get_docs'],
+      extra: 'explorer-extra',
+    },
+    oracle: {
+      enabled: false,
+      model: 'inherit',
+      effort: 'default',
+      prompt: '',
+      fallbacks: [],
+      externalTools: 'all',
+    },
+    designer: {
+      enabled: true,
+      model: { provider: 'd', model: 'dm' },
+      effort: 'max',
+      fallbacks: [{ provider: 'd2', model: 'dm2', effort: 'high' }],
+      externalTools: ['write_file'],
+    },
+    fixer: {
+      enabled: false,
+      model: { provider: 'f', model: 'fm' },
+      effort: 'low',
+      prompt: 'fixer guidance',
+      fallbacks: [],
+      externalTools: 'all',
+    },
+    observer: {
+      enabled: true,
+      effort: 'medium',
+      prompt: 'observer guidance',
+    },
+  }
+  const before = clone(roles)
+  const raw = {
+    activeScheme: 'legacy',
+    schemes: [{ id: 'legacy', name: 'Legacy', specialists: roles }],
+  }
+  const legacyScheme = raw.schemes[0]
+  const config = normalizeConfig(raw)
+  // Raw schemes had no factory id, so upstream semantics prepend one.
+  assert.equal(config.schemes[0].id, 'default')
+  const scheme = config.schemes.find(entry => entry.id === 'legacy')
+  assert.equal(scheme, legacyScheme)
+  assert.equal(scheme.specialists.explorer, roles.explorer)
+  assert.equal(scheme.specialists.oracle, roles.oracle)
+  assert.equal(scheme.specialists.designer, roles.designer)
+  assert.equal(scheme.specialists.fixer, roles.fixer)
+  assert.equal(scheme.specialists.observer, roles.observer)
+  assert.equal(activeSchemeOf(config), scheme)
+  for (const role of UPSTREAM_ROLE_IDS) {
+    const expected = {
+      ...DEFAULT_ASSIGNMENT,
+      ...before[role],
+      fallbacks: before[role].fallbacks ?? DEFAULT_ASSIGNMENT.fallbacks,
+      externalTools: before[role].externalTools ?? DEFAULT_ASSIGNMENT.externalTools,
+    }
+    assert.deepEqual(scheme.specialists[role], expected, role)
+  }
+  assert.deepEqual(scheme.specialists.librarian, DEFAULT_ASSIGNMENT)
+})
+
+test('normalizes an explicit librarian assignment and caps its fallbacks', () => {
+  const raw = {
+    schemes: [{
+      id: 'default',
+      name: '',
+      specialists: {
+        librarian: {
+          enabled: false,
+          model: { provider: 'library', model: 'reference' },
+          effort: 'high',
+          prompt: 'cite official docs',
+          fallbacks: [
+            { provider: 'f1', model: 'm1', effort: 'low' },
+            { provider: 'f2', model: 'm2', effort: 'medium' },
+            { provider: 'f3', model: 'm3', effort: 'high' },
+            { provider: 'f4', model: 'm4', effort: 'max' },
+          ],
+          externalTools: ['search_docs', 'read'],
+          extra: 'keep',
+        },
+      },
+    }],
+  }
+  const config = normalizeConfig(raw)
+  const librarian = config.schemes[0].specialists.librarian
+  assert.equal(librarian.enabled, false)
+  assert.deepEqual(librarian.model, { provider: 'library', model: 'reference' })
+  assert.equal(librarian.effort, 'high')
+  assert.equal(librarian.prompt, 'cite official docs')
+  assert.equal(librarian.fallbacks.length, MAX_FALLBACKS)
+  assert.deepEqual(librarian.externalTools, ['search_docs', 'read'])
+  assert.equal(librarian.extra, 'keep')
+  for (const role of UPSTREAM_ROLE_IDS) {
+    assert.deepEqual(config.schemes[0].specialists[role], DEFAULT_ASSIGNMENT, role)
   }
 })
 

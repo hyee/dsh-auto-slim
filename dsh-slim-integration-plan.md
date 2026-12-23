@@ -40,6 +40,10 @@
 
 【验收】orchestrator、专家、pipeline、备选/策略、许可证/NOTICE、导入预览和冲突拦截通过，spawn 与 stage 重算。spawn 不带主动复制的父历史，旧 `inheritContext` 调用有提示；固定模型独立，跟随父路由的请求重读，已发请求不改；首派、按 `parentID` 续派、跨会话拒绝、失效重建通过；角色提示词自定义/恢复默认在下一步生效且工具/文件/命令/网络权限集合不变；宿主最终携带上下文仍需实测。
 
+【要求】旧五角色方案保留原五角色，并在其后追加 `librarian` 为第六个普通专家；不替换、不重命名、不改变原角色权限。`librarian` 只做只读资料检索，检索官方资料与版本并给出可追溯引用；无网时须明确说明检索限制，不编造来源。它不能写入文件，不能再委派子代理，也不改变其他角色及议会席位权限。其强度、提示词自定义、备选与故障转移与其他角色同等可用。
+
+【验收】旧五角色方案中的原五角色及配置、权限均保留，`librarian` 作为第六个普通专家可用；其检索仅只读，返回官方来源、版本与引用，无网时显式报告限制；写文件与再委派被拒绝；新增前后其他角色与议会席位的权限集合一致；`librarian` 的强度、提示词与备选配置可独立设置且与其他角色同级。
+
 ### 已定委派与技能指引
 
 【事实】[skills.md:5](F:/nodejs/node_modules/@deepseek-ai/dsh/docs/subsystems/skills.md#L5) 明确 skills 是可选指引、不是会话事件；[tool-catalog.md:48–49](F:/nodejs/node_modules/@deepseek-ai/dsh/docs/tool-catalog.md#L48-L49) 说明 subagent 委派返回 child 名称，子会话会产生自己的事件，控制工具另有事件；[persistence-catalog.md:65–66](F:/nodejs/node_modules/@deepseek-ai/dsh/docs/persistence-catalog.md#L65-L66) 列出 subagent/catalog 与 subagent/descriptor 持久事件。dsh-super-code 的 [bundled-skills.js:50–54](G:/.dsh/profiles/desktop/node_modules/dsh-super-code/lib/dsh/bundled-skills.js#L50-L54) 只注册 skill provider，只能证明注册，不能证明能拦截主模型自做。
@@ -90,7 +94,7 @@ Auto 判断模型（dsh-auto-effort 旧 `judgeModel`）在“插件设置 → Au
 
 【事实】oh-my 的 [council-mode.js:35–44](G:/.dsh/profiles/desktop/node_modules/oh-my-dsh-slim/preset/council-mode.js#L35-L44) 把流程固定为席位结束后调用专用合成器工具；[council-mode.js:100–103](G:/.dsh/profiles/desktop/node_modules/oh-my-dsh-slim/preset/council-mode.js#L100-L103) 在专用合成器工具未挂载时隐藏议会提示。上述只说明单模式现行为，不能作为主模型合成模式的实现依据。
 
-【设计】默认 3 席、可启 2–5 席，命名为 alpha–epsilon；普通专家不变，议会仅显式触发。两模式共用：先实际派发全部选定席位、确认真实启动并全部终态或明确失败，未派或仍在执行不得进入合成；同题各席收到同一核心问题与证据，独立分析，只开放 read/glob/grep，议员始终只读，权限不能落实即拒绝。按实际容量调度；失败席最多重试一次，与底层运行时重派共用同一预算；硬超时/取消仅在阶段 0 证实宿主支持后启用，取消后不复活；零有效如实显示失败、一有效显示单一观点；零有效不得冒充议会结论，同模型重复采样要提示相关性。
+【设计】默认 3 席、可启 2–5 席，命名为 alpha–epsilon；既有普通专家不变，议会仅显式触发。两模式共用：先实际派发全部选定席位、确认真实启动并全部终态或明确失败，未派或仍在执行不得进入合成；同题各席收到同一核心问题与证据，独立分析，只开放 read/glob/grep，议员始终只读，权限不能落实即拒绝。按实际容量调度；失败席最多重试一次，与底层运行时重派共用同一预算；硬超时/取消仅在阶段 0 证实宿主支持后启用，取消后不复活；零有效如实显示失败、一有效显示单一观点；零有效不得冒充议会结论，同模型重复采样要提示相关性。
 
 【设计】在“独立合成模型”下拉上方加复选框「由主模型合成」，默认不勾选。未勾选保持独立零工具合成器模式，合成器另算一个无工具角色；缺该工具时该模式不可用。勾选后，独立模型下拉灰显并真正禁用，键盘和鼠标均不能修改，读屏能识别禁用状态；独立配置留存但不参与校验、不参与调用。保存后同会话下次开会生效，当前会议不变；撤勾恢复独立配置，若原配置失效，须先重选有效模型方可保存。
 

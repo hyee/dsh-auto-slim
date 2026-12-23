@@ -1,38 +1,53 @@
 # dsh-auto-slim
 
-`dsh-auto-slim 0.1.0-alpha.0` 是 DeepSeek Harness（DSH）0.3.0-rc.4 的独立派生包，当前为 **P0.5**：观察子代理生命周期与模型请求路由，维护惰性配置快照，并提供显式路由校验与保护。尚未接入设置页或自动委派。
+`dsh-auto-slim 0.1.0-alpha.1` 是面向 DeepSeek Harness（DSH）0.3.0-rc.4 的独立派生包，当前版本为 alpha.1。设计与验收矩阵见 [dsh-slim-integration-plan.md](dsh-slim-integration-plan.md)。
 
-来源与 MIT 许可见 [LICENSE](LICENSE)、[NOTICE](NOTICE)。`lib/normalize-config.js` 是上游 `config.js` 的修改派生；仓库中的 `upstream/` 仅作开发参考，不在发布 `files` 内。
+## 配置入口与角色选项
 
-## 当前实现
+- 客户端设置页的“专家委派”和会话模型窗口的“Auto Slim”开关（本插件启停）都是**配置级**入口：只修改本插件配置，不等同于模型已切换、任务已委派或议会已启动。实际动作以显式工具调用和宿主事件为准。
+- 每个角色（含议会席位、独立合成模式下的专用合成器）可分别设置推理强度；即使模型跟随主模型，强度也可独立设置。每个角色可附加自定义指导，最长 8000 字符，只改提示文本，不改变工具、文件、命令、网络等权限。
+- 手动选择优先：手动设置强度后停止自动选档，不被自动结果覆盖。
+- `mimo-v2.6-flash` 仅在 4080 现有目录中没有公开的 `reasoning.efforts`，不能据此断言模型原生不支持推理强度；它只是目录示例，实际支持以当前目录和适配器解析为准。
+- 第六普通专家 `librarian`：只读检索官方资料与版本并给出可追溯引用；无网时明确说明检索受限，不编造来源。不能写入文件，也不能再委派子代理。
+- 旧五角色方案保留，`librarian` 作为第六个普通专家追加；不改变其他角色或议会席位权限。其强度、提示词自定义与备选策略与其他角色同等可用。
 
-- **宿主入口** [lib/host-entry.js](lib/host-entry.js)（package `main` / `exports`）：声明 6 个 volatile 配置字段（`enabled`、`specialistsFirst`、`delegationStrategy`、`activeScheme`、`schemes`、`externalToolPolicies`），依赖宿主提供的 peer `@deepseek-ai/schemastery`（Schemastery），并重导出 `index.js` 的 `name`、`apply`、`getConfigStore`、`selectRoute`。
-- **核心 [index.js](index.js)**：不自发改选。它只订阅并向 `auto-slim/evidence` 转发脱敏记录，创建惰性配置 store 及其 `loader/volatile-update` 失效监听；不安装 `agent/request` 监听，不写设置或会话，不改写已准备的请求。选路只能由调用方显式调用 `selectRoute()`。
-- **配置 store**（[lib/config-snapshot.js](lib/config-snapshot.js)）：`current()` 按需读取并规范化一次，返回深冻结快照；`revision()` 从 0 开始，每次成功提交加 1；读取、规范化或 JSON 校验失败保留上次快照与 revision，并保持可重试。`loader/volatile-update` 只标脏，下一次 `current()` 才刷新；订阅者在提交后收到 `(snapshot, revision)`，其异常被隔离。
-- **观察边界**：请求与选路证据只保留事件身份、`provider`、`model` 及可选的 `reasoningEffort`；提示、工具、回复、诊断与密钥不进入记录。子代理观察区分**活跃 run 与已完成历史**：活跃 run 不淘汰；已完成 run 只保留有上限的历史（默认 `maxRuns` 1024，FIFO）用于去重和迟到结果过滤。
+## 委派边界
 
-## 路由校验与限制
+- 委派由显式 `orchestrator` 入口触发，不保证识别纯自然语言中的委派意图；普通任务不会被全局强制委派。
+- 作用域（scope）锁定只覆盖调用中明确给出的路径，不推断未声明路径。去重只针对活跃（未终态）任务；完成后用户主动再派可新建，不按历史永久去重。
+- 实际 `childId` 为随机 ID，不是递增序列；同一父会话下更换路由或子会话失效时，必须显式重建并取得新的 `childId`，不能静默复用旧结果。
+- 同角色按既有备选策略自动故障转移不改变任务所有权；前次可能已写入或状态未知时不得盲目重派，须先对账或报告。
+- 仅用户显式取消或改派可释放或替换任务归属；容量不足、派发失败、仍在执行均不算完成，主模型不得因这些情况自行跨角色接管。
+- 拒绝 `inheritContext`；不自动复制父对话、父历史或无关上下文，需要时显式传入。
+- 该版本不支持硬超时，不提供自动终止保证；失败或不可用须如实报告。
 
-- `selectRoute()` 显式使用 `llm.isModelInCatalog()`、`resolveCallConfig()` 与当前 Agent：目录成员、返回路由及显式强度必须被原样保留，否则在 `agent.model.select()` 前拒绝并保留旧选择；省略的强度不会被固化，也不存在自动降档。
-- **过期路由 / ABA**：验证期间外部更改 `agent.model.current()` 时以 `SELECTION_STALE` 拒绝；相同值的 ABA 变化由会话 `model/selection` 通知取消在途验证（自身提交触发的通知除外）。
-- **目录合并限制**：仅同一 `llm` 实例、相同 `provider/model` 的在途目录成员查询会合并共享，完成即释放且不缓存；每次调用的能力解析单独执行。目录成员关系只作校验，不决定适配器路由；上游的 scheme CRUD、目录/vision 视图合并及 MCP 视图辅助未移植。
-- 尚**没有**：UI / 设置页、角色委派或自动改选、技能门控、硬超时等上层机制、议会与 Token 统计。
+## 议会与 Token
+
+- `/council` 是系统指引中的显式请求写法，用于触发 `slim_council` 工具；不表示已注册 slash 指令，也不保证自然语言一定触发。
+- 议会默认使用独立合成器；独立合成器是无工具角色，只能依据席位原文与失败状态综合。可选的“由主模型合成”模式下，主会话在全部选定席位真实启动并全部终态或明确失败后，读取全席原文与失败状态，并独立核验共识、分歧和关键主张（含全票一致），证据优先、不盲从多数；不得跳过席位或直接合成。权限不足或不可验证时显式标待证。
+- 议会席位是只读角色；权限无法落实时应拒绝，不得扩大权限。
+- Token 统计按需打开、手动刷新，不计价；议会分组只下钻、不二次累加。主模型合成时不创建独立合成调用；合成、核验与测试的 Token 归主会话，席位调用归实际席位；没有独立合成调用时不得虚增该类调用。
 
 ## 验证
 
-在包目录运行：
+在包目录运行（`DSH_ROOT` 为本地 DSH 安装目录，按所用 shell 设置环境变量）。
 
 ```sh
-npm test                        # 自动单元测试
-npm run test:regression         # 选路、配置快照/store、入口接线、子代理观察
-npm run test:perf               # 配置读取次数、失效与规范化语义（非时延基准）
-npm run test:host -- --host F:/dsh
-DSH_HOST_ROOT=F:/dsh npm run test:host   # 按所用 shell 设置环境变量
-npm run check                   # 自动单元测试 + 门控宿主测试
+npm test
+npm run test:regression
+npm run test:perf
+npm run test:host -- --host "$DSH_ROOT"
+DSH_HOST_ROOT="$DSH_ROOT" npm run test:host
+npm run check
 ```
 
-`test:host` 与 `check` 的宿主门控只接受 `--host` 或 `DSH_HOST_ROOT`；未配置时明确输出 SKIP 并以 0 退出，显式给出无效或失败的宿主则以非零退出，不会被当作跳过。`test:perf` 验证的是读取次数与失效语义，不代表性能基准。
+- `test:perf` 只验证配置读取次数与失效/规范化语义，不是时延或费用基准。
+- `test:host` 与 `check` 的宿主门控只接受 `--host` 或 `DSH_HOST_ROOT`；未配置时输出 SKIP，给出无效宿主或失败时以非零退出。
+- 宿主验证在临时隔离 profile 与临时目录中运行真实 DSH，使用本地内存模型 adapter 和真实子代理；测试默认离线，不调用真实外部模型，不构成费用或性能承诺。
+- 不得使用未授权路由、账号或代理调用真实模型；确需真实调用时只使用明确批准的廉价路由（例如 OpenCode Go 明确标注的廉价模型或 DeepSeek Flash），并在测试记录中注明。
 
-`scripts/smoke-host.mjs` 在临时隔离 profile、临时 `DSH_HOME` / `DSH_AGENTS_HOME` / 工作目录 / 用户目录 / tmp 中启动真实 DSH 0.3.0-rc.4，经真实 Loader 挂载本包并运行真实 Session/Agent，用本地内存适配器完成模型路由与配置更新探针；全程无网络和模型费用，不启动 Web、不写现有 profile。其中的 `subagent/start`、`subagent/end` 是发给宿主 carrier 的**模拟**生命周期事件，不是真实派发子代理。
+## 兼容、许可与回滚
 
-本说明只使用示例宿主 `F:/dsh`，不包含私有路径、token 或会话数据。
+- 使用独立 profile；不要与旧插件同时安装或启用，也不要把 alpha.1 装入旧 profile。保留旧 profile 作为回滚路径。
+- 本项目沿用 MIT 许可；部分实现来自上游 MIT 项目，来源与版权声明见 [LICENSE](LICENSE)、[NOTICE](NOTICE)；`upstream/` 仅作开发参考，不随发布包分发。
+- 升级前备份当前 profile 配置，并记录当前已知可用版本。回滚步骤：停用或移除 alpha.1 包 → 恢复升级前的配置备份并安装已知可用版本 → 重新加载 DSH，核对角色强度、委派、议会与 Token 配置；旧 profile 仍可作为最后退路。

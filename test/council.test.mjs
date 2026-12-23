@@ -1,0 +1,1060 @@
+// Unit tests for lib/council.js.
+//
+// Evidence boundary: fake Cordis host services simulate real subagent
+// start/end events and capacity accounting; the real in-memory task registry
+// and real roles/effort modules are used. No DSH host or subagent is started.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createCouncil } from '../lib/council.js'
+import { createTaskRegistry } from '../lib/task-registry.js'
+
+const CWD = '/repo'
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function seat(overrides = {}) {
+  return { enabled: true, model: 'inherit', effort: 'default', prompt: '', ...overrides }
+}
+
+function councilSnapshot({
+  seats = {},
+  synthesizer = { model: 'inherit', effort: 'default', prompt: '' },
+  useMain = false,
+  enabled = true,
+  auto = { mode: 'local' },
+} = {}) {
+  return {
+    auto,
+    council: {
+      enabled,
+      useMain,
+      seats: {
+        alpha: seat(),
+        beta: seat(),
+        gamma: seat(),
+        delta: seat({ enabled: false }),
+        epsilon: seat({ enabled: false }),
+        ...seats,
+      },
+      synthesizer,
+    },
+  }
+}
+
+function createParent({
+  id = 'parent-1',
+  cwd = CWD,
+  route = { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
+} = {}) {
+  return {
+    session: {
+      id,
+      header: { cwd },
+      requestHeader: () => ({ config: { ...route } }),
+    },
+    model: { current: () => route },
+  }
+}
+
+function createEventBus() {
+  const listeners = new Map()
+  return {
+    on(name, listener) {
+      const set = listeners.get(name) ?? new Set()
+      set.add(listener)
+      listeners.set(name, set)
+      return () => set.delete(listener)
+    },
+    emit(name, ...args) {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
+    count(name) {
+      return listeners.get(name)?.size ?? 0
+    },
+    total() {
+      let total = 0
+      for (const set of listeners.values()) total += set.size
+      return total
+    },
+  }
+}
+
+function createLlm(options = {}) {
+  const calls = { catalog: [], resolve: [], resolveModelInfo: [], prepareCall: [], streams: [] }
+  return {
+    calls,
+    async isModelInCatalog(provider, model) {
+      calls.catalog.push({ provider, model })
+      return typeof options.catalog === 'function' ? await options.catalog(provider, model) : true
+    },
+    async resolveCallConfig(config, signal) {
+      calls.resolve.push({ ...config })
+      return typeof options.resolve === 'function' ? await options.resolve(config, signal) : { ...config }
+    },
+    async resolveModelInfo(provider, model, signal) {
+      calls.resolveModelInfo.push({ provider, model })
+      if (typeof options.resolveModelInfo === 'function') return await options.resolveModelInfo(provider, model, signal)
+      return { provider, id: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }
+    },
+    async prepareCall(config) {
+      calls.prepareCall.push({ ...config })
+      if (typeof options.prepareCall === 'function') return await options.prepareCall(config)
+      const reply = typeof options.judgeReply === 'string' ? options.judgeReply : 'high'
+      return {
+        config: { ...config },
+        stream(streamOptions) {
+          calls.streams.push(streamOptions)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: reply }
+            yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      }
+    },
+  }
+}
+
+function createRegistrySpy() {
+  const inner = createTaskRegistry()
+  const calls = { reserve: [], finish: [], claim: [], forget: [] }
+  return {
+    inner,
+    calls,
+    reserve(input) {
+      calls.reserve.push(input)
+      const handle = inner.reserve(input)
+      return {
+        id: handle.id,
+        finish(status) {
+          calls.finish.push({ id: handle.id, status })
+          return handle.finish(status)
+        },
+      }
+    },
+    claim(childId, input) {
+      calls.claim.push({ childId, ...input })
+      return inner.claim(childId, input)
+    },
+    forget(childId) {
+      calls.forget.push(childId)
+      return inner.forget(childId)
+    },
+  }
+}
+
+function settledActivation(childId, text, stopReason = 'completed') {
+  return {
+    childId,
+    result: Promise.resolve({ output: [{ type: 'text', text }], stopReason }),
+    async dispose() {},
+  }
+}
+
+function createSubagents(events, parentId, options = {}) {
+  const limit = options.limit ?? 8
+  const initialRunning = options.initialRunning ?? 0
+  let running = 0
+  let maxRunning = 0
+  let runSequence = 0
+  const starts = []
+  return {
+    starts,
+    get running() {
+      return running + initialRunning
+    },
+    get maxRunning() {
+      return maxRunning
+    },
+    api: {
+      capacityOf() {
+        return { running: running + initialRunning, limit }
+      },
+      async startActivation(spec) {
+        if (running + initialRunning >= limit) {
+          const error = new Error('capacity exhausted')
+          error.code = 'CAPACITY'
+          throw error
+        }
+        starts.push(spec)
+        running += 1
+        maxRunning = Math.max(maxRunning, running)
+        const runId = `run-${++runSequence}`
+        const childId = spec.childId
+        let manualEvents = false
+        const tools = {
+          runId,
+          manual() {
+            manualEvents = true
+          },
+          startEvent(overrides = {}) {
+            events.emit('subagent/start', {
+              runId,
+              provider: 'spawn',
+              parentSessionId: parentId,
+              id: childId,
+              local: true,
+              ...overrides,
+            })
+          },
+          endEvent(stopReason, overrides = {}) {
+            events.emit('subagent/end', {
+              runId,
+              provider: 'spawn',
+              parentSessionId: parentId,
+              id: childId,
+              local: true,
+              stopReason,
+              ...overrides,
+            })
+          },
+        }
+        let activation
+        try {
+          activation = typeof options.start === 'function'
+            ? await options.start(spec, tools)
+            : settledActivation(spec.childId, 'ok')
+        } catch (error) {
+          running -= 1
+          throw error
+        }
+        if (manualEvents) {
+          return {
+            ...activation,
+            result: activation.result.finally(() => {
+              running -= 1
+            }),
+          }
+        }
+        tools.startEvent()
+        return {
+          ...activation,
+          result: activation.result.then(result => {
+            tools.endEvent(result?.stopReason ?? 'missing')
+            running -= 1
+            return result
+          }, error => {
+            running -= 1
+            throw error
+          }),
+        }
+      },
+    },
+  }
+}
+
+function environment({
+  config,
+  store,
+  parent,
+  llm = {},
+  host = {},
+  onJudge,
+  onRole,
+} = {}) {
+  const parentAgent = parent ?? createParent()
+  const snapshot = config ?? councilSnapshot()
+  let reads = 0
+  const configStore = store ?? {
+    current() {
+      reads += 1
+      return snapshot
+    },
+    get reads() {
+      return reads
+    },
+  }
+  const registry = createRegistrySpy()
+  const llmService = createLlm(llm)
+  const events = createEventBus()
+  const subagents = createSubagents(events, parentAgent.session.id, host)
+  const ctx = {
+    on: (name, listener) => events.on(name, listener),
+    subagents: subagents.api,
+    llm: llmService,
+  }
+  const council = createCouncil(ctx, configStore, registry, { onJudge, onRole })
+  return {
+    parent: parentAgent,
+    store: configStore,
+    registry,
+    llm: llmService,
+    host: subagents,
+    events,
+    ctx,
+    council,
+  }
+}
+
+test('main mode completes seats with verified events, ignores the independent synthesizer, and returns ready_for_main', async () => {
+  const roles = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: {
+        alpha: seat({ model: 'inherit', effort: 'low', prompt: 'ALPHA GUIDANCE' }),
+        beta: seat({ model: { provider: 'p', model: 'm2' }, effort: 'default', prompt: 'BETA GUIDANCE' }),
+        gamma: seat({ enabled: false }),
+      },
+    }),
+    onRole: payload => roles.push(payload),
+    host: {
+      start(spec) {
+        const text = spec.agentOptions.model === 'parent-model' ? 'ALPHA RESULT' : 'BETA RESULT'
+        return settledActivation(spec.childId, text)
+      },
+    },
+  })
+  env.parent.hidden = 'PARENT_PRIVATE_DATA'
+
+  const result = await env.council.execute(env.parent, {
+    question: 'Should we ship feature X?',
+    evidence: 'Evidence: benchmark shows 10ms p95.',
+  })
+
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(result.mode, 'main')
+  assert.deepEqual(result.seats.map(entry => entry.id), ['alpha', 'beta'])
+  assert.deepEqual(result.seats.map(entry => entry.status), ['completed', 'completed'])
+  assert.deepEqual(result.seats.map(entry => entry.text), ['ALPHA RESULT', 'BETA RESULT'])
+  assert.deepEqual(result.seats[0].selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+  assert.deepEqual(result.seats[1].selection, { provider: 'p', model: 'm2' })
+  assert.equal(result.validSeats, 2)
+  assert.equal(result.singleOpinion, false)
+  assert.equal(result.sameModel, false)
+  assert.deepEqual(result.warnings, [])
+  for (const seatResult of result.seats) {
+    assert.equal(typeof seatResult.childId, 'string')
+    assert.equal(seatResult.started, true)
+    assert.equal(seatResult.attempts, 1)
+  }
+  assert.match(result.instructions, /consensus/i)
+  assert.match(result.instructions, /unanimous or majority agreement as proof/i)
+  assert.match(result.instructions, /Fabricated references/i)
+  assert.match(result.instructions, /未验证/)
+  assert.match(result.instructions, /seats/)
+
+  assert.equal(env.host.starts.length, 2)
+  const promptsBySeat = new Map()
+  for (const spec of env.host.starts) {
+    assert.equal(spec.provider, 'spawn')
+    assert.equal(spec.parent, env.parent)
+    assert.equal(spec.delivery, 'caller')
+    assert.equal(spec.maxDepth, 1)
+    const text = spec.prompt[0].text
+    if (text.includes('Council seat alpha')) promptsBySeat.set('alpha', text)
+    else promptsBySeat.set('beta', text)
+  }
+  for (const id of ['alpha', 'beta']) {
+    const text = promptsBySeat.get(id)
+    assert.ok(text.includes('Should we ship feature X?'))
+    assert.ok(text.includes('Evidence: benchmark shows 10ms p95.'))
+    assert.equal(text.includes('PARENT_PRIVATE_DATA'), false)
+  }
+  assert.ok(promptsBySeat.get('alpha').includes('ALPHA GUIDANCE'))
+  assert.equal(promptsBySeat.get('alpha').includes('BETA GUIDANCE'), false)
+  assert.ok(promptsBySeat.get('beta').includes('BETA GUIDANCE'))
+  assert.equal(promptsBySeat.get('beta').includes('ALPHA GUIDANCE'), false)
+
+  assert.equal(env.registry.calls.claim.length, 2)
+  assert.deepEqual(env.registry.calls.claim.map(entry => entry.role).sort(), ['councillor-alpha', 'councillor-beta'])
+  assert.equal(env.registry.calls.claim.some(entry => entry.role === 'council'), false)
+  assert.equal(env.registry.calls.reserve.length, 2)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
+  assert.equal(env.store.reads, 1)
+  assert.equal(env.events.total(), 0)
+
+  assert.equal(roles.length, 2)
+  assert.deepEqual(roles.map(entry => entry.role).sort(), ['councillor-alpha', 'councillor-beta'])
+  for (const entry of roles) {
+    assert.deepEqual(Object.keys(entry).sort(), ['childId', 'parentId', 'role'])
+    assert.equal(entry.parentId, 'parent-1')
+    assert.equal(typeof entry.childId, 'string')
+  }
+})
+
+test('selection subsets run in canonical alpha–epsilon order', async () => {
+  const env = environment({
+    config: councilSnapshot({ useMain: true, synthesizer: null }),
+  })
+
+  const result = await env.council.execute(env.parent, {
+    question: 'Subset question',
+    seats: ['gamma', 'alpha'],
+  })
+
+  assert.equal(result.status, 'ready_for_main')
+  assert.deepEqual(result.seats.map(entry => entry.id), ['alpha', 'gamma'])
+  assert.equal(env.host.starts.length, 2)
+})
+
+test('council argument and configuration validation fails before any child starts', async () => {
+  const invalidArgs = [
+    [{}, 'COUNCIL_INVALID_ARGUMENT'],
+    [{ question: '   ' }, 'COUNCIL_INVALID_ARGUMENT'],
+    [{ question: 'q', evidence: 5 }, 'COUNCIL_INVALID_ARGUMENT'],
+    [{ question: 'q', seats: 'alpha' }, 'COUNCIL_INVALID_ARGUMENT'],
+    [{ question: 'q', seats: ['alpha'] }, 'COUNCIL_SEATS_INVALID'],
+    [{ question: 'q', seats: ['alpha', 'alpha'] }, 'COUNCIL_SEATS_INVALID'],
+    [{ question: 'q', seats: ['alpha', 'delta'] }, 'COUNCIL_SEATS_INVALID'],
+    [{ question: 'q', seats: ['alpha', 'zeta'] }, 'COUNCIL_SEATS_INVALID'],
+  ]
+  for (const [args, code] of invalidArgs) {
+    const env = environment({ config: councilSnapshot({ useMain: true, synthesizer: null }) })
+    const result = await env.council.execute(env.parent, args)
+    assert.equal(result.status, 'failed', JSON.stringify(args))
+    assert.equal(result.code, code, JSON.stringify(args))
+    assert.equal(env.host.starts.length, 0)
+    assert.equal(env.registry.calls.claim.length, 0)
+  }
+
+  const invalidConfigs = [
+    [{ useMain: true, synthesizer: null, enabled: false }, 'COUNCIL_DISABLED'],
+    [{ useMain: true, synthesizer: null, seats: { alpha: seat({ model: { provider: 'p' } }) } }, 'COUNCIL_SEAT_CONFIG_INVALID'],
+    [{ useMain: true, synthesizer: null, seats: { beta: seat({ enabled: false }), gamma: seat({ enabled: false }) } }, 'COUNCIL_SEATS_INVALID'],
+    [{ useMain: false, synthesizer: null }, 'COUNCIL_SYNTHESIZER_INVALID'],
+  ]
+  for (const [options, code] of invalidConfigs) {
+    const env = environment({ config: councilSnapshot(options) })
+    const result = await env.council.execute(env.parent, { question: 'q' })
+    assert.equal(result.status, 'failed', JSON.stringify(options))
+    assert.equal(result.code, code, JSON.stringify(options))
+    assert.equal(env.host.starts.length, 0)
+    assert.equal(env.registry.calls.claim.length, 0)
+  }
+
+  const missingCouncil = environment({ config: { auto: { mode: 'local' } } })
+  const result = await missingCouncil.council.execute(missingCouncil.parent, { question: 'q' })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_CONFIG_INVALID')
+})
+
+test('independent mode starts the zero-tool council synthesizer only after all seats are terminal', async () => {
+  const roles = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: {
+        alpha: seat({ prompt: 'ALPHA GUIDE' }),
+        beta: seat({ prompt: 'BETA GUIDE' }),
+        gamma: seat({ prompt: 'GAMMA GUIDE' }),
+      },
+      synthesizer: { model: 'inherit', effort: 'default', prompt: 'SYNTH GUIDE' },
+    }),
+    onRole: payload => roles.push(payload),
+    host: {
+      start(spec) {
+        const text = spec.prompt[0].text
+        if (text.includes('Council seat alpha')) return settledActivation(spec.childId, 'ALPHA ANALYSIS')
+        if (text.includes('Council seat beta')) return settledActivation(spec.childId, 'BETA ANALYSIS')
+        if (text.includes('Council seat gamma')) return settledActivation(spec.childId, 'GAMMA ANALYSIS')
+        if (text.includes('independent Council synthesizer')) return settledActivation(spec.childId, 'SYNTHESIZED CONCLUSION')
+        throw new Error(`unexpected prompt: ${text.slice(0, 80)}`)
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, {
+    question: 'What is the best option?',
+    evidence: 'Shared evidence block.',
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.mode, 'independent')
+  assert.equal(result.text, 'SYNTHESIZED CONCLUSION')
+  assert.equal(result.validSeats, 3)
+  assert.equal(result.singleOpinion, false)
+  assert.equal(result.sameModel, true)
+  assert.match(result.warnings.join(' '), /same-model correlation/)
+  assert.deepEqual(result.seats.map(entry => entry.status), ['completed', 'completed', 'completed'])
+  assert.deepEqual(result.seats.map(entry => entry.text), ['ALPHA ANALYSIS', 'BETA ANALYSIS', 'GAMMA ANALYSIS'])
+  assert.equal(result.synthesizer.role, 'council')
+  assert.equal(result.synthesizer.status, 'completed')
+  assert.equal(result.synthesizer.started, true)
+  assert.equal(typeof result.synthesizer.childId, 'string')
+  assert.deepEqual(result.synthesizer.selection, { provider: 'p', model: 'parent-model' })
+
+  assert.equal(env.host.starts.length, 4)
+  const synthSpec = env.host.starts[3]
+  assert.equal(synthSpec.childId, result.synthesizer.childId)
+  assert.equal(synthSpec.label, 'council-synthesis')
+  const synthPrompt = synthSpec.prompt[0].text
+  assert.ok(synthPrompt.includes('ALPHA ANALYSIS'))
+  assert.ok(synthPrompt.includes('BETA ANALYSIS'))
+  assert.ok(synthPrompt.includes('GAMMA ANALYSIS'))
+  assert.ok(synthPrompt.includes('What is the best option?'))
+  assert.ok(synthPrompt.includes('Shared evidence block.'))
+  assert.ok(synthPrompt.includes('SYNTH GUIDE'))
+  assert.match(synthPrompt, /Agreement by multiple seats is not proof/i)
+  assert.match(synthPrompt, /same-model correlation/i)
+
+  const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
+  assert.ok(seatPrompts[0].includes('ALPHA GUIDE'))
+  assert.equal(seatPrompts[0].includes('BETA GUIDE'), false)
+  assert.ok(seatPrompts[1].includes('BETA GUIDE'))
+  assert.ok(seatPrompts[2].includes('GAMMA GUIDE'))
+
+  const claimRoles = env.registry.calls.claim.map(entry => entry.role)
+  assert.deepEqual(claimRoles.filter(role => role === 'council').length, 1)
+  assert.equal(claimRoles.filter(role => role.startsWith('councillor-')).length, 3)
+  assert.equal(env.registry.calls.finish.length, 4)
+  assert.equal(env.registry.calls.finish.every(entry => entry.status === 'completed'), true)
+  assert.equal(roles.length, 4)
+  assert.deepEqual(roles.map(entry => entry.role).sort(), ['council', 'councillor-alpha', 'councillor-beta', 'councillor-gamma'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('each execute reads the configuration snapshot exactly once', async () => {
+  const first = councilSnapshot({
+    useMain: true,
+    synthesizer: null,
+    seats: {
+      alpha: seat({ model: { provider: 'p', model: 'm1' } }),
+      beta: seat({ model: { provider: 'p', model: 'm2' } }),
+      gamma: seat({ enabled: false }),
+    },
+  })
+  let reads = 0
+  const store = {
+    current() {
+      reads += 1
+      if (reads > 1) throw new Error('store.current() was read again during the council')
+      return first
+    },
+  }
+  const env = environment({ store })
+
+  const result = await env.council.execute(env.parent, { question: 'snapshot question' })
+
+  assert.equal(reads, 1)
+  assert.equal(result.status, 'ready_for_main')
+  assert.deepEqual(result.seats.map(entry => entry.selection.model), ['m1', 'm2'])
+})
+
+test('capacity bounds seat batches and a fully occupied tree reports blocked seats without spawning', async () => {
+  const batched = environment({
+    config: councilSnapshot({ useMain: true, synthesizer: null }),
+    host: {
+      limit: 2,
+      start(spec) {
+        return {
+          childId: spec.childId,
+          result: new Promise(resolve => setTimeout(() => resolve({
+            output: [{ type: 'text', text: 'ok' }],
+            stopReason: 'completed',
+          }), 10)),
+          async dispose() {},
+        }
+      },
+    },
+  })
+  const batchedResult = await batched.council.execute(batched.parent, { question: 'capacity batch' })
+  assert.equal(batchedResult.status, 'ready_for_main')
+  assert.equal(batched.host.starts.length, 3)
+  assert.equal(batched.host.maxRunning, 2)
+  assert.equal(batched.host.running, 0)
+
+  const blocked = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: { limit: 1, initialRunning: 1 },
+  })
+  const blockedResult = await blocked.council.execute(blocked.parent, { question: 'capacity blocked' })
+  assert.equal(blockedResult.status, 'failed')
+  assert.equal(blockedResult.code, 'COUNCIL_CAPACITY_BLOCKED')
+  assert.deepEqual(blockedResult.seats.map(entry => entry.status), ['blocked', 'blocked'])
+  assert.equal(blockedResult.seats.every(entry => entry.code === 'NO_CAPACITY' && entry.started === false), true)
+  assert.equal(blocked.host.starts.length, 0)
+  assert.equal(blocked.registry.calls.reserve.length, 0)
+  assert.equal(blocked.registry.calls.claim.length, 0)
+  assert.equal(blocked.events.total(), 0)
+})
+
+test('a seat failure retries once and a later success completes the seat', async () => {
+  const attempts = new Map()
+  const roles = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    onRole: payload => roles.push(payload),
+    host: {
+      start(spec) {
+        const key = spec.prompt[0].text.includes('Council seat alpha') ? 'alpha' : 'beta'
+        attempts.set(key, (attempts.get(key) ?? 0) + 1)
+        if (key === 'alpha' && attempts.get(key) === 1) {
+          return settledActivation(spec.childId, 'failed first try', 'error')
+        }
+        return settledActivation(spec.childId, key === 'alpha' ? 'ALPHA RETRY' : 'BETA DONE')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'retry question' })
+
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(result.seats[0].id, 'alpha')
+  assert.equal(result.seats[0].status, 'completed')
+  assert.equal(result.seats[0].text, 'ALPHA RETRY')
+  assert.equal(result.seats[0].attempts, 2)
+  assert.equal(result.seats[1].attempts, 1)
+  assert.equal(env.host.starts.length, 3)
+  assert.equal(env.registry.calls.claim.length, 3)
+  assert.equal(env.registry.calls.finish.filter(entry => entry.status === 'failed').length, 1)
+  assert.equal(env.registry.calls.finish.filter(entry => entry.status === 'completed').length, 2)
+  assert.equal(roles.length, 3)
+  assert.equal(env.events.total(), 0)
+})
+
+test('a seat is retried at most once and its failure state is carried into ready_for_main', async () => {
+  const alphaStarts = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec) {
+        if (spec.prompt[0].text.includes('Council seat alpha')) {
+          alphaStarts.push(spec.childId)
+          return settledActivation(spec.childId, 'still failing', 'error')
+        }
+        return settledActivation(spec.childId, 'BETA OK')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'bounded retry question' })
+
+  assert.equal(result.status, 'ready_for_main')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.equal(alpha.status, 'failed')
+  assert.equal(alpha.started, true)
+  assert.equal(alpha.attempts, 2)
+  assert.equal(alpha.stopReason, 'error')
+  assert.equal(alpha.childId, alphaStarts[1])
+  assert.equal(alpha.code, 'CHILD_ERROR')
+  assert.equal(alpha.verifiedTerminal, true)
+  assert.equal(result.seats.find(entry => entry.id === 'beta').verifiedTerminal, true)
+  assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length, 2)
+  assert.equal(result.validSeats, 1)
+  assert.equal(result.singleOpinion, true)
+  assert.match(result.warnings.join(' '), /single opinion/i)
+  assert.match(result.instructions, /Only one valid seat result/i)
+})
+
+test('an unverifiable or rejected seat attempt blocks synthesis and ready_for_main in both modes', async () => {
+  for (const useMain of [true, false]) {
+    for (const variant of ['no-start', 'no-end', 'rejected']) {
+      const env = environment({
+        config: councilSnapshot({
+          useMain,
+          seats: { gamma: seat({ enabled: false }) },
+          ...(useMain ? { synthesizer: null } : {}),
+        }),
+        host: {
+          start(spec, tools) {
+            if (!spec.prompt[0].text.includes('Council seat alpha')) {
+              return settledActivation(spec.childId, 'BETA OK')
+            }
+            tools.manual()
+            if (variant === 'no-start') {
+              tools.endEvent('completed')
+              return settledActivation(spec.childId, 'ALPHA SUSPECT')
+            }
+            if (variant === 'no-end') {
+              tools.startEvent()
+              return settledActivation(spec.childId, 'ALPHA SUSPECT')
+            }
+            tools.startEvent()
+            tools.endEvent('error')
+            return {
+              childId: spec.childId,
+              result: Promise.reject(new Error('activation result rejected')),
+              async dispose() {},
+            }
+          },
+        },
+      })
+      const label = `${useMain ? 'main' : 'independent'}/${variant}`
+      const result = await env.council.execute(env.parent, { question: `unverified ${label}` })
+
+      assert.equal(result.status, 'failed', label)
+      assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', label)
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(alpha.status, 'unverified', label)
+      assert.equal(alpha.started, true, label)
+      assert.equal(alpha.verifiedTerminal, false, label)
+      assert.equal(alpha.attempts, 1, label)
+      assert.equal(typeof alpha.childId, 'string', label)
+      const beta = result.seats.find(entry => entry.id === 'beta')
+      assert.equal(beta.status, 'completed', label)
+      assert.equal(beta.verifiedTerminal, true, label)
+      assert.equal(result.validSeats, 1, label)
+      assert.equal(result.singleOpinion, true, label)
+      assert.equal(env.host.starts.length, 2, label)
+      assert.equal(env.registry.calls.claim.some(entry => entry.role === 'council'), false, label)
+      assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false, label)
+      assert.equal(env.events.total(), 0, label)
+    }
+  }
+})
+
+test('a blank seat completion is an explicit failure that retries once', async () => {
+  for (const retryRecovers of [true, false]) {
+    let alphaCalls = 0
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          if (spec.prompt[0].text.includes('Council seat alpha')) {
+            alphaCalls += 1
+            return settledActivation(spec.childId, retryRecovers && alphaCalls === 2 ? 'ALPHA REAL' : '   ')
+          }
+          return settledActivation(spec.childId, 'BETA OK')
+        },
+      },
+    })
+    const result = await env.council.execute(env.parent, { question: `blank ${retryRecovers}` })
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(result.status, 'ready_for_main', String(retryRecovers))
+    assert.equal(alpha.attempts, 2, String(retryRecovers))
+    assert.equal(env.host.starts.length, 3, String(retryRecovers))
+    assert.equal(env.events.total(), 0, String(retryRecovers))
+    if (retryRecovers) {
+      assert.equal(alpha.status, 'completed')
+      assert.equal(alpha.verifiedTerminal, true)
+      assert.equal(alpha.text, 'ALPHA REAL')
+      assert.equal(result.validSeats, 2)
+    } else {
+      assert.equal(alpha.status, 'failed')
+      assert.equal(alpha.verifiedTerminal, true)
+      assert.equal(alpha.code, 'EMPTY_COMPLETION')
+      assert.equal(alpha.stopReason, 'completed')
+      assert.equal(result.validSeats, 1)
+      assert.equal(result.singleOpinion, true)
+    }
+  }
+})
+
+test('independent mode synthesizes with one valid seat, preserves failures, and marks the single opinion', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec) {
+        const text = spec.prompt[0].text
+        if (text.includes('Council seat alpha')) return settledActivation(spec.childId, 'failed alpha', 'error')
+        if (text.includes('Council seat beta')) return settledActivation(spec.childId, 'BETA ANALYSIS')
+        if (text.includes('independent Council synthesizer')) return settledActivation(spec.childId, 'SINGLE TEXT')
+        throw new Error('unexpected start')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'single valid question' })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.mode, 'independent')
+  assert.equal(result.text, 'SINGLE TEXT')
+  assert.equal(result.validSeats, 1)
+  assert.equal(result.singleOpinion, true)
+  assert.match(result.warnings.join(' '), /single opinion/i)
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.equal(alpha.status, 'failed')
+  assert.equal(alpha.attempts, 2)
+  const beta = result.seats.find(entry => entry.id === 'beta')
+  assert.equal(beta.status, 'completed')
+  assert.equal(env.host.starts.length, 4)
+  const synthPrompt = env.host.starts[3].prompt[0].text
+  assert.ok(synthPrompt.includes('BETA ANALYSIS'))
+  assert.match(synthPrompt, /Only one valid seat result is available/i)
+  assert.match(synthPrompt, /No verified analysis/i)
+  assert.equal(synthPrompt.includes('failed alpha'), false)
+  const claimRoles = env.registry.calls.claim.map(entry => entry.role)
+  assert.equal(claimRoles.filter(role => role === 'council').length, 1)
+  assert.equal(env.events.total(), 0)
+})
+
+test('zero valid seats never starts the independent synthesizer and reports failure', async () => {
+  for (const useMain of [false, true]) {
+    const env = environment({
+      config: councilSnapshot({
+        useMain,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          return settledActivation(spec.childId, 'failed', 'error')
+        },
+      },
+    })
+    const result = await env.council.execute(env.parent, { question: `zero valid ${useMain}` })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'COUNCIL_NO_VALID_OPINIONS')
+    assert.equal(result.seats.length, 2)
+    assert.equal(result.seats.every(entry => entry.status === 'failed' && entry.attempts === 2), true)
+    assert.equal(env.host.starts.length, 4)
+    assert.equal(env.registry.calls.claim.some(entry => entry.role === 'council'), false)
+    assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false)
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('a seat that never starts blocks synthesis and ready_for_main even when another seat succeeds', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: {
+        alpha: seat({ model: { provider: 'p', model: 'bad' } }),
+        beta: seat({ model: { provider: 'p', model: 'good' } }),
+        gamma: seat({ enabled: false }),
+      },
+    }),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'preflight gate' })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SEATS_NOT_STARTED')
+  assert.equal(result.seats[0].status, 'failed')
+  assert.equal(result.seats[0].started, false)
+  assert.equal(result.seats[0].code, 'UNKNOWN_MODEL')
+  assert.equal(result.seats[1].status, 'completed')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.some(entry => entry.role === 'council'), false)
+  assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false)
+  assert.equal(env.events.total(), 0)
+})
+
+test('an independent synthesizer failure is reported explicitly and never retried', async () => {
+  let synthStarts = 0
+  const env = environment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec) {
+        if (spec.prompt[0].text.includes('independent Council synthesizer')) {
+          synthStarts += 1
+          return settledActivation(spec.childId, 'synthesis failed', 'error')
+        }
+        return settledActivation(spec.childId, 'seat ok')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'synthesis failure' })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SYNTHESIS_FAILED')
+  assert.equal(result.mode, 'independent')
+  assert.equal(result.seats.every(entry => entry.status === 'completed'), true)
+  assert.equal(result.synthesizer.status, 'failed')
+  assert.equal(result.synthesizer.started, true)
+  assert.equal(result.synthesizer.stopReason, 'error')
+  assert.equal(synthStarts, 1)
+  assert.equal(env.registry.calls.claim.filter(entry => entry.role === 'council').length, 1)
+  assert.equal(env.events.total(), 0)
+})
+
+test('a blank synthesizer response cannot be reported as completed', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec) {
+        if (spec.prompt[0].text.includes('independent Council synthesizer')) {
+          return settledActivation(spec.childId, '   \n\t ')
+        }
+        return settledActivation(spec.childId, 'seat ok')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'blank synthesis' })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SYNTHESIS_EMPTY')
+  assert.equal(result.mode, 'independent')
+  assert.equal(result.text, undefined)
+  assert.equal(result.synthesizer.status, 'failed')
+  assert.equal(result.synthesizer.code, 'EMPTY_COMPLETION')
+  assert.equal(result.synthesizer.started, true)
+  assert.equal(env.host.starts.length, 3)
+  assert.equal(env.registry.calls.claim.filter(entry => entry.role === 'council').length, 1)
+  assert.equal(env.events.total(), 0)
+})
+
+test('cancellation disposes active seats, confirms their terminal state, and never synthesizes', async () => {
+  let resolveBothStarted
+  const bothStarted = new Promise(resolve => { resolveBothStarted = resolve })
+  const active = []
+  const env = environment({
+    config: councilSnapshot({ useMain: false }),
+    host: {
+      limit: 2,
+      start(spec) {
+        if (!spec.prompt[0].text.includes('Council seat')) {
+          return settledActivation(spec.childId, 'SYNTH SHOULD NOT RUN')
+        }
+        const terminal = deferred()
+        active.push({ childId: spec.childId, terminal })
+        if (active.length === 2) resolveBothStarted()
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const controller = new AbortController()
+  const execution = env.council.execute(env.parent, { question: 'cancel question' }, controller.signal)
+  await bothStarted
+  controller.abort()
+  const result = await execution
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.mode, 'independent')
+  assert.equal(result.code, 'COUNCIL_ABORTED')
+  assert.deepEqual(result.seats.map(entry => entry.status), ['aborted', 'aborted', 'not_started'])
+  assert.equal(result.seats[2].started, false)
+  assert.deepEqual(result.seats.slice(0, 2).map(entry => entry.started), [true, true])
+  assert.deepEqual(result.seats.slice(0, 2).map(entry => entry.attempts), [1, 1])
+  assert.equal(env.host.starts.length, 2)
+  assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false)
+  assert.equal(env.registry.calls.claim.some(entry => entry.role === 'council'), false)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted', 'aborted'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('dispose aborts active work, waits for settlement, and refuses later execute calls', async () => {
+  const started = deferred()
+  const terminal = deferred()
+  let disposeCalls = 0
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      limit: 1,
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            disposeCalls += 1
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+
+  const execution = env.council.execute(env.parent, { question: 'dispose question' })
+  await started.promise
+  const shutdown = env.council.dispose()
+  const result = await execution
+  await shutdown
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.mode, 'main')
+  assert.equal(disposeCalls, 1)
+  assert.equal(result.seats.every(entry => entry.started === false || entry.status === 'aborted' || entry.status === 'not_started'), true)
+
+  const after = await env.council.execute(env.parent, { question: 'after dispose' })
+  assert.equal(after.status, 'failed')
+  assert.equal(after.code, 'COUNCIL_DISPOSED')
+})
+
+test('per-role dynamic effort receives onJudge with the parent session id and the seat prompt', async () => {
+  const judgeCalls = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      auto: { mode: 'model', judgeModel: 'model', timeoutMs: 1000, failure: 'local' },
+      seats: {
+        alpha: seat({ effort: 'dynamic', prompt: 'ALPHA DYNAMIC GUIDE' }),
+        beta: seat({ effort: 'default' }),
+        gamma: seat({ enabled: false }),
+      },
+    }),
+    onJudge: payload => judgeCalls.push(payload),
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, 'ok')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, {
+    question: 'Dynamic effort question',
+    evidence: 'Dynamic evidence',
+  })
+
+  assert.equal(result.status, 'ready_for_main')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.deepEqual(alpha.selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+  const beta = result.seats.find(entry => entry.id === 'beta')
+  assert.deepEqual(beta.selection, { provider: 'p', model: 'parent-model' })
+  assert.equal(judgeCalls.length, 1)
+  assert.equal(judgeCalls[0].sessionId, 'parent-1')
+  assert.equal(judgeCalls[0].provider, 'p')
+  assert.equal(judgeCalls[0].model, 'parent-model')
+  assert.deepEqual(judgeCalls[0].usage, { inputTokens: 2, outputTokens: 1 })
+  assert.equal(typeof judgeCalls[0].taskId, 'string')
+  assert.equal(env.llm.calls.prepareCall.length, 1)
+  assert.equal(env.llm.calls.streams.length, 1)
+  const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
+  assert.ok(judgeTask.includes('Dynamic effort question'))
+  assert.ok(judgeTask.includes('ALPHA DYNAMIC GUIDE'))
+})
+
+test('createCouncil requires ctx.on and valid attribution callbacks', () => {
+  const env = environment()
+  const { subagents, llm } = env.ctx
+  assert.throws(
+    () => createCouncil({ subagents, llm, on: undefined }, env.store, env.registry),
+    /on\(\)/,
+  )
+  assert.throws(
+    () => createCouncil(env.ctx, env.store, env.registry, { onJudge: 'nope' }),
+    /onJudge/,
+  )
+  assert.throws(
+    () => createCouncil(env.ctx, env.store, env.registry, { onRole: 'nope' }),
+    /onRole/,
+  )
+})

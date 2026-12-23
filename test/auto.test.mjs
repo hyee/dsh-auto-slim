@@ -227,8 +227,12 @@ test('model mode prepares one judge call and streams the minimal request without
   assert.equal(judged.length, 1)
   assert.equal(judged[0].provider, 'target-provider')
   assert.equal(judged[0].model, 'target-model')
+  assert.equal(judged[0].sessionId, 'parent-id')
   assert.deepEqual(judged[0].usage, { inputTokens: 5, outputTokens: 1 })
   assert.equal(judged[0].taskId, 'judge-shape')
+  assert.deepEqual(Object.keys(judged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId', 'usage',
+  ])
 })
 
 test('onJudge omits usage instead of writing zeros when none was reported', async () => {
@@ -245,7 +249,74 @@ test('onJudge omits usage instead of writing zeros when none was reported', asyn
   assert.deepEqual(result, { effort: 'high' })
   assert.equal(judged.length, 1)
   assert.equal(Object.hasOwn(judged[0], 'usage'), false)
+  assert.equal(judged[0].sessionId, 'parent-id')
   assert.equal(judged[0].taskId, 'no-usage')
+  assert.deepEqual(Object.keys(judged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId',
+  ])
+})
+
+test('onJudge prefers the explicit sessionId while the judge request stays session-free', async () => {
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const judged = []
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    route: { provider: 'target-provider', model: 'target-model' },
+    supportedEfforts: ['low', 'high', 'max'],
+    task: 'Fix a typo in README.md',
+    taskId: 'explicit-session',
+    parent: { session: { id: 'parent-session-id' } },
+    sessionId: 'explicit-session-id',
+    config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(result, { effort: 'high' })
+  assert.equal(judged.length, 1)
+  assert.equal(judged[0].sessionId, 'explicit-session-id')
+  assert.deepEqual(Object.keys(judged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId', 'usage',
+  ])
+  assert.deepEqual(Object.keys(fake.prepareCalls[0].config).sort(), [
+    'maxTokens', 'model', 'provider',
+  ])
+  const streamOptions = fake.streamCalls[0]
+  assert.equal(Object.hasOwn(streamOptions, 'sessionId'), false)
+  assert.equal(Object.getOwnPropertySymbols(streamOptions).length, 0)
+})
+
+test('onJudge omits sessionId and keeps the original fields when no parent session is available', async () => {
+  const withUsage = createJudgeLlm({ replies: ['high'] })
+  const usageJudged = []
+  await resolveDynamicEffort({
+    llm: withUsage.llm,
+    ...optionsFor({
+      taskId: 'no-session-usage',
+      parent: {},
+      onJudge: info => usageJudged.push(info),
+    }),
+  })
+  assert.equal(usageJudged.length, 1)
+  assert.equal(Object.hasOwn(usageJudged[0], 'sessionId'), false)
+  assert.deepEqual(Object.keys(usageJudged[0]).sort(), [
+    'model', 'provider', 'taskId', 'usage',
+  ])
+
+  const noUsage = createJudgeLlm({ replies: ['high'], usage: null })
+  const noUsageJudged = []
+  await resolveDynamicEffort({
+    llm: noUsage.llm,
+    ...optionsFor({
+      taskId: 'no-session-no-usage',
+      parent: {},
+      onJudge: info => noUsageJudged.push(info),
+    }),
+  })
+  assert.equal(noUsageJudged.length, 1)
+  assert.equal(Object.hasOwn(noUsageJudged[0], 'sessionId'), false)
+  assert.deepEqual(Object.keys(noUsageJudged[0]).sort(), [
+    'model', 'provider', 'taskId',
+  ])
 })
 
 test('strict judge parsing accepts only one declared effort id', async () => {
@@ -327,6 +398,10 @@ test('judge failures follow the local/default failure policy and report once wit
   assert.equal(localFake.prepareCalls.length, 1)
   assert.equal(localJudged.length, 1)
   assert.equal(Object.hasOwn(localJudged[0], 'usage'), false)
+  assert.equal(localJudged[0].sessionId, 'parent-id')
+  assert.deepEqual(Object.keys(localJudged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId',
+  ])
 
   const defaultFake = createJudgeLlm({ prepareCall: failing })
   const defaultJudged = []
@@ -344,6 +419,7 @@ test('judge failures follow the local/default failure policy and report once wit
   assert.equal(defaultFake.prepareCalls.length, 1)
   assert.equal(defaultJudged.length, 1)
   assert.equal(Object.hasOwn(defaultJudged[0], 'usage'), false)
+  assert.equal(defaultJudged[0].sessionId, 'parent-id')
 })
 
 test('a judge timeout aborts the call, falls back with a reason, and caches the failure', async () => {
@@ -380,6 +456,10 @@ test('a judge timeout aborts the call, falls back with a reason, and caches the 
   assert.equal(prepareSignal.aborted, true)
   assert.equal(judged.length, 1)
   assert.equal(Object.hasOwn(judged[0], 'usage'), false)
+  assert.equal(judged[0].sessionId, 'timeout-parent')
+  assert.deepEqual(Object.keys(judged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId',
+  ])
   assert.equal(Date.now() - started < 5000, true)
 
   const secondJudged = []
@@ -444,6 +524,10 @@ test('caller cancellation aborts the judge, propagates, and is not cached', asyn
   })
   assert.equal(firstSignal.aborted, true)
   assert.equal(judged.length, 1)
+  assert.equal(judged[0].sessionId, 'cancel-auto-parent')
+  assert.deepEqual(Object.keys(judged[0]).sort(), [
+    'model', 'provider', 'sessionId', 'taskId',
+  ])
 
   const second = await resolveDynamicEffort(base)
   assert.deepEqual(second, { effort: 'high' })
@@ -508,14 +592,17 @@ test('caches the judge outcome per llm, parent, and taskId, but not across paren
   assert.deepEqual(await resolveDynamicEffort({ ...base, taskId: 'cache-task', parent: parentA }), { effort: 'high' })
   assert.equal(fake.prepareCalls.length, 1)
   assert.equal(judged.length, 1)
+  assert.equal(judged[0].sessionId, 'cache-parent-a')
 
   assert.deepEqual(await resolveDynamicEffort({ ...base, taskId: 'cache-task-2', parent: parentA }), { effort: 'high' })
   assert.equal(fake.prepareCalls.length, 2)
   assert.equal(judged.length, 2)
+  assert.equal(judged[1].sessionId, 'cache-parent-a')
 
   assert.deepEqual(await resolveDynamicEffort({ ...base, taskId: 'cache-task', parent: parentB }), { effort: 'high' })
   assert.equal(fake.prepareCalls.length, 3)
   assert.equal(judged.length, 3)
+  assert.equal(judged[2].sessionId, 'cache-parent-b')
 
   const identityA = {}
   const identityB = {}

@@ -68,8 +68,10 @@ function createHost() {
 function createStore(initial = {}, { revisions = true } = {}) {
   let config = { ...initial }
   let revision = 0
+  let reads = 0
   const store = {
     current() {
+      reads += 1
       return config
     },
     set(patch) {
@@ -78,6 +80,12 @@ function createStore(initial = {}, { revisions = true } = {}) {
     },
     get() {
       return config
+    },
+    currentReads() {
+      return reads
+    },
+    resetCurrentReads() {
+      reads = 0
     },
   }
   if (revisions) store.revision = () => revision
@@ -351,7 +359,13 @@ test('a main session is wrapped and no agent/request listener is installed', () 
   assert.equal(fixture.agent.model.select, originalSelect, 'the plugin must not wrap model.select')
   assert.equal(fixture.agent.whenIdle, originalWhenIdle, 'whenIdle semantics must not be wrapped')
   assert.equal(host.count('agent/request'), 0)
-  assert.deepEqual(host.names(), ['agent/created', 'agent/disposed', 'agent/status', 'session/event'])
+  assert.deepEqual(host.names(), [
+    'agent/created',
+    'agent/disposed',
+    'agent/status',
+    'loader/volatile-update',
+    'session/event',
+  ])
   dispose()
 })
 
@@ -888,7 +902,280 @@ test('a save before manual takeover does not count as a post-takeover reconfigur
   dispose()
 })
 
-test('mount disposal aborts pending work, restores methods and removes listeners', async () => {
+test('role, council and other unrelated configuration saves do not lift manual takeover', () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
+  fixture.agent.model.select(manual)
+
+  store.set({
+    specialistsFirst: false,
+    delegationStrategy: 'aggressive',
+    activeScheme: 'custom',
+    schemes: [{
+      id: 'custom',
+      name: 'prompt changed',
+      specialists: {
+        fixer: {
+          enabled: true,
+          model: 'inherit',
+          effort: 'default',
+          prompt: 'new role prompt',
+          fallbacks: [],
+          externalTools: 'all',
+        },
+      },
+    }],
+    council: {
+      enabled: true,
+      useMain: false,
+      seats: { alpha: { enabled: true, model: 'inherit', effort: 'inherit', prompt: 'new seat prompt' } },
+      synthesizer: { model: 'inherit', effort: 'inherit', prompt: 'new synthesizer prompt' },
+    },
+    externalToolPolicies: { someService: 'read-only' },
+  })
+
+  const before = resolver.calls.length
+  const message = userMessage('still manual')
+  assert.equal(fixture.agent.followup(message), undefined)
+  assert.equal(fixture.delivered.length, 1, 'manual messages still pass through synchronously')
+  assert.equal(resolver.calls.length, before, 'unrelated settings must not re-enable automatic selection')
+  assert.deepEqual(fixture.selections, [manual])
+  dispose()
+})
+
+test('default-materialized auto settings do not lift manual takeover, but meaningful auto and enabled changes do', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max' })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
+  fixture.agent.model.select(manual)
+  store.set({ auto: { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
+  let before = resolver.calls.length
+  fixture.agent.followup(userMessage('after default save'))
+  assert.equal(fixture.delivered.length, 1)
+  assert.equal(resolver.calls.length, before, 'materialized defaults are not a meaningful change')
+
+  store.set({ auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
+  fixture.agent.followup(userMessage('after auto change'))
+  await until(() => fixture.delivered.length === 2, 'a meaningful auto change did not resume auto')
+  assert.equal(resolver.calls.length, before + 1)
+  assert.equal(resolver.calls.at(-1).route.effort, 'max')
+
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+  store.set({ enabled: false })
+  before = resolver.calls.length
+  fixture.agent.followup(userMessage('while disabled'))
+  assert.equal(fixture.delivered.length, 3)
+  assert.equal(resolver.calls.length, before, 'disabled configuration passes through')
+
+  store.set({ enabled: true })
+  fixture.agent.followup(userMessage('after enable'))
+  await until(() => fixture.delivered.length === 4, 'the enabled change did not resume auto')
+  assert.equal(resolver.calls.length, before + 1)
+  dispose()
+})
+
+test('loader/volatile-update without held work does not read configuration', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  store.resetCurrentReads()
+  store.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.equal(store.currentReads(), 0, 'an idle controller must not normalize on every update')
+  assert.equal(fixture.delivered.length, 0)
+  assert.equal(resolver.calls.length, 0)
+
+  const disabledMessage = userMessage('while disabled')
+  assert.equal(fixture.agent.followup(disabledMessage), undefined)
+  assert.equal(fixture.delivered.length, 1)
+  assert.equal(fixture.delivered[0].message, disabledMessage)
+  assert.equal(resolver.calls.length, 0)
+
+  store.set({ enabled: true })
+  const readsBeforeEnable = store.currentReads()
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.equal(store.currentReads(), readsBeforeEnable, 're-enable without held work is equally lazy')
+
+  fixture.agent.followup(userMessage('after enable'))
+  await until(() => fixture.delivered.length === 2, 'auto did not recover after re-enable')
+  assert.equal(resolver.calls.length, 1)
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  }])
+  dispose()
+})
+
+test('a volatile enabled=false notification drains held messages, aborts the judge and recovers after re-enable', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const originalFollowup = fixture.agent.followup
+  const first = deferred()
+  const second = deferred()
+  const resolver = createResolver(options => {
+    if (options.task === 'one') return first.promise
+    if (options.task === 'four') return second.promise
+    return selectionFromRoute(options, 'max')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const one = userMessage('one')
+  const two = userMessage('two')
+  fixture.agent.followup(one)
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  fixture.agent.followup(two)
+  assert.equal(fixture.delivered.length, 0)
+  const firstSignal = resolver.calls[0].signal
+
+  store.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.equal(firstSignal.aborted, true)
+  assert.equal(firstSignal.reason?.kind, 'disabled')
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [one, two])
+  assert.equal(fixture.selections.length, 0)
+  assert.notEqual(fixture.agent.followup, originalFollowup, 'the plugin switch must not unmount the mount')
+  assert.equal(host.count('loader/volatile-update'), 1)
+  assert.equal(host.count('agent/created'), 1)
+
+  first.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await sleep(20)
+  assert.equal(fixture.selections.length, 0, 'a late judgement must not commit after disable')
+  assert.equal(fixture.delivered.length, 2, 'a disabled judgement must not send the message twice')
+
+  store.set({ enabled: true })
+  host.emit('loader/volatile-update', [['enabled']])
+  fixture.agent.followup(userMessage('three'))
+  await until(() => fixture.delivered.length === 3, 'auto did not recover after the first re-enable')
+  assert.equal(resolver.calls.length, 2)
+  assert.equal(resolver.calls.at(-1).task, 'three')
+  assert.deepEqual(fixture.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  })
+
+  const four = userMessage('four')
+  fixture.agent.followup(four)
+  await until(() => resolver.calls.length === 3, 'the second judgement did not start')
+  const secondSignal = resolver.calls.at(-1).signal
+  store.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.equal(secondSignal.aborted, true)
+  assert.equal(fixture.delivered.length, 4)
+  assert.equal(fixture.delivered.at(-1).message, four)
+  assert.equal(fixture.selections.length, 1)
+
+  second.resolve(selectionFromRoute(resolver.calls.at(-1), 'max'))
+  await sleep(20)
+  assert.equal(fixture.selections.length, 1, 'the second disabled judgement must not commit')
+  store.set({ enabled: true })
+  host.emit('loader/volatile-update', [['enabled']])
+  fixture.agent.followup(userMessage('five'))
+  await until(() => fixture.delivered.length === 5, 'auto did not recover after the second re-enable')
+  assert.equal(resolver.calls.length, 4)
+  assert.equal(resolver.calls.at(-1).task, 'five')
+  assert.equal(fixture.selections.length, 2)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message.text ?? entry.message.content[0].text), [
+    'one', 'two', 'three', 'four', 'five',
+  ])
+  dispose()
+})
+
+test('an unrelated volatile update with held work leaves the judgement running', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const first = deferred()
+  const resolver = createResolver(options => {
+    if (options.task === 'one') return first.promise
+    return selectionFromRoute(options, 'max')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const one = userMessage('one')
+  fixture.agent.followup(one)
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  const signal = resolver.calls[0].signal
+  store.set({
+    specialistsFirst: false,
+    schemes: [{
+      id: 'custom',
+      name: 'changed',
+      specialists: { fixer: { prompt: 'changed role prompt' } },
+    }],
+    council: { enabled: true, useMain: false },
+  })
+  host.emit('loader/volatile-update', [
+    ['specialistsFirst'],
+    ['schemes', '0', 'specialists', 'fixer', 'prompt'],
+    ['council', 'seats', 'alpha', 'prompt'],
+  ])
+
+  assert.equal(signal.aborted, false)
+  assert.equal(fixture.delivered.length, 0)
+  first.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await until(() => fixture.delivered.length === 1, 'the pending judgement did not finish')
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  }])
+  dispose()
+})
+
+test('a volatile enabled=false during selection validation delivers the message without committing', async () => {
+  const host = createHost()
+  const gate = deferred()
+  const llm = createLlm({ catalog: () => gate.promise })
+  host.ctx.llm = llm
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('one')
+  fixture.agent.followup(message)
+  await until(() => llm.calls.some(entry => entry.op === 'catalog'), 'selection validation did not start')
+
+  store.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.equal(fixture.delivered.length, 1, 'the held message must be handed to the host')
+  assert.equal(fixture.delivered[0].message, message)
+  assert.equal(fixture.selections.length, 0)
+
+  gate.resolve(true)
+  await sleep(20)
+  assert.equal(fixture.selections.length, 0, 'a validation cancelled by disable must not commit')
+  assert.equal(fixture.delivered.length, 1, 'no duplicate delivery')
+  dispose()
+})
+
+test('mount disposal hands held messages to the host, aborts pending selection, restores methods and removes listeners', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()
   const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
@@ -910,16 +1197,103 @@ test('mount disposal aborts pending work, restores methods and removes listeners
   assert.equal(fixture.agent.followup, originalFollowup)
   assert.equal(fixture.agent.steer, originalSteer)
   assert.deepEqual(host.names(), [])
-  assert.equal(fixture.delivered.length, 0)
+  assert.equal(fixture.delivered.length, 1, 'an accepted message must still reach the host on close')
+  assert.equal(fixture.delivered[0].kind, 'followup')
 
   pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
   await sleep(20)
-  assert.equal(fixture.delivered.length, 0, 'a late judgement must not deliver after disposal')
+  assert.equal(fixture.delivered.length, 1, 'a late judgement must not deliver twice after disposal')
   assert.equal(fixture.selections.length, 0)
 
   fixture.agent.followup(userMessage('after disposal'))
-  assert.equal(fixture.delivered.length, 1, 'the restored host method must still work')
+  assert.equal(fixture.delivered.length, 2, 'the restored host method must still work')
   assert.equal(resolver.calls.length, 1)
+})
+
+test('plugin close delivers accepted messages in order without committing a pending automatic selection', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const pending = deferred()
+  const resolver = createResolver(options => {
+    if (options.task === 'one') return pending.promise
+    return selectionFromRoute(options, 'max')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const one = userMessage('one')
+  const two = userMessage('two')
+  fixture.agent.followup(one)
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  fixture.agent.followup(two)
+  assert.equal(fixture.delivered.length, 0)
+
+  dispose()
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [one, two], 'accepted messages must be handed to the host in order')
+  assert.equal(fixture.selections.length, 0)
+  assert.equal(resolver.calls[0].signal.aborted, true)
+
+  pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await sleep(20)
+  assert.equal(fixture.selections.length, 0, 'a late judgement must not commit after close')
+  assert.equal(fixture.delivered.length, 2, 'closing must not deliver a message twice')
+  assert.equal(resolver.calls.length, 1, 'a queued message must not be judged after close')
+})
+
+test('plugin close during selection validation delivers the message without committing the stale selection', async () => {
+  const host = createHost()
+  const gate = deferred()
+  const llm = createLlm({ catalog: () => gate.promise })
+  host.ctx.llm = llm
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('one')
+  fixture.agent.followup(message)
+  await until(() => llm.calls.some(entry => entry.op === 'catalog'), 'selection validation did not start')
+  dispose()
+  assert.equal(fixture.delivered.length, 1, 'the accepted message must still be delivered')
+  assert.equal(fixture.delivered[0].message, message)
+  assert.equal(fixture.selections.length, 0)
+
+  gate.resolve(true)
+  await sleep(20)
+  assert.equal(fixture.selections.length, 0, 'a pending selection must not commit after close')
+  assert.equal(fixture.delivered.length, 1, 'no duplicate delivery')
+})
+
+test('plugin close while a computed selection waits for idle never commits it', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const pending = deferred()
+  const resolver = createResolver(() => pending.promise)
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('one')
+  fixture.agent.followup(message)
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  fixture.agent.setStatus('running')
+  pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(fixture.selections.length, 0, 'selection must wait for the running turn')
+
+  dispose()
+  assert.equal(fixture.delivered.length, 1, 'the held message must still be delivered on close')
+  assert.equal(fixture.delivered[0].message, message)
+  assert.equal(fixture.selections.length, 0)
+  fixture.agent.setStatus('idle')
+  await sleep(20)
+  assert.equal(fixture.selections.length, 0, 'a computed selection waiting for idle must not commit after close')
+  assert.equal(fixture.delivered.length, 1)
 })
 
 test('agent disposal or an aborted lifetime drops held work and never delivers late', async () => {

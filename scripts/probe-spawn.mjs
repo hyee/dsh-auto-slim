@@ -1,8 +1,11 @@
 /**
  * Real rc.4 spawn-isolation probe. Runs in the isolated smoke child.
- * Reads one role route from the live ConfigStore, hot-updates it A -> B through
- * the Loader, starts two real `spawn` children from one parent session, and
- * checks cancellation with a paused mock stream. All model calls are local.
+ * Hot-updates explicit explorer routes through the Loader and configures
+ * model="inherit" oracle/designer roles with manual effort and prompt markers,
+ * plus librarian's allowed model-visible tools, then starts real `spawn` and
+ * `orchestrator` children from one parent session. It verifies per-role
+ * routing, tool policy and prompt isolation, and checks cancellation with a
+ * paused mock stream. All model calls are local.
  */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -23,6 +26,13 @@ const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const SIGNAL_WAIT_MS = 500
 const LATE_WAIT_MS = 200
+const READONLY_TOOLS = ['read', 'glob', 'grep']
+const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council']
+const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch']
+const ROLE_PROMPT_KEYS = {
+  oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },
+  designer: { own: ['designerGuide', 'designerTask'], foreign: ['oracleGuide', 'oracleTask'] },
+}
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -69,9 +79,14 @@ async function waitFor(predicate, milliseconds, label) {
   }
   throw new Error(`${label} timed out after ${milliseconds} ms`)
 }
+function activeScheme(config) {
+  return config.schemes?.find(candidate => candidate.id === config.activeScheme) ?? config.schemes?.[0]
+}
+function roleAssignment(config, role) {
+  return activeScheme(config)?.specialists?.[role]
+}
 function roleRoute(config, role) {
-  const scheme = config.schemes?.find(candidate => candidate.id === config.activeScheme) ?? config.schemes?.[0]
-  const assignment = scheme?.specialists?.[role]
+  const assignment = roleAssignment(config, role)
   if (assignment === undefined || assignment.model === 'inherit' || typeof assignment.model !== 'object') return undefined
   return {
     provider: assignment.model.provider,
@@ -79,7 +94,19 @@ function roleRoute(config, role) {
     ...(typeof assignment.effort === 'string' && assignment.effort !== 'default' ? { reasoningEffort: assignment.effort } : {}),
   }
 }
-function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden) {
+function visibleToolNames(tools, scope) {
+  if (typeof tools?.getAll !== 'function') return undefined
+  try {
+    const listed = scope === undefined ? tools.getAll() : tools.getAll(scope)
+    if (!Array.isArray(listed)) return undefined
+    return new Set(listed
+      .map(entry => typeof entry === 'string' ? entry : entry?.name)
+      .filter(name => typeof name === 'string' && name !== ''))
+  } catch {
+    return undefined
+  }
+}
+function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarkers) {
   return new (class SpawnProbeAdapter extends LlmAdapter {
     async listModels(provider) {
       return Object.entries(MODELS).map(([id]) => ({ provider, id, name: id, description: 'spawn probe in-memory mock' }))
@@ -97,11 +124,13 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden) {
         provider: typeof options?.provider === 'string' ? options.provider : 'unknown',
         model: typeof options?.model === 'string' ? options.model : 'unknown',
       }
+      const messageText = JSON.stringify(options?.messages ?? [])
       calls.push({
         ...route,
         ...(typeof options?.sessionId === 'string' ? { sessionId: options.sessionId } : {}),
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
-        leakedForbidden: JSON.stringify(options?.messages ?? []).includes(forbidden),
+        leakedForbidden: messageText.includes(forbidden),
+        promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
       })
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`spawn probe mock adapter received non-local provider "${String(options?.provider)}"`)
       const gate = gateQueue[0]
@@ -182,7 +211,13 @@ export async function probeSpawn(ctx, hostRequire) {
     }, { global: true, prepend: true })
 
     parentPrivateText = `SPAWN_PARENT_PRIVATE_${randomUUID()}`
-    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText))
+    const probeMarkers = {
+      oracleGuide: `SPAWN_PROBE_ORACLE_GUIDE_${randomUUID()}`,
+      oracleTask: `SPAWN_PROBE_ORACLE_TASK_${randomUUID()}`,
+      designerGuide: `SPAWN_PROBE_DESIGNER_GUIDE_${randomUUID()}`,
+      designerTask: `SPAWN_PROBE_DESIGNER_TASK_${randomUUID()}`,
+    }
+    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => { if (record !== null && typeof record === 'object') evidence.push({ ...record }) })
 
@@ -216,30 +251,41 @@ export async function probeSpawn(ctx, hostRequire) {
         && getConfigStore(current?.fiber?.ctx) === store && agents.get(parentSessionId) === parent,
       'plugin or parent remounted after config update')
     }
-    const updateRole = async (model, effort) => {
+    const setAssignment = async (role, patch) => {
       const next = structuredClone(store.current())
-      const scheme = next.schemes.find(candidate => candidate.id === next.activeScheme) ?? next.schemes[0]
-      const assignment = scheme?.specialists?.[ROLE]
-      if (scheme === undefined || assignment === undefined) throw new Error(`active scheme or role ${ROLE} is missing`)
-      scheme.specialists[ROLE] = { ...assignment, enabled: true, model: { provider: MOCK_PROVIDER, model }, effort }
+      const scheme = activeScheme(next)
+      const assignment = scheme?.specialists?.[role]
+      if (scheme === undefined || assignment === undefined) throw new Error(`active scheme or role ${role} is missing`)
+      scheme.specialists[role] = { ...assignment, enabled: true, ...patch }
       configChanged = true
       await entry.update({ config: next })
       assertNoRemount()
+      return roleAssignment(store.current(), role)
+    }
+    const updateRole = async (model, effort) => {
+      await setAssignment(ROLE, { model: { provider: MOCK_PROVIDER, model }, effort })
       const route = roleRoute(store.current(), ROLE)
       if (route === undefined) throw new Error(`role ${ROLE} route is not explicit`)
       return route
     }
-    const inspectChildStart = (label, child, childId, expectedSelection, expectedEffective, readOnly = false, promptText) => {
+    const inspectChildStart = (label, child, childId, expectedSelection, expectedEffective, options = {}) => {
+      const { readOnly = false, forbidDelegation = false, promptText, promptRole, allowedTools, hostTools } = options
       const events = child.session.snapshotEvents()
+      const eventsText = JSON.stringify(events)
       const header = child.session.header
       const selection = projectRoute(events.find(event => event.type === 'model/selection')?.data)
       const childCalls = calls.filter(call => call.sessionId === childId)
-      const effective = projectRoute(childCalls[0])
+      const childCall = childCalls[0]
+      const effective = projectRoute(childCall)
       const start = eventOf(childId, 'subagent/start')
-      const leaked = JSON.stringify(events).includes(parentPrivateText) || childCalls.some(call => call.leakedForbidden === true)
-      const tools = childCalls[0]?.tools ?? []
-      const forbiddenTools = tools.filter(name => !['read', 'glob', 'grep'].includes(name))
-      const promptVisible = promptText === undefined ? null : JSON.stringify(events).includes(promptText)
+      const leaked = eventsText.includes(parentPrivateText) || childCalls.some(call => call.leakedForbidden === true)
+      const tools = childCall?.tools ?? []
+      const forbiddenTools = tools.filter(name => !READONLY_TOOLS.includes(name))
+      const recursiveDelegationTools = tools.filter(name => DELEGATION_TOOLS.includes(name))
+      const toolsOutsideAllowed = allowedTools === undefined ? undefined : tools.filter(name => !allowedTools.includes(name))
+      const promptVisible = promptText === undefined ? null : eventsText.includes(promptText)
+      const promptCheck = promptRole === undefined ? undefined : ROLE_PROMPT_KEYS[promptRole]
+      let promptIsolation
       expect(header?.parentSession === parentSessionId, `${label}: parentSession ${JSON.stringify(header?.parentSession)} != ${JSON.stringify(parentSessionId)}`)
       expectRoute(selection, expectedSelection, `${label}: model/selection`)
       expectRoute(effective, expectedEffective, `${label}: adapter`)
@@ -250,11 +296,39 @@ export async function probeSpawn(ctx, hostRequire) {
       expectRoute(projectRoute(eventOf(childId, 'llm/stream')), expectedEffective, `${label}: llm/stream evidence`)
       expect(!leaked, `${label}: child carries the parent private message`)
       if (readOnly) expect(tools.length > 0 && forbiddenTools.length === 0, `${label}: read-only tools ${JSON.stringify(tools)}`)
+      if (forbidDelegation) {
+        expect(tools.length > 0 && tools.some(name => !READONLY_TOOLS.includes(name)), `${label}: writable role tools ${JSON.stringify(tools)}`)
+        expect(recursiveDelegationTools.length === 0, `${label}: recursive delegation tools ${JSON.stringify(recursiveDelegationTools)}`)
+      }
+      if (allowedTools !== undefined) {
+        expect(tools.length > 0 && toolsOutsideAllowed.length === 0,
+          `${label}: model-visible tools outside allowed list ${JSON.stringify(toolsOutsideAllowed)} (all=${JSON.stringify(tools)})`)
+        if (hostTools !== undefined) {
+          const fabricatedTools = tools.filter(name => !hostTools.has(name))
+          const missingAllowed = allowedTools.filter(name => hostTools.has(name) && !tools.includes(name))
+          expect(fabricatedTools.length === 0, `${label}: tools are not host-visible ${JSON.stringify(fabricatedTools)}`)
+          expect(missingAllowed.length === 0, `${label}: host-available allowed tools are missing ${JSON.stringify(missingAllowed)}`)
+        }
+      }
       if (promptText !== undefined) expect(promptVisible === true, `${label}: child prompt is missing`)
+      if (promptCheck !== undefined) {
+        const hits = childCall?.promptHits ?? {}
+        const ownInEvents = promptCheck.own.every(key => eventsText.includes(probeMarkers[key]))
+        const foreignInEvents = promptCheck.foreign.some(key => eventsText.includes(probeMarkers[key]))
+        const ownInRequest = promptCheck.own.every(key => hits[key] === true)
+        const foreignInRequest = promptCheck.foreign.some(key => hits[key] === true)
+        expect(ownInEvents && ownInRequest, `${label}: own prompt markers missing (events=${ownInEvents}, adapter=${ownInRequest})`)
+        expect(!foreignInEvents && !foreignInRequest, `${label}: another role's prompt marker leaked (events=${foreignInEvents}, adapter=${foreignInRequest})`)
+        promptIsolation = { ownVisible: ownInEvents && ownInRequest, foreignLeaked: foreignInEvents || foreignInRequest }
+      }
       return {
         childId, parentSessionId: header?.parentSession ?? null, selection, effective, adapterCalls: childCalls.length,
-        ...(readOnly ? { tools, forbiddenTools } : {}),
+        ...(readOnly || forbidDelegation || allowedTools !== undefined ? { tools } : {}),
+        ...(readOnly ? { forbiddenTools } : {}),
+        ...(forbidDelegation ? { recursiveDelegationTools } : {}),
+        ...(allowedTools !== undefined ? { toolsOutsideAllowed } : {}),
         ...(promptText !== undefined ? { promptVisible } : {}),
+        ...(promptIsolation !== undefined ? { promptIsolation } : {}),
         evidence: {
           start: start ? { parentSessionId: start.parentSessionId, childId: start.childId, provider: start.provider, local: start.local } : null,
           header: projectRoute(eventOf(childId, 'request/header')) ?? null,
@@ -282,6 +356,7 @@ export async function probeSpawn(ctx, hostRequire) {
     }
 
     const parentTools = parent.ctx.tools
+    const hostTools = visibleToolNames(parentTools, parent) ?? visibleToolNames(parentTools)
     let orchestratorTool
     try {
       orchestratorTool = parentTools?.get('orchestrator', parent) ?? parentTools?.get('orchestrator')
@@ -290,9 +365,11 @@ export async function probeSpawn(ctx, hostRequire) {
     }
     orchestratorToolAvailable = orchestratorTool !== undefined && typeof parentTools?.execute === 'function'
     expect(orchestratorToolAvailable, 'orchestrator tool is not mounted on the parent tools root')
-    const runOrchestrator = async (label, expectedSelection, expectedEffective) => {
+    const runOrchestrator = async (label, expectedSelection, expectedEffective, options = {}) => {
       if (!orchestratorToolAvailable) return
-      const args = { role: ROLE, prompt: `spawn probe orchestrator ${label}. Report only.`, description: `spawn-probe-orchestrator-${label}` }
+      const role = options.role ?? ROLE
+      const taskText = options.taskText ?? `spawn probe orchestrator ${label}. Report only.`
+      const args = { role, prompt: taskText, description: `spawn-probe-orchestrator-${label}` }
       const controller = new AbortController()
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -340,7 +417,14 @@ export async function probeSpawn(ctx, hostRequire) {
         gate.release()
         return
       }
-      const startReport = inspectChildStart(`orchestrator ${label}`, child, childId, expectedSelection, expectedEffective, true, `spawn probe orchestrator ${label}`)
+      const startReport = inspectChildStart(`orchestrator ${label}`, child, childId, expectedSelection, expectedEffective, {
+        readOnly: options.readOnly === true,
+        forbidDelegation: options.forbidDelegation === true,
+        promptText: taskText,
+        promptRole: options.promptRole,
+        allowedTools: options.allowedTools,
+        hostTools: options.hostTools,
+      })
       gate.release()
       const outcome = await executePromise
       const toolResult = outcome.value?.results?.[0]?.result
@@ -373,16 +457,50 @@ export async function probeSpawn(ctx, hostRequire) {
     const routeA = await updateRole(MODEL_A, 'default')
     expectRoute(routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, 'role route A')
     await spawnAndInspect('a', routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
-    await runOrchestrator('a', { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
+    await runOrchestrator('a', { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }, { readOnly: true })
     const routeB = await updateRole(MODEL_B, 'max')
     expectRoute(routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, 'role route B')
     await spawnAndInspect('b', routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
-    await runOrchestrator('b', { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
+    await runOrchestrator('b', { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { readOnly: true })
+
+    // Follow-main roles share this parent session: they inherit MODEL_A from
+    // parent.model.current(); oracle/designer also carry prompt markers.
+    for (const [role, effort, prompt] of [
+      ['oracle', 'low', probeMarkers.oracleGuide],
+      ['designer', 'high', probeMarkers.designerGuide],
+      ['librarian', 'low'],
+    ]) {
+      const assignment = await setAssignment(role, {
+        model: 'inherit', effort, fallbacks: [],
+        ...(prompt === undefined ? {} : { prompt }),
+      })
+      expect(assignment?.model === 'inherit' && assignment?.effort === effort
+        && (prompt === undefined || assignment?.prompt === prompt),
+        `${role}: follow-main assignment was not applied to the live ConfigStore`)
+    }
+    const oracleExpected = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }
+    const designerExpected = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'high' }
+    const librarianExpected = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }
+    const parentRoute = projectRoute(parent.model.current())
+    expect(parentRoute?.provider === MOCK_PROVIDER && parentRoute?.model === MODEL_A,
+      `parent current route ${JSON.stringify(parentRoute)} cannot drive inherit roles`)
+    await runOrchestrator('oracle-inherit-low', oracleExpected, oracleExpected, {
+      role: 'oracle', taskText: `${probeMarkers.oracleTask}. Report only.`, readOnly: true, promptRole: 'oracle',
+    })
+    await runOrchestrator('designer-inherit-high', designerExpected, designerExpected, {
+      role: 'designer', taskText: `${probeMarkers.designerTask}. Report only.`, forbidDelegation: true, promptRole: 'designer',
+    })
+    await runOrchestrator('librarian', librarianExpected, librarianExpected, {
+      role: 'librarian', taskText: 'spawn probe librarian tool policy. Report only.',
+      allowedTools: LIBRARIAN_TOOLS, hostTools,
+    })
 
     const allChildIds = [...children.map(child => child.childId), ...orchestratorExecutions.map(execution => execution.childId)]
     expect(agents.get(parentSessionId) === parent && parent.session.id === parentSessionId, 'parent agent or session changed after spawns')
-    expect(children.length === 2 && orchestratorExecutions.length === (orchestratorToolAvailable ? 2 : 0)
-      && new Set(allChildIds).size === allChildIds.length, 'spawn children did not have the expected distinct child ids')
+    expect(children.length === 2 && orchestratorExecutions.length === (orchestratorToolAvailable ? 5 : 0)
+      && new Set(allChildIds).size === allChildIds.length, 'spawn/orchestrator children did not have the expected distinct child ids')
+    expect(orchestratorExecutions.every(execution => execution.parentSessionId === parentSessionId),
+      'orchestrator children did not all share the parent session')
 
     const cancelController = new AbortController()
     const entered = Promise.withResolvers()
@@ -475,7 +593,7 @@ export async function probeSpawn(ctx, hostRequire) {
     cancellation,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
-      'Role routes are read from the live ConfigStore and passed as agentOptions to startActivation; automatic role routing is not wired in this P0.5 plugin.',
+      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools, designer keeps non-read tools without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch (no write, command or delegation tools).',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
       'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
     ],

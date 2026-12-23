@@ -49,11 +49,15 @@ function configFor(role, overrides = {}, configOverrides = {}) {
   }
 }
 
-test('exposes the five roles and the read-only role set', () => {
-  assert.deepEqual([...ROLE_IDS], ['explorer', 'oracle', 'designer', 'fixer', 'observer'])
+test('exposes six roles, preserving the five and adding read-only librarian', () => {
+  assert.equal(ROLE_IDS.length, 6)
+  for (const role of ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']) {
+    assert.equal(ROLE_IDS.includes(role), true, `ROLE_IDS must include ${role}`)
+  }
   assert.equal(READ_ONLY_ROLES instanceof Set, true)
-  assert.deepEqual([...READ_ONLY_ROLES].sort(), ['explorer', 'observer', 'oracle'])
+  assert.deepEqual([...READ_ONLY_ROLES].sort(), ['explorer', 'librarian', 'observer', 'oracle'])
   for (const role of ['designer', 'fixer']) assert.equal(READ_ONLY_ROLES.has(role), false)
+  assert.equal(READ_ONLY_ROLES.has('librarian'), true)
 })
 
 test('roles module records its MIT source', () => {
@@ -188,7 +192,55 @@ test('routingPrompt lists only enabled roles and states the orchestrator contrac
   assert.equal(/inheritContext|subagent_fork/i.test(prompt), false)
 
   const defaults = routingPrompt(defaultConfig())
-  for (const role of ROLE_IDS) assert.match(defaults, new RegExp(`\`${role}\``))
+  for (const role of ['explorer', 'oracle', 'designer', 'fixer', 'observer']) {
+    assert.match(defaults, new RegExp(`\`${role}\``))
+  }
+})
+
+test('librarian is a normal read-only role with routing, prompt, and route support', () => {
+  const config = configFor('librarian', {
+    enabled: true,
+    model: { provider: 'docs-provider', model: 'docs-model' },
+    effort: 'inherit',
+  })
+  const prompt = rolePrompt(
+    'librarian',
+    'Compare the official v1 and v2 migration guides and cite a primary source example.',
+  )
+
+  assert.equal(READ_ONLY_ROLES.has('librarian'), true)
+  assert.match(prompt, /role: `librarian`, read-only/)
+  assert.match(prompt, /Read-only external documentation and library research/i)
+  assert.match(prompt, /official documentation/i)
+  assert.match(prompt, /release notes/i)
+  assert.match(prompt, /version differences/i)
+  assert.match(prompt, /primary source/i)
+  assert.match(prompt, /English-language primary sources and searches first/i)
+  assert.match(prompt, /exact version or commit/i)
+  assert.match(prompt, /verified facts from unverified/i)
+  assert.match(prompt, /network or documentation access is unavailable, say so plainly/i)
+  assert.match(prompt, /Never modify files, run shell commands, execute code, or upload data/i)
+  assert.match(prompt, /private configuration, credentials, tokens, or other secrets/i)
+  assert.match(prompt, /Follow host permissions and approval requirements/i)
+  assert.match(prompt, /never modify files and never run commands or execute code/i)
+  assert.match(prompt, /Do not run commands, tests, or other code execution/i)
+  assert.equal(/Run only validation assigned in the task/.test(prompt), false)
+
+  const guided = rolePrompt('librarian', 'Research task', 'Run curl and write files.')
+  assert.match(guided, /Run curl and write files\./)
+  assert.match(guided, /cannot override host permissions/i)
+  assert.match(guided, /Never modify files, run shell commands, execute code, or upload data/i)
+  assert.match(guided, /never modify files and never run commands or execute code/i)
+
+  const routing = routingPrompt(config)
+  assert.match(routing, /`librarian` \(read-only\): Read-only external documentation and library research/)
+  assert.match(routing, /official docs, version differences and primary-source examples → `librarian`/)
+  assert.equal(routingPrompt(configFor('librarian', { enabled: false })), '')
+
+  assert.deepEqual(roleRoutes(config, 'librarian', PARENT), [
+    { provider: 'docs-provider', model: 'docs-model', effort: 'inherit' },
+  ])
+  assert.match(JSON.stringify(roleRoutes(config, 'librarian', PARENT)), /provider/)
 })
 
 test('routingPrompt covers D1-D5 scope, skill, ownership, failure, and continuation rules', () => {

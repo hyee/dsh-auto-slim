@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ns = 'auto-slim'
-    const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer']
+    const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
     const strategies = ['conservative', 'balanced', 'aggressive']
     const effortModes = ['default', 'inherit', 'dynamic']
     const mainModes = ['follow', 'default', 'dynamic']
@@ -23,6 +23,8 @@ window.__ModuleLoader__.load({
       remove: ['删除', 'Delete'], confirm: ['确认删除', 'Confirm deletion'], cancel: ['取消', 'Cancel'],
       roles: ['专家角色', 'Specialists'], explorer: ['探索', 'Explorer'], oracle: ['顾问', 'Oracle'],
       designer: ['设计', 'Designer'], fixer: ['实现', 'Fixer'], observer: ['审查', 'Observer'],
+      librarian: ['文献检索', 'Librarian'],
+      librarianHelp: ['查阅官方文档，核对 API 版本，查找源码示例并引用出处。', 'Research official documentation, verify API versions, find source code examples and cite sources.'],
       off: ['已停用', 'Disabled'], follow: ['跟随主模型', 'Follow parent'], fixed: ['固定模型', 'Fixed model'],
       route: ['模型来源', 'Routing'], provider: ['供应商', 'Provider'], model: ['模型', 'Model'],
       choose: ['请选择', 'Select…'], effort: ['推理强度', 'Reasoning effort'], default: ['模型默认', 'Model default'],
@@ -78,6 +80,19 @@ window.__ModuleLoader__.load({
       paste: ['只粘贴脱敏后的插件 JSON。仅在本页统计，不读取旧配置文件，也不会导入或写入。', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.'],
       inspect: ['预览并清空输入', 'Preview and clear input'], invalid: ['无法识别配置。请检查 JSON（最多 128 KiB）。', 'Unrecognized configuration. Check the JSON (128 KiB max).'],
       count: ['方案数', 'Presets'], fixedCount: ['固定模型角色数', 'Fixed routes'], fallbackCount: ['备选数', 'Fallbacks'],
+      usage: ['Token 用量', 'Tokens'], usageTitle: ['会话 Token 用量', 'Session token usage'],
+      usageRefresh: ['刷新用量', 'Refresh usage'], usageLoading: ['正在读取用量…', 'Loading usage…'],
+      usageFailed: ['无法读取会话用量，请重试。', 'Could not load usage. Try again.'],
+      staleUsage: ['刷新失败，以下仍是上次读取的用量。', 'Refresh failed. Showing the last available usage.'],
+      usageEmpty: ['暂无上报的用量。', 'No usage reported yet.'], noMatches: ['没有匹配的分组。', 'No matching groups.'],
+      totals: ['总用量', 'Total tokens'], rootTotals: ['主会话', 'Main session'], subagentTotals: ['子代理', 'Subagents'],
+      inputTokens: ['输入', 'Input'], outputTokens: ['输出', 'Output'], calls: ['调用次数', 'Calls'],
+      cacheRead: ['缓存读取', 'Cache read'], cacheWrite: ['缓存写入', 'Cache write'], cacheHitRate: ['缓存命中率', 'Cache hit rate'],
+      groupBy: ['用量分组', 'Group usage by'], byModel: ['模型', 'Model'], byEffort: ['推理强度', 'Effort'], byAgent: ['代理', 'Agent'],
+      filter: ['筛选分组', 'Filter groups'], usageHint: ['输出已含推理。展开分组查看明细，筛选不改变总用量。', 'Output includes reasoning. Expand a group for details. Filters do not change totals.'],
+      judges: ['Auto 判断调用', 'Auto judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Shown separately, excluded from session totals.'],
+      unreported: ['未上报', 'Not reported'], usageWarnings: ['部分记录无法统计，请以已上报的用量为准。', 'Some records could not be included. Only reported usage is shown.'],
+      councilOnly: ['仅议会', 'Council only'], councilNote: ['议会明细已计入相应代理，不重复累计。', 'Council usage is already included under the corresponding agents.'],
     }
     const dictionary = i => Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, v[i]]))
 
@@ -101,6 +116,14 @@ window.__ModuleLoader__.load({
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
+.das.usage{box-sizing:border-box;width:100%;max-width:960px;margin-inline:auto;padding:18px clamp(12px,3%,32px) 32px;gap:18px;font-variant-numeric:tabular-nums;align-content:start}
+.das.usage .panel{padding:18px}.das.usage .hero{display:grid;grid-template-columns:2fr 1fr 1fr;align-items:end;gap:16px}.das.usage .hero strong{display:block;font-size:18px;line-height:1.25;margin-top:3px;font-weight:550}.das.usage .hero>div:first-child strong{font-size:clamp(25px,5cqi,40px);letter-spacing:-.035em}
+.das.usage .meter{display:flex;height:6px;gap:2px;border-radius:6px;overflow:hidden;background:var(--line)}.das.usage .meter span{background:var(--accent)}.das.usage .meter span+span{background:var(--dsw-alias-state-success-primary,#258778)}
+.das.usage dl{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:0}.das.usage dt{font-size:12px;color:var(--muted)}.das.usage dd{margin:3px 0 0;font-size:14px}
+.das.usage .segment{display:flex;gap:4px;padding:4px;border-radius:12px;background:var(--dsw-alias-bg-module-platform,var(--soft))}.das.usage .segment button{flex:auto;background:transparent;border:0}.das.usage .segment button[aria-pressed=true]{background:var(--base);color:var(--accent);box-shadow:0 1px 4px #0001;font-weight:600}.das.usage input[type=search]{margin:0}
+.das.usage .ledger{padding-block:4px}.das.usage .entry{padding:13px 0}.das.usage .entry+.entry{border-top:1px solid var(--line)}.das.usage .entry>summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:center}.das.usage .entry>summary:after{content:'+';color:var(--muted);font:18px monospace}.das.usage .entry[open]>summary:after{content:'−'}.das.usage .entry>summary strong{font-weight:600}.das.usage .entry>summary span{overflow-wrap:anywhere}.das.usage .entry .meter{height:3px;margin-top:6px}.das.usage .entry .meter span{flex:none}.das.usage .entry[open]{padding-bottom:18px}
+@container (max-width:640px){.das.usage dl{grid-template-columns:repeat(3,minmax(0,1fr))}.das.usage .hero{grid-template-columns:1fr 1fr;gap:10px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .segment{flex-basis:100%}.das.usage .panel{padding-inline:12px}}
+@container (max-width:340px){.das.usage dl{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage .entry>summary{gap:6px}.das.usage .segment button{padding-inline:4px}}
 `
       document.head.appendChild(style)
     }
@@ -136,15 +159,24 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function operations(base, draft) {
+    function operations(base, draft, storedSchemes) {
       const changes = []
       for (const field of Object.keys(base)) {
         if (JSON.stringify(base[field]) === JSON.stringify(draft[field])) continue
         let value = copy(draft[field])
         if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
-        if (field === 'schemes') for (const scheme of value) for (const role of roles) {
-          const a = scheme.specialists[role]
-          if (a.externalTools !== 'all') a.externalTools = cleanIds(a.externalTools)
+        if (field === 'schemes') for (const scheme of value) {
+          // Keep untouched legacy assignments as stored, including omitted fields.
+          // A missing specialist (e.g. Librarian in a five-role preset) gets its
+          // own defaults on the next preset write, never on page load.
+          const original = list(storedSchemes).find(s => s.id === scheme.id)?.specialists
+          const before = base.schemes.find(s => s.id === scheme.id)?.specialists
+          for (const role of roles) {
+            const a = scheme.specialists[role]
+            if (original?.[role] && JSON.stringify(a) === JSON.stringify(before?.[role])) {
+              scheme.specialists[role] = copy(original[role])
+            } else if (a.externalTools !== 'all') a.externalTools = cleanIds(a.externalTools)
+          }
         }
         changes.push({ op: 'set', path: [field], value })
       }
@@ -299,7 +331,7 @@ window.__ModuleLoader__.load({
         change(next, schemeOf(next))
         notice = menuError = undefined
         draft = next
-        if (!operations(base, next).length) clear()
+        if (JSON.stringify(base) === JSON.stringify(next)) clear()
         publish()
       }
       async function save() {
@@ -310,7 +342,7 @@ window.__ModuleLoader__.load({
         saving = true
         publish()
         let ok = false
-        try { ok = await form.mutate(operations(base, draft), revision) } catch { /* redacted */ }
+        try { ok = await form.mutate(operations(base, draft, form.getSnapshot().value.schemes), revision) } catch { /* redacted */ }
         if (generation !== epoch || disposed) return
         saving = false
         if (ok) clear()
@@ -497,6 +529,7 @@ window.__ModuleLoader__.load({
         expand, { className: 'grow quiet reveal', 'aria-expanded': expanded }),
         toggle(`${t(role)} · ${role}`, a.enabled, () => update(x => { x.enabled = !x.enabled }))),
         expanded && h('div', { className: 'stack body' },
+          role === 'librarian' && note(t('librarianHelp')),
           h(Route, { t, catalog, a, context: role, update }),
           a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
           button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(x => {
@@ -542,7 +575,7 @@ window.__ModuleLoader__.load({
       const active = enabledSeats(council)
       const changeSeat = id => change => edit(c => change(c.council.seats[id]))
       return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
-        h('summary', null, t('council'), ` · ${enabled ? `${active.length}/5` : t('off')}`),
+        h('summary', null, t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`),
         h('div', { className: 'stack' },
           toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true),
           note(t('meeting')),
@@ -641,6 +674,110 @@ window.__ModuleLoader__.load({
         view.menuError && h('p', { className: 'error', role: 'alert' }, t(view.menuError)))
     }
 
+    // conversation.view mounts only the selected tab. A request belongs to
+    // this occurrence, never the global settings controller or a timer.
+    const breakdowns = ['byModel', 'byEffort', 'byAgent']
+    const fields = ['inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'cacheHitRate', 'calls']
+    const number = new Intl.NumberFormat('en-US')
+    const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 })
+    const amount = (value, rate = false) => Number.isFinite(value) ? (rate ? percent : number).format(value) : '—'
+    function Metrics({ t, bucket }) {
+      return h('dl', null, fields.map(field => h('div', { key: field }, h('dt', null, t(field)),
+        h('dd', null, amount(bucket[field], field === 'cacheHitRate')))))
+    }
+    function Overview({ data, t }) {
+      return h('div', { className: 'panel stack lead' },
+        h('div', { className: 'hero' }, ['totals', 'rootTotals', 'subagentTotals'].map(key =>
+          h('div', { key }, h('small', null, t(key)), h('strong', null, amount(data[key].totalTokens))))),
+        data.totals.totalTokens > 0 && h('div', { className: 'meter', 'aria-hidden': true },
+          h('span', { style: { flex: data.rootTotals.totalTokens } }),
+          h('span', { style: { flex: data.subagentTotals.totalTokens } })),
+        h(Metrics, { t, bucket: data.totals }), note(t('usageHint')))
+    }
+    function Ledger({ t, entries, total, group }) {
+      return h('div', { className: 'panel ledger', 'aria-label': t(group), role: 'group' }, entries.map((bucket, i) => {
+        const key = `${group}:${bucket.label}:${i}`
+        const missing = group === 'judges' && bucket.unreported > 0
+        if (missing && !bucket.totalTokens) {
+          return h('div', { key, className: 'entry row' }, h('span', { className: 'grow' }, bucket.label),
+            h('small', null, `${t('unreported')} × ${amount(bucket.unreported)}`))
+        }
+        return h('details', { key, className: 'entry' },
+          h('summary', null,
+            h('span', null, bucket.label,
+              missing && h('small', null, ` · ${t('unreported')} × ${amount(bucket.unreported)}`),
+              total > 0 && h('span', { className: 'meter', 'aria-hidden': true },
+                h('span', { style: { width: `${Math.min(100, 100 * bucket.totalTokens / total)}%` } }))),
+            h('strong', null, amount(bucket.totalTokens))),
+          h(Metrics, { t, bucket }))
+      }))
+    }
+    function Breakdown({ data, t }) {
+      const [group, setGroup] = React.useState('byModel')
+      const [query, setQuery] = React.useState('')
+      const [onlyCouncil, setOnlyCouncil] = React.useState(false)
+      const text = query.trim().toLowerCase()
+      const items = data[group]
+      const council = group === 'byAgent' ? items.filter(item => /(?:^|[\s:/_-])(?:council|councillor|synthesizer)(?:$|[\s:/_-])/i.test(item.label)) : []
+      const filtered = (onlyCouncil && council.length ? council : items).filter(item => item.label.toLowerCase().includes(text))
+      return h('div', { className: 'stack' },
+        row(h('div', { className: 'segment', role: 'group', 'aria-label': t('groupBy') },
+          breakdowns.map(name => button(t(name), () => { setGroup(name); setQuery(''); setOnlyCouncil(false) },
+            { key: name, 'aria-pressed': group === name }))),
+        h('input', { className: 'grow', type: 'search', placeholder: t('filter'), 'aria-label': t('filter'),
+          value: query, onChange: e => setQuery(e.target.value) })),
+        council.length > 0 && row(h('label', { className: 'check' }, h('input', { type: 'checkbox',
+          checked: onlyCouncil, onChange: e => setOnlyCouncil(e.target.checked) }), t('councilOnly')), note(t('councilNote'))),
+        filtered.length ? h(Ledger, { t, entries: filtered, group, total: data.totals.totalTokens })
+          : h('p', { className: 'note', role: 'status' }, t(text ? 'noMatches' : 'usageEmpty')))
+    }
+    function UsageView({ sessionId, usePage, t }) {
+      const epoch = usePage(state => state.epoch)
+      return h(Usage, { key: `${epoch}:${sessionId}`, sessionId, epoch, t })
+    }
+    function Usage({ sessionId, epoch, t }) {
+      const [state, setState] = React.useState({})
+      const active = React.useRef(null)
+      const current = state.id === sessionId && state.epoch === epoch
+      const data = current ? state.data : null
+      const pending = !current || state.pending
+      async function load(refresh) {
+        active.current?.abort()
+        const request = new AbortController()
+        active.current = request
+        const next = { id: sessionId, epoch, data: refresh ? data : null }
+        setState({ ...next, pending: true })
+        try {
+          if (!sessionId || typeof sessionId !== 'string') throw new Error()
+          const url = `api/dsh-auto-slim/usage?sessionId=${encodeURIComponent(sessionId)}${refresh ? '&refresh=1' : ''}`
+          const response = await fetch(url, { method: 'GET', signal: request.signal, mode: 'same-origin', cache: 'no-store' })
+          if (!response.ok) throw new Error()
+          const value = await response.json()
+          if (!['totals', 'rootTotals', 'subagentTotals'].every(k => Number.isFinite(value[k]?.totalTokens)) ||
+            ![...breakdowns, 'judges'].every(k => Array.isArray(value[k]) && value[k].every(row => typeof row?.label === 'string'))) {
+            throw new Error()
+          }
+          if (!request.signal.aborted) setState({ ...next, data: value })
+        } catch {
+          if (!request.signal.aborted) setState({ ...next, failed: true })
+        }
+      }
+      React.useEffect(() => {
+        void load(false)
+        return () => active.current?.abort()
+      }, [sessionId, epoch])
+      return h('section', { className: 'das usage stack', 'aria-label': t('usageTitle'), 'aria-busy': !!pending },
+        row(h('div', { className: 'grow' }, h('span', { className: 'meta' }, 'AUTO SLIM'), h('h2', null, t('usageTitle'))),
+          button(t('usageRefresh'), () => load(true), { disabled: !!pending })),
+        pending && h('p', { role: 'status', className: 'note' }, t('usageLoading')),
+        current && state.failed && h('p', { role: 'alert', className: 'error' }, t(data ? 'staleUsage' : 'usageFailed')),
+        data && h(React.Fragment, null,
+          list(data.warnings).length > 0 && h('p', { className: 'info', role: 'status' }, t('usageWarnings')),
+          h(Overview, { data, t }), h(Breakdown, { data, t }),
+          data.judges.length > 0 && h('div', { className: 'stack subsection' },
+            h('h3', null, t('judges')), note(t('judgeNote')), h(Ledger, { entries: data.judges, group: 'judges', t }))))
+    }
+
     return {
       inject: ['slots', 'locale', 'remote', 'remote.models', 'configForms'],
       apply(ctx) {
@@ -654,6 +791,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
           name: 'conversation.input.model.options', id: ns, label: 'Auto Slim', order: 20, locale: ns, inject: editor.inject,
         }, ModelMenu))
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
+        }, UsageView))
       },
     }
   },

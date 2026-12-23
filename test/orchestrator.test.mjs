@@ -1,12 +1,16 @@
-// Unit tests for the rc.4 orchestrator mount: root tool registration, dynamic
-// config reversibility, conflict gating, and delegated-child permission
-// isolation. A fake Cordis-like context, fake Agent scopes, a fake config
-// store, a fake registry and a fake dispatcher keep this independent of a real
-// DSH host or Agent.
+// Unit tests for the rc.4 orchestrator mount: root tool registration, the
+// explicit council tool and its result branches, dynamic config
+// reversibility, conflict gating, delegated-child permission isolation, and
+// the fail-closed visible-surface verification. A fake Cordis-like context,
+// fake Agent scopes, a fake config store, a fake registry and fake
+// dispatcher/council implementations keep this independent of a real DSH host
+// or Agent.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CHILD_DENY_TOOLS,
+  COUNCIL_TOOL_NAME,
+  LIBRARIAN_READ_TOOLS,
   ORCHESTRATOR_TOOL_NAME,
   SPAWN_MASK_TOOLS,
   TRUSTED_READ_TOOLS,
@@ -14,7 +18,7 @@ import {
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 
-const ROLE_LIST = ['explorer', 'oracle', 'designer', 'fixer', 'observer']
+const ROLE_LIST = ['explorer', 'oracle', 'librarian', 'designer', 'fixer', 'observer']
 const DEFAULT_HOST_TOOLS = [
   'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'subagent_fork',
   'workflow', 'read_image', 'web_fetch',
@@ -27,6 +31,7 @@ function makeConfig({
   disabled = [],
   assignments = {},
   policies = {},
+  council,
 } = {}) {
   const specialists = {}
   for (const role of ROLE_LIST) {
@@ -46,6 +51,7 @@ function makeConfig({
     activeScheme: 'test',
     schemes: [{ id: 'test', name: 'Test', specialists }],
     externalToolPolicies: policies,
+    ...(council === undefined ? {} : { council }),
   }
 }
 
@@ -57,6 +63,10 @@ function childRecord(parentId, role, overrides = {}) {
     taskId: 'task-1',
     ...overrides,
   }
+}
+
+function councilSettings(overrides = {}) {
+  return { enabled: true, useMain: false, ...overrides }
 }
 
 function createHarness(options = {}) {
@@ -146,13 +156,20 @@ function createHarness(options = {}) {
     return detectConflictsFn(target, names)
   }
 
-  let dispose = mountOrchestrator(ctx, store, { defineTool, dispatcher, registry, detectConflicts })
+  let dispose = mountOrchestrator(ctx, store, {
+    defineTool,
+    dispatcher,
+    registry,
+    detectConflicts,
+    ...(options.council === undefined ? {} : { council: options.council }),
+  })
 
   let counter = 0
   function addAgent(agentOptions = {}) {
     const id = agentOptions.id ?? `agent-${++counter}`
     const state = {
       allTools: agentOptions.hostTools ?? DEFAULT_HOST_TOOLS,
+      ownTools: agentOptions.ownTools ?? [],
       getAllCalls: [],
       toolRegistrations: [],
       restrictions: [],
@@ -179,11 +196,21 @@ function createHarness(options = {}) {
       getAll(scope) {
         state.getAllCalls.push(scope)
         if (agentOptions.getAll === 'throw') throw new Error('no selected root')
-        const names = [...state.allTools]
+        let inherited = [...state.allTools]
+        for (const entry of state.restrictions) {
+          if (!entry.active) continue
+          if (Array.isArray(entry.filter.allow)) {
+            inherited = inherited.filter(name => entry.filter.allow.includes(name))
+          }
+          if (Array.isArray(entry.filter.deny)) {
+            inherited = inherited.filter(name => !entry.filter.deny.includes(name))
+          }
+        }
+        const names = [...state.ownTools, ...inherited]
         for (const entry of state.toolRegistrations) {
           if (entry.active && typeof entry.tool?.name === 'string') names.push(entry.tool.name)
         }
-        return names.map(name => ({ name }))
+        return [...new Set(names)].map(name => ({ name }))
       },
     }
     if (agentOptions.guard !== 'missing') {
@@ -312,6 +339,8 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.parameters.childId.description, /not copied/i)
   assert.match(definition.parameters.inheritContext.description, /never forks/i)
   assert.match(definition.parameters.inheritContext.description, /rejected/i)
+  assert.match(definition.parameters.role.description, /librarian/)
+  assert.match(definition.parameters.role.description, /read-only external-documentation research role/i)
   assert.equal(definition.parameters.pipeline.type, 'array')
   assert.equal(definition.parameters.pipeline.items.properties.role.required, true)
   assert.equal(definition.parameters.pipeline.items.properties.prompt.required, true)
@@ -336,6 +365,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(text, /## Delegating work to specialists/)
   assert.match(text, /`orchestrator`/)
   assert.match(text, /`explorer`/)
+  assert.match(text, /`librarian`/)
   assert.equal(h.activeGuards(root).length, 0)
   assert.equal(h.warnings.length, 0)
 })
@@ -487,6 +517,12 @@ test('config changes re-read the same session and stay reversible', () => {
   assert.equal(h.activeRestrictions(root).length, 0)
   assert.equal(section.text(), '')
 
+  h.setConfig(makeConfig({ disabled: ['librarian'] }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 1)
+  assert.match(section.text(), /`oracle`/)
+  assert.doesNotMatch(section.text(), /`librarian`/)
+
   h.setConfig(makeConfig({ disabled: ['explorer'], specialistsFirst: true }))
   h.emit('loader/volatile-update', {})
   assert.equal(h.activeTools(root).length, 1)
@@ -533,7 +569,11 @@ test('existing conflicting tool names block registration without being overwritt
   h.emit('loader/volatile-update', {})
   assert.equal(h.activeTools(root).length, 0)
   assert.equal(h.activeRestrictions(root).length, 0)
-  assert.deepEqual(h.conflictCalls[h.conflictCalls.length - 1], [...DEFAULT_HOST_TOOLS, 'pipeline'])
+  // Our specialists-first mask has hidden the host spawn tools by now, and
+  // our own 'orchestrator' is excluded from the names passed to the detector.
+  const expectedVisible = [...DEFAULT_HOST_TOOLS.filter(name => !SPAWN_MASK_TOOLS.includes(name)), 'pipeline']
+  assert.deepEqual(h.conflictCalls[h.conflictCalls.length - 1], expectedVisible)
+  assert.equal(h.conflictCalls[h.conflictCalls.length - 1].includes('orchestrator'), false)
   assert.match(section.text(), /pipeline/)
   assert.equal(root.state.allTools.includes('pipeline'), true)
 
@@ -573,7 +613,7 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
   lookupTable.set('child-explorer', childRecord('root-1', 'explorer'))
   const childTools = [
     'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow',
-    'orchestrator', 'read_image', 'web_fetch',
+    'orchestrator', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
     'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__crm__create_invoice', 'mcp__context7__resolve',
   ]
   const child = h.addAgent({ id: 'child-explorer', parentId: 'root-1', hostTools: childTools })
@@ -582,7 +622,8 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
   assert.equal(h.lookupCalls.includes('child-explorer'), true)
   assert.equal(h.activeTools(child).length, 0)
   assert.equal(h.activeSections(child).length, 0)
-  assert.deepEqual(child.state.getAllCalls, [child.agent])
+  assert.equal(child.state.getAllCalls.length >= 2, true)
+  assert.equal(child.state.getAllCalls.every(scope => scope === child.agent), true)
   // `docs` is allowed by externalTools but has not been marked read-only in
   // externalToolPolicies, so no docs MCP tool enters the allowlist.
   assert.deepEqual(h.activeRestrictions(child), [{
@@ -598,7 +639,8 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
   }
   for (const name of [
     'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow', 'orchestrator',
-    'read_image', 'web_fetch', 'mcp__docs__get_page', 'mcp__docs__delete_page',
+    'slim_council', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'mcp__docs__get_page', 'mcp__docs__delete_page',
     'mcp__crm__create_invoice', 'mcp__context7__resolve', 'mcp__docs__unknown',
     // A tool registered on the child's own layer after creation would bypass
     // restrict(); the scoped guard still denies it.
@@ -664,11 +706,87 @@ test('pseudo-read-only MCP names are denied; only an explicit read-only policy q
   assert.equal(guard({ agent: child.agent, name: 'mcp__docs__get_page' }), undefined)
 })
 
+test('librarian adds only host-provided read/research tools and never widens other roles', () => {
+  assert.deepEqual([...LIBRARIAN_READ_TOOLS], [
+    'read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+  ])
+  assert.equal(LIBRARIAN_READ_TOOLS.includes('read_image'), false)
+
+  const lookupTable = new Map()
+  const h = createHarness({
+    config: makeConfig({
+      assignments: {
+        librarian: { externalTools: ['docs'] },
+        explorer: { externalTools: ['docs'] },
+      },
+      policies: { docs: 'read-only', crm: 'read-only' },
+    }),
+    lookup: id => lookupTable.get(id),
+  })
+  const hostTools = [
+    ...LIBRARIAN_READ_TOOLS,
+    'bash', 'write', 'edit', 'read_image', 'subagent', 'subagent_fork', 'workflow',
+    'orchestrator', 'slim_council', 'run_code', 'web_crawl',
+    'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__crm__read_item',
+    'mcp__context7__resolve',
+  ]
+
+  lookupTable.set('child-librarian', childRecord('root-1', 'librarian'))
+  const librarian = h.addAgent({ id: 'child-librarian', parentId: 'root-1', hostTools })
+  h.emit('agent/created', { agent: librarian.agent })
+  assert.deepEqual(h.activeRestrictions(librarian), [{
+    allow: [
+      ...LIBRARIAN_READ_TOOLS, 'mcp__docs__get_page', 'mcp__docs__delete_page',
+    ],
+  }])
+  const librarianGuard = h.activeGuards(librarian)[0]
+  for (const name of [
+    ...LIBRARIAN_READ_TOOLS, 'mcp__docs__get_page', 'mcp__docs__delete_page',
+  ]) {
+    assert.equal(librarianGuard({ agent: librarian.agent, name }), undefined, `${name} must stay allowed`)
+  }
+  for (const name of [
+    'bash', 'write', 'edit', 'read_image', 'subagent', 'subagent_fork', 'workflow',
+    'orchestrator', 'slim_council', 'run_code', 'web_crawl',
+    'mcp__crm__read_item', 'mcp__context7__resolve',
+  ]) {
+    const denial = librarianGuard({ agent: librarian.agent, name })
+    assert.equal(typeof denial, 'string', `${name} must be denied`)
+    assert.match(denial, /librarian role "librarian"/)
+  }
+
+  // The original read-only roles keep the three trusted read tools plus MCP;
+  // they never gain the librarian's network research tools.
+  lookupTable.set('child-explorer-book', childRecord('root-1', 'explorer'))
+  const explorer = h.addAgent({ id: 'child-explorer-book', parentId: 'root-1', hostTools })
+  h.emit('agent/created', { agent: explorer.agent })
+  assert.deepEqual(h.activeRestrictions(explorer), [{
+    allow: ['read', 'glob', 'grep', 'mcp__docs__get_page', 'mcp__docs__delete_page'],
+  }])
+  const explorerGuard = h.activeGuards(explorer)[0]
+  for (const name of ['web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'web_crawl', 'bash']) {
+    const denial = explorerGuard({ agent: explorer.agent, name })
+    assert.equal(typeof denial, 'string', `${name} must not be granted to explorer`)
+    assert.match(denial, /read-only specialist role "explorer"/)
+  }
+
+  // Policy is read live for MCP: removing docs' read-only confirmation denies
+  // its MCP tools while the built-in research tools stay available.
+  h.setConfig(makeConfig({
+    assignments: { librarian: { externalTools: ['docs'] } },
+    policies: {},
+  }))
+  assert.equal(typeof librarianGuard({ agent: librarian.agent, name: 'mcp__docs__get_page' }), 'string')
+  assert.equal(librarianGuard({ agent: librarian.agent, name: 'web_search' }), undefined)
+  assert.equal(librarianGuard({ agent: librarian.agent, name: 'exa_fetch' }), undefined)
+})
+
 test('councillor seats keep exactly three tools; council and unknown roles get none', () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const childTools = [
-    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'web_fetch',
+    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'web_search', 'web_fetch',
+    'exa_search', 'exa_fetch',
     'orchestrator', 'subagent', 'mcp__docs__get_page',
   ]
 
@@ -678,7 +796,10 @@ test('councillor seats keep exactly three tools; council and unknown roles get n
   assert.deepEqual(h.activeRestrictions(seat), [{ allow: [...TRUSTED_READ_TOOLS] }])
   const seatGuard = h.activeGuards(seat)[0]
   assert.equal(seatGuard({ agent: seat.agent, name: 'read' }), undefined)
-  for (const name of ['bash', 'read_image', 'mcp__docs__get_page', 'orchestrator']) {
+  for (const name of [
+    'bash', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'mcp__docs__get_page', 'orchestrator', 'slim_council',
+  ]) {
     const denial = seatGuard({ agent: seat.agent, name })
     assert.equal(typeof denial, 'string')
     assert.match(denial, /council seat role "councillor-alpha"/)
@@ -756,7 +877,7 @@ test('verified children are refused when the scoped guard cannot be installed', 
   assert.equal(failing.state.restrictions.length, 0)
 })
 
-test('ordinary children, mismatched records, and registry failures do not touch the session', () => {
+test('ordinary children and registry failures are untouched; inconsistent claims fail closed', () => {
   const lookupTable = new Map()
   const h = createHarness({
     lookup: (id) => {
@@ -776,16 +897,22 @@ test('ordinary children, mismatched records, and registry failures do not touch 
 
   lookupTable.set('child-mismatch', childRecord('root-1', 'explorer'))
   const mismatched = h.addAgent({ id: 'child-mismatch', parentId: 'root-2' })
-  h.emit('agent/created', { agent: mismatched.agent })
+  assert.throws(
+    () => h.emit('agent/created', { agent: mismatched.agent }),
+    /refusing session "child-mismatch".*parentSession.*fail closed/i,
+  )
   assert.equal(mismatched.state.restrictions.length, 0)
   assert.equal(mismatched.state.guards.length, 0)
   assert.equal(mismatched.state.sections.length, 0)
 
-  // A parent-less session whose id the registry claims as a child must not
-  // receive the parent surface: a child identity cannot replace the parent.
+  // A parent-less session whose id the registry claims as a child is an
+  // inconsistent claim: it fails closed and never receives the parent surface.
   lookupTable.set('claimed-root', childRecord('root-1', 'explorer'))
   const claimedRoot = h.addAgent({ id: 'claimed-root' })
-  h.emit('agent/created', { agent: claimedRoot.agent })
+  assert.throws(
+    () => h.emit('agent/created', { agent: claimedRoot.agent }),
+    /refusing session "claimed-root".*parentSession.*fail closed/i,
+  )
   assert.equal(claimedRoot.state.toolRegistrations.length, 0)
   assert.equal(claimedRoot.state.sections.length, 0)
 
@@ -855,6 +982,441 @@ test('dispose removes listeners, root registrations, masks, and the global guard
   assert.doesNotThrow(() => h.emit('loader/volatile-update', {}))
 })
 
+// ── stage 3: explicit council tool ──────────────────────────────────────────
+
+test('council tool mounts dynamically and its prompt branches on the live mode', () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  assert.equal(h.reads(), 0)
+  assert.deepEqual(h.defineToolCalls.map(definition => definition.name), [
+    ORCHESTRATOR_TOOL_NAME,
+    COUNCIL_TOOL_NAME,
+  ])
+  const root = createRoot(h)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME,
+  ].sort())
+  assert.equal(h.activeSections(root).length, 2)
+  assert.equal(h.activeRestrictions(root).length, 1)
+
+  const councilSection = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:council')
+  assert.ok(councilSection)
+  assert.equal(councilSection.order, 2802)
+  assert.equal(councilSection.interpolate, false)
+  const independentPrompt = councilSection.text()
+  assert.match(independentPrompt, /explicitly invokes `\/council`/)
+  assert.match(independentPrompt, /slim_council/)
+  assert.match(independentPrompt, /every selected seat/i)
+  assert.match(independentPrompt, /never synthesize while seats are still running/i)
+  assert.match(independentPrompt, /Independent-synthesizer mode is active/)
+  assert.match(independentPrompt, /status `completed`/)
+  assert.match(independentPrompt, /present only the synthesized/i)
+  assert.match(independentPrompt, /zero valid seats/)
+  assert.match(independentPrompt, /no path that skips/i)
+  assert.doesNotMatch(independentPrompt, /ready_for_main/)
+
+  // Council off: only the delegation surface remains, council prompt removed.
+  h.setConfig(makeConfig({ council: councilSettings({ enabled: false }) }))
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME])
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
+  assert.equal(h.activeRestrictions(root).length, 1)
+
+  // Council on with main-model synthesis: prompt switches branch.
+  h.setConfig(makeConfig({ council: councilSettings({ useMain: true }) }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).some(entry => entry.tool.name === COUNCIL_TOOL_NAME), true)
+  const mainSection = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:council')
+  const mainPrompt = mainSection.text()
+  assert.match(mainPrompt, /ready_for_main/)
+  assert.match(mainPrompt, /verify the key claims yourself/i)
+  assert.match(mainPrompt, /not a final answer/i)
+  assert.match(mainPrompt, /zero valid seats/)
+  assert.doesNotMatch(mainPrompt, /present only the synthesized/i)
+
+  // Council is independent of specialist-role enablement.
+  h.setConfig(makeConfig({
+    disabled: ROLE_LIST,
+    council: councilSettings({ useMain: true }),
+  }))
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [COUNCIL_TOOL_NAME])
+  assert.equal(h.activeRestrictions(root).length, 0)
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), true)
+
+  // Plugin disabled: both tools and the council prompt disappear.
+  h.setConfig(makeConfig({
+    enabled: false,
+    council: councilSettings({ useMain: true }),
+  }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
+})
+
+test('council conflicts block only the conflicting tool; own names are filtered', () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  const root = createRoot(h, 'root-1', {
+    hostTools: [...DEFAULT_HOST_TOOLS, COUNCIL_TOOL_NAME],
+  })
+  assert.equal(h.activeTools(root).some(entry => entry.tool.name === COUNCIL_TOOL_NAME), false)
+  assert.equal(h.activeTools(root).some(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME), true)
+  const councilSection = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:council')
+  assert.match(councilSection.text(), /unavailable/)
+  assert.match(councilSection.text(), /slim_council/)
+  assert.match(councilSection.text(), /No slim_council tool is registered/)
+  assert.equal(root.state.toolRegistrations.filter(entry => entry.tool.name === COUNCIL_TOOL_NAME).length, 0)
+
+  // Remove the other plugin's tool: council registers, and repeated syncs
+  // never pass our own registered tool names back to the detector.
+  root.state.allTools = [...DEFAULT_HOST_TOOLS]
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME,
+  ].sort())
+  h.emit('loader/volatile-update', {})
+  const lastCheck = h.conflictCalls[h.conflictCalls.length - 1]
+  assert.equal(lastCheck.includes(COUNCIL_TOOL_NAME), false)
+  assert.equal(lastCheck.includes(ORCHESTRATOR_TOOL_NAME), false)
+})
+
+test('legacy package conflicts block both root tools and show both notices', () => {
+  const loaderEntries = [{
+    id: 'legacy-opencode',
+    options: { name: 'dsh-opencode-slim', id: 'opencode-slim' },
+    fiber: { state: 2 },
+  }]
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+    loaderEntries,
+  })
+  const root = createRoot(h)
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeRestrictions(root).length, 0)
+  const sections = h.activeSections(root).map(entry => entry.definition)
+  assert.match(sections.find(definition => definition.name === 'auto-slim:delegation').text(), /dsh-opencode-slim/)
+  const councilSection = sections.find(definition => definition.name === 'auto-slim:council')
+  assert.match(councilSection.text(), /dsh-opencode-slim/)
+  assert.match(councilSection.text(), /No slim_council tool is registered/)
+
+  loaderEntries.length = 0
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME,
+  ].sort())
+})
+
+test('slim_council is callable only from a root session and forwards its result unchanged', async () => {
+  const calls = []
+  const expected = {
+    status: 'completed',
+    mode: 'independent',
+    text: 'Independent synthesis.',
+    seats: [{ id: 'alpha', status: 'completed', text: 'raw alpha' }],
+  }
+  const council = {
+    async execute(parent, args, signal) {
+      calls.push({ parent, args, signal })
+      return expected
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+    lookup: id => (id === 'claimed-session' ? childRecord('root-1', 'explorer') : undefined),
+  })
+  const root = createRoot(h)
+  const registration = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME)
+  const tool = registration.tool
+  assert.deepEqual(Object.keys(tool.parameters).sort(), ['evidence', 'question', 'seats'])
+  assert.equal(tool.parameters.question.required, true)
+  assert.equal(tool.parameters.evidence.required, undefined)
+  assert.equal(tool.parameters.seats.type, 'array')
+  assert.equal(tool.parameters.seats.items.type, 'string')
+  assert.match(tool.description, /ONLY when the user explicitly invokes `\/council`/i)
+  assert.match(tool.description, /explicitly requests a council\/parliament review/i)
+  assert.match(tool.description, /ready_for_main/)
+  assert.match(tool.description, /completed/)
+  assert.match(tool.description, /no path that skips seats/i)
+  assert.deepEqual(tool.output.schema, { type: 'json' })
+  assert.equal(typeof tool.output.render, 'function')
+  assert.equal(h.activeTools(root).map(entry => entry.tool.name).sort().includes('council'), false)
+
+  const args = { question: 'Should we ship?', evidence: 'tests pass', seats: ['alpha', 'beta'] }
+  const signal = new AbortController().signal
+  const returned = await tool.execute(args, { agent: root.agent, signal })
+  assert.equal(returned, expected)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].parent, root.agent)
+  assert.equal(calls[0].args, args)
+  assert.equal(calls[0].signal, signal)
+
+  const child = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
+  await assert.rejects(
+    () => tool.execute(args, { agent: child.agent, signal }),
+    /only a root \(main\) session can request a council review/i,
+  )
+  const claimed = h.addAgent({ id: 'claimed-session' })
+  await assert.rejects(
+    () => tool.execute(args, { agent: claimed.agent, signal }),
+    /registered delegated child cannot act as the parent/i,
+  )
+
+  h.setConfig(makeConfig({ council: councilSettings({ enabled: false }) }))
+  await assert.rejects(
+    () => tool.execute(args, { agent: root.agent, signal }),
+    /council review is unavailable/i,
+  )
+  assert.equal(calls.length, 1)
+})
+
+test('council rendering preserves ready_for_main originals/instructions and isolates completed synthesis', () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'unused' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings({ useMain: true }) }),
+    council,
+  })
+  const root = createRoot(h)
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const render = value => tool.output.render({}, value)[0].text
+
+  const ready = render({
+    status: 'ready_for_main',
+    mode: 'main',
+    seats: [
+      {
+        id: 'alpha',
+        status: 'completed',
+        text: 'Alpha original observation.',
+        childId: 'child-alpha',
+        selection: { provider: 'p', model: 'm' },
+      },
+      { id: 'beta', status: 'failed', childId: 'child-beta', error: 'SEAT_FAILED' },
+    ],
+    instructions: 'VERIFY_EACH_CLAIM_YOURSELF then synthesize.',
+    warnings: ['same-model seats reduce independence'],
+    singleViewpoint: true,
+    validSeats: 1,
+  })
+  assert.match(ready, /ready_for_main/)
+  assert.match(ready, /Alpha original observation\./)
+  assert.match(ready, /child-alpha/)
+  assert.match(ready, /Seat beta \[failed\]/)
+  assert.match(ready, /SEAT_FAILED/)
+  assert.match(ready, /VERIFY_EACH_CLAIM_YOURSELF/)
+  assert.match(ready, /same-model seats reduce independence/)
+  assert.match(ready, /singleViewpoint/)
+  assert.match(ready, /not a final council answer/i)
+  assert.match(ready, /verify key claims yourself/i)
+  assert.doesNotMatch(ready, /Council review status: completed/)
+
+  const completed = render({
+    status: 'completed',
+    mode: 'independent',
+    text: 'Final synthesis from the independent synthesizer.',
+    seats: [{ id: 'alpha', status: 'completed', text: 'RAW_ALPHA_MUST_NOT_APPEAR' }],
+    warnings: ['single viewpoint: only one valid seat'],
+    singleViewpoint: true,
+    validSeats: 1,
+  })
+  assert.match(completed, /Council review status: completed/)
+  assert.match(completed, /Final synthesis from the independent synthesizer\./)
+  assert.match(completed, /single viewpoint: only one valid seat/)
+  assert.match(completed, /singleViewpoint/)
+  assert.match(completed, /only the synthesized result/i)
+  assert.doesNotMatch(completed, /RAW_ALPHA_MUST_NOT_APPEAR/)
+  assert.doesNotMatch(completed, /"seats"/)
+
+  const failed = render({
+    status: 'failed',
+    mode: 'independent',
+    code: 'NO_VALID_SEATS',
+    message: 'No seat produced a valid result.',
+    seats: [{ id: 'alpha', status: 'failed', text: '', error: 'READ_ONLY_FAILED' }],
+    validSeats: 0,
+    warnings: ['all seats failed'],
+  })
+  assert.match(failed, /Council review status: failed \(NO_VALID_SEATS\)/)
+  assert.match(failed, /No seat produced a valid result\./)
+  assert.match(failed, /No council conclusion was produced/)
+  assert.match(failed, /all seats failed/)
+  assert.match(failed, /READ_ONLY_FAILED/)
+  assert.doesNotMatch(failed, /Council review status: completed/)
+
+  const aborted = render({ status: 'aborted', message: 'Cancelled by the caller.' })
+  assert.match(aborted, /Council review status: aborted/)
+  assert.match(aborted, /No council conclusion was produced/)
+
+  const missingSynthesis = render({
+    status: 'completed',
+    mode: 'independent',
+    seats: [{ id: 'alpha', status: 'completed', text: 'RAW_AGAIN_MUST_NOT_APPEAR' }],
+    warnings: ['no synthesis'],
+  })
+  assert.match(missingSynthesis, /No synthesized result was returned/)
+  assert.match(missingSynthesis, /no synthesis/)
+  assert.doesNotMatch(missingSynthesis, /RAW_AGAIN_MUST_NOT_APPEAR/)
+
+  const unknown = render({ status: 'mystery', extra: 7 })
+  assert.match(unknown, /Unrecognized council result/)
+  assert.match(unknown, /"extra": 7/)
+})
+
+test('children with own-layer or run_code tools outside the role policy are refused', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostTools = [
+    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'subagent', 'orchestrator',
+    'slim_council', 'run_code',
+  ]
+
+  lookupTable.set('child-councillor', childRecord('root-1', 'councillor-alpha'))
+  const badSeat = h.addAgent({
+    id: 'child-councillor',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['bash'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badSeat.agent }),
+    /refusing child role "councillor-alpha".*visible tool\(s\) outside the role policy.*bash/i,
+  )
+
+  lookupTable.set('child-council', childRecord('root-1', 'council'))
+  const badCouncil = h.addAgent({
+    id: 'child-council',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['run_code'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badCouncil.agent }),
+    /refusing child role "council".*visible tool\(s\) outside the role policy.*run_code/i,
+  )
+
+  lookupTable.set('child-reader', childRecord('root-1', 'explorer'))
+  const badReader = h.addAgent({
+    id: 'child-reader',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['read_image'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badReader.agent }),
+    /refusing child role "explorer".*visible tool\(s\) outside the role policy.*read_image/i,
+  )
+
+  lookupTable.set('child-librarian-own', childRecord('root-1', 'librarian'))
+  const badLibrarianOwn = h.addAgent({
+    id: 'child-librarian-own',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['bash'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badLibrarianOwn.agent }),
+    /refusing child role "librarian".*visible tool\(s\) outside the role policy.*bash/i,
+  )
+
+  lookupTable.set('child-librarian-run', childRecord('root-1', 'librarian'))
+  const badLibrarianRun = h.addAgent({
+    id: 'child-librarian-run',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['run_code'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badLibrarianRun.agent }),
+    /refusing child role "librarian".*visible tool\(s\) outside the role policy.*run_code/i,
+  )
+
+  lookupTable.set('child-writer', childRecord('root-1', 'fixer'))
+  const badWriter = h.addAgent({
+    id: 'child-writer',
+    parentId: 'root-1',
+    hostTools,
+    ownTools: ['slim_council'],
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: badWriter.agent }),
+    /refusing child role "fixer".*re-delegation tool\(s\) remain visible.*slim_council/i,
+  )
+
+  // An unreadable visible surface is not assumed safe.
+  lookupTable.set('child-unreadable', childRecord('root-1', 'councillor-alpha'))
+  const unreadable = h.addAgent({
+    id: 'child-unreadable',
+    parentId: 'root-1',
+    hostTools,
+    getAll: 'throw',
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: unreadable.agent }),
+    /refusing child role "councillor-alpha".*visible tool surface could not be read/i,
+  )
+
+  assert.equal(CHILD_DENY_TOOLS.includes(COUNCIL_TOOL_NAME), true)
+})
+
+test('council configuration without an injected implementation exposes no tool or prompt', () => {
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }) })
+  const root = createRoot(h)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME])
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
+  assert.equal(h.defineToolCalls.length, 1)
+})
+
+test('council requires the global tool guard and reports that visibly', () => {
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council: {
+      async execute() {
+        return { status: 'completed', mode: 'independent', text: 'unused' }
+      },
+    },
+    globalGuard: 'missing',
+  })
+  const root = createRoot(h)
+  assert.equal(h.activeTools(root).some(entry => entry.tool.name === COUNCIL_TOOL_NAME), false)
+  const councilSection = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:council')
+  assert.ok(councilSection)
+  assert.match(councilSection.text(), /host tool guard is unavailable/i)
+  assert.match(councilSection.text(), /No slim_council tool is registered/)
+})
+
 test('mountOrchestrator rejects missing wiring inputs', () => {
   const store = { current: () => makeConfig() }
   const ctx = { on: () => () => {} }
@@ -871,4 +1433,5 @@ test('mountOrchestrator rejects missing wiring inputs', () => {
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, dispatcher: {} }), /dispatcher must expose execute/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { lookup: registry.lookup } }), /registry must expose lookup\(childId\) and guard/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { guard: registry.guard } }), /registry must expose lookup\(childId\) and guard/)
+  assert.throws(() => mountOrchestrator(ctx, store, { ...deps, council: {} }), /deps\.council must expose execute/)
 })

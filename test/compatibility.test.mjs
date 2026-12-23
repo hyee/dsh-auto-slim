@@ -240,6 +240,68 @@ test('previews flat roles with provider/model semantics and no unrelated fields'
   assert.equal(JSON.stringify(preview).includes('MCP_SECRET'), false)
 })
 
+test('previews librarian roles from legacy schemes and flat role maps without leaking secrets', () => {
+  const raw = deepFreeze({
+    schemes: [{
+      id: 'default',
+      name: 'Default',
+      specialists: {
+        explorer: { enabled: true, model: 'inherit' },
+        librarian: {
+          enabled: true,
+          model: { provider: 'docs', model: 'official' },
+          effort: 'high',
+          fallbacks: [
+            { provider: 'p2', model: 'm2', effort: 'low', apiKey: 'LIB_FALLBACK_SECRET' },
+            { provider: 'p3', model: 'm3' },
+          ],
+          externalTools: ['search', 'read'],
+          promptAppend: 'LEGACY_PROMPT_SECRET',
+          apiKey: 'LIB_ROLE_SECRET',
+        },
+      },
+    }],
+    roles: {
+      librarian: {
+        enabled: false,
+        provider: 'flat-p',
+        model: 'flat-m',
+        effort: 'low',
+        apiKey: 'FLAT_ROLE_SECRET',
+      },
+    },
+    apiKey: 'TOP_SECRET',
+  })
+  const preview = previewLegacyConfig(raw)
+  assert.deepEqual(preview, {
+    roles: [
+      { id: 'explorer', scheme: 'default', enabled: true, model: 'inherit' },
+      {
+        id: 'librarian',
+        scheme: 'default',
+        enabled: true,
+        model: { provider: 'docs', model: 'official' },
+        effort: 'high',
+        fallbacks: [
+          { provider: 'p2', model: 'm2', effort: 'low' },
+          { provider: 'p3', model: 'm3' },
+        ],
+        externalTools: ['search', 'read'],
+      },
+      {
+        id: 'librarian',
+        enabled: false,
+        model: { provider: 'flat-p', model: 'flat-m' },
+        effort: 'low',
+      },
+    ],
+    judgeModel: null,
+  })
+  for (const secret of ['LIB_FALLBACK_SECRET', 'LEGACY_PROMPT_SECRET', 'LIB_ROLE_SECRET', 'FLAT_ROLE_SECRET', 'TOP_SECRET']) {
+    assert.equal(JSON.stringify(preview).includes(secret), false, secret)
+  }
+})
+
 test('preserves legacy judgeModel route semantics and model-name slashes', () => {
   const cases = [
     [{}, null],

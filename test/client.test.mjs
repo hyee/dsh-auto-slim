@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { defaultConfig } from '../lib/normalize-config.js'
 
 const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+const specialists = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
 const catalog = { ok: true, value: {
   groups: [{ id: 'p', name: 'Provider', models: [
     { id: 'a', name: 'A', reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'auto', name: 'Auto' }] } },
@@ -17,8 +18,12 @@ const catalog = { ok: true, value: {
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
 function fixture(t, value = defaultConfig()) {
-  let slot, section, menu, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
+  const requests = []
+  const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
+    reply: value => resolve({ ok: true, json: async () => value }), fail: () => resolve({ ok: false }),
+  }))
   const hooks = []
   let cursor, nodes
   const React = {
@@ -42,7 +47,7 @@ function fixture(t, value = defaultConfig()) {
       hooks[index] = { deps, cleanup: callback() }
     },
   }
-  runInNewContext(script, { window: { __ModuleLoader__: { load: entry => modules.push(entry) } } })
+  runInNewContext(script, { window: { __ModuleLoader__: { load: entry => modules.push(entry) } }, fetch, AbortController })
   assert.equal(modules.length, 1)
   assert.equal(modules[0].id, 'dsh-auto-slim')
   const plugin = modules[0].factory(name => { assert.equal(name, 'react'); return React })
@@ -68,12 +73,19 @@ function fixture(t, value = defaultConfig()) {
   const host = {
     push, events, writes, get snapshot() { return snapshot }, get calls() { return calls },
     catalog: async () => catalog,
-    render() {
+    render(language = 'en') {
       nodes = []
       cursor = 0
-      return section({ ...face, t: k => dictionaries.en[k], usePage: selector => selector(face.hooks.page.getSnapshot()) })
+      return section({ ...face, t: k => dictionaries[language][k], usePage: selector => selector(face.hooks.page.getSnapshot()) })
     },
-    failures: [],
+    failures: [], requests,
+    usage(sessionId, language = 'en') {
+      nodes = []
+      cursor = 0
+      const injected = usage.options.inject(sessionId)
+      return usage.component({ ...injected, sessionId, t: key => dictionaries[language][key],
+        usePage: selector => selector(injected.hooks.page.getSnapshot()) })
+    },
     menu(locked = false) {
       nodes = []
       const injected = menu.options.inject()
@@ -117,9 +129,10 @@ function fixture(t, value = defaultConfig()) {
       bind: () => key => dictionaries.zh[key],
     },
     slots: {
-      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options'].includes(name)); register() },
+      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.view'].includes(name)); register() },
       register(options, component) {
         if (options.name === 'settings.section') { slot = options; section = component }
+        else if (options.name === 'conversation.view') usage = { options, component }
         else menu = { options, component }
         return () => {}
       },
@@ -132,6 +145,8 @@ function fixture(t, value = defaultConfig()) {
   assert.equal(slot.label(), '专家委派')
   assert.equal(menu.options.name, 'conversation.input.model.options')
   assert.equal(menu.options.label, 'Auto Slim')
+  assert.equal(usage.options.name, 'conversation.view')
+  assert.equal(usage.options.label(), 'Token 用量')
   const face = slot.inject()
   t.after(() => {
     for (const hook of hooks) hook?.cleanup?.()
@@ -260,12 +275,15 @@ test('legacy preview clears pasted data, displays no secrets and never mutates',
   const input = host.find('label', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.').children[1].ref
   input.current = { value: JSON.stringify({ apiKey: 'private', schemes: [{ name: 'private', specialists: {
     fixer: { model: { provider: 'private', model: 'private' } },
+    librarian: { model: { provider: 'private', model: 'private' }, prompt: 'private', fallbacks: [{}] },
+    'councillor-alpha': { model: { provider: 'private', model: 'private' }, fallbacks: [{}] },
   } }] }) }
   host.click('Preview and clear input')
   assert.equal(input.current.value, '')
   const output = JSON.stringify(host.render())
   assert.doesNotMatch(output, /private/)
-  assert.match(output, /Fixed routes/)
+  assert.match(output, /Fixed routes"," · ","2"/)
+  assert.match(output, /Fallbacks"," · ","1"/)
   assert.equal(host.writes.length, 0)
   assert.equal(host.page().dirty, false)
 })
@@ -383,9 +401,8 @@ test('inherited models offer real manual levels for each role, seat and synthesi
   assert.equal(host.calls, 1)
   const choices = id => host.find('select', `${id} · Reasoning effort`).children.map(o => o.value)
   const expected = ['default', 'inherit', 'dynamic', 'high', 'auto', 'low']
-  for (const id of ['explorer', 'oracle', 'designer', 'fixer', 'observer']) {
+  for (const [index, id] of specialists.entries()) {
     host.render()
-    const index = ['explorer', 'oracle', 'designer', 'fixer', 'observer'].indexOf(id)
     host.expand(index ? index - 1 : 0)
     host.render()
     assert.deepEqual(choices(id), expected)
@@ -414,14 +431,14 @@ test('inherited models offer real manual levels for each role, seat and synthesi
   }
   assert.equal(saved.council.synthesizer.prompt, 'Guidance: Independent synthesizer')
   host.render()
-  host.choose('observer · Routing', 'fixed')
-  host.choose('observer · Provider', 'p')
-  host.choose('observer · Model', 'a')
-  assert.deepEqual(choices('observer'), expected.slice(0, -1))
-  host.choose('observer · Model', 'plain')
+  host.choose('librarian · Routing', 'fixed')
+  host.choose('librarian · Provider', 'p')
+  host.choose('librarian · Model', 'a')
+  assert.deepEqual(choices('librarian'), expected.slice(0, -1))
+  host.choose('librarian · Model', 'plain')
   assert.equal(host.page().issues[0].reason, 'unsupported')
-  host.choose('observer · Reasoning effort', 'default')
-  assert.deepEqual(choices('observer'), expected.slice(0, 3))
+  host.choose('librarian · Reasoning effort', 'default')
+  assert.deepEqual(choices('librarian'), expected.slice(0, 3))
   assert.match(JSON.stringify(host.render()), /no manual effort levels for this model/)
   assert.equal(host.calls, 1)
 })
@@ -445,8 +462,65 @@ test('prompt length, draft isolation across presets, and blank reset', async t =
   assert.equal(field().value.length, 8000)
   host.prompt('explorer', '')
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.schemes[0].specialists.explorer.prompt, '')
+  assert.equal(host.snapshot.value.schemes[0].specialists.explorer.prompt ?? '', '')
   assert.equal(host.snapshot.value.schemes[1].specialists.explorer.prompt, 'other preset')
+})
+
+test('five-role presets gain Librarian without rewriting other assignments or council seats', async t => {
+  const legacy = Object.fromEntries(specialists.slice(0, -1).map(id => [id, { enabled: id !== 'oracle',
+    model: 'inherit', effort: 'inherit', externalTools: ['docs', 'docs'], fallbacks: [], extra: id }]))
+  const old = { id: 'default', name: 'Legacy', specialists: legacy, extra: 'preserve' }
+  const host = fixture(t, { ...defaultConfig(), schemes: [old, { id: 'other', specialists: { ...legacy } }] })
+  assert.match(JSON.stringify(host.render()), /Specialists"," · 5\/6/)
+  assert.deepEqual(Object.keys(host.page().config.schemes[0].specialists), specialists)
+  assert.equal(host.writes.length, 0)
+  host.expand(specialists.indexOf('librarian'))
+  assert.match(JSON.stringify(host.render('zh')), /文献检索.*官方文档.*API 版本.*源码示例.*引用/)
+  await setImmediate()
+  assert.match(JSON.stringify(host.render()), /Librarian.*official documentation.*API versions.*source code examples.*cite sources/)
+  host.choose('librarian · Routing', 'fixed')
+  host.choose('librarian · Provider', 'p')
+  host.choose('librarian · Model', 'b')
+  host.choose('librarian · Reasoning effort', 'low')
+  host.prompt('librarian', 'Cite official manuals.')
+  host.change('External tools', 'selected')
+  host.change('Service IDs, one per line', 'docs\narchive')
+  for (let i = 0; i < 3; i++) {
+    host.click(`Add fallback · ${i}/3`)
+    host.render()
+    host.change('Provider', 'p', i + 1)
+    host.change('Model', 'a', i + 1)
+  }
+  assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['schemes']])
+  const [edited, other] = host.snapshot.value.schemes
+  const { librarian, ...others } = edited.specialists
+  assert.deepEqual(others, legacy)
+  assert.equal(edited.extra, 'preserve')
+  assert.deepEqual(librarian.model, { provider: 'p', model: 'b' })
+  assert.equal(librarian.effort, 'low')
+  assert.equal(librarian.prompt, 'Cite official manuals.')
+  assert.deepEqual(librarian.externalTools, ['docs', 'archive'])
+  assert.equal(librarian.fallbacks.length, 3)
+  assert.deepEqual(other.specialists.librarian, { enabled: true, model: 'inherit', effort: 'default', prompt: '', externalTools: 'all', fallbacks: [] })
+  assert.equal(host.page().config.schemes[0].specialists.librarian.prompt, librarian.prompt)
+})
+
+test('empty and new presets provide exactly six ordinary specialists, with independent council counts', async t => {
+  const host = fixture(t, { ...defaultConfig(), activeScheme: 'gone', schemes: [] })
+  const view = JSON.stringify(host.render())
+  assert.match(view, /Specialists"," · 6\/6/)
+  assert.match(view, /Council"," · 3\/5/)
+  host.click('New')
+  host.render()
+  host.click('Librarian · librarian')
+  host.render()
+  await host.click('Save changes')
+  const [initial, created] = host.snapshot.value.schemes
+  assert.deepEqual(Object.keys(created.specialists), specialists)
+  assert.equal(initial.specialists.librarian.enabled, true)
+  assert.equal(created.specialists.librarian.enabled, false)
 })
 
 test('model menu toggles the persisted profile flag only and never replaces a draft', async t => {
@@ -503,4 +577,93 @@ test('model menu handles stale revisions, refusal, transport errors, pending and
   assert.equal(host.menu().disabled, true)
   host.push({ status: 'unavailable' })
   assert.equal(host.menu(), undefined)
+})
+
+function usageReport(label = 'Model A') {
+  const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5, cacheHitRate: 0.5 }
+  return {
+    totals: bucket, rootTotals: { ...bucket, totalTokens: 470 }, subagentTotals: { ...bucket, totalTokens: 402 },
+    byModel: [{ label, ...bucket }], byEffort: [{ label: 'high', ...bucket }],
+    byAgent: [{ label: 'root', ...bucket, totalTokens: 470 }, { label: 'council-alpha', ...bucket, totalTokens: 402 }],
+    judges: [{ label: 'Judge R', ...bucket, totalTokens: 99, unreported: 0 },
+      { label: 'Judge U', totalTokens: 0, calls: 0, unreported: 2 }], warnings: [],
+  }
+}
+
+test('usage view fetches on demand, rejects stale responses, refreshes only on request and retains data on failure', async t => {
+  const host = fixture(t)
+  host.menu()
+  assert.equal(host.requests.length, 0)
+  host.usage('old')
+  host.usage('new /?')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  assert.equal(host.requests[1].url, 'api/dsh-auto-slim/usage?sessionId=new%20%2F%3F')
+  assert.equal(host.requests[1].init.method, 'GET')
+  assert.equal(host.requests[1].init.mode, 'same-origin')
+  host.requests[1].reply(usageReport('New results'))
+  await setImmediate()
+  host.requests[0].reply(usageReport('Stale results'))
+  await setImmediate()
+  const view = () => JSON.stringify(host.usage('new /?'))
+  assert.match(view(), /New results/)
+  assert.doesNotMatch(view(), /Stale results/)
+  assert.equal(host.requests.length, 2)
+  const refresh = host.click('Refresh usage')
+  assert.equal(host.requests[2].url, 'api/dsh-auto-slim/usage?sessionId=new%20%2F%3F&refresh=1')
+  host.requests[2].fail()
+  await refresh
+  assert.match(view(), /Refresh failed/)
+  assert.match(view(), /New results/)
+  const retry = host.click('Refresh usage')
+  host.requests[3].reply(usageReport('Updated results'))
+  await retry
+  assert.match(view(), /Updated results/)
+  assert.doesNotMatch(JSON.stringify(host.usage('other')), /Updated results/)
+  assert.equal(host.requests.length, 5)
+})
+
+test('usage handles malformed responses and reports a missing cache rate without inventing a percentage', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  host.requests[0].reply({ message: 'internal details' })
+  await setImmediate()
+  const failure = JSON.stringify(host.usage('S'))
+  assert.match(failure, /Could not load usage/)
+  assert.doesNotMatch(failure, /internal details/)
+  const retry = host.click('Refresh usage')
+  const data = usageReport()
+  data.totals = { ...data.totals, cacheHitRate: null }
+  data.warnings = ['internal details']
+  host.requests[1].reply(data)
+  await retry
+  const recovered = JSON.stringify(host.usage('S'))
+  assert.match(recovered, /Cache hit rate.*—/)
+  assert.match(recovered, /Only reported usage is shown/)
+  assert.doesNotMatch(recovered, /internal details/)
+})
+
+test('usage group filters and council drill-down are local; unreported judge usage is not zero', async t => {
+  const host = fixture(t)
+  const view = language => JSON.stringify(host.usage('S', language))
+  view()
+  host.requests[0].reply(usageReport())
+  await setImmediate()
+  const initial = view()
+  assert.match(initial, /Total tokens.*872.*470.*402/)
+  assert.match(initial, /50%/)
+  assert.match(initial, /Judge R.*99.*Judge U.*Not reported × 2/)
+  assert.doesNotMatch(initial, /Judge U.*"0"/)
+  assert.match(view('zh'), /未上报/)
+  view()
+  host.click('Effort')
+  assert.match(view(), /high/)
+  host.click('Agent')
+  assert.match(view(), /root.*council-alpha/)
+  host.find('label').children[0].onChange({ target: { checked: true } })
+  assert.doesNotMatch(view(), /"root"/)
+  assert.match(view(), /872.*council-alpha/)
+  host.find('input', 'Filter groups').onChange({ target: { value: 'absent' } })
+  assert.match(view(), /No matching groups/)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.writes.length, 0)
 })
