@@ -88,6 +88,7 @@ function liveSession(sessionHeader, events, inheritedEventCount = 0) {
     header: sessionHeader,
     inheritedEventCount,
     reads,
+    rawEvents: events,
     async readEvents(fromSeq = 0) {
       reads.push(fromSeq)
       return events.filter(item => item.seq >= fromSeq)
@@ -148,6 +149,72 @@ function makeHost({ live = [], cold = [] } = {}) {
   return { ctx, calls, liveSessions, coldRecords }
 }
 
+/**
+ * Attach the DSH 0.3.0-rc.4 `ctx.subagents.listDescendants` contract to a
+ * fake host. Like the host walker it reads only parent-owned
+ * `subagent/catalog` facts from each parent's own log suffix (live or cold)
+ * and never lists the session corpus. `failure` and `entries` let a test
+ * simulate an unavailable, diagnostic or malformed listing.
+ */
+function attachDescendantLister(host, { failure = false, entries = undefined } = {}) {
+  const calls = { listDescendants: 0 }
+  const ownEvents = id => {
+    const live = host.liveSessions.get(id)
+    if (live !== undefined) {
+      const cut = live.inheritedEventCount ?? 0
+      return (live.rawEvents ?? []).filter(item => item.seq >= cut)
+    }
+    const record = host.coldRecords.get(id)
+    if (record !== undefined) {
+      const cut = record.inheritedEventCount ?? 0
+      return record.events.filter(item => item.seq >= cut)
+    }
+    return undefined
+  }
+  async function listDescendants(rootId) {
+    calls.listDescendants += 1
+    if (failure) throw new Error('descendants unavailable')
+    if (entries !== undefined) return entries
+    const result = []
+    const visited = new Set([rootId])
+    const walk = async (parentId, depth) => {
+      const events = ownEvents(parentId)
+      if (events === undefined) {
+        result.push({ kind: 'diagnostic', id: parentId, parentId, depth, reason: 'unavailable' })
+        return
+      }
+      for (const item of events) {
+        if (item.type !== 'subagent/catalog' || item.data === null || typeof item.data !== 'object') continue
+        const childId = item.data.childId
+        if (typeof childId !== 'string' || visited.has(childId)) continue
+        visited.add(childId)
+        if (item.data.mode === 'unknown') {
+          result.push({ kind: 'diagnostic', id: childId, parentId, depth: depth + 1, reason: 'unsupported' })
+          continue
+        }
+        result.push({
+          kind: 'child',
+          id: childId,
+          parentId,
+          depth: depth + 1,
+          mode: item.data.mode,
+          ...(item.data.label === undefined ? {} : { label: item.data.label }),
+          ...(item.data.name === undefined ? {} : { name: item.data.name }),
+          hasChildren: false,
+          activity: 'inactive',
+        })
+        if (item.data.mode === 'continuable' || item.data.mode === 'one-shot') {
+          await walk(childId, depth + 1)
+        }
+      }
+    }
+    await walk(rootId, 0)
+    return result
+  }
+  host.ctx.subagents = { listDescendants }
+  return calls
+}
+
 function sumRows(rows) {
   const total = { inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, calls: 0 }
   for (const row of rows) {
@@ -196,6 +263,8 @@ function mainFixture() {
       step: 1,
       message: { role: 'tool', content: [{ type: 'text', text: 'raw-secret-tool-result' }] },
     }, { surfaceOp: 'append' }),
+    // Durable parent catalog fact; the registry-supplied role still wins.
+    catalog(8, 'child-a', 'explorer'),
   ]
 
   const childEvents = [
@@ -246,6 +315,32 @@ function mainFixture() {
     ]),
   ]
   return { root, cold }
+}
+
+/** Role and judge registrations shared by the documented 872 fixture. */
+function registerMainCallbacks(tracker) {
+  tracker.onRole({ childId: 'child-a', role: 'explorer', parentId: 'root-1' })
+  tracker.onJudge({
+    sessionId: 'root-1',
+    provider: 'judge-co',
+    model: 'judge-small',
+    usage: { inputTokens: 30, outputTokens: 10, cacheReadTokens: 5, reasoningTokens: 4 },
+    taskId: 'raw-secret-task-id',
+  })
+  tracker.onJudge({ sessionId: 'root-1', provider: 'judge-co', model: 'judge-small', taskId: 'raw-secret-task-id-2' })
+  tracker.onJudge({
+    sessionId: 'child-a',
+    provider: 'judge-co',
+    model: 'judge-large',
+    usage: { inputTokens: 20, outputTokens: 5 },
+  })
+  // Judge usage tied to an excluded (side) session must not leak into the report.
+  tracker.onJudge({
+    sessionId: 'side-1',
+    provider: 'judge-co',
+    model: 'side-only',
+    usage: { inputTokens: 100, outputTokens: 100 },
+  })
 }
 
 test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported judge and excluded origins', async () => {
@@ -427,6 +522,192 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   tracker.dispose()
 })
 
+test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as unrelated sessions grow', async () => {
+  const build = unrelatedCount => {
+    const root = liveSession(header('flat-root'), [
+      requestHeader(0, { provider: 'acme', model: 'flat-model', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 5, outputTokens: 5 }),
+      catalog(2, 'flat-child', 'explorer'),
+    ])
+    const child = coldRecord(header('flat-child', { origin: 'subagent', parentSession: 'flat-root' }), [
+      requestHeader(0, { provider: 'acme', model: 'flat-model', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 7, outputTokens: 3 }),
+    ])
+    const unrelated = Array.from({ length: unrelatedCount }, (_, index) => coldRecord(
+      header(`outside-${index}`, { origin: 'subagent', parentSession: `outside-root-${index}` }),
+      [
+        requestHeader(0, { provider: 'acme', model: 'outside-model', reasoningEffort: 'high' }),
+        assistantMessage(1, { inputTokens: 1000, outputTokens: 1000 }),
+      ],
+    ))
+    const host = makeHost({ live: [root], cold: [child, ...unrelated] })
+    const descendants = attachDescendantLister(host)
+    return { host, descendants, root }
+  }
+
+  const small = build(0)
+  const large = build(5000)
+
+  // No traversal work happens before the report is requested.
+  const smallTracker = createUsageTracker(small.host.ctx)
+  assert.equal(small.descendants.listDescendants, 0)
+  const smallReport = await smallTracker.report('flat-root')
+  const largeTracker = createUsageTracker(large.host.ctx)
+  assert.equal(large.descendants.listDescendants, 0)
+  const largeReport = await largeTracker.report('flat-root')
+
+  assert.deepEqual(largeReport, smallReport)
+  assert.equal(smallReport.totals.totalTokens, 20)
+  assert.deepEqual(smallReport.byAgent.map(row => [row.label, row.totalTokens]), [
+    ['explorer', 10],
+    ['main', 10],
+  ])
+  assert.deepEqual(smallReport.warnings, [])
+  for (const { host, descendants } of [small, large]) {
+    // Neither the cold nor the live corpus listing is needed, and unrelated
+    // sessions are never opened, no matter how many of them exist.
+    assert.equal(host.calls.listSessions, 0)
+    assert.equal(host.calls.list, 0)
+    assert.equal(host.calls.readSession, 1)
+    assert.equal(host.calls.readEvents, 1)
+    assert.equal(host.calls.get, 2)
+    assert.equal(descendants.listDescendants, 1)
+  }
+
+  // The next report observes a newly added descendant; the tree is not cached.
+  large.root.rawEvents.push(catalog(3, 'late-child', 'reviewer'))
+  large.host.coldRecords.set('late-child', coldRecord(
+    header('late-child', { origin: 'subagent', parentSession: 'flat-root' }),
+    [
+      requestHeader(0, { provider: 'acme', model: 'flat-model', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 2, outputTokens: 1 }),
+    ],
+  ))
+  const refreshed = await largeTracker.report('flat-root', { refresh: true })
+  assert.equal(refreshed.totals.totalTokens, 23)
+  assert.deepEqual(refreshed.byAgent.map(row => [row.label, row.totalTokens]), [
+    ['explorer', 10],
+    ['main', 10],
+    ['reviewer', 3],
+  ])
+  // Both cold children are read afresh for the new report; nothing is cached.
+  assert.equal(large.host.calls.readSession, 3)
+  assert.equal(large.descendants.listDescendants, 2)
+  assert.deepEqual(refreshed.warnings, [])
+})
+
+test('descendant listing preserves 470 + 402 = 872, exclusions, retries, cold reads and judge separation', async () => {
+  const expectedFixture = mainFixture()
+  const expectedHost = makeHost({ live: [expectedFixture.root], cold: expectedFixture.cold })
+  const expectedTracker = createUsageTracker(expectedHost.ctx)
+  registerMainCallbacks(expectedTracker)
+  const expected = await expectedTracker.report('root-1')
+
+  const actualFixture = mainFixture()
+  const actualHost = makeHost({ live: [actualFixture.root], cold: actualFixture.cold })
+  const descendants = attachDescendantLister(actualHost)
+  const actualTracker = createUsageTracker(actualHost.ctx)
+  registerMainCallbacks(actualTracker)
+  const actual = await actualTracker.report('root-1')
+
+  assert.deepEqual(actual, expected)
+  assert.equal(actual.rootTotals.totalTokens, 470)
+  assert.equal(actual.subagentTotals.totalTokens, 402)
+  assert.equal(actual.totals.totalTokens, 872)
+  assert.deepEqual(actual.byAgent.map(row => [row.label, row.totalTokens]), [
+    ['explorer', 402],
+    ['main', 470],
+  ])
+  assert.deepEqual(actual.byEffort.map(row => row.label), ['default', 'high', 'low', 'medium'])
+  assert.equal(actual.judges.some(row => row.label === 'judge-co/side-only'), false)
+  assert.deepEqual(actual.warnings, [])
+
+  // Only the root live log and the catalog-reachable cold child were opened;
+  // side, rewind, fork, unrelated and side-child sessions were not.
+  assert.equal(actualHost.calls.listSessions, 0)
+  assert.equal(actualHost.calls.list, 0)
+  assert.equal(actualHost.calls.readSession, 1)
+  assert.equal(actualHost.calls.readEvents, 1)
+  assert.equal(actualHost.calls.get, 2)
+  assert.equal(actualFixture.root.reads.length, 1)
+  assert.equal(descendants.listDescendants, 1)
+})
+
+test('unusable or diagnostic descendant listings fall back to durable header discovery', async () => {
+  const build = () => {
+    const root = liveSession(header('fallback-root'), [
+      requestHeader(0, { provider: 'acme', model: 'fallback-model', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 4, outputTokens: 2 }),
+      catalog(2, 'fallback-child', 'fixer'),
+    ])
+    const child = liveSession(header('fallback-child', { origin: 'subagent', parentSession: 'fallback-root' }), [
+      requestHeader(0, { provider: 'acme', model: 'fallback-model', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 3, outputTokens: 1 }),
+    ])
+    const host = makeHost({ live: [root, child] })
+    return { host, root, child }
+  }
+
+  const cases = [
+    { name: 'a throwing walker', options: { failure: true } },
+    {
+      name: 'a diagnostic row',
+      options: {
+        entries: [{ kind: 'diagnostic', id: 'fallback-child', parentId: 'fallback-root', depth: 1, reason: 'unavailable' }],
+      },
+    },
+    {
+      name: 'a malformed child row',
+      options: { entries: [{ kind: 'child', id: 'fallback-child', mode: 'continuable' }] },
+    },
+  ]
+  for (const { name, options } of cases) {
+    const { host } = build()
+    const descendants = attachDescendantLister(host, options)
+    const report = await createUsageTracker(host.ctx).report('fallback-root')
+    assert.equal(descendants.listDescendants, 1, name)
+    assert.equal(report.totals.totalTokens, 10, name)
+    assert.deepEqual(report.byAgent.map(row => [row.label, row.totalTokens]), [
+      ['fixer', 4],
+      ['main', 6],
+    ], name)
+    assert.deepEqual(report.warnings, [], name)
+    // Header discovery read only the two-tree headers; live logs were read once each.
+    assert.equal(host.calls.listSessions, 1, name)
+    assert.equal(host.calls.readEvents, 2, name)
+  }
+
+  // A catalog row never overrides a durable header that says the session is a
+  // side conversation rather than a real subagent child.
+  const spoofed = build()
+  spoofed.child.header = header('fallback-child', { origin: 'side', parentSession: 'fallback-root' })
+  const spoofedDescendants = attachDescendantLister(spoofed.host)
+  const spoofedReport = await createUsageTracker(spoofed.host.ctx).report('fallback-root')
+  assert.equal(spoofedDescendants.listDescendants, 1)
+  assert.equal(spoofedReport.totals.totalTokens, 6)
+  assert.deepEqual(spoofedReport.byAgent.map(row => [row.label, row.totalTokens]), [['main', 6]])
+  assert.deepEqual(spoofedReport.warnings, [])
+  assert.equal(spoofed.host.calls.listSessions, 1)
+
+  // External executions hold no local Session: the walker reports them as
+  // leaves and the report skips them without reading or warning.
+  const external = build()
+  const externalDescendants = attachDescendantLister(external.host, {
+    entries: [
+      { kind: 'child', id: 'external-1', parentId: 'fallback-root', depth: 1, mode: 'external', name: 'remote' },
+      { kind: 'child', id: 'fallback-child', parentId: 'fallback-root', depth: 1, mode: 'continuable', name: 'fixer' },
+    ],
+  })
+  const externalReport = await createUsageTracker(external.host.ctx).report('fallback-root')
+  assert.equal(externalDescendants.listDescendants, 1)
+  assert.equal(externalReport.totals.totalTokens, 10)
+  assert.equal(external.host.calls.listSessions, 0)
+  assert.equal(external.host.calls.list, 0)
+  assert.equal(external.host.calls.readEvents, 2)
+  assert.equal(external.host.calls.get, 2)
+  assert.deepEqual(externalReport.warnings, [])
+})
+
 test('log-derived roles, nested descendants, detached callbacks and per-session scope', async () => {
   const rootHeader = header('S-root')
   const root = coldRecord(rootHeader, [
@@ -535,6 +816,24 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
   assert.equal(subtree.judges[0].unreported, 1)
   assert.equal(subtree.judges[0].calls, 0)
   assert.equal(subtree.warnings.length, 0)
+
+  // The same council-shared tree through the rc.4 catalog walker: identical
+  // seat/effort/judge attribution without another whole-corpus listing.
+  const listSessionsBefore = host.calls.listSessions
+  const liveListBefore = host.calls.list
+  const descendants = attachDescendantLister(host)
+  const fastFull = await report('S-root', { refresh: true })
+  assert.deepEqual(fastFull, full)
+  assert.deepEqual(fastFull.byAgent.map(row => [row.label, row.totalTokens]), [
+    ['councillor-alpha', 60],
+    ['explorer', 70],
+    ['main', 20],
+    ['reviewer', 50],
+  ])
+  assert.equal(host.calls.listSessions, listSessionsBefore)
+  assert.equal(host.calls.list, liveListBefore)
+  assert.equal(descendants.listDescendants, 1)
+  assert.equal(fastFull.warnings.length, 0)
 
   dispose()
 })

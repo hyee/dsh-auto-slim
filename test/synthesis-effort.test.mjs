@@ -44,18 +44,51 @@ function createFakeAgent(bus, {
   status = 'running',
   id = 'main-1',
   publishingGuard = false,
+  exposeDeprecatedReads = true,
 } = {}) {
   const initial = { ...selection }
   let current = { ...selection }
   let publishing = false
   const events = []
   const selectCalls = []
+  const deprecatedReads = { snapshotEvents: 0, eventAt: 0, ownEvents: 0 }
   const session = {
     id,
     seq: 0,
-    snapshotEvents(fromSeq = 0) {
-      return events.slice(Number(fromSeq))
+    currentBatchPublication: undefined,
+    async readEvents(fromSeq = 0, toSeqExclusive = session.seq) {
+      return events.slice(Number(fromSeq), Number(toSeqExclusive))
     },
+  }
+  if (exposeDeprecatedReads) {
+    // rc.4 still exposes these deprecated synchronous readers; the module must
+    // not depend on them. Count calls so tests can prove they stay unused.
+    session.snapshotEvents = (fromSeq = 0) => {
+      deprecatedReads.snapshotEvents += 1
+      return events.slice(Number(fromSeq))
+    }
+    session.eventAt = (seq) => {
+      deprecatedReads.eventAt += 1
+      return events[Number(seq)]
+    }
+    session.ownEvents = () => {
+      deprecatedReads.ownEvents += 1
+      return events.slice()
+    }
+  }
+  const publish = (event) => {
+    session.currentBatchPublication = event
+    try {
+      bus.emit('session/event', session, event)
+    } finally {
+      session.currentBatchPublication = undefined
+    }
+  }
+  const append = (type, data) => {
+    const event = { type, seq: session.seq, data }
+    events.push(event)
+    session.seq += 1
+    return event
   }
   const agent = {
     status,
@@ -74,10 +107,7 @@ function createFakeAgent(bus, {
         }
         if (sameSelection(current, candidate)) return
         current = { ...candidate }
-        const event = { type: 'model/selection', seq: session.seq, data: { ...candidate } }
-        events.push(event)
-        session.seq += 1
-        bus.emit('session/event', session, event)
+        publish(append('model/selection', { ...candidate }))
       },
     },
   }
@@ -86,11 +116,17 @@ function createFakeAgent(bus, {
     session,
     events,
     selectCalls,
+    deprecatedReads,
     get current() {
       return { ...current }
     },
     userSelect(next) {
       agent.model.select(next)
+    },
+    appendEvent(type, data = {}) {
+      const event = append(type, data)
+      publish(event)
+      return event
     },
     emitSelectionFromOtherSession(next) {
       bus.emit('session/event', { id: 'other-session' }, {
@@ -107,12 +143,10 @@ function createFakeAgent(bus, {
       })
     },
     turnEndDeferred(reason = 'aborted') {
-      const event = { type: 'turn/end', seq: session.seq, data: { reason: { kind: reason } } }
-      events.push(event)
-      session.seq += 1
+      const event = append('turn/end', { reason: { kind: reason } })
       publishing = true
       try {
-        bus.emit('session/event', session, event)
+        publish(event)
       } finally {
         publishing = false
       }
@@ -149,11 +183,12 @@ async function apply(env, {
   baseline = captureMainSelectionBaseline(env.parent),
   snapshot = { auto: { mode: 'local' } },
   taskText = 'Synthesize the council answer.',
+  signal = undefined,
 } = {}) {
   return applyMainSynthesisEffort({
     ctx: env.ctx,
     parent: env.parent,
-    signal: undefined,
+    signal,
     snapshot,
     llm: env.llm,
     mainEffort,
@@ -162,6 +197,8 @@ async function apply(env, {
   })
 }
 
+const NO_DEPRECATED_READS = { snapshotEvents: 0, eventAt: 0, ownEvents: 0 }
+
 test('council.js re-exports the exact isInternalSelection function', () => {
   assert.equal(exportedInternalSelection, isInternalSelection)
   assert.equal(isInternalSelection(undefined), false)
@@ -169,7 +206,7 @@ test('council.js re-exports the exact isInternalSelection function', () => {
 })
 
 test('internal selection covers apply and restore, but never a user selection', async () => {
-  const env = makeEnv()
+  const env = makeEnv({ exposeDeprecatedReads: false })
   const flags = []
   const off = env.bus.on('session/event', (session, event) => {
     if (session === env.fake.session && event.type === 'model/selection') {
@@ -253,7 +290,7 @@ test('not running, external switches (including ABA), and unsupported efforts sk
     assert.equal(env.bus.total(), 0)
   }
   for (const variant of ['changed', 'aba']) {
-    const env = makeEnv()
+    const env = makeEnv({ exposeDeprecatedReads: false })
     const baseline = captureMainSelectionBaseline(env.parent)
     env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
     if (variant === 'aba') env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
@@ -290,9 +327,10 @@ test('not running, external switches (including ABA), and unsupported efforts sk
 
 test('user selection during synthesis wins including ABA, and other sessions/agents do not interfere', async () => {
   for (const sequence of [['medium'], ['medium', 'high'], ['medium', 'low']]) {
-    const env = makeEnv()
+    const env = makeEnv({ exposeDeprecatedReads: false })
     const result = await apply(env)
     assert.equal(result.applied, true)
+    assert.equal(isInternalSelection(env.parent), true)
     env.fake.turnStopping(true)
     env.fake.emitSelectionFromOtherSession({ provider: 'p', model: 'parent-model', reasoningEffort: 'max' })
     assert.equal(env.fake.current.reasoningEffort, 'high')
@@ -311,7 +349,7 @@ test('user selection during synthesis wins including ABA, and other sessions/age
 })
 
 test('abnormal turn/end restores in a microtask and never appends reentrantly during publication', async () => {
-  const env = makeEnv({ publishingGuard: true })
+  const env = makeEnv({ publishingGuard: true, exposeDeprecatedReads: false })
   const result = await apply(env)
   assert.equal(result.applied, true)
   assert.equal(env.fake.current.reasoningEffort, 'high')
@@ -327,18 +365,239 @@ test('abnormal turn/end restores in a microtask and never appends reentrantly du
 })
 
 test('a second override on the same agent is refused until the active one restores', async () => {
-  const env = makeEnv()
+  const env = makeEnv({ exposeDeprecatedReads: false })
   const first = await apply(env)
   assert.equal(first.applied, true)
+  assert.equal(isInternalSelection(env.parent), true)
   const second = await apply(env, { mainEffort: 'medium' })
   assert.equal(second.applied, false)
   assert.equal(second.info.code, 'EFFORT_ALREADY_ACTIVE')
   assert.equal(env.fake.selectCalls.length, 1)
   env.fake.turnStopping()
   assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(isInternalSelection(env.parent), true)
   const third = await apply(env, { mainEffort: 'medium' })
   assert.equal(third.applied, true)
+  assert.equal(isInternalSelection(env.parent), true)
   env.fake.turnStopping()
   assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(env.bus.total(), 0)
+})
+
+test('deprecated session reads stay unused across apply, restore, and external selections', async () => {
+  const env = makeEnv()
+  const baseline = captureMainSelectionBaseline(env.parent)
+  const result = await apply(env, { baseline })
+  assert.equal(result.applied, true)
+  assert.equal(isInternalSelection(env.parent), true)
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+  assert.equal(isInternalSelection(env.parent), false)
+  env.fake.turnStopping()
+  assert.equal(isInternalSelection(env.parent), false)
+  assert.deepEqual(env.fake.deprecatedReads, NO_DEPRECATED_READS)
+  assert.equal(env.bus.total(), 0)
+})
+
+test('public selection history drives the baseline check: unrelated events are ignored while ABA is detected', async () => {
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const baseline = captureMainSelectionBaseline(env.parent)
+    env.fake.appendEvent('turn/start', { reason: 'unrelated' })
+    const result = await apply(env, { baseline })
+    assert.equal(result.applied, true)
+    assert.deepEqual(env.fake.selectCalls.map(call => call.reasoningEffort), ['high'])
+    assert.equal(isInternalSelection(env.parent), true)
+    env.fake.turnStopping()
+    assert.equal(env.fake.current.reasoningEffort, 'low')
+    assert.equal(env.bus.total(), 0)
+  }
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const baseline = captureMainSelectionBaseline(env.parent)
+    env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+    env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+    const result = await apply(env, { baseline })
+    assert.equal(result.applied, false)
+    assert.equal(result.info.code, 'EXTERNAL_SELECTION_CHANGED')
+    assert.equal(env.fake.selectCalls.length, 2)
+    assert.equal(isInternalSelection(env.parent), false)
+    assert.equal(env.bus.total(), 0)
+  }
+})
+
+test('external selection while synthesis effort is resolving wins, including ABA back to the baseline', async () => {
+  let startedResolve
+  const started = new Promise(resolve => { startedResolve = resolve })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const env = makeEnv({
+    exposeDeprecatedReads: false,
+    llm: {
+      async resolve(config) {
+        startedResolve()
+        await gate
+        return { ...config }
+      },
+    },
+  })
+  const pending = apply(env)
+  await started
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+  release()
+  const result = await pending
+  assert.equal(result.applied, false)
+  assert.equal(result.info.code, 'EXTERNAL_SELECTION_CHANGED')
+  assert.equal(env.fake.selectCalls.length, 2)
+  assert.equal(isInternalSelection(env.parent), false)
+  assert.equal(env.bus.total(), 0)
+})
+
+test('an aborted signal during public history reads stops before selecting and leaks no listeners', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  let readCalls = 0
+  const readEvents = env.fake.session.readEvents
+  env.fake.session.readEvents = async (fromSeq, toSeqExclusive) => {
+    readCalls += 1
+    await gate
+    return readEvents(fromSeq, toSeqExclusive)
+  }
+  const controller = new AbortController()
+  const pending = apply(env, { signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  release()
+  const result = await pending
+  assert.equal(result.aborted, true)
+  assert.equal(result.applied, false)
+  assert.equal(readCalls, 1)
+  assert.equal(env.fake.selectCalls.length, 0)
+  assert.equal(isInternalSelection(env.parent), false)
+  assert.equal(env.bus.total(), 0)
+})
+
+test('cancellation during the listener-backed verification read removes listeners before commit', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  let readCalls = 0
+  const readEvents = env.fake.session.readEvents
+  env.fake.session.readEvents = async (fromSeq, toSeqExclusive) => {
+    readCalls += 1
+    if (readCalls === 2) await gate
+    return readEvents(fromSeq, toSeqExclusive)
+  }
+  const controller = new AbortController()
+  const pending = apply(env, { signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(readCalls, 2)
+  assert.equal(env.bus.total(), 3)
+  controller.abort()
+  release()
+  const result = await pending
+  assert.equal(result.aborted, true)
+  assert.equal(result.applied, false)
+  assert.equal(env.fake.selectCalls.length, 0)
+  assert.equal(isInternalSelection(env.parent), false)
+  assert.equal(env.bus.total(), 0)
+})
+
+test('turn-stopping during the final history read cancels the apply and leaves no override', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  let readCalls = 0
+  const readEvents = env.fake.session.readEvents
+  env.fake.session.readEvents = async (fromSeq, toSeqExclusive) => {
+    readCalls += 1
+    if (readCalls === 2) await gate
+    return readEvents(fromSeq, toSeqExclusive)
+  }
+  const pending = apply(env)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(readCalls, 2)
+  assert.equal(env.bus.total(), 3)
+  env.fake.turnStopping()
+  assert.equal(env.bus.total(), 0)
+  release()
+  const result = await pending
+  assert.equal(result.applied, false)
+  assert.equal(result.aborted, false)
+  assert.equal(result.info.code, 'TURN_ENDED')
+  assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(env.fake.selectCalls.length, 0)
+  assert.equal(isInternalSelection(env.parent), false)
+  assert.equal(env.bus.total(), 0)
+
+  // No active override survived the abandoned apply: a new attempt still works.
+  env.fake.session.readEvents = readEvents
+  const retry = await apply(env)
+  assert.equal(retry.applied, true)
+  env.fake.turnStopping()
+  assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(env.bus.total(), 0)
+})
+
+test('failed history reads fail closed on ABA via the event cursor; rejected selects release all listeners', async () => {
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    env.fake.session.readEvents = async () => {
+      const error = new Error('session history is unavailable')
+      error.code = 'HISTORY_UNAVAILABLE'
+      throw error
+    }
+    const baseline = captureMainSelectionBaseline(env.parent)
+    env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+    env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+    const result = await apply(env, { baseline })
+    assert.equal(result.applied, false)
+    assert.equal(result.info.code, 'EXTERNAL_SELECTION_CHANGED')
+    assert.equal(isInternalSelection(env.parent), false)
+    assert.equal(env.bus.total(), 0)
+  }
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const select = env.parent.model.select
+    env.parent.model.select = (candidate) => {
+      if (candidate.reasoningEffort === 'high') {
+        const error = new Error('host rejected the temporary selection')
+        error.code = 'SELECT_REJECTED'
+        throw error
+      }
+      return select(candidate)
+    }
+    const result = await apply(env)
+    assert.equal(result.applied, false)
+    assert.equal(result.info.code, 'EFFORT_APPLY_FAILED')
+    assert.match(result.info.message, /host rejected the temporary selection/)
+    assert.equal(isInternalSelection(env.parent), false)
+    assert.equal(env.bus.total(), 0)
+  }
+})
+
+test('isInternalSelection classifies published selections regardless of listener order', async () => {
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  const flags = []
+  const off = env.bus.on('session/event', (session, event) => {
+    if (session === env.fake.session && event.type === 'model/selection') {
+      flags.push(isInternalSelection(env.parent))
+    }
+  })
+  const result = await apply(env)
+  assert.equal(result.applied, true)
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+  env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+  env.fake.turnStopping()
+  assert.deepEqual(flags, [true, false, false, false])
+  assert.deepEqual(
+    env.fake.selectCalls.map(call => call.reasoningEffort),
+    ['high', 'medium', 'high', 'low'],
+  )
+  assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(isInternalSelection(env.parent), false)
+  off()
   assert.equal(env.bus.total(), 0)
 })

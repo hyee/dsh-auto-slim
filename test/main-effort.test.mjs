@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mountMainEffort } from '../lib/main-effort.js'
+import { createSessionSettings } from '../lib/session-settings.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -122,6 +123,8 @@ function createSessionStore(initial = {}, { manualFollow = true } = {}) {
     },
     write(sessionId, patch) {
       const next = { ...(overrides.get(sessionId) ?? {}), ...patch }
+      // Match the real session store: an explicit enable starts dynamic Auto.
+      if (patch.enabled === true && patch.mainEffort === undefined) next.mainEffort = 'dynamic'
       overrides.set(sessionId, next)
       if (patch.mainEffort !== undefined || patch.enabled === true) manualSessions.delete(sessionId)
       const effective = store.effectiveConfig(sessionId)
@@ -927,6 +930,256 @@ test('a config change during judgement keeps the started request and applies nex
   dispose()
 })
 
+test('a session-menu effort change during judging supersedes the stale result and delivers once', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const stale = deferred()
+  const peer = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'A1' && options.route.effort === 'dynamic') return stale.promise
+    if (options.task === 'B1') return peer.promise
+    return selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort)
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: a.agent, source: 'startup' })
+  host.emit('agent/created', { agent: b.agent, source: 'startup' })
+
+  const aMessage = userMessage('A1')
+  const bMessage = userMessage('B1')
+  a.agent.followup(aMessage)
+  b.agent.followup(bMessage)
+  await until(() => resolver.calls.length === 2, 'both judgements did not start')
+  const aCall = resolver.calls.find(call => call.task === 'A1')
+  const bCall = resolver.calls.find(call => call.task === 'B1')
+  assert.equal(aCall.route.effort, 'dynamic')
+  assert.equal(bCall.route.effort, 'dynamic')
+
+  store.write('session-a', { mainEffort: 'max' })
+  assert.equal(aCall.signal.aborted, true, 'the stale judgement must be cancelled')
+  assert.equal(aCall.signal.reason?.kind, 'superseded')
+  assert.equal(bCall.signal.aborted, false, 'session B must keep judging')
+  stale.resolve(selectionFromRoute(aCall, 'low'))
+
+  await until(() => resolver.calls.some(call => call.task === 'A1' && call.route.effort === 'max'),
+    'the latest max selection was not evaluated')
+  await until(() => a.delivered.length === 1, 'A message was not delivered')
+  await sleep(20)
+  assert.deepEqual(a.delivered.map(entry => entry.message), [aMessage])
+  assert.deepEqual(a.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  }], 'the stale low result must not be committed after the menu change')
+  assert.deepEqual(store.manualCalls(), [])
+
+  peer.resolve(selectionFromRoute(bCall, 'high'))
+  await until(() => b.delivered.length === 1, 'B was not delivered')
+  assert.deepEqual(b.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  }])
+  dispose()
+})
+
+test('an A→B→A session-menu reselection does not revive the original intent', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const original = deferred()
+  const middle = deferred()
+  let dynamicCalls = 0
+  const resolver = createResolver((options) => {
+    if (options.route.effort === 'dynamic') {
+      dynamicCalls += 1
+      return dynamicCalls === 1 ? original.promise : selectionFromRoute(options, 'high')
+    }
+    if (options.route.effort === 'max') return middle.promise
+    return selectionFromRoute(options, options.route.effort)
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('aba')
+  fixture.agent.followup(message)
+  await until(() => resolver.calls.length === 1, 'the original Auto judgement did not start')
+  const firstSignal = resolver.calls[0].signal
+
+  store.write('session-a', { mainEffort: 'max' })
+  assert.equal(firstSignal.aborted, true)
+  await until(() => resolver.calls.length === 2, 'the max selection was not evaluated')
+  const middleSignal = resolver.calls[1].signal
+  assert.equal(resolver.calls[1].route.effort, 'max')
+
+  store.write('session-a', { mainEffort: 'dynamic' })
+  assert.equal(middleSignal.aborted, true, 'the middle selection must not outlive the reselection')
+  await until(() => resolver.calls.length === 3, 'the reselected Auto intent was not evaluated')
+  assert.equal(resolver.calls[2].route.effort, 'dynamic')
+  original.resolve(selectionFromRoute(resolver.calls[0], 'low'))
+  middle.resolve(selectionFromRoute(resolver.calls[1], 'max'))
+
+  await until(() => fixture.delivered.length === 1, 'the message was not delivered')
+  await sleep(20)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [message])
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  }], 'only the latest Auto intent result may be committed')
+  dispose()
+})
+
+test('a session-menu change while a judged selection waits for idle re-evaluates without a second delivery', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const pending = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'wait' && options.route.effort === 'dynamic') return pending.promise
+    return selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort)
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('wait')
+  fixture.agent.followup(message)
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  fixture.agent.setStatus('running')
+  pending.resolve(selectionFromRoute(resolver.calls[0], 'low'))
+  await sleep(10)
+
+  store.write('session-a', { mainEffort: 'max' })
+  fixture.agent.setStatus('idle')
+
+  await until(() => fixture.delivered.length === 1, 'the message was not delivered')
+  await sleep(20)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [message])
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  }], 'a menu change before preparation must use the latest selection')
+  dispose()
+})
+
+test('a session-menu change during catalog validation cancels the old Auto judgement', async () => {
+  const host = createHost()
+  const gate = deferred()
+  let catalogCalls = 0
+  const llm = createLlm({
+    catalog: () => {
+      catalogCalls += 1
+      return catalogCalls === 1 ? gate.promise : true
+    },
+  })
+  llm.resolveModelInfo = async () => ({
+    reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+  })
+  host.ctx.llm = llm
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000, mode: 'local' } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const dispose = mount(host, store)
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('fix a typo'))
+  await until(() => catalogCalls === 1, 'catalog validation did not start')
+  store.write('session-a', { mainEffort: 'max' })
+  gate.resolve(true)
+
+  await until(() => fixture.delivered.length === 1, 'the message was not delivered')
+  await sleep(20)
+  assert.equal(fixture.delivered.length, 1)
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  }], 'catalog validation for the old Auto intent must not commit its low result')
+  dispose()
+})
+
+test('a session-menu change during selection validation invalidates the old selection before commit', async () => {
+  const host = createHost()
+  let selectedConfigSignal
+  let validationStarted = false
+  const gate = deferred()
+  const llm = createLlm({
+    resolveConfig: async (config, signal) => {
+      if (!validationStarted) {
+        validationStarted = true
+        selectedConfigSignal = signal
+        await gate.promise
+      }
+      return { ...config }
+    },
+  })
+  host.ctx.llm = llm
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const message = userMessage('validating')
+  fixture.agent.followup(message)
+  await waitFor(() => validationStarted, 'selection validation did not start')
+  store.write('session-a', { mainEffort: 'low' })
+  assert.equal(selectedConfigSignal.aborted, true, 'the pre-commit validation must be cancelled')
+  assert.equal(selectedConfigSignal.reason?.kind, 'superseded')
+  gate.resolve()
+
+  await until(() => fixture.delivered.length === 1, 'the message was not delivered')
+  await sleep(20)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [message])
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'low',
+  }], 'only the latest menu intent may be selected after pre-commit validation')
+  dispose()
+})
+
+test('a session-menu change during the synchronous model.select commit is not rewritten', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const originalSelect = fixture.agent.model.select
+  fixture.agent.model.select = function selectAtBoundary(next) {
+    const result = originalSelect.call(this, next)
+    // A menu write racing exactly with the committed selection.
+    store.write('session-a', { mainEffort: 'low' })
+    return result
+  }
+  const resolver = createResolver(options => selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('committed'))
+  await until(() => fixture.delivered.length === 1, 'the committed message was not delivered')
+  await sleep(20)
+  assert.equal(fixture.delivered.length, 1)
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  }], 'a selection already passed to model.select must not be rewritten or re-judged')
+  assert.deepEqual(store.manualCalls(), [], 'our own commit is not an external takeover')
+
+  fixture.agent.followup(userMessage('next'))
+  await until(() => fixture.delivered.length === 2, 'the next message was not delivered')
+  assert.deepEqual(fixture.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'low',
+  }, 'the next request uses the latest menu selection')
+  dispose()
+})
+
 test('a save before manual takeover does not count as a post-takeover reconfiguration', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()
@@ -1004,7 +1257,7 @@ test('role, council and other unrelated configuration saves do not lift manual t
   dispose()
 })
 
-test('default-materialized auto settings do not lift manual takeover, but meaningful auto and enabled changes do', async () => {
+test('auto parameter tuning does not lift manual takeover; a global enable change still does for legacy stores', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()
   const store = createStore({ mainEffort: 'max' })
@@ -1015,29 +1268,76 @@ test('default-materialized auto settings do not lift manual takeover, but meanin
 
   const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
   fixture.agent.model.select(manual)
-  store.set({ auto: { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
-  let before = resolver.calls.length
-  fixture.agent.followup(userMessage('after default save'))
-  assert.equal(fixture.delivered.length, 1)
-  assert.equal(resolver.calls.length, before, 'materialized defaults are not a meaningful change')
-
-  store.set({ auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
-  fixture.agent.followup(userMessage('after auto change'))
-  await until(() => fixture.delivered.length === 2, 'a meaningful auto change did not resume auto')
-  assert.equal(resolver.calls.length, before + 1)
-  assert.equal(resolver.calls.at(-1).route.effort, 'max')
+  const before = resolver.calls.length
+  for (const auto of [
+    { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local' },
+    { mode: 'local', judgeModel: 'model', timeoutMs: 7000, failure: 'local' },
+    { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' },
+    { mode: 'model', judgeModel: { provider: 'p', model: 'judge' }, timeoutMs: 9000, failure: 'local' },
+  ]) {
+    store.set({ auto })
+    fixture.agent.followup(userMessage('after auto tuning'))
+  }
+  assert.equal(fixture.delivered.length, 4)
+  assert.equal(resolver.calls.length, before, 'auto tuning must not resume automatic selection')
+  assert.deepEqual(fixture.selections, [manual])
 
   fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
   store.set({ enabled: false })
-  before = resolver.calls.length
   fixture.agent.followup(userMessage('while disabled'))
-  assert.equal(fixture.delivered.length, 3)
+  assert.equal(fixture.delivered.length, 5)
   assert.equal(resolver.calls.length, before, 'disabled configuration passes through')
 
   store.set({ enabled: true })
   fixture.agent.followup(userMessage('after enable'))
-  await until(() => fixture.delivered.length === 4, 'the enabled change did not resume auto')
+  await until(() => fixture.delivered.length === 6, 'the enabled change did not resume auto')
   assert.equal(resolver.calls.length, before + 1)
+  dispose()
+})
+
+test('session manual takeover survives tuning and global defaults until this session reselects', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
+  fixture.agent.model.select(manual)
+  assert.deepEqual(store.manualCalls(), ['session-a'])
+
+  // Global parameter tuning and default changes are not a session takeover.
+  store.setGlobal({ auto: { mode: 'model', judgeModel: 'model', timeoutMs: 7000, failure: 'default' } })
+  store.setGlobal({ enabled: false, mainEffort: 'max' })
+  store.setGlobal({ enabled: true, mainEffort: 'dynamic' })
+  const before = resolver.calls.length
+  fixture.agent.followup(userMessage('still manual'))
+  assert.equal(fixture.delivered.length, 1)
+  assert.equal(resolver.calls.length, before, 'global tuning must not restore automatic selection')
+  assert.deepEqual(fixture.selections, [manual])
+  assert.deepEqual(store.manualCalls(), ['session-a'])
+
+  // Explicitly choosing a manual level in this session takes effect at once.
+  store.write('session-a', { mainEffort: 'max' })
+  fixture.agent.followup(userMessage('explicit max'))
+  await until(() => fixture.delivered.length === 2, 'explicit session max was not applied')
+  assert.equal(resolver.calls.at(-1).route.effort, 'max')
+  assert.deepEqual(fixture.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  })
+
+  // Take over again, then switch this session off and on to restore Auto.
+  fixture.agent.model.select(manual)
+  assert.equal(store.manualCalls().length, 2)
+  store.write('session-a', { enabled: false })
+  store.write('session-a', { enabled: true })
+  fixture.agent.followup(userMessage('after session toggle'))
+  await until(() => fixture.delivered.length === 3, 'this session toggle did not restore Auto')
+  assert.equal(resolver.calls.at(-1).route.effort, 'dynamic')
   dispose()
 })
 
@@ -1528,6 +1828,85 @@ test('the session-menu subscription is released on mount disposal', () => {
   dispose()
   assert.equal(store.subscriberCount(), 0)
   assert.equal(store.offCalls(), 1)
+})
+
+test('the mounted controller validates session efforts through the active Agent and llm', async () => {
+  const host = createHost()
+  const llm = createLlm({
+    resolveConfig: async (config) => {
+      const effort = config.reasoningEffort
+      if (effort === 'medium') throw new Error('catalog unavailable')
+      if (effort !== undefined && !['low', 'high', 'ultra-native'].includes(effort)) {
+        const error = new Error(`unsupported ${effort}`)
+        error.code = 'UNSUPPORTED_REASONING_EFFORT'
+        throw error
+      }
+      return { ...config }
+    },
+  })
+  host.ctx.llm = llm
+  const base = createStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const settings = createSessionSettings(base)
+  const dispose = mount(host, settings)
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+
+  assert.equal(await settings.validateMainEffort('session-a', 'high'), 'pending')
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+  assert.equal(await settings.validateMainEffort('session-a', 'high'), 'supported')
+  assert.equal(await settings.validateMainEffort('session-a', 'ultra-native'), 'supported',
+    'adapter-supported levels are not limited to a hardcoded list')
+  assert.equal(await settings.validateMainEffort('session-a', 'auto'), 'unsupported',
+    'native auto is an adapter level, not a plugin policy')
+  assert.equal(await settings.validateMainEffort('session-a', 'medium'), 'unavailable')
+  assert.equal(await settings.validateMainEffort('session-a', 'dynamic'), 'supported')
+  assert.equal(await settings.validateMainEffort('session-a', 'follow'), 'supported')
+  dispose()
+  assert.equal(await settings.validateMainEffort('session-a', 'high'), 'unavailable')
+})
+
+test('request-time effort revalidation marks failures visible and never selects a fallback', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const base = createStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const settings = createSessionSettings(base)
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  let unsupported = false
+  const resolver = createResolver((options) => {
+    if (options.route.effort === 'auto' && unsupported) {
+      const error = new Error('auto is not supported by the new model')
+      error.code = 'UNSUPPORTED_REASONING_EFFORT'
+      throw error
+    }
+    return selectionFromRoute(options, options.route.effort === 'dynamic' ? 'high' : options.route.effort)
+  })
+  const dispose = mount(host, settings, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  settings.setSession('session-a', { mainEffort: 'auto' })
+  settings.reportEffortStatus('session-a', 'auto', 'pending')
+  assert.equal(settings.effortStatusOf('session-a'), 'pending')
+  fixture.agent.followup(userMessage('first'))
+  await until(() => fixture.delivered.length === 1, 'the first auto message was not delivered')
+  await sleep(20)
+  assert.equal(settings.effortStatusOf('session-a'), undefined, 'a successful application clears pending')
+  assert.deepEqual(fixture.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'auto',
+  }])
+
+  // A model switch re-validates before the next request and surfaces failure.
+  unsupported = true
+  fixture.agent.followup(userMessage('after model switch'))
+  await until(() => fixture.delivered.length === 2, 'the failed message was not delivered')
+  await sleep(20)
+  assert.equal(fixture.delivered.length, 2)
+  assert.equal(fixture.selections.length, 1, 'a failed revalidation must not select a fallback')
+  assert.equal(settings.effortStatusOf('session-a'), 'failed')
+
+  settings.setSession('session-a', { mainEffort: 'dynamic' })
+  assert.equal(settings.effortStatusOf('session-a'), undefined, 'a new session selection clears the old failure')
+  dispose()
 })
 
 test('a session settings store without current() is supported through effectiveConfig', async () => {

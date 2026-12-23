@@ -825,6 +825,99 @@ test('a blank seat completion is an explicit failure that retries once', async (
   }
 })
 
+test('INVALID_ACTIVATION is never reported as success and leaves no phantom child or task lock', async () => {
+  for (const useMain of [true, false]) {
+    for (const variant of ['missing-dispose', 'bad-child-id']) {
+      let invalid = true
+      let disposed = 0
+      const env = environment({
+        config: councilSnapshot({
+          useMain,
+          seats: { gamma: seat({ enabled: false }) },
+          ...(useMain ? { synthesizer: null } : {}),
+        }),
+        host: {
+          start(spec, tools) {
+            const text = spec.prompt[0].text
+            if (!text.includes('Council seat ')) return settledActivation(spec.childId, 'SYNTHESIS SHOULD NOT RUN')
+            if (invalid && text.includes('Council seat alpha')) {
+              tools.manual()
+              if (variant === 'missing-dispose') {
+                return {
+                  childId: spec.childId,
+                  result: Promise.resolve({
+                    output: [{ type: 'text', text: 'PHANTOM_ALPHA' }],
+                    stopReason: 'completed',
+                  }),
+                }
+              }
+              let settle
+              const result = new Promise((resolve) => { settle = resolve })
+              return {
+                childId: 42,
+                result,
+                async dispose() {
+                  disposed += 1
+                  settle({ output: [], stopReason: 'aborted' })
+                },
+              }
+            }
+            return settledActivation(spec.childId, text.includes('Council seat alpha') ? 'ALPHA OK' : 'BETA OK')
+          },
+        },
+      })
+
+      const label = `${useMain ? 'main' : 'independent'}/${variant}`
+      const result = await env.council.execute(env.parent, { question: `phantom ${label}` })
+
+      // Failure is reported honestly; no branch may present this as a completed
+      // council or a ready_for_main result.
+      assert.equal(result.status, 'failed', label)
+      assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', label)
+      assert.equal(result.text, undefined, label)
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(alpha.status, 'unverified', label)
+      assert.equal(alpha.started, true, label)
+      assert.equal(alpha.verifiedTerminal, false, label)
+      assert.equal(alpha.code, 'INVALID_ACTIVATION', label)
+      assert.equal(alpha.childId, undefined, label)
+      assert.equal(alpha.attempts, 1, label)
+      assert.equal(result.seats.find(entry => entry.id === 'beta').status, 'completed', label)
+      assert.equal(
+        env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')),
+        false,
+        label,
+      )
+      assert.equal(disposed, variant === 'bad-child-id' ? 1 : 0, label)
+
+      // The reserved id from the failed start is forgotten: it cannot be
+      // looked up or continued as a phantom child, while the real completed
+      // sibling keeps its identity.
+      const alphaClaim = env.registry.calls.claim.find(entry => entry.role === 'councillor-alpha')
+      const betaClaim = env.registry.calls.claim.find(entry => entry.role === 'councillor-beta')
+      assert.equal(env.registry.calls.forget.includes(alphaClaim.childId), true, label)
+      assert.equal(env.registry.inner.lookup(alphaClaim.childId), undefined, label)
+      assert.throws(
+        () => env.registry.inner.resume(alphaClaim.childId, {
+          parentId: env.parent.session.id,
+          role: 'councillor-alpha',
+          prompt: 'continue the phantom child',
+        }),
+        error => error.code === 'CHILD_NOT_FOUND',
+        label,
+      )
+      assert.equal(env.registry.inner.lookup(betaClaim.childId)?.role, 'councillor-beta', label)
+
+      // No active task lock remains from the failed attempt: the same council
+      // question runs again to a real terminal state.
+      invalid = false
+      const second = await env.council.execute(env.parent, { question: `phantom ${label}` })
+      assert.equal(second.status, useMain ? 'ready_for_main' : 'completed', label)
+      assert.equal(env.events.total(), 0, label)
+    }
+  }
+})
+
 test('independent mode synthesizes with one valid seat, preserves failures, and marks the single opinion', async () => {
   const env = environment({
     config: councilSnapshot({

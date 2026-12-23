@@ -83,7 +83,7 @@ function blockedStream(reason) {
     yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROBE_BLOCKED', message: `auto probe blocked ${reason}` } } }
   })()
 }
-function createMockAdapter(LlmAdapter, calls, gateQueue) {
+function createMockAdapter(LlmAdapter, calls, gateQueue, judgeGateQueue) {
   return new (class AutoProbeAdapter extends LlmAdapter {
     async listModels(provider) {
       return Object.entries(MODELS).map(([id]) => ({ provider, id, name: id, description: 'auto probe in-memory mock' }))
@@ -109,6 +109,12 @@ function createMockAdapter(LlmAdapter, calls, gateQueue) {
       })
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`auto probe mock adapter received non-local provider "${String(options?.provider)}"`)
       if (judge) {
+        const judgeGate = judgeGateQueue.shift()
+        if (judgeGate !== undefined) {
+          judgeGate.model = options?.model
+          judgeGate.markEntered(options?.sessionId)
+          await judgeGate.awaitRelease
+        }
         const text = options?.model === JUDGE_A ? 'low' : options?.model === JUDGE_B ? 'high' : undefined
         if (text === undefined) throw new Error(`auto probe judge model ${JSON.stringify(options?.model)} is not A or B`)
         yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -142,6 +148,7 @@ export async function probeAuto(ctx, hostRequire) {
   const evidence = []
   const gates = []
   const gateQueue = []
+  const judgeGateQueue = []
   const turns = []
   const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false, auxiliaryBlocked: false }
   let parentHandle
@@ -160,6 +167,8 @@ export async function probeAuto(ctx, hostRequire) {
   let offEvidence
   let offGuard
   let disposeAdapter
+  let menuDuringJudge = null
+  let manualAfterTimeoutTune = null
   const toolVisibility = { pluginTools: [...PLUGIN_TOOLS], aInitial: null, aOff: null, aOn: null, bOn: null, bAfter: null }
 
   try {
@@ -182,7 +191,7 @@ export async function probeAuto(ctx, hostRequire) {
       return blockedStream(provider !== MOCK_PROVIDER ? 'non-local provider' : hasPurpose ? 'auxiliary purpose' : 'unmarked session request')
     }, { global: true, prepend: true })
 
-    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue))
+    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, judgeGateQueue))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
       if (record !== null && typeof record === 'object') evidence.push({ ...record })
@@ -270,7 +279,7 @@ export async function probeAuto(ctx, hostRequire) {
       const actorName = options.actor ?? (actor === parent ? 'A' : 'B')
       const sessionMode = options.sessionMode ?? (noJudge ? 'manual' : 'dynamic')
       const beforeCalls = calls.length
-      const beforeEvents = actor.session.snapshotEvents().length
+      const beforeEvents = actor.session.seq
       const beforeEvidence = evidence.length
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -304,7 +313,7 @@ export async function probeAuto(ctx, hostRequire) {
       }
       gate.release()
       await withTimeout(actor.whenIdle(), TURN_TIMEOUT_MS, `auto ${label} idle`)
-      const events = actor.session.snapshotEvents().slice(beforeEvents)
+      const events = await actor.session.readEvents(beforeEvents)
       const headerEvent = events.find(event => event.type === 'request/header')
       const headerRoute = projectRoute(headerEvent?.data?.header?.config)
       const turnEvidence = evidence.slice(beforeEvidence).filter(record => record.sessionId === sessionId)
@@ -440,6 +449,220 @@ export async function probeAuto(ctx, hostRequire) {
       expect(getConfigStore(currentEntry?.fiber?.ctx) === store, 'config store replaced after session settings')
       expect(agents.get(parentSessionId) === parent && agents.get(peerSessionId) === peer,
         'agents changed after session settings')
+
+      // B03: while the dynamic Auto judgement is pending, a session-menu write
+      // to a manual tier must discard the stale low result and decide the held
+      // message once under the latest choice, at every observable layer.
+      await setAuto(JUDGE_A)
+      const b03BeforeFailures = failures.length
+      const b03BeforeCalls = calls.length
+      const b03BeforeEvents = parent.session.seq
+      const b03BeforeEvidence = evidence.length
+      const b03MenuBefore = await readSession('B03 before menu change', parentSessionId)
+      expect(b03MenuBefore?.enabled === true && b03MenuBefore?.mainEffort === 'dynamic',
+        `B03 menu before change: ${JSON.stringify(b03MenuBefore)}, expected enabled dynamic`)
+      const b03JudgeEntered = Promise.withResolvers()
+      const b03JudgeRelease = Promise.withResolvers()
+      const b03JudgeGate = {
+        sessionId: undefined,
+        model: undefined,
+        entered: b03JudgeEntered.promise,
+        awaitRelease: b03JudgeRelease.promise,
+        markEntered(sessionId) { b03JudgeGate.sessionId = sessionId; b03JudgeEntered.resolve() },
+        release: b03JudgeRelease.resolve,
+      }
+      const b03MainEntered = Promise.withResolvers()
+      const b03MainRelease = Promise.withResolvers()
+      const b03MainGate = {
+        sessionId: undefined,
+        entered: b03MainEntered.promise,
+        awaitRelease: b03MainRelease.promise,
+        markEntered(sessionId) { b03MainGate.sessionId = sessionId; b03MainEntered.resolve() },
+        release: b03MainRelease.resolve,
+      }
+      gates.push(b03JudgeGate, b03MainGate)
+      judgeGateQueue.push(b03JudgeGate)
+      gateQueue.push(b03MainGate)
+      parent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'auto probe b03 menu change during judge' }],
+        source: { kind: 'user' },
+      }))
+      await withTimeout(b03JudgeGate.entered, TURN_TIMEOUT_MS, 'B03 judge call')
+      expect(b03JudgeGate.sessionId === undefined, `B03 judge call carried sessionId ${JSON.stringify(b03JudgeGate.sessionId)}`)
+      expect(b03JudgeGate.model === JUDGE_A, `B03 judge model ${JSON.stringify(b03JudgeGate.model)}, expected ${JUDGE_A}`)
+      await setSession('B03 menu max during judge', parentSessionId, { mainEffort: 'max' })
+      const b03MenuAfter = await readSession('B03 after menu max', parentSessionId)
+      expect(b03MenuAfter?.enabled === true && b03MenuAfter?.mainEffort === 'max',
+        `B03 menu after change: ${JSON.stringify(b03MenuAfter)}, expected enabled max`)
+      b03JudgeGate.release()
+      await withTimeout(b03MainEntered.promise, TURN_TIMEOUT_MS, 'B03 main request after menu max')
+      expect(b03MainGate.sessionId === parentSessionId,
+        `B03 main request paused for ${JSON.stringify(b03MainGate.sessionId)}, expected ${JSON.stringify(parentSessionId)}`)
+      b03MainGate.release()
+      await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'B03 idle after main request')
+
+      const b03Calls = calls.slice(b03BeforeCalls)
+      const b03JudgeCalls = b03Calls.filter(call => call.judge === true)
+      const b03MainCalls = b03Calls.filter(call => call.sessionId === parentSessionId)
+      const b03Events = await parent.session.readEvents(b03BeforeEvents)
+      const b03UserMessages = b03Events.filter(event => event.type === 'user/message')
+      const b03SelectionEvents = b03Events
+        .filter(event => event.type === 'model/selection').map(event => projectRoute(event.data))
+      const b03HeaderEvents = b03Events
+        .filter(event => event.type === 'request/header').map(event => projectRoute(event.data?.header?.config))
+      const b03Evidence = evidence.slice(b03BeforeEvidence).filter(record => record.sessionId === parentSessionId)
+      const b03EvidenceSelections = b03Evidence.filter(record => record.event === 'model/selection').map(projectRoute)
+      const b03EvidenceHeaders = b03Evidence.filter(record => record.event === 'request/header').map(projectRoute)
+      const b03EvidenceStreams = b03Evidence.filter(record => record.event === 'llm/stream').map(projectRoute)
+      const b03Expected = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'max' }
+      const b03Current = projectRoute(parent.model.current())
+      expect(b03JudgeCalls.length === 1, `B03 judge calls ${b03JudgeCalls.length}, expected 1`)
+      expect(b03JudgeCalls[0]?.model === JUDGE_A, `B03 judge call model ${JSON.stringify(b03JudgeCalls[0]?.model)}, expected ${JUDGE_A}`)
+      expect(b03MainCalls.length === 1, `B03 adapter main calls ${b03MainCalls.length}, expected 1`)
+      expectRoute(projectRoute(b03MainCalls[0]), b03Expected, 'B03 adapter')
+      expect(b03UserMessages.length === 1, `B03 user messages delivered ${b03UserMessages.length}, expected 1`)
+      expect(b03SelectionEvents.length === 1, `B03 session model/selection events ${b03SelectionEvents.length}, expected 1`)
+      expectRoute(b03SelectionEvents[0], b03Expected, 'B03 session model/selection')
+      expect(b03HeaderEvents.length === 1, `B03 session request/header events ${b03HeaderEvents.length}, expected 1`)
+      expectRoute(b03HeaderEvents[0], b03Expected, 'B03 session request/header')
+      expect(b03EvidenceSelections.length === 1, `B03 evidence model/selection records ${b03EvidenceSelections.length}, expected 1`)
+      expectRoute(b03EvidenceSelections[0], b03Expected, 'B03 evidence model/selection')
+      expect(b03EvidenceHeaders.length === 1, `B03 evidence request/header records ${b03EvidenceHeaders.length}, expected 1`)
+      expectRoute(b03EvidenceHeaders[0], b03Expected, 'B03 evidence request/header')
+      expect(b03EvidenceStreams.length === 1, `B03 evidence llm/stream records ${b03EvidenceStreams.length}, expected 1`)
+      expectRoute(b03EvidenceStreams[0], b03Expected, 'B03 evidence llm/stream')
+      expectRoute(b03Current, b03Expected, 'B03 current selection')
+      menuDuringJudge = {
+        pass: failures.length === b03BeforeFailures,
+        sessionId: parentSessionId,
+        menuBefore: b03MenuBefore,
+        menuAfter: b03MenuAfter,
+        expected: b03Expected,
+        judgeCalls: b03JudgeCalls.map(call => ({ provider: call.provider, model: call.model, sessionId: call.sessionId ?? null })),
+        adapterMainCalls: b03MainCalls.map(call => projectRoute(call) ?? null),
+        userMessages: b03UserMessages.length,
+        sessionModelSelections: b03SelectionEvents,
+        sessionRequestHeaders: b03HeaderEvents,
+        evidenceModelSelections: b03EvidenceSelections,
+        evidenceRequestHeaders: b03EvidenceHeaders,
+        evidenceStreams: b03EvidenceStreams,
+        current: b03Current,
+        ...(failures.length > b03BeforeFailures ? { failures: failures.slice(b03BeforeFailures) } : {}),
+      }
+
+      // B04: after a host-side manual selection takes over, tuning only the
+      // Auto judge timeout must not resume judging. The next real request
+      // stays on the manual tier with the menu still reporting follow.
+      await setSession('B04 reset A to dynamic', parentSessionId, { mainEffort: 'dynamic' })
+      const b04BeforeFailures = failures.length
+      const b04MenuBefore = await readSession('B04 before host manual selection', parentSessionId)
+      expect(b04MenuBefore?.enabled === true && b04MenuBefore?.mainEffort === 'dynamic',
+        `B04 menu before manual selection: ${JSON.stringify(b04MenuBefore)}, expected enabled dynamic`)
+      const b04BeforeCalls = calls.length
+      const b04BeforeEvents = parent.session.seq
+      const b04BeforeEvidence = evidence.length
+      parent.model.select({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'high' })
+      await new Promise(resolve => setTimeout(resolve, MANUAL_SETTLE_MS))
+      expect(calls.length === b04BeforeCalls, 'B04 host manual selection triggered an LLM call')
+      const b04MenuManual = await readSession('B04 after host manual selection', parentSessionId)
+      expect(b04MenuManual?.enabled === true && b04MenuManual?.mainEffort === 'follow',
+        `B04 menu after host manual selection: ${JSON.stringify(b04MenuManual)}, expected enabled follow`)
+      const b04ConfigBeforeTune = structuredClone(store.current())
+      const b04CallsBeforeTune = calls.length
+      await withTimeout(Promise.resolve().then(() => entry.update({
+        config: {
+          ...store.current(),
+          auto: { ...store.current().auto, timeoutMs: 7000 },
+        },
+      })), TURN_TIMEOUT_MS, 'B04 Auto timeout update')
+      expect(calls.length === b04CallsBeforeTune, 'B04 Auto timeout update triggered an LLM call')
+      assertNoRemount()
+      const b04ConfigAfterTune = store.current()
+      expect(b04ConfigBeforeTune.auto?.timeoutMs === 5000,
+        `B04 Auto timeout before tune ${JSON.stringify(b04ConfigBeforeTune.auto?.timeoutMs)}, expected 5000`)
+      expect(b04ConfigAfterTune.auto?.timeoutMs === 7000,
+        `B04 Auto timeout after tune ${JSON.stringify(b04ConfigAfterTune.auto?.timeoutMs)}, expected 7000`)
+      expect(b04ConfigAfterTune.enabled === b04ConfigBeforeTune.enabled,
+        'B04 timeout tune changed enabled')
+      expect(b04ConfigAfterTune.mainEffort === b04ConfigBeforeTune.mainEffort,
+        'B04 timeout tune changed mainEffort')
+      const b04MenuTuned = await readSession('B04 after Auto timeout tune', parentSessionId)
+      expect(b04MenuTuned?.enabled === true && b04MenuTuned?.mainEffort === 'follow',
+        `B04 menu after timeout tune: ${JSON.stringify(b04MenuTuned)}, expected enabled follow`)
+
+      const b04Entered = Promise.withResolvers()
+      const b04Release = Promise.withResolvers()
+      const b04Gate = {
+        sessionId: undefined,
+        entered: b04Entered.promise,
+        awaitRelease: b04Release.promise,
+        markEntered(sessionId) { b04Gate.sessionId = sessionId; b04Entered.resolve() },
+        release: b04Release.resolve,
+      }
+      gates.push(b04Gate)
+      gateQueue.push(b04Gate)
+      parent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'auto probe b04 timeout tune keeps manual selection' }],
+        source: { kind: 'user' },
+      }))
+      await withTimeout(b04Gate.entered, TURN_TIMEOUT_MS, 'B04 main request after timeout tune')
+      expect(b04Gate.sessionId === parentSessionId,
+        `B04 main request paused for ${JSON.stringify(b04Gate.sessionId)}, expected ${JSON.stringify(parentSessionId)}`)
+      b04Gate.release()
+      await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'B04 idle after main request')
+
+      const b04Calls = calls.slice(b04BeforeCalls)
+      const b04JudgeCalls = b04Calls.filter(call => call.judge === true)
+      const b04MainCalls = b04Calls.filter(call => call.sessionId === parentSessionId)
+      const b04Events = await parent.session.readEvents(b04BeforeEvents)
+      const b04UserMessages = b04Events.filter(event => event.type === 'user/message')
+      const b04SelectionEvents = b04Events
+        .filter(event => event.type === 'model/selection').map(event => projectRoute(event.data))
+      const b04HeaderEvents = b04Events
+        .filter(event => event.type === 'request/header').map(event => projectRoute(event.data?.header?.config))
+      const b04Evidence = evidence.slice(b04BeforeEvidence).filter(record => record.sessionId === parentSessionId)
+      const b04EvidenceSelections = b04Evidence.filter(record => record.event === 'model/selection').map(projectRoute)
+      const b04EvidenceHeaders = b04Evidence.filter(record => record.event === 'request/header').map(projectRoute)
+      const b04EvidenceStreams = b04Evidence.filter(record => record.event === 'llm/stream').map(projectRoute)
+      const b04Expected = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'high' }
+      const b04Current = projectRoute(parent.model.current())
+      expect(b04JudgeCalls.length === 0, `B04 judge calls ${b04JudgeCalls.length}, expected 0`)
+      expect(b04MainCalls.length === 1, `B04 adapter main calls ${b04MainCalls.length}, expected 1`)
+      expectRoute(projectRoute(b04MainCalls[0]), b04Expected, 'B04 adapter')
+      expect(b04UserMessages.length === 1, `B04 user messages delivered ${b04UserMessages.length}, expected 1`)
+      expect(b04SelectionEvents.length === 1, `B04 session model/selection events ${b04SelectionEvents.length}, expected 1`)
+      expectRoute(b04SelectionEvents[0], b04Expected, 'B04 session model/selection')
+      expect(b04HeaderEvents.length === 1, `B04 session request/header events ${b04HeaderEvents.length}, expected 1`)
+      expectRoute(b04HeaderEvents[0], b04Expected, 'B04 session request/header')
+      expect(b04EvidenceSelections.length === 1, `B04 evidence model/selection records ${b04EvidenceSelections.length}, expected 1`)
+      expectRoute(b04EvidenceSelections[0], b04Expected, 'B04 evidence model/selection')
+      expect(b04EvidenceHeaders.length === 1, `B04 evidence request/header records ${b04EvidenceHeaders.length}, expected 1`)
+      expectRoute(b04EvidenceHeaders[0], b04Expected, 'B04 evidence request/header')
+      expect(b04EvidenceStreams.length === 1, `B04 evidence llm/stream records ${b04EvidenceStreams.length}, expected 1`)
+      expectRoute(b04EvidenceStreams[0], b04Expected, 'B04 evidence llm/stream')
+      expectRoute(b04Current, b04Expected, 'B04 current selection')
+      manualAfterTimeoutTune = {
+        pass: failures.length === b04BeforeFailures,
+        sessionId: parentSessionId,
+        menuBefore: b04MenuBefore,
+        menuAfterManual: b04MenuManual,
+        menuAfterTune: b04MenuTuned,
+        timeoutBefore: b04ConfigBeforeTune.auto?.timeoutMs ?? null,
+        timeoutAfter: b04ConfigAfterTune.auto?.timeoutMs ?? null,
+        enabledUnchanged: b04ConfigAfterTune.enabled === b04ConfigBeforeTune.enabled,
+        mainEffortUnchanged: b04ConfigAfterTune.mainEffort === b04ConfigBeforeTune.mainEffort,
+        expected: b04Expected,
+        judgeCalls: b04JudgeCalls.map(call => ({ provider: call.provider, model: call.model, sessionId: call.sessionId ?? null })),
+        adapterMainCalls: b04MainCalls.map(call => projectRoute(call) ?? null),
+        userMessages: b04UserMessages.length,
+        sessionModelSelections: b04SelectionEvents,
+        sessionRequestHeaders: b04HeaderEvents,
+        evidenceModelSelections: b04EvidenceSelections,
+        evidenceRequestHeaders: b04EvidenceHeaders,
+        evidenceStreams: b04EvidenceStreams,
+        current: b04Current,
+        ...(failures.length > b04BeforeFailures ? { failures: failures.slice(b04BeforeFailures) } : {}),
+      }
     }
 
     let guardCheckBlocked = false
@@ -485,6 +708,8 @@ export async function probeAuto(ctx, hostRequire) {
     parent: { sessionId: parentSessionId ?? null, executionModel: EXEC_MODEL },
     peer: { sessionId: peerSessionId ?? null, executionModel: EXEC_MODEL },
     sessionSettings: sessionSettingsReport,
+    menuDuringJudge,
+    manualAfterTimeoutTune,
     toolVisibility,
     turns,
     guard: {
@@ -496,6 +721,8 @@ export async function probeAuto(ctx, hostRequire) {
     notes: [
       'Auto judge calls are independent no-sessionId calls; main execution calls are marked agent-loop requests for the selected session.',
       'The probe waits for the actual main request at the mock adapter, then releases it and waits for idle; it does not rely on whenIdle() alone.',
+      'B03 pauses the real Auto judge adapter call, writes the session-menu max selection through setSession(), then releases the stale low judge and checks model/selection, request/header, llm/stream, the adapter main request, and user/message delivery exactly once.',
+      'B04 selects high through the host Agent, changes only auto.timeoutMs from 5000 to 7000 through the entry config, then checks the menu still reports follow and the next request stays high with no judge call and a single delivery.',
       'Session-scoped settings come from getSessionSettings(entry.fiber.ctx); A off/B on is checked at the actual tools surface, and the global ConfigStore is verified unchanged.',
       'No external provider or network; the mock adapter and global llm/stream guard keep all calls local.',
     ],

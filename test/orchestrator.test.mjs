@@ -203,13 +203,6 @@ function createHarness(options = {}) {
           entry.active = false
         }
       },
-      restrict(filter) {
-        const entry = { filter, active: true }
-        state.restrictions.push(entry)
-        return () => {
-          entry.active = false
-        }
-      },
       getAll(scope) {
         state.getAllCalls.push(scope)
         if (agentOptions.getAll === 'throw') throw new Error('no selected root')
@@ -229,6 +222,16 @@ function createHarness(options = {}) {
         }
         return [...new Set(names)].map(name => ({ name }))
       },
+    }
+    if (agentOptions.restrict !== 'missing') {
+      agentTools.restrict = (filter) => {
+        if (agentOptions.restrict === 'throw') throw new Error('restriction service unavailable')
+        const entry = { filter, active: true }
+        state.restrictions.push(entry)
+        return () => {
+          entry.active = false
+        }
+      }
     }
     if (agentOptions.guard !== 'missing') {
       agentTools.guard = (fn) => {
@@ -369,6 +372,20 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.parameters.inheritContext.description, /rejected/i)
   assert.match(definition.parameters.role.description, /librarian/)
   assert.match(definition.parameters.role.description, /read-only external-documentation research role/i)
+  assert.match(definition.description, /explicit non-empty `scope`/i)
+  assert.match(definition.description, /Shell\/terminal tools are blocked/i)
+  assert.match(definition.description, /not an operating-system sandbox/i)
+  const scopeDescription = definition.parameters.scope.description
+  assert.match(scopeDescription, /enforced at execution time/i)
+  assert.match(scopeDescription, /file-writing tools/i)
+  assert.match(scopeDescription, /Shell\/terminal tools/i)
+  assert.match(scopeDescription, /blocked for the child while its scoped task is active/i)
+  assert.match(scopeDescription, /path-based tool guard/i)
+  assert.match(scopeDescription, /not an operating-system or container sandbox/i)
+  assert.match(scopeDescription, /does not confine subprocesses/i)
+  assert.match(scopeDescription, /omitted or empty scope registers no write lock/i)
+  assert.match(scopeDescription, /never expands host permissions/i)
+  assert.match(scopeDescription, /childId continuation keeps the original boundary/i)
   assert.equal(definition.parameters.pipeline.type, 'array')
   assert.equal(definition.parameters.pipeline.items.properties.role.required, true)
   assert.equal(definition.parameters.pipeline.items.properties.prompt.required, true)
@@ -429,6 +446,23 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
   )
   assert.equal(h.dispatcherCalls.length, 1)
 
+  // A childId continuation carries its narrowed scope through the tool
+  // boundary to the dispatcher unchanged, just like a fresh delegation.
+  const continuation = {
+    role: 'fixer',
+    prompt: 'Narrow increment inside the existing child.',
+    childId: 'slim-1',
+    scope: ['src/narrow'],
+  }
+  const continued = await tool.execute(continuation, { agent: root.agent, signal })
+  assert.deepEqual(continued, result)
+  assert.equal(h.dispatcherCalls.length, 2)
+  assert.equal(h.dispatcherCalls[1].parent, root.agent)
+  assert.equal(h.dispatcherCalls[1].args, continuation)
+  assert.deepEqual(h.dispatcherCalls[1].args.scope, ['src/narrow'])
+  assert.equal(h.dispatcherCalls[1].args.childId, 'slim-1')
+  assert.equal(h.dispatcherCalls[1].signal, signal)
+
   const ordinaryChild = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
   await assert.rejects(
     () => tool.execute(args, { agent: ordinaryChild.agent, signal }),
@@ -450,7 +484,7 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
     () => tool.execute(args, { agent: root.agent, signal }),
     /specialist delegation is unavailable/i,
   )
-  assert.equal(h.dispatcherCalls.length, 1)
+  assert.equal(h.dispatcherCalls.length, 2)
 })
 
 test('render keeps completed, failed, aborted and accepted results distinct', () => {
@@ -1132,6 +1166,68 @@ test('a missing global guard leaves delegation unregistered with a visible reaso
   assert.match(section.text(), /No orchestrator tool is registered/)
   assert.equal(h.warnings.some(message => /ctx\.tools\.guard is unavailable/.test(message)), true)
   assert.equal(h.conflictCalls.length, 0)
+})
+
+test('specialists-first refuses the orchestrator tool when the host cannot mask built-in delegation', () => {
+  for (const restrict of ['missing', 'throw']) {
+    const h = createHarness()
+    const root = createRoot(h, 'root-mask', { restrict })
+    assert.equal(h.activeTools(root).length, 0, restrict)
+    assert.equal(h.activeRestrictions(root).length, 0, restrict)
+    assert.equal(root.state.toolRegistrations.length, 0, restrict)
+    const section = h.activeSections(root)[0].definition
+    assert.match(section.text(), /cannot mask the built-in delegation tools/i, restrict)
+    assert.match(section.text(), /No orchestrator tool is registered/, restrict)
+    assert.equal(
+      h.warnings.some(message => /cannot mask the built-in delegation tools/i.test(message)),
+      true,
+      restrict,
+    )
+    assert.equal(
+      h.warnings.some(message => /restriction service unavailable/.test(message)),
+      restrict === 'throw',
+      restrict,
+    )
+    // No plugin tool is added while the host's built-in spawn tools cannot be
+    // hidden: the root keeps exactly its host-provided surface.
+    assert.deepEqual([...root.state.allTools], [...DEFAULT_HOST_TOOLS], restrict)
+    assert.equal(
+      h.activeTools(root).some(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME),
+      false,
+      restrict,
+    )
+
+    // Repeated syncs stay quiet and never register the tool behind the mask's back.
+    h.emit('loader/volatile-update', {})
+    assert.equal(h.activeTools(root).length, 0, restrict)
+    assert.equal(root.state.toolRegistrations.length, 0, restrict)
+
+    // Explicitly opting out of specialists-first is the supported way to
+    // delegate when the host cannot mask; it is reversible.
+    h.setConfig(makeConfig({ specialistsFirst: false }))
+    h.emit('loader/volatile-update', {})
+    assert.equal(h.activeTools(root).length, 1, restrict)
+    assert.match(section.text(), /## Delegating work to specialists/, restrict)
+    h.setConfig(makeConfig({ specialistsFirst: true }))
+    h.emit('loader/volatile-update', {})
+    assert.equal(h.activeTools(root).length, 0, restrict)
+    assert.match(section.text(), /cannot mask the built-in delegation tools/i, restrict)
+  }
+
+  // A tool registered while specialists-first was off is removed when the
+  // mask becomes required and still cannot be applied.
+  const h = createHarness({ config: makeConfig({ specialistsFirst: false }) })
+  const root = createRoot(h, 'root-mask-toggle', { restrict: 'missing' })
+  assert.equal(h.activeTools(root).length, 1)
+  assert.equal(h.activeRestrictions(root).length, 0)
+  h.setConfig(makeConfig({ specialistsFirst: true }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeRestrictions(root).length, 0)
+  assert.match(
+    h.activeSections(root)[0].definition.text(),
+    /cannot mask the built-in delegation tools/i,
+  )
 })
 
 test('a section cannot be registered without breaking the tool, and scope teardown cleans up', () => {

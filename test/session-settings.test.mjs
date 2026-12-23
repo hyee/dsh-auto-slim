@@ -72,6 +72,16 @@ function request(path, init = {}) {
   return new Request(`http://localhost${path}`, init)
 }
 
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
 test('layers session defaults over the live global snapshot', () => {
   const base = createBaseStore({
     enabled: false,
@@ -170,7 +180,7 @@ test('subscribeSession reports only session writes, isolates failures, and stops
   settings.setManual('A')
   const afterManual = seen.length
   base.update({ mainEffort: 'high' })
-  assert.equal(settings.getSession('A').mainEffort, 'high')
+  assert.equal(settings.getSession('A').mainEffort, 'follow')
   assert.equal(seen.length, afterManual)
 
   // Rewriting the same stored value is not a session change.
@@ -190,7 +200,7 @@ test('subscribeSession reports only session writes, isolates failures, and stops
   assert.throws(() => settings.subscribeSession(null), TypeError)
 })
 
-test('manual takeover is follow until enabled, mainEffort, or normalized auto changes', () => {
+test('manual takeover survives tuning and global defaults until this session explicitly reselects', () => {
   const base = createBaseStore({
     enabled: true,
     mainEffort: 'dynamic',
@@ -212,50 +222,55 @@ test('manual takeover is follow until enabled, mainEffort, or normalized auto ch
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'low' })
   assert.deepEqual(seen, [])
 
-  // Other sessions and unrelated settings (council, roles/schemes, specialist
-  // order, the same effective main effort) leave the takeover in force.
+  // Parameter tuning, unrelated settings, other sessions and global defaults
+  // must not lift A's manual takeover.
+  const tuned = [
+    { auto: { mode: 'local', judgeModel: 'model', timeoutMs: 7000, failure: 'local' } },
+    { auto: { mode: 'local', judgeModel: 'model', timeoutMs: 7000, failure: 'default' } },
+    { auto: { mode: 'model', judgeModel: { provider: 'p', model: 'judge' }, timeoutMs: 9000, failure: 'local' } },
+    {
+      council: { enabled: false, useMain: true },
+      specialistsFirst: false,
+      schemes: [{ id: 'other' }],
+    },
+    { mainEffort: 'max' },
+    { enabled: false },
+  ]
+  for (const patch of tuned) {
+    base.update(patch)
+    assert.equal(settings.getSession('A').mainEffort, 'follow')
+  }
+  base.update({ enabled: true, mainEffort: 'dynamic' })
+  assert.equal(settings.getSession('A').mainEffort, 'follow')
+
+  // Another session's write does not lift A; B's explicit override survives
+  // global default changes.
   settings.setSession('B', { mainEffort: 'max' })
-  base.update({
-    council: { enabled: false, useMain: true },
-    specialistsFirst: false,
-    schemes: [{ id: 'other' }],
-    mainEffort: 'dynamic',
-  })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
-  assert.equal(settings.getSession('B').mainEffort, 'max')
   assert.deepEqual(seen, [['B', { enabled: true, mainEffort: 'max' }]])
+  base.update({ mainEffort: 'min' })
+  assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'max' })
 
-  // Materializing the same normalized auto values is not a change.
-  base.update({ auto: { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
-  assert.equal(settings.getSession('A').mainEffort, 'follow')
+  // An explicit in-session reselect immediately wins over manual takeover.
+  assert.deepEqual(settings.setSession('A', { mainEffort: 'high' }), { enabled: true, mainEffort: 'high' })
+  assert.deepEqual(seen.at(-1), ['A', { enabled: true, mainEffort: 'high' }])
+  assert.equal(settings.effectiveConfig('A').mainEffort, 'high')
 
-  // A real auto change lifts it and restores A's explicit session effort.
-  base.update({ auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } })
-  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'high' })
-  assert.deepEqual(seen, [['B', { enabled: true, mainEffort: 'max' }]])
-
+  // Disabling keeps manual takeover; explicitly enabling this session clears it.
   settings.setManual('A')
-  base.update({
-    council: { enabled: true, useMain: false },
-    specialistsFirst: true,
-    schemes: [],
-  })
-  settings.setSession('B', { enabled: false })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
+  assert.deepEqual(settings.setSession('A', { enabled: false }), { enabled: false, mainEffort: 'follow' })
+  assert.equal(settings.getSession('A').mainEffort, 'follow')
+  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
+  assert.equal(settings.getSession('A').mainEffort, 'dynamic')
 
-  base.update({ mainEffort: 'max' })
-  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'high' })
-
-  // A session without a stored effort falls back to the new global value.
+  // A session without a stored effort stays manual across global defaults and
+  // only resumes after its own explicit choice.
   settings.setManual('C')
   assert.equal(settings.getSession('C').mainEffort, 'follow')
   base.update({ mainEffort: 'low' })
-  assert.deepEqual(settings.getSession('C'), { enabled: true, mainEffort: 'low' })
-
-  // enabled belongs to the same relevant set.
-  settings.setManual('C')
-  base.update({ enabled: false })
-  assert.deepEqual(settings.getSession('C'), { enabled: false, mainEffort: 'low' })
+  assert.equal(settings.getSession('C').mainEffort, 'follow')
+  assert.deepEqual(settings.setSession('C', { mainEffort: 'dynamic' }), { enabled: true, mainEffort: 'dynamic' })
   off()
 })
 
@@ -284,7 +299,7 @@ test('explicit session writes take over a manual state and survive only their ow
   settings.setSession('E', { enabled: false })
   assert.equal(settings.getSession('D').mainEffort, 'follow')
   base.update({ mainEffort: 'min' })
-  assert.deepEqual(settings.getSession('D'), { enabled: true, mainEffort: 'max' })
+  assert.equal(settings.getSession('D').mainEffort, 'follow')
 })
 
 test('rejects invalid IDs and patches without changing committed state or notifying', () => {
@@ -356,8 +371,8 @@ test('a global read failure aborts session writes before they commit', () => {
   assert.throws(() => settings.effectiveConfig('A'), /SECRET_CONFIG/)
   assert.throws(() => settings.setSession('A', { enabled: false }), /SECRET_CONFIG/)
 
-  // setManual keeps working when the snapshot cannot be read; no subscriber
-  // exists here, and the next successful read adopts the current baseline.
+  // setManual keeps working when the snapshot cannot be read; the takeover
+  // persists until this session is explicitly rewritten.
   settings.setManual('B')
   read = () => ({ enabled: true, mainEffort: 'dynamic' })
   assert.deepEqual(settings.getSession('A'), before)
@@ -394,6 +409,7 @@ test('disposeSessions clears only internal state and leaves the global store usa
 test('registers one owner-only GET/POST route and reads and writes one session', async () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'high', marker: 'global' })
   const settings = createSessionSettings(base)
+  settings.registerEffortValidator(async () => 'supported')
   const { connection, registrations, disposed } = createConnection()
   const dispose = mountSessionApi(connection, settings)
 
@@ -580,6 +596,292 @@ test('sanitizes settings failures and never echoes extra session fields', async 
   }))
   assert.deepEqual(await extraPosted.json(), { enabled: true, mainEffort: 'dynamic' })
   leak = ''
+})
+
+test('the session route rejects unsupported or unverifiable efforts and reports pending/failed status', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  let verdict = 'supported'
+  const validated = []
+  const off = settings.registerEffortValidator(async (sessionId, value) => {
+    validated.push([sessionId, value])
+    if (verdict instanceof Error) throw verdict
+    return verdict
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const get = () => handle(request(`${SESSION_API_PATH}?sessionId=session-1`))
+  const post = value => handle(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  verdict = 'unsupported'
+  const unsupported = await post('not-a-real-effort')
+  assert.equal(unsupported.status, 400)
+  assert.deepEqual(await unsupported.json(), { error: 'unsupported_effort' })
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'dynamic' })
+
+  verdict = 'unavailable'
+  const unavailable = await post('auto')
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(await unavailable.json(), { error: 'effort_unavailable' })
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'dynamic' })
+
+  verdict = new Error('catalog offline')
+  const thrown = await post('auto')
+  assert.equal(thrown.status, 503)
+  const thrownText = await thrown.text()
+  assert.equal(thrownText.includes('catalog offline'), false)
+  assert.deepEqual(JSON.parse(thrownText), { error: 'effort_unavailable' })
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'dynamic' })
+
+  verdict = 'pending'
+  const pending = await post('auto')
+  assert.equal(pending.status, 200)
+  assert.deepEqual(await pending.json(), { enabled: true, mainEffort: 'auto', effortStatus: 'pending' })
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'auto', effortStatus: 'pending' })
+
+  settings.reportEffortStatus('session-1', 'auto', 'failed')
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'auto', effortStatus: 'failed' })
+
+  verdict = 'supported'
+  const applied = await post('auto')
+  assert.equal(applied.status, 200)
+  assert.deepEqual(await applied.json(), { enabled: true, mainEffort: 'auto' })
+  assert.deepEqual(await (await get()).json(), { enabled: true, mainEffort: 'auto' })
+
+  const native = await post('ultra-native')
+  assert.equal(native.status, 200)
+  assert.deepEqual(await native.json(), { enabled: true, mainEffort: 'ultra-native' })
+  assert.deepEqual(validated, [
+    ['session-1', 'not-a-real-effort'],
+    ['session-1', 'auto'],
+    ['session-1', 'auto'],
+    ['session-1', 'auto'],
+    ['session-1', 'auto'],
+    ['session-1', 'ultra-native'],
+  ])
+  assert.equal(base.current().mainEffort, 'dynamic')
+  off()
+})
+
+test('policy efforts need no adapter validation and an unhosted handler never confirms an unknown level', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const seen = []
+  settings.registerEffortValidator(async (sessionId, value) => {
+    seen.push([sessionId, value])
+    return 'unsupported'
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const post = value => handle(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  for (const [value, expected] of [
+    ['dynamic', { enabled: true, mainEffort: 'dynamic' }],
+    ['default', { enabled: true, mainEffort: 'default' }],
+    ['follow', { enabled: true, mainEffort: 'follow' }],
+  ]) {
+    const response = await post(value)
+    assert.equal(response.status, 200, value)
+    assert.deepEqual(await response.json(), expected)
+  }
+  assert.deepEqual(seen, [], 'plugin policies must not be sent to the adapter validator')
+
+  const unhostedSettings = createSessionSettings(createBaseStore({ enabled: true, mainEffort: 'dynamic' }))
+  const unhosted = createConnection()
+  mountSessionApi(unhosted.connection, unhostedSettings)
+  const rejected = await unhosted.registrations[0].fetch(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: 'not-a-real-effort' }),
+  }))
+  assert.equal(rejected.status, 503)
+  assert.deepEqual(await rejected.json(), { error: 'effort_unavailable' })
+  assert.deepEqual(unhostedSettings.getSession('session-1'), { enabled: true, mainEffort: 'dynamic' })
+})
+
+test('a newer POST supersedes a request still awaiting effort validation', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const entered = deferred()
+  const gate = deferred()
+  settings.registerEffortValidator((sessionId, value) => {
+    if (value === 'high') {
+      entered.resolve()
+      return gate.promise
+    }
+    return 'supported'
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const post = (sessionId, value) => handle(request(`${SESSION_API_PATH}?sessionId=${sessionId}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  const pendingA = post('session-1', 'high')
+  await entered.promise
+  const responseB = await post('session-1', 'low')
+  assert.equal(responseB.status, 200)
+  assert.deepEqual(await responseB.json(), { enabled: true, mainEffort: 'low' })
+
+  gate.resolve('supported')
+  const responseA = await pendingA
+  assert.equal(responseA.status, 409)
+  assert.deepEqual(await responseA.json(), { error: 'stale_selection' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'low' })
+
+  // The stale request's intent is gone; a later write still works.
+  const next = await post('session-1', 'max')
+  assert.equal(next.status, 200)
+  assert.deepEqual(await next.json(), { enabled: true, mainEffort: 'max' })
+})
+
+test('a host manual takeover supersedes a request still awaiting effort validation', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const entered = deferred()
+  const gate = deferred()
+  settings.registerEffortValidator((sessionId, value) => {
+    if (value === 'high') {
+      entered.resolve()
+      return gate.promise
+    }
+    return 'supported'
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const post = value => handle(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  const pendingA = post('high')
+  await entered.promise
+  settings.setManual('session-1')
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
+
+  gate.resolve('supported')
+  const responseA = await pendingA
+  assert.equal(responseA.status, 409)
+  assert.deepEqual(await responseA.json(), { error: 'stale_selection' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
+  assert.equal(base.current().mainEffort, 'dynamic')
+})
+
+test('an ABA state change still invalidates a stale validated request', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const entered = deferred()
+  const gate = deferred()
+  let gated = false
+  settings.registerEffortValidator((sessionId, value) => {
+    if (value === 'high' && !gated) {
+      gated = true
+      entered.resolve()
+      return gate.promise
+    }
+    return 'supported'
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const post = value => handle(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  const pendingA = post('high')
+  await entered.promise
+  assert.equal((await post('low')).status, 200)
+  assert.equal((await post('high')).status, 200)
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'high' })
+
+  gate.resolve('supported')
+  const responseA = await pendingA
+  assert.equal(responseA.status, 409)
+  assert.deepEqual(await responseA.json(), { error: 'stale_selection' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'high' })
+})
+
+test('a pending write intent does not leak to other sessions', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const entered = deferred()
+  const gate = deferred()
+  settings.registerEffortValidator((sessionId, value) => {
+    if (sessionId === 'session-1' && value === 'high') {
+      entered.resolve()
+      return gate.promise
+    }
+    return 'supported'
+  })
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const handle = registrations[0].fetch
+  const post = (sessionId, value) => handle(request(`${SESSION_API_PATH}?sessionId=${sessionId}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mainEffort: value }),
+  }))
+
+  const pendingA = post('session-1', 'high')
+  await entered.promise
+  const responseB = await post('session-2', 'low')
+  assert.equal(responseB.status, 200)
+  assert.deepEqual(await responseB.json(), { enabled: true, mainEffort: 'low' })
+  settings.setManual('session-2')
+
+  gate.resolve('supported')
+  const responseA = await pendingA
+  assert.equal(responseA.status, 200)
+  assert.deepEqual(await responseA.json(), { enabled: true, mainEffort: 'high' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'high' })
+  assert.equal(settings.getSession('session-2').mainEffort, 'follow')
+})
+
+test('write-intent tokens are per-session and released on commit, manual takeover and dispose', () => {
+  const settings = createSessionSettings(createBaseStore({ enabled: true, mainEffort: 'dynamic' }))
+  const first = settings.beginSessionWrite('A')
+  const other = settings.beginSessionWrite('B')
+  assert.equal(settings.isSessionWriteCurrent('A', first), true)
+  assert.equal(settings.isSessionWriteCurrent('B', other), true)
+
+  const second = settings.beginSessionWrite('A')
+  assert.equal(settings.isSessionWriteCurrent('A', first), false)
+  assert.equal(settings.isSessionWriteCurrent('A', second), true)
+  // Releasing an old token must not clear the newer intent.
+  settings.releaseSessionWrite('A', first)
+  assert.equal(settings.isSessionWriteCurrent('A', second), true)
+
+  settings.setSession('A', { mainEffort: 'low' })
+  assert.equal(settings.isSessionWriteCurrent('A', second), false)
+  assert.equal(settings.isSessionWriteCurrent('B', other), true)
+
+  const third = settings.beginSessionWrite('A')
+  settings.setManual('A')
+  assert.equal(settings.isSessionWriteCurrent('A', third), false)
+
+  const fourth = settings.beginSessionWrite('A')
+  settings.releaseSessionWrite('A', fourth)
+  assert.equal(settings.isSessionWriteCurrent('A', fourth), false)
+
+  settings.disposeSessions()
+  assert.equal(settings.isSessionWriteCurrent('B', other), false)
 })
 
 test('requires a fetch registry, session-capable settings, and a current() store', () => {

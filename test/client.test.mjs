@@ -22,7 +22,7 @@ function fixture(t, value = defaultConfig()) {
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
   const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
-    reply: value => resolve({ ok: true, json: async () => value }), fail: () => resolve({ ok: false }),
+    reply: value => resolve({ ok: true, json: async () => value }), fail: value => resolve({ ok: false, json: async () => value }),
   }))
   const hooks = []
   let cursor, nodes
@@ -87,12 +87,12 @@ function fixture(t, value = defaultConfig()) {
         usePage: selector => selector(injected.hooks.page.getSnapshot()) })
     },
     directories: new Map(),
-    menu(sessionId, detail = false, locked = false) {
+    menu(sessionId, detail = false, locked = false, language = 'en') {
       nodes = []
       cursor = 100 // model menu is a separate mounted component
       const entry = detail ? pane : menu
       const injected = entry.options.inject(sessionId)
-      entry.component({ ...injected, sessionId, locked, t: k => dictionaries.en[k], reportFailure: message => host.failures.push(message),
+      host.menuView = entry.component({ ...injected, sessionId, locked, t: k => dictionaries[language][k], reportFailure: message => host.failures.push(message),
         openPane: ref => { host.opened = ref },
         usePage: selector => selector(injected.hooks.page.getSnapshot()),
         useSlimOptions: selector => selector(injected.hooks.slimOptions.getSnapshot()),
@@ -646,6 +646,102 @@ test('session menu offers exact route levels, retries failed reads and preserves
   assert.equal(host.menu('A', true).value, 'dynamic')
   assert.match(host.failures.at(-1), /Could not confirm/)
   assert.equal(host.writes.length, 0)
+})
+
+test('menu distinguishes an unavailable catalog from a model that does not support native auto', async t => {
+  const host = fixture(t)
+  host.menu('A')
+  host.requests[0].reply({ enabled: true, mainEffort: 'auto' })
+  await setImmediate()
+  const state = host.directories.get('A').store.getSnapshot()
+  Object.assign(state, { routable: null, status: 'error', error: 'private' })
+  host.menu('A')
+  host.find('button', 'Thinking level · Model native · auto  ›')
+  assert.match(JSON.stringify(host.menuView), /Could not load models/)
+  const pane = host.menu('A', true)
+  const saved = pane.children.find(o => o.value === 'auto')
+  assert.ok(saved.disabled)
+  assert.equal(saved.children[0], 'Model native · auto')
+  assert.match(JSON.stringify(host.menuView), /Could not load models/)
+  assert.doesNotMatch(JSON.stringify(host.menuView), /private|Loading models|Unsupported effort/)
+  Object.assign(state, { routable: true, status: 'ready', current: { provider: 'p', model: 'b' } })
+  assert.equal(host.menu('A', true).value, 'auto')
+  assert.match(JSON.stringify(host.menuView), /Unsupported effort/)
+  const save = host.menu('A', true).onChange({ target: { value: 'dynamic' } })
+  assert.deepEqual(JSON.parse(host.requests[1].init.body), { mainEffort: 'dynamic' })
+  host.requests[1].reply({ enabled: true, mainEffort: 'dynamic' })
+  await save
+  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.doesNotMatch(JSON.stringify(host.menuView), /Unsupported effort/)
+})
+
+test('reopening the menu waits for the host takeover before offering Auto again', async t => {
+  const host = fixture(t)
+  host.menu('A')
+  host.requests[0].reply({ enabled: true, mainEffort: 'dynamic' })
+  await setImmediate()
+  host.menu('A', true)
+  host.menu('A')
+  host.menu('A')
+  assert.ok(host.find('button', 'Thinking level · Auto  ›').disabled)
+  host.requests[1].reply({ enabled: true, mainEffort: 'follow' })
+  await setImmediate()
+  host.menu('A')
+  host.click('Thinking level · Follow manual selection  ›')
+  const pane = host.menu('A', true)
+  assert.equal(pane.value, 'follow')
+  const save = pane.onChange({ target: { value: 'dynamic' } })
+  assert.deepEqual(JSON.parse(host.requests[2].init.body), { mainEffort: 'dynamic' })
+  host.requests[2].reply({ enabled: true, mainEffort: 'dynamic' })
+  await save
+  assert.equal(host.menu('A', true).value, 'dynamic')
+})
+
+test('session effort rejections explain the cause and retain the last confirmed level', async t => {
+  const host = fixture(t)
+  host.menu('A')
+  host.requests[0].reply({ enabled: true, mainEffort: 'auto' })
+  await setImmediate()
+  for (const [error, language, text] of [
+    ['unsupported_effort', 'en', /support the new level.*previous setting is unchanged/],
+    ['effort_unavailable', 'zh', /暂时无法验证此强度/],
+    ['private', 'en', /Could not confirm/],
+  ]) {
+    const save = host.menu('A', true, false, language).onChange({ target: { value: 'high' } })
+    host.requests.at(-1).fail({ error, message: 'private' })
+    await save
+    assert.match(host.failures.at(-1), text)
+    assert.equal(host.menu('A', true, false, language).value, 'auto')
+    assert.match(JSON.stringify(host.menuView), text)
+    assert.doesNotMatch(JSON.stringify([host.menuView, host.failures]), /private/)
+  }
+  assert.equal(host.writes.length, 0)
+})
+
+test('menu shows application failures and pending verification until a new level is confirmed', async t => {
+  const host = fixture(t)
+  host.menu('A')
+  host.requests[0].reply({ enabled: true, mainEffort: 'high', effortStatus: 'failed' })
+  await setImmediate()
+  host.menu('A')
+  host.find('button', 'Thinking level · High  ›')
+  assert.match(JSON.stringify(host.menuView), /Could not apply/)
+  let pane = host.menu('A', true, false, 'zh')
+  assert.equal(pane.value, 'high')
+  assert.match(JSON.stringify(host.menuView), /未能应用/)
+  const save = pane.onChange({ target: { value: 'auto' } })
+  assert.deepEqual(JSON.parse(host.requests.at(-1).init.body), { mainEffort: 'auto' })
+  host.requests.at(-1).reply({ enabled: true, mainEffort: 'auto', effortStatus: 'pending' })
+  await save
+  pane = host.menu('A', true)
+  assert.equal(pane.value, 'auto')
+  assert.match(JSON.stringify(host.menuView), /Pending verification/)
+  assert.doesNotMatch(JSON.stringify(host.menuView), /Could not apply/)
+  const retry = pane.onChange({ target: { value: 'dynamic' } })
+  host.requests.at(-1).reply({ enabled: true, mainEffort: 'dynamic' })
+  await retry
+  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.doesNotMatch(JSON.stringify(host.menuView), /Pending verification|Could not apply/)
 })
 
 function usageReport(label = 'Model A') {

@@ -8,6 +8,8 @@
  * paused mock stream. All model calls are local.
  */
 import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const HOST_VERSION = '0.3.0-rc.4'
@@ -26,12 +28,49 @@ const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const SIGNAL_WAIT_MS = 500
 const LATE_WAIT_MS = 200
+const SCOPED_ROLE = 'fixer'
+const EFFORT_LOW = 'low'
+const EFFORT_HIGH = 'high'
+const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
 const READONLY_TOOLS = ['read', 'glob', 'grep']
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council']
 const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch']
 const ROLE_PROMPT_KEYS = {
   oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },
   designer: { own: ['designerGuide', 'designerTask'], foreign: ['oracleGuide', 'oracleTask'] },
+}
+
+/** Run the live host ToolGuard chain without executing any tool. */
+function checkToolGuard(agent, name, args) {
+  const tools = agent?.ctx?.tools
+  if (typeof tools?.checkGuards !== 'function') {
+    return { available: false, denied: null, reason: null, shape: 'unavailable' }
+  }
+  try {
+    const denial = tools.checkGuards({ agent, name, arguments: args })
+    if (denial === undefined) return { available: true, denied: false, reason: null, shape: 'undefined' }
+    const shape = typeof denial
+    const reason = typeof denial === 'string'
+      ? denial
+      : (denial !== null && typeof denial === 'object' && typeof denial.reason === 'string' ? denial.reason : null)
+    return { available: true, denied: true, reason, shape }
+  } catch (error) {
+    return { available: true, denied: null, reason: null, shape: 'error', error: errorMessage(error) }
+  }
+}
+
+function readLifecycle(info, event) {
+  if (info === null || typeof info !== 'object') return undefined
+  const { runId, parentSessionId, id, provider, local, stopReason } = info
+  if (typeof runId !== 'string' || runId.length === 0
+    || typeof parentSessionId !== 'string' || parentSessionId.length === 0
+    || typeof id !== 'string' || id.length === 0
+    || typeof provider !== 'string' || provider.length === 0
+    || typeof local !== 'boolean') return undefined
+  return {
+    event, runId, childId: id, parentSessionId, provider, local,
+    ...(event === 'subagent/end' && typeof stopReason === 'string' ? { stopReason } : {}),
+  }
 }
 
 function errorMessage(error) {
@@ -171,9 +210,11 @@ export async function probeSpawn(ctx, hostRequire) {
   const activations = []
   const orchestratorExecutions = []
   const pendingToolExecutions = []
+  const rawLifecycle = []
   const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false }
   let orchestratorToolAvailable = false
   let cancellation = null
+  let continuation = null
   let parentHandle
   let parent
   let parentSessionId
@@ -184,6 +225,8 @@ export async function probeSpawn(ctx, hostRequire) {
   let initialConfig
   let configChanged = false
   let offEvidence
+  let offRawStart
+  let offRawEnd
   let offGuard
   let disposeAdapter
 
@@ -220,6 +263,14 @@ export async function probeSpawn(ctx, hostRequire) {
     const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => { if (record !== null && typeof record === 'object') evidence.push({ ...record }) })
+    offRawStart = ctx.on('subagent/start', info => {
+      const record = readLifecycle(info, 'subagent/start')
+      if (record !== undefined) rawLifecycle.push(record)
+    })
+    offRawEnd = ctx.on('subagent/end', info => {
+      const record = readLifecycle(info, 'subagent/end')
+      if (record !== undefined) rawLifecycle.push(record)
+    })
 
     entry = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
     expect(entry !== undefined, 'entry auto-slim not found')
@@ -454,6 +505,255 @@ export async function probeSpawn(ctx, hostRequire) {
       })
     }
 
+    const rawEventsFor = (childId, event) => rawLifecycle
+      .filter(item => item.childId === childId && item.event === event)
+    const pluginEventsFor = (childId, event) => evidence
+      .filter(item => (item.childId === childId || item.sessionId === childId) && item.event === event)
+    const guardText = entry => entry?.denied === true
+      ? `denied(${JSON.stringify(entry.reason)})`
+      : entry?.denied === false
+        ? 'allowed'
+        : `unknown(${JSON.stringify(entry?.error ?? entry?.shape ?? entry)})`
+    const guardMatrixFor = (childAgent, childCall) => {
+      const cwd = process.cwd()
+      const inside = join(cwd, 'src', 'probe-inside-target.js')
+      const outside = join(cwd, 'other', 'probe-outside-target.js')
+      const shellNames = [...new Set([
+        ...(visibleToolNames(parent.ctx.tools, parent) ?? []),
+        ...(Array.isArray(childCall?.tools) ? childCall.tools : []),
+      ].filter(name => SHELL_TOOL_NAMES.includes(name)))].sort()
+      if (shellNames.length === 0) shellNames.push('pwsh')
+      const child = {
+        writeInside: checkToolGuard(childAgent, 'write', { file_path: inside }),
+        writeOutside: checkToolGuard(childAgent, 'write', { file_path: outside }),
+        writeInsideRelative: checkToolGuard(childAgent, 'write', { file_path: join('src', 'probe-inside-target.js') }),
+        writeOutsideRelative: checkToolGuard(childAgent, 'write', { file_path: join('other', 'probe-outside-target.js') }),
+        readInside: checkToolGuard(childAgent, 'read', { file_path: inside }),
+        readOutside: checkToolGuard(childAgent, 'read', { file_path: outside }),
+        shell: Object.fromEntries(shellNames.map(name => [name, checkToolGuard(childAgent, name, { command: 'echo probe-read-only' })])),
+      }
+      const parentResult = {
+        writeInside: checkToolGuard(parent, 'write', { file_path: inside }),
+        writeOutside: checkToolGuard(parent, 'write', { file_path: outside }),
+        writeInsideRelative: checkToolGuard(parent, 'write', { file_path: join('src', 'probe-inside-target.js') }),
+        readInside: checkToolGuard(parent, 'read', { file_path: inside }),
+        readOutside: checkToolGuard(parent, 'read', { file_path: outside }),
+        shell: Object.fromEntries(shellNames.map(name => [name, checkToolGuard(parent, name, { command: 'echo probe-read-only' })])),
+      }
+      return {
+        cwd,
+        inside,
+        outside,
+        shellNames,
+        parent: {
+          ...parentResult,
+          shellDenied: shellNames.every(name => parentResult.shell[name].denied === true),
+        },
+        child: {
+          ...child,
+          shellDenied: shellNames.every(name => child.shell[name].denied === true),
+        },
+      }
+    }
+    const assertGuardMatrix = (label, matrix, options = {}) => {
+      const expectDenied = (entry, expected, description) => {
+        expect(entry?.available === true && entry?.denied === expected,
+          `${label}: ${description} expected ${expected ? 'denied' : 'allowed'}, got ${guardText(entry)}`)
+      }
+      expectDenied(matrix.child.writeInside, false, 'child write inside scope')
+      expectDenied(matrix.child.writeOutside, true, 'child write outside scope')
+      expectDenied(matrix.parent.writeInside, true, 'parent write inside delegated scope')
+      expectDenied(matrix.parent.writeOutside, false, 'parent write outside delegated scope')
+      expectDenied(matrix.child.readInside, false, 'child read inside scope')
+      expectDenied(matrix.child.readOutside, false, 'child read outside scope')
+      expectDenied(matrix.parent.readInside, false, 'parent read inside scope')
+      expectDenied(matrix.parent.readOutside, false, 'parent read outside scope')
+      expect(matrix.parent.shellDenied === true,
+        `${label}: parent shell tools ${matrix.shellNames.map(name => `${name}=${guardText(matrix.parent.shell[name])}`).join(', ')}`)
+      if (options.expectChildShellDenied !== false) {
+        expect(matrix.child.shellDenied === true,
+          `${label}: scoped child shell tools ${matrix.shellNames.map(name => `${name}=${guardText(matrix.child.shell[name])}`).join(', ')}`)
+      }
+    }
+    const runOrchestratorRound = async (label, args, options = {}) => {
+      if (!orchestratorToolAvailable) return { label, gateEntered: false, unavailable: true }
+      const controller = new AbortController()
+      const entered = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      const gate = {
+        skipSessionId: parentSessionId,
+        sessionId: undefined,
+        entered: entered.promise,
+        awaitRelease: release.promise,
+        markEntered(sessionId) { gate.sessionId = sessionId; entered.resolve() },
+        release: release.resolve,
+      }
+      gates.push(gate)
+      gateQueue.push(gate)
+      const lifecycleMark = rawLifecycle.length
+      const evidenceMark = evidence.length
+      const executePromise = parentTools.execute({
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        signal: controller.signal,
+        agent: parent,
+      }).then(value => ({ value }), error => ({ error }))
+      pendingToolExecutions.push(executePromise)
+      const toolResultOf = outcome => outcome?.value?.results?.[0]?.result
+      const resultOf = outcome => {
+        const toolResult = toolResultOf(outcome)
+        return toolResult?.isError === true ? undefined : toolResult?.value
+      }
+      const outcomeFor = outcome => {
+        const toolResult = toolResultOf(outcome)
+        const result = resultOf(outcome)
+        return {
+          status: result?.status ?? null,
+          code: result?.code ?? null,
+          childId: result?.childId ?? null,
+          messageId: result?.messageId ?? null,
+          selection: result?.selection === undefined ? null : (projectRoute(result.selection) ?? null),
+          error: outcome?.error === undefined ? null : errorMessage(outcome.error),
+          toolError: toolResult?.isError === true ? (toolResult.error?.message ?? 'unknown tool error') : null,
+        }
+      }
+      const earlyFailure = executePromise.then(outcome => {
+        const toolResult = toolResultOf(outcome)
+        const result = resultOf(outcome)
+        if (outcome.error !== undefined || result?.isError === true
+          || toolResult?.isError === true
+          || result?.status === 'failed' || result?.status === 'aborted') {
+          return { settledEarly: true, outcome }
+        }
+        return new Promise(() => {})
+      })
+      const gateMark = { raw: lifecycleMark, evidence: evidenceMark }
+      let winner
+      try {
+        winner = await withTimeout(Promise.race([
+          gate.entered.then(() => ({ entered: true })),
+          earlyFailure,
+        ]), TURN_TIMEOUT_MS, `${label} child request`)
+      } catch (error) {
+        dropGate(gate)
+        gate.release()
+        failures.push(`${label}: ${errorMessage(error)}`)
+        return { label, gateEntered: false, error: errorMessage(error), gateMark }
+      }
+      if (winner?.settledEarly) {
+        dropGate(gate)
+        gate.release()
+        let outcome
+        try {
+          outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} early tool outcome`)
+        } catch (error) {
+          failures.push(`${label}: ${errorMessage(error)}`)
+          return { label, gateEntered: false, gateMark }
+        }
+        return {
+          label,
+          gateEntered: false,
+          childId: options.expectedChildId ?? null,
+          runId: null,
+          outcome: outcomeFor(outcome),
+          rawLifecycle: rawLifecycle.slice(lifecycleMark),
+          pluginEvidence: evidence.slice(evidenceMark),
+          gateMark,
+        }
+      }
+      const childId = gate.sessionId
+      const newRaw = rawLifecycle.slice(lifecycleMark)
+      const runStart = newRaw.find(item => item.event === 'subagent/start' && item.childId === childId)
+      const child = agents.get(childId)
+      const childCalls = calls.filter(call => call.sessionId === childId)
+      const childCall = childCalls.at(-1)
+      if (options.expectedChildId !== undefined) {
+        expect(childId === options.expectedChildId,
+          `${label}: continuation changed childId from ${JSON.stringify(options.expectedChildId)} to ${JSON.stringify(childId)}`)
+      }
+      if (child === undefined) {
+        failures.push(`${label}: child agent ${JSON.stringify(childId)} is not live while its mock stream is paused`)
+      }
+      if (runStart === undefined) {
+        failures.push(`${label}: no raw subagent/start was observed for ${JSON.stringify(childId)}`)
+      } else {
+        expect(runStart.parentSessionId === parentSessionId && runStart.childId === childId
+          && runStart.provider === 'spawn' && runStart.local === true,
+        `${label}: raw subagent/start identity mismatch ${JSON.stringify(runStart)}`)
+        expect(typeof runStart.runId === 'string' && runStart.runId.length > 0,
+          `${label}: raw subagent/start carried no runId`)
+      }
+      if (childCall === undefined) {
+        failures.push(`${label}: no mock adapter request was recorded for ${JSON.stringify(childId)}`)
+      } else if (options.expectedRoute !== undefined) {
+        expectRoute(projectRoute(childCall), options.expectedRoute, `${label}: adapter request`)
+      }
+      let guardMatrix
+      if (options.checkGuards === true && child !== undefined) {
+        guardMatrix = guardMatrixFor(child, childCall)
+        assertGuardMatrix(label, guardMatrix, options)
+      }
+      gate.release()
+      let outcome
+      try {
+        outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} tool execute`)
+      } catch (error) {
+        failures.push(`${label}: ${errorMessage(error)}`)
+        return { label, gateEntered: true, childId, runId: runStart?.runId ?? null, gateMark, guard: guardMatrix }
+      }
+      let runEnd
+      if (runStart?.runId) {
+        try {
+          runEnd = await waitFor(
+            () => rawLifecycle.find(item => item.event === 'subagent/end' && item.childId === childId && item.runId === runStart.runId),
+            TURN_TIMEOUT_MS,
+            `${label} raw subagent/end`,
+          )
+        } catch (error) {
+          failures.push(`${label}: ${errorMessage(error)}`)
+        }
+        expect(runEnd?.stopReason === 'completed',
+          `${label}: raw subagent/end stopReason ${JSON.stringify(runEnd?.stopReason)}`)
+        try {
+          const pluginStart = await waitFor(
+            () => pluginEventsFor(childId, 'subagent/start').find(item => item.runId === runStart.runId),
+            TURN_TIMEOUT_MS,
+            `${label} plugin subagent/start evidence`,
+          )
+          const pluginEnd = await waitFor(
+            () => pluginEventsFor(childId, 'subagent/end').find(item => item.runId === runStart.runId),
+            TURN_TIMEOUT_MS,
+            `${label} plugin subagent/end evidence`,
+          )
+          expect(pluginStart?.parentSessionId === runStart.parentSessionId
+            && pluginEnd?.parentSessionId === runStart.parentSessionId
+            && pluginEnd?.stopReason === runEnd?.stopReason,
+          `${label}: plugin auto-slim/evidence lifecycle did not mirror raw start/end`)
+        } catch (error) {
+          failures.push(`${label}: ${errorMessage(error)}`)
+        }
+      }
+      try {
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, `${label} parent idle`)
+      } catch (error) {
+        failures.push(`${label}: ${errorMessage(error)}`)
+      }
+      return {
+        label,
+        gateEntered: true,
+        childId,
+        runId: runStart?.runId ?? null,
+        endStopReason: runEnd?.stopReason ?? null,
+        guard: guardMatrix,
+        outcome: outcomeFor(outcome),
+        rawLifecycle: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId),
+        pluginEvidence: evidence.slice(evidenceMark)
+          .filter(item => item.sessionId === childId || item.childId === childId),
+        adapterCallsForChild: childCalls.length,
+        request: projectRoute(childCall),
+        gateMark,
+      }
+    }
+
     const routeA = await updateRole(MODEL_A, 'default')
     expectRoute(routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, 'role route A')
     await spawnAndInspect('a', routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
@@ -501,6 +801,274 @@ export async function probeSpawn(ctx, hostRequire) {
       && new Set(allChildIds).size === allChildIds.length, 'spawn/orchestrator children did not have the expected distinct child ids')
     expect(orchestratorExecutions.every(execution => execution.parentSessionId === parentSessionId),
       'orchestrator children did not all share the parent session')
+
+    // ── Continuation, effort change, and two-round guard probes ─────────────
+    mkdirSync(join(process.cwd(), 'src'), { recursive: true })
+    mkdirSync(join(process.cwd(), 'other'), { recursive: true })
+    const hostSelectionLow = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW }
+    const hostSelectionHigh = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_HIGH }
+
+    const hostEffortChange = {
+      childId: null,
+      sameChildId: false,
+      sameRunId: false,
+      twoRequests: false,
+      twoLifecyclePairs: false,
+      selections: [],
+      requests: [],
+      runIds: [],
+      messageId: null,
+      error: null,
+    }
+    try {
+      const hostActivation = await withTimeout(subagents.startActivation({
+        provider: 'spawn', parent,
+        prompt: [{ type: 'text', text: 'spawn probe host effort round 1. Reply with ok.' }],
+        maxDepth: 1,
+        agentOptions: { provider: hostSelectionLow.provider, model: hostSelectionLow.model, reasoningEffort: hostSelectionLow.reasoningEffort },
+        delivery: 'caller', signal: new AbortController().signal, label: 'spawn-probe-host-effort',
+      }), CREATE_TIMEOUT_MS, 'host effort round 1 start')
+      activations.push(hostActivation)
+      const hostChildId = hostActivation.childId
+      hostEffortChange.childId = hostChildId
+      const firstResult = await withTimeout(hostActivation.result, TURN_TIMEOUT_MS, 'host effort round 1 result')
+      const firstStarts = rawEventsFor(hostChildId, 'subagent/start')
+      const firstEnds = rawEventsFor(hostChildId, 'subagent/end')
+      const firstCalls = calls.filter(call => call.sessionId === hostChildId)
+      expect(firstResult?.stopReason === 'completed',
+        `host effort round 1: activation result ${JSON.stringify(firstResult?.stopReason)}`)
+      expect(firstStarts.length === 1 && firstEnds.length === 1,
+        `host effort round 1: raw lifecycle starts=${firstStarts.length} ends=${firstEnds.length}`)
+      expect(firstStarts[0]?.runId === firstEnds[0]?.runId && firstEnds[0]?.stopReason === 'completed',
+        `host effort round 1: raw run pair mismatch ${JSON.stringify({ start: firstStarts[0], end: firstEnds[0] })}`)
+      expect(firstCalls.length === 1,
+        `host effort round 1: adapter calls ${firstCalls.length}, expected 1`)
+      expectRoute(projectRoute(firstCalls[0]), hostSelectionLow, 'host effort round 1 request')
+
+      const selected = await withTimeout(subagents.selectModel(
+        hostChildId,
+        { provider: hostSelectionHigh.provider, model: hostSelectionHigh.model, reasoningEffort: hostSelectionHigh.reasoningEffort },
+        { kind: 'ancestor', agent: parent },
+        new AbortController().signal,
+      ), TURN_TIMEOUT_MS, 'host effort selectModel')
+      expectRoute(projectRoute(selected), hostSelectionHigh, 'host effort selectModel returned selection')
+      expect(rawEventsFor(hostChildId, 'subagent/start').length === firstStarts.length
+        && rawEventsFor(hostChildId, 'subagent/end').length === firstEnds.length,
+      'host effort selectModel on an idle child emitted an unexpected subagent lifecyle event')
+
+      const secondEntered = Promise.withResolvers()
+      const secondRelease = Promise.withResolvers()
+      const secondGate = {
+        skipSessionId: parentSessionId,
+        sessionId: undefined,
+        entered: secondEntered.promise,
+        awaitRelease: secondRelease.promise,
+        markEntered(sessionId) { secondGate.sessionId = sessionId; secondEntered.resolve() },
+        release: secondRelease.resolve,
+      }
+      gates.push(secondGate)
+      gateQueue.push(secondGate)
+      const messageId = await withTimeout(subagents.sendMessage(
+        parent,
+        hostChildId,
+        [{ type: 'text', text: 'spawn probe host effort round 2. Reply with ok.' }],
+        { signal: new AbortController().signal },
+      ), TURN_TIMEOUT_MS, 'host effort sendMessage')
+      hostEffortChange.messageId = typeof messageId === 'string' ? messageId : null
+      await withTimeout(secondGate.entered, TURN_TIMEOUT_MS, 'host effort round 2 child request')
+      const liveChild = agents.get(hostChildId)
+      const liveSelection = projectRoute(liveChild?.model?.current())
+      hostEffortChange.sameChildId = secondGate.sessionId === hostChildId
+      expect(hostEffortChange.sameChildId,
+        `host effort round 2: child id changed to ${JSON.stringify(secondGate.sessionId)}`)
+      expect(liveChild !== undefined && liveChild.session?.id === hostChildId,
+        `host effort round 2: same child ${JSON.stringify(hostChildId)} is not live`)
+      expectRoute(liveSelection, hostSelectionHigh, 'host effort round 2 live child selection')
+      secondGate.release()
+      await waitFor(() => {
+        const ends = rawEventsFor(hostChildId, 'subagent/end')
+        return ends.length >= 2 ? ends : undefined
+      },
+        TURN_TIMEOUT_MS, 'host effort round 2 raw subagent/end')
+      await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'host effort round 2 parent idle')
+      await waitFor(() => {
+        const ends = pluginEventsFor(hostChildId, 'subagent/end')
+        return ends.length >= 2 ? ends : undefined
+      },
+        TURN_TIMEOUT_MS, 'host effort round 2 plugin subagent/end evidence')
+
+      const starts = rawEventsFor(hostChildId, 'subagent/start')
+      const ends = rawEventsFor(hostChildId, 'subagent/end')
+      const pluginStarts = pluginEventsFor(hostChildId, 'subagent/start')
+      const pluginEnds = pluginEventsFor(hostChildId, 'subagent/end')
+      const pluginSelections = pluginEventsFor(hostChildId, 'model/selection')
+      const pluginHeaders = pluginEventsFor(hostChildId, 'request/header')
+      const pluginStreams = pluginEventsFor(hostChildId, 'llm/stream')
+      const hostCalls = calls.filter(call => call.sessionId === hostChildId)
+      hostEffortChange.selections = pluginSelections.map(item => projectRoute(item))
+      hostEffortChange.requests = hostCalls.map(call => projectRoute(call))
+      hostEffortChange.runIds = starts.map(item => item.runId)
+      hostEffortChange.twoRequests = hostCalls.length === 2
+      hostEffortChange.twoLifecyclePairs = starts.length === 2 && ends.length === 2
+        && pluginStarts.length === 2 && pluginEnds.length === 2
+      hostEffortChange.sameRunId = starts.length === 2 && starts[0].runId === starts[1].runId
+      expect(hostEffortChange.twoRequests,
+        `host effort: adapter calls ${hostCalls.length}, expected 2 (${JSON.stringify(hostCalls.map(call => projectRoute(call)))})`)
+      expectRoute(projectRoute(hostCalls[0]), hostSelectionLow, 'host effort request 1')
+      expectRoute(projectRoute(hostCalls[1]), hostSelectionHigh, 'host effort request 2')
+      expect(starts.length === 2 && ends.length === 2,
+        `host effort: raw lifecycle starts=${starts.length} ends=${ends.length}, expected 2 each`)
+      expect(pluginStarts.length === 2 && pluginEnds.length === 2,
+        `host effort: plugin evidence starts=${pluginStarts.length} ends=${pluginEnds.length}, expected 2 each`)
+      expect(starts[0]?.runId === ends[0]?.runId && starts[1]?.runId === ends[1]?.runId,
+        `host effort: raw start/end runIds do not pair ${JSON.stringify({ starts, ends })}`)
+      expect(!hostEffortChange.sameRunId,
+        `host effort: both rounds reused runId ${JSON.stringify(starts[0]?.runId)}`)
+      expect(ends.every(end => end.stopReason === 'completed'),
+        `host effort: raw end stopReasons ${JSON.stringify(ends.map(end => end.stopReason))}`)
+      expect(pluginStarts.every((item, index) => item.runId === starts[index]?.runId)
+        && pluginEnds.every((item, index) => item.runId === ends[index]?.runId),
+      'host effort: plugin auto-slim/evidence lifecycle runIds do not mirror raw start/end')
+      expect(pluginSelections.at(-1)?.reasoningEffort === EFFORT_HIGH,
+        `host effort: last recorded model/selection is ${JSON.stringify(hostEffortChange.selections)}`)
+      expect(pluginHeaders.length >= 2
+        && pluginHeaders[0]?.reasoningEffort === EFFORT_LOW
+        && pluginHeaders.at(-1)?.reasoningEffort === EFFORT_HIGH,
+      `host effort: request/header evidence ${JSON.stringify(pluginHeaders)}`)
+      expect(pluginStreams.length >= 2
+        && pluginStreams[0]?.reasoningEffort === EFFORT_LOW
+        && pluginStreams.at(-1)?.reasoningEffort === EFFORT_HIGH,
+      `host effort: llm/stream evidence ${JSON.stringify(pluginStreams)}`)
+    } catch (error) {
+      hostEffortChange.error = errorMessage(error)
+      failures.push(`continuation host effort precondition: ${errorMessage(error)}`)
+    }
+
+    let b05Continuation = null
+    try {
+      const dynamicAssignment = await setAssignment(SCOPED_ROLE, {
+        model: { provider: MOCK_PROVIDER, model: MODEL_A },
+        effort: 'dynamic',
+      })
+      expect(dynamicAssignment?.effort === 'dynamic',
+        `B05: fixer assignment effort ${JSON.stringify(dynamicAssignment?.effort)} is not dynamic`)
+      const first = await runOrchestratorRound('b05-first-low', {
+        role: SCOPED_ROLE,
+        prompt: 'Small single-file fix in src/probe-inside-target.js. Reply with ok.',
+        description: 'spawn-probe-b05-first',
+        scope: ['src'],
+      }, {
+        expectedRoute: { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW },
+      })
+      const childId = first.childId
+      expect(first.gateEntered === true && typeof childId === 'string',
+        `B05 first dispatch did not reach the child request (${JSON.stringify(first.outcome ?? first.error ?? null)})`)
+      const second = await runOrchestratorRound('b05-continue-high', {
+        role: SCOPED_ROLE,
+        prompt: 'Refactor across multiple files in src to update the probe flow. Reply with ok.',
+        description: 'spawn-probe-b05-continue',
+        childId,
+        scope: ['src'],
+      }, {
+        expectedChildId: childId,
+        expectedRoute: { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_HIGH },
+      })
+      const childCalls = calls.filter(call => call.sessionId === childId)
+      const continuationAccepted = second.outcome?.status === 'accepted' || second.outcome?.status === 'completed'
+      expect(second.gateEntered === true,
+        `B05: effort-only continuation from low to high was refused before sendMessage (${JSON.stringify(second.outcome ?? second.error ?? null)})`)
+      expect(continuationAccepted,
+        `B05: effort-only continuation status ${JSON.stringify(second.outcome?.status ?? null)} (${JSON.stringify(second.outcome ?? null)})`)
+      expect(childCalls.length === 2,
+        `B05: adapter calls for the same child ${childCalls.length}, expected 2`)
+      expectRoute(projectRoute(childCalls[1]), {
+        provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_HIGH,
+      }, 'B05 continuation actual request')
+      expect(second.runId !== undefined && first.runId !== undefined && second.runId !== first.runId,
+        `B05: continuation runId did not advance (${JSON.stringify({ first: first.runId, second: second.runId })})`)
+      b05Continuation = {
+        childId,
+        firstRunId: first.runId ?? null,
+        secondRunId: second.runId ?? null,
+        firstOutcome: first.outcome ?? null,
+        secondOutcome: second.outcome ?? null,
+        secondGateEntered: second.gateEntered,
+        requests: childCalls.map(call => projectRoute(call)),
+      }
+    } catch (error) {
+      failures.push(`B05 effort-only continuation: ${errorMessage(error)}`)
+      b05Continuation = { error: errorMessage(error) }
+    }
+
+    let scopedContinuation = null
+    try {
+      const manualAssignment = await setAssignment(SCOPED_ROLE, {
+        model: { provider: MOCK_PROVIDER, model: MODEL_A },
+        effort: EFFORT_LOW,
+      })
+      expect(manualAssignment?.effort === EFFORT_LOW,
+        `B01/B07: fixer assignment effort ${JSON.stringify(manualAssignment?.effort)} is not low`)
+      const first = await runOrchestratorRound('scoped-round-1', {
+        role: SCOPED_ROLE,
+        prompt: 'Small single-file fix in src/probe-inside-target.js. Reply with ok.',
+        description: 'spawn-probe-scoped-round-1',
+        scope: ['src'],
+      }, {
+        expectedRoute: hostSelectionLow,
+        checkGuards: true,
+      })
+      const childId = first.childId
+      expect(first.gateEntered === true && typeof childId === 'string' && childId.length > 0,
+        `B01/B07 first scoped round did not reach the child request (${JSON.stringify(first.outcome ?? first.error ?? null)})`)
+      let second = null
+      if (typeof childId === 'string' && childId.length > 0) {
+        second = await runOrchestratorRound('scoped-round-2', {
+          role: SCOPED_ROLE,
+          prompt: 'Continue the bounded fix in src. Reply with ok.',
+          description: 'spawn-probe-scoped-round-2',
+          childId,
+          scope: ['src'],
+        }, {
+          expectedChildId: childId,
+          expectedRoute: hostSelectionLow,
+          checkGuards: true,
+        })
+        expect(second.gateEntered === true,
+          `B01: same-child continuation did not reach the child request (${JSON.stringify(second.outcome ?? second.error ?? null)})`)
+        expect(second.outcome?.status === 'accepted' || second.outcome?.status === 'completed',
+          `B01: continuation status ${JSON.stringify(second.outcome?.status ?? null)} (${JSON.stringify(second.outcome ?? null)})`)
+        expect(first.outcome?.status === 'completed',
+          `B01: first round status ${JSON.stringify(first.outcome?.status ?? null)}`)
+        expect(typeof first.runId === 'string' && typeof second.runId === 'string' && first.runId !== second.runId,
+          `B01: two rounds did not carry distinct runIds (${JSON.stringify({ first: first.runId, second: second.runId })})`)
+        const starts = rawEventsFor(childId, 'subagent/start')
+        const ends = rawEventsFor(childId, 'subagent/end')
+        const pluginStarts = pluginEventsFor(childId, 'subagent/start')
+        const pluginEnds = pluginEventsFor(childId, 'subagent/end')
+        expect(starts.length === 2 && ends.length === 2
+          && pluginStarts.length === 2 && pluginEnds.length === 2,
+        `B01: same child lifecycle starts/ends raw=${starts.length}/${ends.length} plugin=${pluginStarts.length}/${pluginEnds.length}, expected 2/2`)
+        expect(starts[0]?.runId === ends[0]?.runId && starts[1]?.runId === ends[1]?.runId
+          && starts[0]?.runId !== starts[1]?.runId,
+        `B01: same-child run pairs invalid ${JSON.stringify({ starts, ends })}`)
+      }
+      scopedContinuation = {
+        childId,
+        firstRunId: first.runId ?? null,
+        secondRunId: second?.runId ?? null,
+        firstOutcome: first.outcome ?? null,
+        secondOutcome: second?.outcome ?? null,
+        secondGateEntered: second?.gateEntered ?? false,
+        firstGuard: first.guard ?? null,
+        secondGuard: second?.guard ?? null,
+        rawLifecycle: rawLifecycle.filter(item => item.childId === childId),
+        pluginLifecycle: evidence.filter(item => item.childId === childId || item.sessionId === childId),
+      }
+    } catch (error) {
+      failures.push(`B01/B07 two-round guard probe: ${errorMessage(error)}`)
+      scopedContinuation = { error: errorMessage(error) }
+    }
+    continuation = { hostEffortChange, b05Continuation, scopedContinuation }
 
     const cancelController = new AbortController()
     const entered = Promise.withResolvers()
@@ -577,7 +1145,13 @@ export async function probeSpawn(ctx, hostRequire) {
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'parent dispose') } catch (error) { failures.push(`probe-spawn parent dispose: ${errorMessage(error)}`) }
     }
-    for (const [name, dispose] of [['evidence', offEvidence], ['guard', offGuard], ['adapter', disposeAdapter]]) {
+    for (const [name, dispose] of [
+      ['evidence', offEvidence],
+      ['raw-start', offRawStart],
+      ['raw-end', offRawEnd],
+      ['guard', offGuard],
+      ['adapter', disposeAdapter],
+    ]) {
       if (typeof dispose !== 'function') continue
       try { dispose() } catch (error) { failures.push(`probe-spawn ${name} cleanup: ${errorMessage(error)}`) }
     }
@@ -591,6 +1165,7 @@ export async function probeSpawn(ctx, hostRequire) {
     children,
     orchestrator: { toolAvailable: orchestratorToolAvailable, executions: orchestratorExecutions },
     cancellation,
+    continuation,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
       'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools, designer keeps non-read tools without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch (no write, command or delegation tools).',

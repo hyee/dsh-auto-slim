@@ -132,6 +132,58 @@ test('selects a catalogued explicit effort after config validation', async () =>
   assert.equal(Object.hasOwn(selected[0], 'maxTokens'), false)
 })
 
+test('beforeCommit runs immediately before synchronous select and throwing prevents commit', async () => {
+  const order = []
+  const live = createLiveAgent({ current: { provider: 'probe-provider', model: 'probe-model' } })
+  const originalSelect = live.agent.model.select
+  live.agent.model.select = function select(next) {
+    order.push('select')
+    return originalSelect.call(this, next)
+  }
+  const llm = {
+    async isModelInCatalog() {
+      order.push('catalog')
+      return true
+    },
+    async resolveCallConfig(config) {
+      order.push('resolve')
+      return { ...config }
+    },
+  }
+  const selection = { provider: 'probe-provider', model: 'probe-model', reasoningEffort: 'high' }
+  const seen = []
+  const applied = await selectRoute({
+    agent: live.agent,
+    llm,
+    selection,
+    beforeCommit(route) {
+      order.push('beforeCommit')
+      seen.push(route)
+    },
+  })
+  assert.deepEqual(order, ['catalog', 'resolve', 'beforeCommit', 'select'])
+  assert.deepEqual(seen, [selection])
+  assert.deepEqual(applied, selection)
+
+  await assert.rejects(
+    selectRoute({
+      agent: live.agent,
+      llm,
+      selection: { provider: 'probe-provider', model: 'probe-model', reasoningEffort: 'max' },
+      beforeCommit() {
+        throw new Error('commit refused')
+      },
+    }),
+    /commit refused/,
+  )
+  assert.equal(live.current.reasoningEffort, 'high', 'a throw in beforeCommit must not reach model.select')
+
+  await assert.rejects(
+    selectRoute({ agent: live.agent, llm, selection, beforeCommit: 'not-a-function' }),
+    /beforeCommit/,
+  )
+})
+
 test('keeps an omitted effort omitted and never pins an adapter default', async () => {
   const selection = Object.freeze({ provider: 'probe-provider', model: 'probe-model', maxTokens: 50 })
   const { agent, selected } = createAgent()

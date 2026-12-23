@@ -52,9 +52,14 @@ window.__ModuleLoader__.load({
       sessionLoading: ['正在读取会话设置…', 'Loading session settings…'],
       sessionFailed: ['无法读取当前会话设置。', 'Could not load session settings.'],
       toggleFailed: ['未能确认更改，请重试。', 'Could not confirm the change. Try again.'],
+      effortRejected: ['当前模型不支持新选的强度，已保留原设置。', 'This model doesn’t support the new level. Your previous setting is unchanged.'],
+      effortUnavailable: ['暂时无法验证此强度，已保留原设置。请稍后重试。', 'Could not verify this level. Your previous setting is unchanged. Try again later.'],
+      effortFailed: ['未能应用所选强度，请检查模型或改选其他档位。', 'Could not apply this level. Check the model or choose another level.'],
+      effortPending: ['强度待验证，将在请求前核对。', 'Pending verification. This level will be checked before the request.'],
       retry: ['重试', 'Retry'], thinking: ['思考等级', 'Thinking level'],
       manual: ['跟随手动', 'Follow manual selection'],
-      sessionHint: ['仅影响当前会话的下一次及后续请求。Auto 按任务选择强度，不是模型原生 auto。', 'Applies from the next request in this session. Auto chooses a level per task, distinct from the model’s native auto.'],
+      sessionHint: ['Auto 按任务选择强度，不是模型原生 auto。已准备或已发出的请求不受影响。', 'Auto picks a level per task, unlike the model’s native auto. Requests already prepared or sent won’t change.'],
+      followManual: ['当前跟随手动选择。要恢复按任务选档，请选择 Auto。', 'Following your manual selection. Choose Auto to let Auto Slim pick a level for each task.'],
       dynamic: ['动态 Auto', 'Dynamic Auto'], mainEffort: ['主模型推理强度', 'Main model effort'],
       unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
       manualHint: ['手动档来自模型目录，发起请求时按实际主模型复核。在宿主手动改档会接管自动选择。', 'Manual levels come from the catalog and are checked against the actual model at request time. A manual change in the host takes over from Auto.'],
@@ -219,7 +224,8 @@ window.__ModuleLoader__.load({
     // For a moving parent we can only offer the union, never the host default.
     const levels = model => list(model?.reasoning?.efforts).filter(e => typeof e?.id === 'string' && e.id && !effortModes.includes(e.id) && e.id !== 'follow')
     const needsLevels = a => a.model !== 'inherit' || !effortModes.includes(a.effort)
-    const effortChoices = (t, items) => items.map(e => [e.id, e.id === 'auto' ? `${t('native')} · auto` : e.name || e.id])
+    const effortLabel = (t, id, name) => id === 'auto' ? `${t('native')} · auto` : name || id
+    const effortChoices = (t, items) => items.map(e => [e.id, effortLabel(t, e.id, e.name)])
     const enabledSeats = council => seats.filter(id => council.seats[id].enabled)
     const catalogError = catalog => catalog.status === 'error' ? 'catalogError' : 'catalogLoading'
     function routeError(catalog, route, effort) {
@@ -401,11 +407,11 @@ window.__ModuleLoader__.load({
     const toggle = (name, checked, onClick, show = false) => button(
       h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), onClick,
       { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked })
-    function select(label, value, choices, change, disabled = false, props = {}) {
+    function select(label, value, choices, change, disabled = false, { retained = value, ...props } = {}) {
       const unknown = !choices.some(([id]) => id === value)
       return h('label', { className: 'grow' }, label,
         h('select', { value, disabled, onChange: disabled ? undefined : e => change(e.target.value), ...props },
-          unknown && h('option', { value, disabled: true }, value),
+          unknown && h('option', { value, disabled: true }, retained),
           choices.map(([id, text]) => h('option', { key: id, value: id, disabled: id === '' }, text))))
     }
     const ids = (t, value, change) => h('label', null, t('ids'), h('textarea', {
@@ -662,19 +668,24 @@ window.__ModuleLoader__.load({
             if (active === pending) active = null
           }
         })
+        let error = patch ? 'toggleFailed' : 'sessionFailed'
         try {
           const response = await fetch(`api/dsh-auto-slim/session?sessionId=${encodeURIComponent(id)}`, {
             signal: pending.signal, mode: 'same-origin', cache: 'no-store',
             ...patch ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) } : { method: 'GET' },
           })
-          if (!response.ok) throw new Error()
-          const { enabled, mainEffort } = await response.json()
+          const result = await response.json()
+          if (!response.ok) {
+            if (patch?.mainEffort && result?.error === 'unsupported_effort') error = 'effortRejected'
+            if (patch?.mainEffort && result?.error === 'effort_unavailable') error = 'effortUnavailable'
+            throw new Error()
+          }
+          const { enabled, mainEffort, effortStatus } = result
           if (typeof enabled !== 'boolean' || typeof mainEffort !== 'string' || !mainEffort ||
             (patch?.enabled !== undefined && enabled !== patch.enabled) || (patch?.mainEffort && mainEffort !== patch.mainEffort)) throw new Error()
-          if (!pending.signal.aborted) publish({ epoch, value: { enabled, mainEffort } })
+          if (!pending.signal.aborted) publish({ epoch, value: { enabled, mainEffort, effortStatus } })
         } catch {
           if (pending.signal.aborted) return
-          const error = patch ? 'toggleFailed' : 'sessionFailed'
           publish({ epoch, value: previous, error })
           if (mounts) return error
         } finally {
@@ -735,26 +746,32 @@ window.__ModuleLoader__.load({
         ? button(`Auto Slim · ${t(error)} ${t('retry')}`, () => api.retry(epoch), { role: 'menuitem', className: 'detail' })
         : h('small', { role: 'status' }, `Auto Slim · ${t('sessionLoading')}`))
       const title = `Auto Slim · ${t('thinking')}`
-      const failure = error && h('p', { className: 'error', role: 'alert' }, t(error))
+      const retained = level || effortLabel(t, value.mainEffort)
+      const catalogIssue = !model && (directory.routable === null ? catalogError(directory) : 'missing')
+      const application = value.effortStatus === 'failed' ? 'effortFailed' : value.effortStatus === 'pending' && 'effortPending'
+      const unavailable = !level && (catalogIssue || 'unsupported')
+      const issue = error || (value.enabled && (application || unavailable))
+      const feedback = issue && (issue === 'catalogLoading' || issue === 'effortPending'
+        ? h('small', { role: 'status' }, t(issue))
+        : h('p', { className: 'error', role: 'alert' }, t(issue)))
       if (detail) {
         return h('div', { className: 'das menu' }, h('div', { className: 'pane stack' },
           select(title, value.mainEffort, choices, mainEffort => {
             if (choices.some(([id]) => id === mainEffort)) return save({ mainEffort })
-          }, blocked || !value.enabled, { autoFocus: true }),
-          note(t('sessionHint')),
-          !level && note(t('unsupported')),
-          !model ? note(t(directory.routable === null ? 'catalogLoading' : 'missing')) : !levels(model).length && note(t('noLevels')),
-          view.busy && h('small', { role: 'status' }, t(view.busy)), failure))
+          }, blocked || !value.enabled, { autoFocus: true, retained }),
+          note(t(value.mainEffort === 'follow' ? 'followManual' : 'sessionHint')),
+          !issue && (catalogIssue ? note(t(catalogIssue)) : !levels(model).length && note(t('noLevels'))),
+          view.busy && h('small', { role: 'status' }, t(view.busy)), feedback))
       }
       return h('div', { className: 'das menu' },
         button(h(React.Fragment, null,
           h('span', null, 'Auto Slim', h('small', null, t('scope'))), h('i', { 'aria-hidden': true })),
         () => save({ enabled: !value.enabled }),
         { className: 'switch', role: 'switch', 'aria-checked': value.enabled, disabled: blocked }),
-        value.enabled && button(`${t('thinking')} · ${level || value.mainEffort}  ›`,
+        value.enabled && button(`${t('thinking')} · ${retained}  ›`,
           () => openPane({ key: effortPane, title }),
-          { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: !!locked || view.busy === 'saving' }),
-        failure)
+          { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: blocked }),
+        feedback)
     }
     function ModelMenu(props) {
       return props.sessionOptions?.id && props.sessionOptions.id === props.sessionId ? h(SessionControls, props) : null
