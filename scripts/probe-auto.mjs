@@ -1,7 +1,12 @@
 /**
  * Real rc.4 main Auto-effort probe: fixed execution model, judge A -> B,
  * manual takeover, and session-scoped enabled/mainEffort settings on two root
- * sessions (A/B) without writing the global config store.
+ * sessions (A/B) without writing the global config store. It also checks the
+ * public P0-05 host boundary: a plain natural-language request with no
+ * ownership entry reaches the local main adapter, while an explicit
+ * `agent/pre-step` reject registered only on a separate test agent blocks that
+ * agent's first LLM step. That control verifies the host rejection point and
+ * its agent scope; it does not implement automatic ownership attribution.
  */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -19,6 +24,7 @@ const MODELS = {
 }
 const GUARD_PROVIDER = 'auto-guard-check'
 const GUARD_MODEL = 'auto-guard-check-model'
+const P05_MESSAGE = '帮我查一下'
 const CREATE_TIMEOUT_MS = 15_000
 const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
@@ -170,6 +176,7 @@ export async function probeAuto(ctx, hostRequire) {
   let menuDuringJudge = null
   let manualAfterTimeoutTune = null
   const toolVisibility = { pluginTools: [...PLUGIN_TOOLS], aInitial: null, aOff: null, aOn: null, bOn: null, bAfter: null }
+  const hostPreStepGate = { plain: null, rejected: null }
 
   try {
     expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
@@ -244,6 +251,121 @@ export async function probeAuto(ctx, hostRequire) {
       return names === undefined ? [] : PLUGIN_TOOLS.filter(name => names.has(name))
     }
     toolVisibility.aInitial = await checkTools('A initial plugin tools', parent, true)
+
+    // P0-05 host boundary control. The plain agent has no ownership entry and
+    // must still reach the local main adapter with an ordinary user message.
+    // Only the separate reject agent has an explicit, agent-scoped pre-step
+    // reject; that listener must block just its own first LLM step.
+    {
+      const plainSessionId = `auto-probe-plain-${randomUUID()}`
+      const rejectSessionId = `auto-probe-reject-${randomUUID()}`
+      const rejectedPayloads = []
+      let plainHandle
+      let rejectHandle
+      let offReject
+      const rejectEntered = Promise.withResolvers()
+      try {
+        plainHandle = await withTimeout(agents.create({
+          sessionId: plainSessionId,
+          agentOptions: { provider: MOCK_PROVIDER, model: EXEC_MODEL },
+          meta: { cwd: process.cwd() },
+        }), CREATE_TIMEOUT_MS, 'P0-05 plain agent creation')
+        const plain = plainHandle.agent
+        rejectHandle = await withTimeout(agents.create({
+          sessionId: rejectSessionId,
+          agentOptions: { provider: MOCK_PROVIDER, model: EXEC_MODEL },
+          meta: { cwd: process.cwd() },
+        }), CREATE_TIMEOUT_MS, 'P0-05 reject agent creation')
+        const reject = rejectHandle.agent
+
+        offReject = reject.ctx.on('agent/pre-step', async (payload) => {
+          rejectedPayloads.push({
+            agentId: payload?.agent?.id ?? null,
+            sessionId: payload?.agent?.session?.id ?? null,
+            turn: payload?.turn ?? null,
+            step: payload?.step ?? null,
+          })
+          rejectEntered.resolve()
+          return { kind: 'reject' }
+        }, { prepend: true })
+
+        const plainBeforeCalls = calls.length
+        const plainBeforeEvents = plain.session.seq
+        plain.followup(createUserMessage({
+          content: [{ type: 'text', text: P05_MESSAGE }],
+          source: { kind: 'user' },
+        }))
+        await waitFor(() => calls.some(call => call.sessionId === plainSessionId),
+          TURN_TIMEOUT_MS, 'P0-05 plain natural-language adapter call')
+        await withTimeout(plain.whenIdle(), TURN_TIMEOUT_MS, 'P0-05 plain natural-language turn')
+        const plainCalls = calls.slice(plainBeforeCalls).filter(call => call.sessionId === plainSessionId)
+        const plainEvents = await plain.session.readEvents(plainBeforeEvents)
+        const plainHeader = plainEvents.find(event => event.type === 'request/header')
+        const plainRoute = projectRoute(plainCalls[0])
+        hostPreStepGate.plain = {
+          sessionId: plainSessionId,
+          message: P05_MESSAGE,
+          adapterMainCalls: plainCalls.length,
+          adapterRoute: plainRoute ?? null,
+          headerRoute: projectRoute(plainHeader?.data?.header?.config) ?? null,
+        }
+        expect(plainCalls.length === 1,
+          `P0-05 plain natural-language adapter main calls ${plainCalls.length}, expected 1`)
+        expect(plainRoute?.provider === MOCK_PROVIDER && plainRoute?.model === EXEC_MODEL,
+          `P0-05 plain natural-language adapter route ${JSON.stringify(plainRoute)}, expected ${MOCK_PROVIDER}/${EXEC_MODEL}`)
+        expect(rejectedPayloads.length === 0, 'P0-05 reject listener ran for the plain agent')
+
+        const rejectBeforeCalls = calls.length
+        const rejectBeforeEvents = reject.session.seq
+        reject.followup(createUserMessage({
+          content: [{ type: 'text', text: P05_MESSAGE }],
+          source: { kind: 'user' },
+        }))
+        await withTimeout(rejectEntered.promise, TURN_TIMEOUT_MS, 'P0-05 reject listener')
+        await withTimeout(reject.whenIdle(), TURN_TIMEOUT_MS, 'P0-05 rejected agent turn')
+        const rejectCalls = calls.slice(rejectBeforeCalls)
+        const rejectEvents = await reject.session.readEvents(rejectBeforeEvents)
+        const blocked = rejectEvents.some(event => event.type === 'turn/end'
+          && event.data?.reason?.kind === 'blocked')
+        const stepStarted = rejectEvents.some(event => event.type === 'step/start')
+        const requestHeaders = rejectEvents.filter(event => event.type === 'request/header').length
+        hostPreStepGate.rejected = {
+          sessionId: rejectSessionId,
+          message: P05_MESSAGE,
+          rejectedPayloads,
+          adapterCalls: rejectCalls.length,
+          turnBlocked: blocked,
+          stepStarted,
+          requestHeaders,
+        }
+        expect(rejectedPayloads.length === 1,
+          `P0-05 reject listener calls ${rejectedPayloads.length}, expected 1`)
+        expect(rejectedPayloads.every(payload => payload.agentId === rejectSessionId
+          && payload.sessionId === rejectSessionId), 'P0-05 reject listener saw another agent')
+        expect(rejectCalls.length === 0,
+          `P0-05 rejected agent adapter calls ${rejectCalls.length}, expected 0`)
+        expect(blocked, 'P0-05 rejected agent turn did not end blocked')
+        expect(!stepStarted && requestHeaders === 0,
+          'P0-05 rejected agent reached a model step or request header')
+      } catch (error) {
+        failures.push(`probe-auto P0-05 host gate control: ${errorMessage(error)}`)
+      } finally {
+        try {
+          offReject?.()
+        } catch (error) {
+          failures.push(`P0-05 reject listener cleanup: ${errorMessage(error)}`)
+        }
+        for (const [label, handle] of [['plain', plainHandle], ['reject', rejectHandle]]) {
+          if (handle === undefined) continue
+          try {
+            await withTimeout(handle.dispose(), DISPOSE_TIMEOUT_MS, `P0-05 ${label} dispose`)
+          } catch (error) {
+            failures.push(`P0-05 ${label} dispose: ${errorMessage(error)}`)
+          }
+        }
+      }
+    }
+
     const assertNoRemount = () => {
       const current = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
       expect(current === entry && current?.fiber === pluginFiber && current?.fiber?.uid === pluginUid,
@@ -708,6 +830,7 @@ export async function probeAuto(ctx, hostRequire) {
     parent: { sessionId: parentSessionId ?? null, executionModel: EXEC_MODEL },
     peer: { sessionId: peerSessionId ?? null, executionModel: EXEC_MODEL },
     sessionSettings: sessionSettingsReport,
+    hostPreStepGate,
     menuDuringJudge,
     manualAfterTimeoutTune,
     toolVisibility,
@@ -723,6 +846,8 @@ export async function probeAuto(ctx, hostRequire) {
       'The probe waits for the actual main request at the mock adapter, then releases it and waits for idle; it does not rely on whenIdle() alone.',
       'B03 pauses the real Auto judge adapter call, writes the session-menu max selection through setSession(), then releases the stale low judge and checks model/selection, request/header, llm/stream, the adapter main request, and user/message delivery exactly once.',
       'B04 selects high through the host Agent, changes only auto.timeoutMs from 5000 to 7000 through the entry config, then checks the menu still reports follow and the next request stays high with no judge call and a single delivery.',
+      'P0-05 control only: with no ownership record, a plain user message 帮我查一下 reaches the local main adapter; an explicit agent/pre-step reject registered on a separate test agent\'s own scoped ctx blocks that agent\'s first step with no step/start, request/header, or adapter call. Automatic natural-language ownership inference and a deterministic ownership gate are not implemented or claimed.',
+      'The P0-05 plain agent is a fresh session; its auxiliary session-title request is blocked by the same llm/stream guard as other auxiliary calls, so the control counts only the main adapter request and makes no external call.',
       'Session-scoped settings come from getSessionSettings(entry.fiber.ctx); A off/B on is checked at the actual tools surface, and the global ConfigStore is verified unchanged.',
       'No external provider or network; the mock adapter and global llm/stream guard keep all calls local.',
     ],

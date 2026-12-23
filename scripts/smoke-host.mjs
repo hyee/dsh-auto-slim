@@ -14,7 +14,9 @@
  * auto-slim entry, dispatches simulated subagent lifecycle events to
  * auto-slim/evidence (no real subagent is started), updates the temporary
  * entry config through the Loader, runs the real spawn-isolation, main
- * Auto-effort, and council probes, and runs probeRoute().
+ * Auto-effort, council, and route probes, then verifies the mounted task
+ * ledger's real storageDomain persistence last (probeLedger closes the
+ * plugin-owned singleton, so it runs after the other probes).
  */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -254,10 +256,10 @@ async function runParent(options) {
   }
   process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
   if (!pass) {
-    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, or route probe did not pass\n')
+    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, route, or task ledger probe did not pass\n')
     process.exitCode = 1
   } else {
-    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, and route probe matched\n')
+    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, route, and task ledger probe matched\n')
   }
 }
 
@@ -388,6 +390,7 @@ function failedResult(error) {
     autoProbe: { pass: false },
     councilProbe: { pass: false },
     routeProbe: null,
+    ledgerProbe: { pass: false },
     pass: false,
     error: error instanceof Error ? error.message : String(error),
   }
@@ -424,6 +427,8 @@ async function runChild(hostRoot) {
     const councilProbe = await probeCouncil(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
+    const { probeLedger } = await import('./probe-ledger.mjs')
+    const ledgerProbe = await probeLedger(booted.ctx, hostRequire)
     result = {
       entry: loaded.entry,
       evidenceProbe,
@@ -432,8 +437,9 @@ async function runChild(hostRoot) {
       autoProbe,
       councilProbe,
       routeProbe,
+      ledgerProbe,
       pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass
-        && autoProbe.pass && councilProbe.pass && routeProbe?.pass === true,
+        && autoProbe.pass && councilProbe.pass && routeProbe?.pass === true && ledgerProbe.pass,
     }
   } catch (error) {
     result = failedResult(error)

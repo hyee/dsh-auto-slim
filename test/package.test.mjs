@@ -55,6 +55,7 @@ const stubState = {
   usageTracker: null,
   sessions: null,
   council: null,
+  ledger: null,
   isInternalSelection: null,
   defineTool: function defineTool(...args) {
     return { name: 'stub-tool', args }
@@ -73,6 +74,7 @@ function resetStubState() {
   stubState.usageTracker = null
   stubState.sessions = null
   stubState.council = null
+  stubState.ledger = null
   stubState.conflicts = []
 }
 
@@ -124,6 +126,30 @@ export function createTaskRegistry() {
   state.registry = registry
   return registry
 }
+`
+
+const TASK_LEDGER_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+export function createTaskLedger(ctx, options) {
+  state.events.push('createTaskLedger')
+  state.calls.createTaskLedger = { ctx, options }
+  if (state.failOn === 'createTaskLedger') throw new Error('createTaskLedger failed')
+  const ledger = {
+    mode: 'persistent',
+    degraded: false,
+    async close() {
+      state.events.push('ledger.close')
+      if (state.failOn === 'ledger.close') throw new Error('ledger.close failed')
+      if (state.ledger === ledger) state.ledger = null
+    },
+  }
+  state.ledger = ledger
+  return ledger
+}
+export function getTaskLedger(ctx) {
+  return state.ledger ?? undefined
+}
+state.getTaskLedger = getTaskLedger
 `
 
 const DISPATCHER_STUB = `
@@ -273,6 +299,7 @@ const STUB_URLS = new Map(Object.entries({
   '@deepseek-ai/schemastery': SCHEMA_STUB,
   '@deepseek-ai/dsh-tools': TOOLS_STUB,
   './task-registry.js': TASK_REGISTRY_STUB,
+  './task-ledger.js': TASK_LEDGER_STUB,
   './dispatcher.js': DISPATCHER_STUB,
   './compatibility.js': COMPATIBILITY_STUB,
   './orchestrator.js': ORCHESTRATOR_STUB,
@@ -297,7 +324,9 @@ function loadHostEntry() {
         },
       })
       try {
-        return await import('../lib/host-entry.js')
+        // Load the public host plugin entry through the package manifest
+        // (`exports["."]` / main), exactly as the host resolves it.
+        return await import('dsh-auto-slim')
       } finally {
         hooks.deregister()
       }
@@ -348,6 +377,9 @@ function createEntryContext() {
   const listeners = new Map()
   const injected = []
   const configureCalls = []
+  const evidence = []
+  let evidenceFailure = false
+  let evidenceRejects = false
   let rootEffects = 0
   const fiber = { marker: 'plugin-fiber' }
   const ctx = {
@@ -358,7 +390,11 @@ function createEntryContext() {
       listeners.set(name, set)
       return () => set.delete(listener)
     },
-    emit() {},
+    emit(name, record) {
+      if (evidenceFailure) throw new Error('evidence consumer failed')
+      evidence.push({ name, record })
+      if (evidenceRejects) return Promise.reject(new Error('evidence consumer rejected'))
+    },
     inject(deps, callback) {
       injected.push({ deps, callback })
       return () => {}
@@ -374,6 +410,13 @@ function createEntryContext() {
     listeners,
     injected,
     configureCalls,
+    evidence,
+    setEvidenceFailure(value) {
+      evidenceFailure = value
+    },
+    setEvidenceRejects(value) {
+      evidenceRejects = value
+    },
     rootEffects: () => rootEffects,
     installSettingsChild() {
       const effects = []
@@ -434,7 +477,7 @@ function runHostGate({ args = [], hostRoot } = {}) {
 
 test('publishes only runtime files and keeps private, host engine, MIT license and NOTICE', () => {
   assert.equal(manifest.private, true)
-  assert.equal(manifest.version, '0.1.0-alpha.3')
+  assert.equal(manifest.version, '0.1.0-alpha.4')
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.engines?.dsh, '0.3.0-rc.4')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
@@ -488,6 +531,8 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(hostEntry.selectRoute, indexEntry.selectRoute)
   assert.equal(typeof hostEntry.getUsageTracker, 'function')
   assert.equal(typeof hostEntry.getSessionSettings, 'function')
+  assert.equal(typeof hostEntry.getTaskLedger, 'function')
+  assert.equal(hostEntry.getTaskLedger, stubState.getTaskLedger)
   assert.equal(typeof hostEntry.apply, 'function')
   assert.notEqual(hostEntry.apply, indexEntry.apply)
   assert.deepEqual(hostEntry.inject, ['llm', 'subagents', 'tools'])
@@ -545,6 +590,7 @@ test('host entry exports Config, required inject services and the index runtime 
     enabled: true,
     useMain: false,
     mainEffort: 'inherit',
+    admissionWaitMs: 30000,
     seats: {
       alpha: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
       beta: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
@@ -558,12 +604,16 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.deepEqual(fields.council.defaultValue, expectedCouncil)
   const [independentCouncil, mainCouncil] = fields.council.payload
   assert.equal(independentCouncil.payload.useMain.defaultValue, false)
+  assert.equal(independentCouncil.payload.admissionWaitMs.kind, 'number')
+  assert.equal(independentCouncil.payload.admissionWaitMs.defaultValue, 30000)
   assert.equal(independentCouncil.payload.mainEffort.kind, 'string')
   assert.equal(independentCouncil.payload.mainEffort.defaultValue, 'inherit')
   assert.equal(independentCouncil.payload.synthesizer.kind, 'object')
   assert.deepEqual(independentCouncil.payload.seats.defaultValue, expectedCouncil.seats)
   assert.equal(mainCouncil.payload.useMain.kind, 'const')
   assert.equal(mainCouncil.payload.useMain.payload, true)
+  assert.equal(mainCouncil.payload.admissionWaitMs.kind, 'number')
+  assert.equal(mainCouncil.payload.admissionWaitMs.defaultValue, 30000)
   assert.equal(mainCouncil.payload.mainEffort.kind, 'string')
   assert.equal(mainCouncil.payload.mainEffort.defaultValue, 'inherit')
   assert.equal(mainCouncil.payload.synthesizer.kind, 'any')
@@ -744,6 +794,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.deepEqual(stubState.events, [
     'createSessionSettings',
     'createUsageTracker',
+    'createTaskLedger',
     'mountMainEffort',
     'createTaskRegistry',
     'createDispatcher',
@@ -772,6 +823,10 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.notEqual(tracker, null)
   assert.equal(hostEntry.getUsageTracker(host.ctx), tracker)
   assert.equal(hostEntry.getUsageTracker({}), undefined)
+  const ledgerCall = stubState.calls.createTaskLedger
+  assert.equal(ledgerCall.ctx, host.ctx)
+  assert.equal(typeof ledgerCall.options.recordEvent, 'function')
+  assert.equal(hostEntry.getTaskLedger(host.ctx), stubState.ledger)
 
   const mainEffortCall = stubState.calls.mountMainEffort
   assert.equal(mainEffortCall.ctx, host.ctx)
@@ -779,17 +834,27 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(mainEffortCall.options.onJudge, tracker.onJudge)
   assert.equal(mainEffortCall.options.isInternalSelection, stubState.isInternalSelection)
   assert.equal(typeof mainEffortCall.options.isInternalSelection, 'function')
+  assert.equal(mainEffortCall.options.ledger, stubState.ledger)
+  assert.equal(mainEffortCall.options.recordEvent, ledgerCall.options.recordEvent)
+  const mainTasks = mainEffortCall.options.mainTasks
+  assert.equal(mainTasks instanceof WeakMap, true)
   const dispatcherCall = stubState.calls.createDispatcher
   assert.equal(dispatcherCall.ctx, host.ctx)
   assert.equal(dispatcherCall.store, sessions)
   assert.equal(dispatcherCall.registry, stubState.registry)
   assert.equal(dispatcherCall.options.onJudge, tracker.onJudge)
+  assert.equal(dispatcherCall.options.ledger, stubState.ledger)
+  assert.equal(dispatcherCall.options.recordEvent, ledgerCall.options.recordEvent)
+  assert.equal(dispatcherCall.options.mainTasks, mainTasks)
   const councilCall = stubState.calls.createCouncil
   assert.equal(councilCall.ctx, host.ctx)
   assert.equal(councilCall.store, sessions)
   assert.equal(councilCall.registry, stubState.registry)
   assert.equal(councilCall.options.onJudge, tracker.onJudge)
   assert.equal(councilCall.options.onRole, tracker.onRole)
+  assert.equal(councilCall.options.ledger, stubState.ledger)
+  assert.equal(councilCall.options.recordEvent, ledgerCall.options.recordEvent)
+  assert.equal(councilCall.options.mainTasks, mainTasks)
   const mountCall = stubState.calls.mountOrchestrator
   assert.equal(mountCall.ctx, host.ctx)
   assert.equal(mountCall.store, sessions)
@@ -809,6 +874,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.deepEqual(stubState.events, [
     'createSessionSettings',
     'createUsageTracker',
+    'createTaskLedger',
     'mountMainEffort',
     'createTaskRegistry',
     'createDispatcher',
@@ -819,6 +885,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'dispatcher.dispose',
     'registry.dispose',
     'disposeMainEffort',
+    'ledger.close',
     'tracker.dispose',
     'sessions.disposeSessions',
   ])
@@ -826,9 +893,156 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
   assert.equal(hostEntry.getUsageTracker(host.ctx), undefined)
   assert.equal(hostEntry.getSessionSettings(host.ctx), undefined)
+  assert.equal(hostEntry.getTaskLedger(host.ctx), undefined)
 
   await dispose()
-  assert.equal(stubState.events.length, 14)
+  assert.equal(stubState.events.length, 16)
+})
+
+test('host diagnostics publish whitelisted events and report only real config revisions', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const dispose = await hostEntry.apply(host.ctx, { enabled: false })
+  const store = hostEntry.getConfigStore(host.ctx)
+  const recordEvent = stubState.calls.createTaskLedger.options.recordEvent
+  assert.equal(typeof recordEvent, 'function')
+  // Creating and wiring the plugin must not read config, so nothing committed.
+  assert.deepEqual(host.evidence, [])
+
+  assert.equal(store.current().enabled, false)
+  assert.equal(store.revision(), 1)
+  assert.equal(host.evidence.length, 1)
+  assert.equal(host.evidence[0].name, 'auto-slim/evidence')
+  const firstAt = host.evidence[0].record.at
+  assert.match(firstAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+  assert.deepEqual(host.evidence[0].record, {
+    type: 'config.committed',
+    revision: 1,
+    at: firstAt,
+  })
+
+  // A clean re-read and an invalidation without a read are not commits; a new
+  // effective revision publishes exactly one config.committed event.
+  store.current()
+  store.invalidate()
+  assert.equal(store.revision(), 1)
+  assert.equal(host.evidence.length, 1)
+  store.current()
+  assert.equal(store.revision(), 2)
+  assert.equal(host.evidence.length, 2)
+  assert.deepEqual(host.evidence[1].record, {
+    type: 'config.committed',
+    revision: 2,
+    at: host.evidence[1].record.at,
+  })
+
+  const secret = 'sk-body-secret-123456'
+  recordEvent({
+    type: 'attempt.terminal',
+    revision: 4,
+    taskId: 'task-1',
+    attemptId: 'a1',
+    childId: 'child-1',
+    councilRunId: 'council-1',
+    state: 'succeeded',
+    stage: 'main',
+    reason: 'completed',
+    at: 1760000000123,
+    text: secret,
+    message: secret,
+    error: new Error(secret),
+    prompt: secret,
+    token: secret,
+  })
+  recordEvent({
+    type: 'auto.judge.used',
+    taskId: 'task-2',
+    at: '2026-01-02T03:04:05.000Z',
+    reason: 'free text with spaces is dropped',
+    extra: secret,
+  })
+  recordEvent({
+    type: 'task.recorded',
+    taskId: 'task-3',
+    text: secret,
+    state: 'not a code',
+    stage: 7,
+    reason: 'Bad Reason!',
+  })
+  recordEvent({ type: 'bad type with spaces', text: secret })
+  recordEvent(null)
+  recordEvent({ get type() { throw new Error(secret) } })
+
+  assert.equal(host.evidence.length, 5)
+  assert.deepEqual(host.evidence[2].record, {
+    type: 'attempt.terminal',
+    revision: 4,
+    taskId: 'task-1',
+    attemptId: 'a1',
+    childId: 'child-1',
+    councilRunId: 'council-1',
+    state: 'succeeded',
+    stage: 'main',
+    at: new Date(1760000000123).toISOString(),
+    reason: 'completed',
+  })
+  assert.deepEqual(host.evidence[3].record, {
+    type: 'auto.judge.used',
+    taskId: 'task-2',
+    at: '2026-01-02T03:04:05.000Z',
+  })
+  assert.deepEqual(Object.keys(host.evidence[4].record).sort(), ['at', 'taskId', 'type'])
+  assert.equal(host.evidence[4].record.taskId, 'task-3')
+  assert.equal(JSON.stringify(host.evidence).includes(secret), false)
+
+  // A failing evidence consumer cannot break diagnostics callers or a config
+  // commit; later commits still publish once the consumer recovers.
+  host.setEvidenceFailure(true)
+  assert.doesNotThrow(() => recordEvent({ type: 'task.recorded', taskId: 'task-4' }))
+  store.invalidate()
+  assert.doesNotThrow(() => store.current())
+  assert.equal(store.revision(), 3)
+  assert.equal(host.evidence.length, 5)
+  host.setEvidenceFailure(false)
+  store.invalidate()
+  store.current()
+  assert.equal(store.revision(), 4)
+  assert.equal(host.evidence.length, 6)
+  assert.equal(host.evidence[5].record.type, 'config.committed')
+  assert.equal(host.evidence[5].record.revision, 4)
+
+  await dispose()
+  assert.equal(hostEntry.getTaskLedger(host.ctx), undefined)
+})
+
+test('a rejected promise returned by ctx.emit is handled, not left as an unhandled rejection', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const dispose = await hostEntry.apply(host.ctx, { enabled: false })
+  const recordEvent = stubState.calls.createTaskLedger.options.recordEvent
+  const unhandled = []
+  const onUnhandled = reason => {
+    unhandled.push(reason)
+  }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    host.setEvidenceRejects(true)
+    recordEvent({ type: 'attempt.terminal', taskId: 'task-reject' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(host.evidence.length, 1)
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    host.setEvidenceRejects(false)
+  }
+
+  // Once the async consumer recovers, later diagnostics still flow normally.
+  recordEvent({ type: 'task.recorded', taskId: 'task-recovered' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(host.evidence.length, 2)
+  await dispose()
 })
 
 test('host apply registers the usage and session routes only through the optional connection service', async () => {
@@ -848,9 +1062,12 @@ test('host apply registers the usage and session routes only through the optiona
   assert.equal(sessionApiCall.connection, child.connection)
   assert.equal(sessionApiCall.sessions, stubState.sessions)
 
-  const response = await child.route.fetch(new Request('http://localhost/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1'))
+  const request = new Request('http://localhost/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1')
+  const response = await child.route.fetch(request)
   assert.equal(response.status, 200)
-  assert.deepEqual(stubState.calls.report, { sessionId: 'session-1', options: { refresh: true } })
+  assert.equal(stubState.calls.report.sessionId, 'session-1')
+  assert.equal(stubState.calls.report.options.refresh, true)
+  assert.equal(stubState.calls.report.options.signal, request.signal)
   assert.equal(response.headers.get('cache-control'), 'no-store')
 
   assert.equal(child.effects.length, 2)
@@ -867,11 +1084,12 @@ test('host apply cleans up created runtime parts when a factory fails', async ()
   const cases = [
     ['createSessionSettings', ['createSessionSettings']],
     ['createUsageTracker', ['createSessionSettings', 'createUsageTracker', 'sessions.disposeSessions']],
-    ['mountMainEffort', ['createSessionSettings', 'createUsageTracker', 'mountMainEffort', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createTaskRegistry', ['createSessionSettings', 'createUsageTracker', 'mountMainEffort', 'createTaskRegistry', 'disposeMainEffort', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createDispatcher', ['createSessionSettings', 'createUsageTracker', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'registry.dispose', 'disposeMainEffort', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['createCouncil', ['createSessionSettings', 'createUsageTracker', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'tracker.dispose', 'sessions.disposeSessions']],
-    ['mountOrchestrator', ['createSessionSettings', 'createUsageTracker', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'mountOrchestrator', 'council.dispose', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createTaskLedger', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['mountMainEffort', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createTaskRegistry', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createDispatcher', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['createCouncil', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
+    ['mountOrchestrator', ['createSessionSettings', 'createUsageTracker', 'createTaskLedger', 'mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'createCouncil', 'mountOrchestrator', 'council.dispose', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']],
   ]
   for (const [failOn, expectedEvents] of cases) {
     resetStubState()
@@ -888,7 +1106,7 @@ test('host apply cleans up created runtime parts when a factory fails', async ()
 
 test('host apply continues reverse-order teardown when a disposer throws', async () => {
   const hostEntry = await loadHostEntry()
-  for (const failOn of ['unmount', 'council.dispose', 'disposeMainEffort', 'tracker.dispose', 'sessions.disposeSessions']) {
+  for (const failOn of ['unmount', 'council.dispose', 'disposeMainEffort', 'ledger.close', 'tracker.dispose', 'sessions.disposeSessions']) {
     resetStubState()
     const host = createEntryContext()
     const dispose = await hostEntry.apply(host.ctx, {})
@@ -899,6 +1117,7 @@ test('host apply continues reverse-order teardown when a disposer throws', async
     assert.deepEqual(stubState.events, [
       'createSessionSettings',
       'createUsageTracker',
+      'createTaskLedger',
       'mountMainEffort',
       'createTaskRegistry',
       'createDispatcher',
@@ -909,6 +1128,7 @@ test('host apply continues reverse-order teardown when a disposer throws', async
       'dispatcher.dispose',
       'registry.dispose',
       'disposeMainEffort',
+      'ledger.close',
       'tracker.dispose',
       'sessions.disposeSessions',
     ])
@@ -917,7 +1137,7 @@ test('host apply continues reverse-order teardown when a disposer throws', async
     assert.equal(hostEntry.getUsageTracker(host.ctx), undefined, failOn)
     assert.equal(hostEntry.getSessionSettings(host.ctx), undefined, failOn)
     await assert.rejects(dispose(), failure)
-    assert.equal(stubState.events.length, 14)
+    assert.equal(stubState.events.length, 16)
   }
 })
 

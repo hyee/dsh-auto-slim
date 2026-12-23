@@ -912,3 +912,121 @@ test('invalid routes are rejected before any LLM call', async () => {
   )
   assert.equal(calls, 0)
 })
+
+test('dynamic resolveEffort forwards ledger, revision, and recordEvent to the judge', async () => {
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const ledgerCalls = []
+  let judgeArity
+  const ledger = {
+    async judgeOnce(key, fn) {
+      ledgerCalls.push(key)
+      judgeArity = fn.length
+      return await fn()
+    },
+  }
+  const events = []
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'effort-ledger-parent' } },
+    task: 'Fix a typo in README.md',
+    taskId: 'effort-ledger-task',
+    revision: 9,
+    config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
+    ledger,
+    recordEvent: event => events.push(event),
+  })
+
+  assert.deepEqual(result, { selection: { provider: P, model: M, reasoningEffort: 'high' } })
+  assert.deepEqual(ledgerCalls, [{
+    taskId: 'effort-ledger-task',
+    revision: 9,
+    sessionId: 'effort-ledger-parent',
+  }])
+  assert.equal(judgeArity, 0)
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(events.length, 0, 'the ledger owns auto.judge events once it is entered')
+})
+
+test('dynamic revalidation falls back through local rules when the host rejects the judged tier', async () => {
+  const unsupported = Object.assign(
+    new Error('provider rejected the effort'),
+    { code: 'UNSUPPORTED_REASONING_EFFORT' },
+  )
+  const typoFake = createDynamicLlm({
+    replies: ['high'],
+    resolve(config) {
+      if (config.reasoningEffort === 'high' || config.reasoningEffort === 'max') throw unsupported
+      return { ...config }
+    },
+  })
+  const typo = await resolveEffort({
+    llm: typoFake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'revalidate-parent' } },
+    task: 'Fix a typo in README.md',
+    taskId: 'revalidate-unsupported',
+    config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
+  })
+
+  assert.deepEqual(typo.selection, { provider: P, model: M, reasoningEffort: 'low' })
+  assert.match(typo.reason, /not supported/)
+  assert.match(typo.reason, /local rule selected "low"/)
+  assert.deepEqual(typoFake.resolveCalls.map(call => call.config), [
+    { provider: P, model: M, reasoningEffort: 'high' },
+    { provider: P, model: M, reasoningEffort: 'low' },
+  ])
+
+  const archFake = createDynamicLlm({
+    replies: ['high'],
+    resolve(config) {
+      if (config.reasoningEffort === 'high' || config.reasoningEffort === 'max') throw unsupported
+      return { ...config }
+    },
+  })
+  const arch = await resolveEffort({
+    llm: archFake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'revalidate-default-parent' } },
+    task: 'Redesign the architecture and root cause the failure',
+    taskId: 'revalidate-default',
+    config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
+  })
+
+  assert.equal(Object.hasOwn(arch.selection, 'reasoningEffort'), false)
+  assert.match(arch.reason, /not supported/)
+  assert.match(arch.reason, /default/)
+  assert.deepEqual(archFake.resolveCalls.map(call => call.config), [
+    { provider: P, model: M, reasoningEffort: 'high' },
+    { provider: P, model: M, reasoningEffort: 'max' },
+    { provider: P, model: M },
+  ])
+})
+
+test('non-dynamic modes never call the judge ledger or emit auto judge events', async () => {
+  const fake = createDynamicLlm()
+  let ledgerCalls = 0
+  const ledger = {
+    async judgeOnce() {
+      ledgerCalls += 1
+      return { ok: true, effort: 'high' }
+    },
+  }
+  const events = []
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'default'),
+    parent: untouchedParent,
+    task: 'anything',
+    taskId: 'no-dynamic-ledger',
+    revision: 12,
+    ledger,
+    recordEvent: event => events.push(event),
+    config: { auto: { mode: 'model', judgeModel: 'model' } },
+  })
+
+  assert.deepEqual(result.selection, { provider: P, model: M })
+  assert.equal(ledgerCalls, 0)
+  assert.equal(events.length, 0)
+  assert.equal(fake.prepareCalls.length, 0)
+})

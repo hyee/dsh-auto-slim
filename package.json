@@ -1,6 +1,6 @@
 {
   "name": "dsh-auto-slim",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness P0.5 observation, config snapshot, and route protection; independent derivative of dsh-opencode-slim 1.1.5 (MIT).",

@@ -578,7 +578,8 @@ test('queued judgements are serialized, ordered and delivered exactly once', asy
   await until(() => fixture.delivered.length === 2, 'queued messages were not delivered')
   assert.deepEqual(fixture.delivered.map(entry => entry.message), [m1, m2])
   assert.deepEqual(resolver.calls.map(entry => entry.task), ['one', 'two'])
-  assert.notEqual(resolver.calls[0].taskId, resolver.calls[1].taskId)
+  assert.equal(resolver.calls[0].taskId, resolver.calls[1].taskId,
+    'a supplement accepted while the first message is held shares its main task id')
   await sleep(10)
   assert.equal(fixture.delivered.length, 2)
   assert.equal(fixture.selections.length, 2)
@@ -2100,5 +2101,272 @@ test('mount validates its inputs', () => {
   assert.throws(() => mountMainEffort(host.ctx, store, { onJudge: 'x' }), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, { isInternalSelection: 'x' }), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, { resolveEffort: 'x' }), TypeError)
+  assert.throws(() => mountMainEffort(host.ctx, store, { ledger: null }), TypeError)
+  assert.throws(() => mountMainEffort(host.ctx, store, { ledger: 'x' }), TypeError)
+  assert.throws(() => mountMainEffort(host.ctx, store, { recordEvent: 'x' }), TypeError)
+  assert.throws(() => mountMainEffort(host.ctx, store, { mainTasks: {} }), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, null), TypeError)
+})
+
+test('main task ids are reserved synchronously from session+rpcId and stay stable', async () => {
+  async function reserve({ sessionId, rpcId, messageId }) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host, { sessionId })
+    const mainTasks = new WeakMap()
+    const pending = deferred()
+    const resolver = createResolver(() => pending.promise)
+    const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+    fixture.agent.followup(userMessage('task', {
+      id: messageId,
+      source: { kind: 'user', rpcId },
+    }))
+    const reserved = mainTasks.get(fixture.agent)
+    assert.ok(typeof reserved === 'string' && reserved.length > 0,
+      'the main task id must be reserved synchronously when the request is accepted')
+    await until(() => resolver.calls.length === 1, 'judgement did not start')
+    assert.equal(resolver.calls[0].taskId, reserved)
+    pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+    await until(() => fixture.delivered.length === 1, 'message was not delivered')
+    dispose()
+    return reserved
+  }
+
+  const baseline = await reserve({ sessionId: 'session-a', rpcId: 'rpc-1', messageId: 'message-a' })
+  const sameRpc = await reserve({ sessionId: 'session-a', rpcId: 'rpc-1', messageId: 'message-b' })
+  const otherRpc = await reserve({ sessionId: 'session-a', rpcId: 'rpc-2', messageId: 'message-a' })
+  const otherSession = await reserve({ sessionId: 'session-b', rpcId: 'rpc-1', messageId: 'message-a' })
+  assert.equal(sameRpc, baseline, 'session+rpcId identifies the logical request, not the message object')
+  assert.notEqual(otherRpc, baseline)
+  assert.notEqual(otherSession, baseline)
+})
+
+test('main task ids fall back to message.id and then to a unique id', async () => {
+  async function reserve({ sessionId, messageId, rpcId }) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host, { sessionId })
+    const mainTasks = new WeakMap()
+    const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+    const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+    const message = userMessage('task', { source: { kind: 'user', ...(rpcId === undefined ? {} : { rpcId }) } })
+    message.id = messageId
+    fixture.agent.followup(message)
+    const reserved = mainTasks.get(fixture.agent)
+    assert.ok(typeof reserved === 'string' && reserved.length > 0)
+    await until(() => resolver.calls.length === 1, 'judgement did not start')
+    assert.equal(resolver.calls[0].taskId, reserved)
+    await until(() => fixture.delivered.length === 1, 'message was not delivered')
+    dispose()
+    return reserved
+  }
+
+  const stableA = await reserve({ sessionId: 'session-a', messageId: 'host-message-1' })
+  const stableB = await reserve({ sessionId: 'session-a', messageId: 'host-message-1' })
+  assert.equal(stableB, stableA, 'a host message id is a stable fallback identity')
+  const uniqueA = await reserve({ sessionId: 'session-a' })
+  const uniqueB = await reserve({ sessionId: 'session-a' })
+  assert.notEqual(uniqueA, uniqueB, 'without a host identity the task id must stay unique')
+})
+
+test('one rpcId on distinct messages is delivered once while the first is held', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const mainTasks = new WeakMap()
+  const pending = deferred()
+  let calls = 0
+  const resolver = createResolver((options) => {
+    calls += 1
+    return calls === 1 ? pending.promise : selectionFromRoute(options, 'max')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const first = userMessage('first', { id: 'message-a', source: { kind: 'user', rpcId: 'same-rpc' } })
+  fixture.agent.followup(first)
+  await until(() => resolver.calls.length === 1, 'the first judgement did not start')
+  const reserved = mainTasks.get(fixture.agent)
+
+  const duplicate = userMessage('duplicate', { id: 'message-b', source: { kind: 'user', rpcId: 'same-rpc' } })
+  assert.equal(fixture.agent.followup(duplicate), undefined)
+  fixture.agent.setStatus('running')
+  const steeringDuplicate = userMessage('duplicate steer', {
+    id: 'message-c',
+    source: { kind: 'user', rpcId: 'same-rpc' },
+  })
+  assert.equal(fixture.agent.steer(steeringDuplicate), undefined)
+  assert.equal(fixture.delivered.length, 0, 'a duplicate must not bypass a held original')
+  assert.equal(mainTasks.get(fixture.agent), reserved)
+
+  fixture.agent.setStatus('idle')
+  pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await until(() => fixture.delivered.length === 1, 'the accepted message was not delivered')
+  await sleep(20)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [first])
+  assert.equal(resolver.calls.length, 1)
+  assert.equal(fixture.selections.length, 1)
+  dispose()
+})
+
+test('held supplements and empty retries share the current main task id; idle starts a new one', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const mainTasks = new WeakMap()
+  const pending = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'first') return pending.promise
+    return selectionFromRoute(options, 'max')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const first = userMessage('first', { id: 'message-a', source: { kind: 'user', rpcId: 'task-1' } })
+  fixture.agent.followup(first)
+  await until(() => resolver.calls.length === 1, 'the first judgement did not start')
+  const firstId = resolver.calls[0].taskId
+  assert.equal(mainTasks.get(fixture.agent), firstId)
+
+  const supplement = userMessage('supplement', {
+    id: 'message-b',
+    source: { kind: 'user', rpcId: 'task-1-supplement' },
+  })
+  fixture.agent.followup(supplement)
+  assert.equal(mainTasks.get(fixture.agent), firstId, 'a held supplement shares the current task')
+
+  const retry = userMessage('', { content: [], source: { kind: 'retry', rpcId: 'task-1-retry' } })
+  fixture.agent.followup(retry)
+  assert.equal(mainTasks.get(fixture.agent), firstId, 'an empty retry shares the current task')
+  assert.equal(fixture.delivered.length, 0)
+
+  pending.resolve(selectionFromRoute(resolver.calls[0], 'max'))
+  await until(() => fixture.delivered.length === 3, 'held messages were not delivered in order')
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [first, supplement, retry])
+  assert.equal(resolver.calls.length, 2)
+  assert.equal(resolver.calls[0].taskId, firstId)
+  assert.equal(resolver.calls[1].taskId, firstId, 'the held supplement must reuse the task budget')
+
+  const idleRetry = userMessage('', { content: [], source: { kind: 'retry', rpcId: 'task-1-idle-retry' } })
+  fixture.agent.followup(idleRetry)
+  assert.equal(fixture.delivered.length, 4)
+  assert.equal(mainTasks.get(fixture.agent), firstId, 'an idle retry does not start a new task')
+  assert.equal(resolver.calls.length, 2)
+
+  const next = userMessage('next task', {
+    id: 'message-c',
+    source: { kind: 'user', rpcId: 'task-2' },
+  })
+  fixture.agent.followup(next)
+  const nextId = mainTasks.get(fixture.agent)
+  assert.notEqual(nextId, firstId, 'an idle top-level request starts a new task budget')
+  await until(() => resolver.calls.length === 3, 'the next top-level task was not judged')
+  assert.equal(resolver.calls[2].taskId, nextId)
+  await until(() => fixture.delivered.length === 5, 'the next top-level task was not delivered')
+  dispose()
+})
+
+test('running supplements and busy steers share the current main task id without delaying steer', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { status: 'running' })
+  const mainTasks = new WeakMap()
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const first = userMessage('first', { id: 'message-a', source: { kind: 'user', rpcId: 'run-1' } })
+  fixture.agent.followup(first)
+  const firstId = mainTasks.get(fixture.agent)
+  assert.ok(typeof firstId === 'string' && firstId.length > 0)
+
+  const steer = userMessage('steer now', { id: 'message-b', source: { kind: 'user', rpcId: 'run-steer' } })
+  assert.equal(fixture.agent.steer(steer), undefined)
+  assert.deepEqual(fixture.delivered.map(entry => entry.kind), ['steer'])
+  assert.equal(mainTasks.get(fixture.agent), firstId, 'a busy steer shares the running task')
+  assert.equal(resolver.calls.length, 0, 'a busy steer must pass through synchronously')
+
+  const supplement = userMessage('more work', {
+    id: 'message-c',
+    source: { kind: 'user', rpcId: 'run-2' },
+  })
+  fixture.agent.followup(supplement)
+  assert.equal(mainTasks.get(fixture.agent), firstId)
+  assert.equal(fixture.delivered.length, 1, 'the busy follow-up must wait for idle')
+
+  fixture.agent.setStatus('idle')
+  await until(() => fixture.delivered.length === 3, 'held follow-ups were not delivered')
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [steer, first, supplement])
+  assert.equal(resolver.calls.length, 2)
+  assert.deepEqual(resolver.calls.map(call => call.taskId), [firstId, firstId])
+
+  const next = userMessage('next', { id: 'message-d', source: { kind: 'user', rpcId: 'run-3' } })
+  fixture.agent.followup(next)
+  assert.notEqual(mainTasks.get(fixture.agent), firstId)
+  await until(() => resolver.calls.length === 3, 'the new top-level task was not judged')
+  await until(() => fixture.delivered.length === 4, 'the new top-level task was not delivered')
+  dispose()
+})
+
+test('main judgements receive the ledger, event sink, revision snapshot and reserved task id', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const ledger = { name: 'test-ledger' }
+  const recordEvent = () => {}
+  const mainTasks = new WeakMap()
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const dispose = mount(host, store, { resolveEffort: resolver, ledger, recordEvent, mainTasks })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('first', { source: { kind: 'user', rpcId: 'ledger-1' } }))
+  await until(() => resolver.calls.length === 1, 'the first judgement did not start')
+  const first = resolver.calls[0]
+  assert.equal(first.ledger, ledger)
+  assert.equal(first.recordEvent, recordEvent)
+  assert.equal(first.revision, store.revision())
+  assert.equal(first.taskId, mainTasks.get(fixture.agent))
+  await until(() => fixture.delivered.length === 1, 'the first message was not delivered')
+
+  store.set({ auto: { timeoutMs: 2000 } })
+  const nextRevision = store.revision()
+  assert.notEqual(nextRevision, first.revision)
+  fixture.agent.followup(userMessage('second', { source: { kind: 'user', rpcId: 'ledger-2' } }))
+  await until(() => resolver.calls.length === 2, 'the second judgement did not start')
+  assert.equal(resolver.calls[1].ledger, ledger)
+  assert.equal(resolver.calls[1].recordEvent, recordEvent)
+  assert.equal(resolver.calls[1].revision, nextRevision)
+  assert.notEqual(resolver.calls[1].taskId, first.taskId)
+  await until(() => fixture.delivered.length === 2, 'the second message was not delivered')
+  dispose()
+})
+
+test('main task ids are tracked even when automatic selection is off', () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'follow' })
+  const fixture = createAgent(host)
+  const mainTasks = new WeakMap()
+  const resolver = createResolver(() => {
+    throw new Error('resolveEffort must not run in follow mode')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver, mainTasks })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('task', { source: { kind: 'user', rpcId: 'follow-1' } }))
+  const reserved = mainTasks.get(fixture.agent)
+  assert.ok(typeof reserved === 'string' && reserved.length > 0)
+  assert.equal(fixture.delivered.length, 1)
+  assert.equal(resolver.calls.length, 0)
+  dispose()
 })

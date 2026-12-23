@@ -601,3 +601,138 @@ test('isInternalSelection classifies published selections regardless of listener
   off()
   assert.equal(env.bus.total(), 0)
 })
+
+test('main synthesis reuses the main task id and forwards ledger, recordEvent and revision', async () => {
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  const snapshot = { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 1000 } }
+  const ledger = { name: 'synthesis-ledger' }
+  const events = []
+  const recordEvent = event => events.push(event)
+  const mainTasks = new WeakMap()
+  mainTasks.set(env.parent, 'main-task-1')
+  const calls = []
+  const resolveEffort = async (options) => {
+    calls.push(options)
+    return {
+      selection: {
+        provider: options.route.provider,
+        model: options.route.model,
+        reasoningEffort: 'high',
+      },
+    }
+  }
+
+  const result = await applyMainSynthesisEffort({
+    ctx: env.ctx,
+    parent: env.parent,
+    snapshot,
+    llm: env.llm,
+    mainEffort: 'dynamic',
+    baseline: captureMainSelectionBaseline(env.parent),
+    taskText: 'choose a synthesis tier',
+    mainTasks,
+    ledger,
+    recordEvent,
+    revision: 7,
+    resolveEffort,
+  })
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].taskId, 'main-task-1')
+  assert.equal(calls[0].ledger, ledger)
+  assert.equal(calls[0].recordEvent, recordEvent)
+  assert.equal(calls[0].revision, 7)
+  assert.equal(calls[0].config, snapshot, 'an available main task id keeps the frozen snapshot unchanged')
+  assert.equal(result.applied, true)
+  assert.deepEqual(env.fake.current, {
+    provider: 'p',
+    model: 'parent-model',
+    reasoningEffort: 'high',
+  })
+  env.fake.turnStopping()
+  assert.deepEqual(env.fake.current, {
+    provider: 'p',
+    model: 'parent-model',
+    reasoningEffort: 'low',
+  })
+  assert.equal(events.length, 0, 'the synthesis effort resolver owns event recording')
+  assert.equal(env.bus.total(), 0)
+})
+
+test('main synthesis without a verified main task id resolves locally and opens no judge budget', async () => {
+  for (const mainTasks of [undefined, new WeakMap()]) {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const snapshot = { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 1000 } }
+    const calls = []
+    const resolveEffort = async (options) => {
+      calls.push(options)
+      return {
+        selection: {
+          provider: options.route.provider,
+          model: options.route.model,
+          reasoningEffort: 'high',
+        },
+      }
+    }
+
+    const result = await applyMainSynthesisEffort({
+      ctx: env.ctx,
+      parent: env.parent,
+      snapshot,
+      llm: env.llm,
+      mainEffort: 'dynamic',
+      baseline: captureMainSelectionBaseline(env.parent),
+      taskText: 'choose a synthesis tier',
+      mainTasks,
+      resolveEffort,
+    })
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].taskId, undefined)
+    assert.notEqual(calls[0].config, snapshot, 'the local-only decision must use a copy')
+    assert.equal(calls[0].config.auto.mode, 'local')
+    assert.equal(calls[0].config.auto.judgeModel, 'model')
+    assert.equal(snapshot.auto.mode, 'model', 'the frozen snapshot must not be mutated')
+    assert.equal(result.applied, true)
+    env.fake.turnStopping()
+  }
+})
+
+test('dynamic main synthesis without a main task id never calls the judge model', async () => {
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  let prepareCalls = 0
+  env.llm.resolveModelInfo = async (provider, model) => ({
+    provider,
+    id: model,
+    name: model,
+    reasoning: { efforts: ['low', 'high', 'max'].map(id => ({ id, name: id })) },
+  })
+  env.llm.prepareCall = async () => {
+    prepareCalls += 1
+    throw new Error('the judge must not be called without a verified main task id')
+  }
+  const snapshot = { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 1000 } }
+
+  const result = await applyMainSynthesisEffort({
+    ctx: env.ctx,
+    parent: env.parent,
+    snapshot,
+    llm: env.llm,
+    mainEffort: 'dynamic',
+    baseline: captureMainSelectionBaseline(env.parent),
+    taskText: 'Redesign the architecture and root cause the failure',
+    mainTasks: new WeakMap(),
+  })
+
+  assert.equal(prepareCalls, 0, 'no new judgement budget may be opened for main synthesis')
+  assert.equal(result.aborted, false)
+  assert.equal(result.applied, true, 'the local rule should choose the supported max tier')
+  assert.deepEqual(env.fake.current, {
+    provider: 'p',
+    model: 'parent-model',
+    reasoningEffort: 'max',
+  })
+  env.fake.turnStopping()
+  assert.equal(env.fake.current.reasoningEffort, 'low')
+  assert.equal(env.bus.total(), 0)
+})

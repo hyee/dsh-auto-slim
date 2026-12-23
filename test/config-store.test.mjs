@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createConfigStore, getConfigStore } from '../lib/config-snapshot.js'
+import { normalizeConfig as normalizeSlimConfig } from '../lib/normalize-config.js'
 import { normalizeConfig } from '../upstream/config.js'
 
 function volatile(initial, onGet = () => {}) {
@@ -241,6 +242,58 @@ test('failed reads, normalization, or JSON validation keep the committed snapsho
   assert.equal(notices.length, 4)
   assert.equal(fourth.enabled, 'fourth')
   assert.equal(third.enabled, 'third')
+  store.dispose()
+})
+
+test('an invalid council admission wait keeps the committed snapshot and its valid settings', () => {
+  const makeConfig = overrides => ({
+    enabled: true,
+    delegationStrategy: 'balanced',
+    schemes: [{ id: 'default', name: '', specialists: { fixer: { enabled: true } } }],
+    council: {
+      enabled: true,
+      useMain: false,
+      mainEffort: 'inherit',
+      seats: {
+        alpha: { enabled: true, model: { provider: 'p', model: 'm' }, effort: 'high', prompt: 'alpha' },
+      },
+      synthesizer: { model: 'inherit', effort: 'inherit', prompt: 'synth' },
+      ...overrides,
+    },
+    token: { keep: true },
+  })
+  let value = makeConfig({ admissionWaitMs: 45000 })
+  const store = createConfigStore(createCtx(), Object.freeze({ get: () => value }), {
+    normalize: normalizeSlimConfig,
+  })
+  const notices = []
+  store.subscribe((snapshot, revision) => notices.push({ snapshot, revision }))
+
+  const first = store.current()
+  assert.equal(first.council.admissionWaitMs, 45000)
+  assert.equal(first.token.keep, true)
+  assert.equal(store.revision(), 1)
+  assert.equal(Object.isFrozen(first.council), true)
+  assert.equal(notices.length, 1)
+
+  store.invalidate()
+  value = makeConfig({ admissionWaitMs: 0 })
+  assert.throws(() => store.current(), /admissionWaitMs/)
+  assert.equal(store.revision(), 1)
+  assert.equal(notices.length, 1)
+  assert.equal(first.council.admissionWaitMs, 45000)
+  assert.equal(first.council.seats.alpha.prompt, 'alpha')
+  assert.equal(first.token.keep, true)
+
+  store.invalidate()
+  value = makeConfig({})
+  const second = store.current()
+  assert.equal(store.revision(), 2)
+  assert.equal(second.council.admissionWaitMs, 30000)
+  assert.equal(second.council.seats.alpha.prompt, 'alpha')
+  assert.equal(second.token.keep, true)
+  assert.equal(first.council.admissionWaitMs, 45000)
+  assert.equal(notices.length, 2)
   store.dispose()
 })
 

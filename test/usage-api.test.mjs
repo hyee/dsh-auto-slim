@@ -1,6 +1,7 @@
-// Unit tests for lib/usage-api.js: fake fetch-route registration, query
-// validation, error sanitization, refresh forwarding, no-store headers, and
-// disposal. They touch no network, host, or real session data.
+// Unit/integration tests for lib/usage-api.js: fake fetch-route registration,
+// query validation, error sanitization, refresh and request-signal forwarding,
+// abort cancellation into a real tracker, root-failure short codes, no-store
+// headers, and disposal. They touch no network, host, or real session data.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -10,6 +11,7 @@ import {
   isValidSessionId,
   mountUsageApi,
 } from '../lib/usage-api.js'
+import { createUsageTracker } from '../lib/usage.js'
 
 const longId = 'a'.repeat(SESSION_ID_MAX_LENGTH)
 const tooLongId = 'a'.repeat(SESSION_ID_MAX_LENGTH + 1)
@@ -97,7 +99,8 @@ test('validates sessionId strictly, forwards refresh, and never caches a report'
   }
   assert.equal(tracker.calls.length, 0)
 
-  const first = await handle(request(`/api/dsh-auto-slim/usage?sessionId=${longId}`))
+  const firstRequest = request(`/api/dsh-auto-slim/usage?sessionId=${longId}`)
+  const first = await handle(firstRequest)
   assert.equal(first.status, 200)
   assert.equal(first.headers.get('cache-control'), 'no-store')
   assert.match(first.headers.get('content-type') ?? '', /^application\/json/)
@@ -111,11 +114,16 @@ test('validates sessionId strictly, forwards refresh, and never caches a report'
     judges: [],
     warnings: [],
   })
-  assert.deepEqual(tracker.calls[0], { sessionId: longId, options: { refresh: false } })
+  assert.equal(tracker.calls[0].sessionId, longId)
+  assert.equal(tracker.calls[0].options.refresh, false)
+  assert.equal(tracker.calls[0].options.signal, firstRequest.signal)
 
-  const refreshed = await handle(request('/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1'))
+  const refreshRequest = request('/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1')
+  const refreshed = await handle(refreshRequest)
   assert.equal(refreshed.status, 200)
-  assert.deepEqual(tracker.calls[1], { sessionId: 'session-1', options: { refresh: true } })
+  assert.equal(tracker.calls[1].sessionId, 'session-1')
+  assert.equal(tracker.calls[1].options.refresh, true)
+  assert.equal(tracker.calls[1].options.signal, refreshRequest.signal)
 
   await handle(request('/api/dsh-auto-slim/usage?sessionId=session-1&refresh=1'))
   assert.equal(tracker.calls.length, 3)
@@ -145,6 +153,143 @@ test('sanitizes report failures and rejects other methods or paths without cachi
   assert.equal(wrongPath.status, 404)
   assert.equal(wrongPath.headers.get('cache-control'), 'no-store')
   assert.equal(tracker.calls.length, 1)
+})
+
+test('forwards the real request signal so a client abort cancels a pending report', async () => {
+  const calls = []
+  const tracker = {
+    report(sessionId, reportOptions) {
+      calls.push({ sessionId, options: reportOptions })
+      const signal = reportOptions?.signal
+      return new Promise((resolve, reject) => {
+        const abort = () => {
+          const error = new Error('aborted')
+          error.name = 'AbortError'
+          reject(error)
+        }
+        if (signal?.aborted === true) {
+          abort()
+          return
+        }
+        signal?.addEventListener('abort', abort, { once: true })
+      })
+    },
+  }
+  const handle = createUsageHandler(tracker)
+  const controller = new AbortController()
+  const pendingRequest = new Request(
+    'http://localhost/api/dsh-auto-slim/usage?sessionId=session-1',
+    { signal: controller.signal },
+  )
+  const pending = handle(pendingRequest)
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].sessionId, 'session-1')
+  assert.equal(calls[0].options.refresh, false)
+  assert.equal(calls[0].options.signal, pendingRequest.signal)
+  assert.equal(calls[0].options.signal.aborted, false)
+
+  controller.abort()
+  const response = await pending
+  assert.equal(calls[0].options.signal.aborted, true)
+  assert.equal(response.status, 500)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await response.json(), { error: 'usage_unavailable' })
+})
+
+test('a client abort reaches a real tracker report and leaves no partial usage', async () => {
+  const controller = new AbortController()
+  const events = [
+    {
+      type: 'request/header',
+      seq: 0,
+      time: 1_000,
+      data: {
+        header: { config: { provider: 'p', model: 'm', reasoningEffort: 'high' } },
+        reason: 'initial',
+      },
+    },
+    {
+      type: 'assistant/message',
+      seq: 1,
+      time: 1_001,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [],
+          source: { kind: 'model', provider: 'p', model: 'm' },
+        },
+        stream: [],
+        usage: { inputTokens: 1, outputTokens: 1 },
+      },
+    },
+  ]
+  const session = {
+    header: { version: 4, id: 'session-abort', createdAt: 1_000, isSeeded: false },
+    inheritedEventCount: 0,
+    get seq() { return events.length },
+    async readEvents(fromSeq, toSeqExclusive) {
+      const slice = events.filter(event => event.seq >= fromSeq && event.seq < toSeqExclusive)
+      controller.abort()
+      return slice
+    },
+  }
+  const tracker = createUsageTracker({
+    sessions: {
+      get: id => id === 'session-abort' ? session : undefined,
+      list: () => [session],
+    },
+    sessionQuery: {
+      listSessions: async () => [{ header: session.header, live: true, persisted: true }],
+      readSession: async () => { throw new Error('live session must not use readSession') },
+    },
+  })
+  const handle = createUsageHandler(tracker)
+  const abortedRequest = new Request(
+    'http://localhost/api/dsh-auto-slim/usage?sessionId=session-abort',
+    { signal: controller.signal },
+  )
+
+  const aborted = await handle(abortedRequest)
+  assert.equal(aborted.status, 500)
+  assert.equal(aborted.headers.get('cache-control'), 'no-store')
+  const abortedText = await aborted.text()
+  assert.deepEqual(JSON.parse(abortedText), { error: 'usage_unavailable' })
+  assert.equal(abortedText.includes('session-abort'), false)
+  assert.equal(abortedText.includes('aborted'), false)
+
+  // The aborted read did not advance the cursor or fold its events.
+  const report = await tracker.report('session-abort')
+  assert.equal(report.totals.totalTokens, 2)
+  assert.equal(report.totals.calls, 1)
+})
+
+test('a root read failure returns a short code without leaking the error or session id', async () => {
+  const sessionId = 'session-root-fail'
+  const secret = 'SECRET_ROOT_LOG_PATH_42'
+  const tracker = createUsageTracker({
+    sessions: { get: () => undefined, list: () => [] },
+    sessionQuery: {
+      listSessions: async () => [],
+      readSession: async () => {
+        throw new Error(`cannot read ${secret} for ${sessionId}`)
+      },
+    },
+  })
+  const handle = createUsageHandler(tracker)
+
+  const failed = await handle(request(`/api/dsh-auto-slim/usage?sessionId=${sessionId}`))
+  assert.equal(failed.status, 500)
+  assert.equal(failed.headers.get('cache-control'), 'no-store')
+  const text = await failed.text()
+  assert.deepEqual(JSON.parse(text), { error: 'usage_unavailable' })
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes(sessionId), false)
+  assert.equal(text.includes('USAGE_SESSION_UNREADABLE'), false)
+  assert.equal(text.includes('session log is unreadable'), false)
 })
 
 test('requires a report-capable tracker and a connection fetch registry', () => {

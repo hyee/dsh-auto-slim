@@ -473,7 +473,7 @@ test('a judge timeout aborts the call, falls back with a reason, and caches the 
   assert.equal(secondJudged.length, 0)
 })
 
-test('caller cancellation aborts the judge, propagates, and is not cached', async () => {
+test('caller cancellation aborts the judge, propagates, and the consumed task is not re-judged', async () => {
   const parent = { session: { id: 'cancel-auto-parent' } }
   const controller = new AbortController()
   const reason = new Error('cancel judge')
@@ -530,8 +530,14 @@ test('caller cancellation aborts the judge, propagates, and is not cached', asyn
   ])
 
   const second = await resolveDynamicEffort(base)
-  assert.deepEqual(second, { effort: 'high' })
-  assert.equal(calls, 2)
+  assert.equal(second.effort, 'low')
+  assert.match(second.reason, /already attempted/i)
+  assert.match(second.reason, /local rule selected "low"/)
+  assert.equal(calls, 1)
+
+  const third = await resolveDynamicEffort(base)
+  assert.equal(third.effort, 'low')
+  assert.equal(calls, 1)
 })
 
 test('a judge route follows the task route or an explicit provider without cross-provider retries', async () => {
@@ -659,7 +665,7 @@ test('caches the judge outcome per llm, parent, and taskId, but not across paren
   assert.equal(freshFake.prepareCalls.length, 1)
 })
 
-test('the judge decision cache is bounded and evicts the oldest task', async () => {
+test('the judge decision cache is bounded and an evicted task is not re-judged', async () => {
   const fake = createJudgeLlm({ replies: ['high'] })
   const parent = { session: { id: 'bounded-parent' } }
   const config = { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } }
@@ -678,14 +684,17 @@ test('the judge decision cache is bounded and evicts the oldest task', async () 
   }
   assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
 
-  assert.deepEqual(await run('bounded-0'), { effort: 'high' })
-  assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 2)
+  const evicted = await run('bounded-0')
+  assert.equal(evicted.effort, 'low')
+  assert.match(evicted.reason, /already attempted/i)
+  assert.match(evicted.reason, /local rule selected "low"/)
+  assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
 
   assert.deepEqual(await run(`bounded-${AUTO_DECISION_CACHE_LIMIT}`), { effort: 'high' })
-  assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 2)
+  assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
 })
 
-test('a cached judge verdict is used only when the candidate target supports it', async () => {
+test('a cached judge verdict is revalidated on a candidate target and falls back through local rules', async () => {
   const fake = createJudgeLlm({ replies: ['max'] })
   const parent = { session: { id: 'cached-support-parent' } }
   const base = {
@@ -702,9 +711,15 @@ test('a cached judge verdict is used only when the candidate target supports it'
     { effort: 'max' },
   )
   const second = await resolveDynamicEffort({ ...base, supportedEfforts: ['low', 'high'] })
-  assert.equal(Object.hasOwn(second, 'effort'), false)
-  assert.match(second.reason, /max/)
-  assert.match(second.reason, /default/)
+  assert.equal(second.effort, 'low')
+  assert.match(second.reason, /not supported/)
+  assert.match(second.reason, /local rule selected "low"/)
+  assert.equal(fake.prepareCalls.length, 1)
+
+  const unsupportedLocal = await resolveDynamicEffort({ ...base, supportedEfforts: ['high'] })
+  assert.equal(Object.hasOwn(unsupportedLocal, 'effort'), false)
+  assert.match(unsupportedLocal.reason, /not supported/)
+  assert.match(unsupportedLocal.reason, /default/)
   assert.equal(fake.prepareCalls.length, 1)
 })
 
@@ -730,6 +745,392 @@ test('onJudge failures cannot change the decision', async () => {
       parent: { session: { id: 'onjudge-rejects-parent' } },
       onJudge() {
         return Promise.reject(new Error('async usage sink failed'))
+      },
+    }),
+  })
+  assert.deepEqual(asyncResult, { effort: 'low' })
+  await Promise.resolve()
+})
+
+test('ledger judgeOnce receives the revisioned task key and a no-argument judge function', async () => {
+  const ledgerCalls = []
+  let judgeArity
+  const ledger = {
+    async judgeOnce(key, fn) {
+      ledgerCalls.push(key)
+      judgeArity = fn.length
+      return await fn()
+    },
+  }
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const events = []
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-task',
+      revision: 17,
+      sessionId: 'ledger-session',
+      ledger,
+      recordEvent: event => events.push(event),
+    }),
+  })
+
+  assert.deepEqual(result, { effort: 'high' })
+  assert.deepEqual(ledgerCalls, [{ taskId: 'ledger-task', revision: 17, sessionId: 'ledger-session' }])
+  assert.equal(judgeArity, 0)
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(events.length, 0, 'the ledger owns auto.judge events once it is entered')
+})
+
+test('ledger shared verdicts reuse one judge call and keep usage only for the real call', async () => {
+  const fake = createJudgeLlm({ replies: ['high'] })
+  let judgeCalls = 0
+  let stored
+  const ledger = {
+    async judgeOnce(key, fn) {
+      judgeCalls += 1
+      if (stored === undefined) stored = await fn()
+      return stored
+    },
+  }
+  const judged = []
+  const events = []
+  const base = {
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-shared',
+      revision: 3,
+      ledger,
+      recordEvent: event => events.push(event),
+    }),
+    onJudge: info => judged.push(info),
+  }
+
+  const first = await resolveDynamicEffort(base)
+  const second = await resolveDynamicEffort(base)
+
+  assert.deepEqual(first, { effort: 'high' })
+  assert.deepEqual(second, { effort: 'high' })
+  assert.equal(judgeCalls, 2)
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(judged.length, 1)
+  assert.equal(events.length, 0)
+})
+
+test('a ledger refusal skips judging, falls back through local rules, and does not leak its reason', async () => {
+  const secret = 'sk-ledger-secret-123456'
+  const fake = createJudgeLlm({ replies: ['max'] })
+  const events = []
+  let used = false
+  const ledger = {
+    async judgeOnce() {
+      return { ok: false, reason: 'judge-pending' }
+    },
+  }
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-spent',
+      revision: 4,
+      ledger,
+      recordEvent: event => events.push(event),
+      onJudge: () => {
+        used = true
+      },
+    }),
+  })
+
+  assert.equal(result.effort, 'low')
+  assert.match(result.reason, /already attempted/i)
+  assert.match(result.reason, /local rule selected "low"/)
+  assert.equal(JSON.stringify(result).includes(secret), false)
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(used, false)
+  assert.equal(events.length, 0)
+
+  const malformedEvents = []
+  const malformed = await resolveDynamicEffort({
+    llm: createJudgeLlm().llm,
+    ...optionsFor({
+      taskId: 'ledger-spent-malformed',
+      revision: 4,
+      ledger: {
+        async judgeOnce() {
+          return { ok: false, reason: `${secret} already consumed by another run` }
+        },
+      },
+      recordEvent: event => malformedEvents.push(event),
+    }),
+  })
+  assert.equal(malformed.effort, 'low')
+  assert.match(malformed.reason, /no usable verdict/)
+  assert.equal(JSON.stringify(malformed).includes(secret), false)
+  assert.equal(malformedEvents.length, 0)
+})
+
+test('ledger waiters cancel individually while the shared judge completes once', async () => {
+  const gate = deferred()
+  let entry
+  let judgeCalls = 0
+  const started = []
+  const ledger = {
+    judgeOnce(key, fn) {
+      judgeCalls += 1
+      started.push(key)
+      if (entry === undefined) {
+        entry = (async () => {
+          await gate.promise
+          return await fn()
+        })()
+      }
+      return entry
+    },
+  }
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const events = []
+  const controller = new AbortController()
+  const reason = new Error('first ledger waiter cancelled')
+  const base = {
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-cancel',
+      revision: 5,
+      ledger,
+      recordEvent: event => events.push(event),
+    }),
+  }
+  const first = resolveDynamicEffort({ ...base, signal: controller.signal })
+  first.catch(() => {})
+  const second = resolveDynamicEffort({ ...base })
+  await until(() => started.length === 2, 'both waiters should register with the ledger')
+
+  controller.abort(reason)
+  await assert.rejects(first, (error) => {
+    assert.equal(error, reason)
+    return true
+  })
+  gate.resolve()
+  const result = await second
+
+  assert.deepEqual(result, { effort: 'high' })
+  assert.equal(judgeCalls, 2)
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(events.length, 0)
+})
+
+test('judge requests disable tools and send only a minimal safe task summary', async () => {
+  const secret = 'sk-summary-secret-1234567890'
+  const task = [
+    'Fix the login timeout in src/session.js.',
+    '```js',
+    `const key = "${secret}"`,
+    '```',
+    `Authorization: Bearer ${secret}`,
+    `2024-01-01T12:00:00Z ERROR request failed password=${secret}`,
+    '    at login (/srv/app/src/session.js:42:13)',
+    `More background: ${'detail '.repeat(500)}`,
+  ].join('\n')
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'summary-shape',
+      task,
+      parent: { session: { id: 'summary-parent' } },
+    }),
+  })
+
+  assert.deepEqual(result, { effort: 'high' })
+  assert.equal(fake.prepareCalls.length, 1)
+  const streamOptions = fake.streamCalls[0]
+  assert.deepEqual(streamOptions.tools, [])
+  const [message] = streamOptions.messages
+  const summary = message.content[0].text
+  assert.equal(summary, 'Fix the login timeout in src/session.js.')
+  assert.equal(summary.includes(secret), false)
+  assert.equal(summary.includes('Authorization'), false)
+  assert.equal(summary.includes('const key'), false)
+  assert.equal(summary.includes('at login'), false)
+  assert.equal(summary.length <= 240, true)
+  assert.notEqual(summary, task.slice(0, 2000))
+})
+
+test('the safe summary keeps ordinary instruction prose', async () => {
+  const task = 'If the login fails, fix the typo in README.md.'
+  const fake = createJudgeLlm({ replies: ['low'] })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({ taskId: 'summary-prose', task }),
+  })
+
+  assert.deepEqual(result, { effort: 'low' })
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(fake.streamCalls[0].messages[0].content[0].text, task)
+})
+
+test('a code-only task has no safe summary and skips the judge with a short event reason', async () => {
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const events = []
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'code-only',
+      task: '```js\nconst x = 1\n```',
+      recordEvent: event => events.push(event),
+    }),
+  })
+
+  assert.equal(Object.hasOwn(result, 'effort'), false)
+  assert.match(result.reason, /judge failed/)
+  assert.match(result.reason, /summary/)
+  assert.match(result.reason, /default/)
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'auto.judge.skipped')
+  assert.equal(events[0].reason, 'no-summary')
+})
+
+test('invalid judge output and request errors are not echoed into results or events', async () => {
+  const invalidSecret = 'sk-invalid-output-123456'
+  const invalidFake = createJudgeLlm({ replies: [invalidSecret] })
+  const invalidEvents = []
+  const invalid = await resolveDynamicEffort({
+    llm: invalidFake.llm,
+    ...optionsFor({
+      taskId: 'invalid-output-secret',
+      recordEvent: event => invalidEvents.push(event),
+    }),
+  })
+
+  assert.equal(Object.hasOwn(invalid, 'effort'), false)
+  assert.match(invalid.reason, /judge failed/)
+  assert.equal(JSON.stringify(invalid).includes(invalidSecret), false)
+  assert.equal(JSON.stringify(invalidEvents).includes(invalidSecret), false)
+  assert.equal(invalidEvents[0].type, 'auto.judge.used')
+  assert.equal(invalidEvents[0].reason, 'invalid-output')
+
+  const errorSecret = 'sk-error-secret-123456'
+  const errorFake = createJudgeLlm({
+    prepareCall() {
+      throw new Error(`upstream rejected ${errorSecret}`)
+    },
+  })
+  const errorEvents = []
+  const failed = await resolveDynamicEffort({
+    llm: errorFake.llm,
+    ...optionsFor({
+      taskId: 'request-error-secret',
+      recordEvent: event => errorEvents.push(event),
+    }),
+  })
+
+  assert.equal(Object.hasOwn(failed, 'effort'), false)
+  assert.match(failed.reason, /judge failed/)
+  assert.equal(JSON.stringify(failed).includes(errorSecret), false)
+  assert.equal(JSON.stringify(failed).includes('upstream rejected'), false)
+  assert.equal(JSON.stringify(errorEvents).includes(errorSecret), false)
+  assert.equal(errorEvents[0].type, 'auto.judge.used')
+  assert.equal(errorEvents[0].reason, 'error')
+})
+
+test('an invalid ledger verdict is revalidated without echoing it', async () => {
+  const secret = 'sk-ledger-verdict-123456'
+  const fake = createJudgeLlm({ replies: ['max'] })
+  const events = []
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-invalid-effort',
+      ledger: {
+        async judgeOnce() {
+          return { ok: true, effort: secret }
+        },
+      },
+      recordEvent: event => events.push(event),
+    }),
+  })
+
+  assert.equal(result.effort, 'low')
+  assert.match(result.reason, /not supported/)
+  assert.equal(JSON.stringify(result).includes(secret), false)
+  assert.equal(events.length, 0)
+  assert.equal(fake.prepareCalls.length, 0)
+})
+
+test('ledger is not entered for a pre-judge skip and one sanitized event is emitted', async () => {
+  let ledgerCalls = 0
+  const ledger = {
+    async judgeOnce() {
+      ledgerCalls += 1
+      return { ok: true, effort: 'high' }
+    },
+  }
+  const fake = createJudgeLlm()
+  const events = []
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'ledger-no-summary',
+      revision: 6,
+      task: '```js\nconst x = 1\n```',
+      ledger,
+      recordEvent: event => events.push(event),
+    }),
+  })
+
+  assert.equal(Object.hasOwn(result, 'effort'), false)
+  assert.match(result.reason, /summary/)
+  assert.equal(ledgerCalls, 0)
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'auto.judge.skipped')
+  assert.equal(events[0].reason, 'no-summary')
+  assert.equal(events[0].revision, 6)
+  assert.equal(events[0].taskId, 'ledger-no-summary')
+  assert.equal(typeof events[0].at, 'number')
+})
+
+test('local mode records a skipped judge event without task text', async () => {
+  const secret = 'sk-local-secret-123456'
+  const events = []
+  const fake = createJudgeLlm()
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      task: `Fix a typo in README.md ${secret}`,
+      taskId: 'local-event',
+      config: undefined,
+      recordEvent: event => events.push(event),
+    }),
+  })
+
+  assert.equal(result.effort, 'low')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'auto.judge.skipped')
+  assert.equal(events[0].reason, 'local-mode')
+  assert.equal(JSON.stringify(events[0]).includes(secret), false)
+})
+
+test('recordEvent failures cannot change the decision', async () => {
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'event-throws',
+      recordEvent() {
+        throw new Error('event sink failed')
+      },
+    }),
+  })
+  assert.deepEqual(result, { effort: 'high' })
+
+  const asyncFake = createJudgeLlm({ replies: ['low'] })
+  const asyncResult = await resolveDynamicEffort({
+    llm: asyncFake.llm,
+    ...optionsFor({
+      taskId: 'event-rejects',
+      recordEvent() {
+        return Promise.reject(new Error('async event sink failed'))
       },
     }),
   })

@@ -578,6 +578,101 @@ test('activeSchemeOf uses the cached index, survives freezing, and falls back sa
   assert.equal(activeSchemeOf(null), null)
 })
 
+test('council admission wait defaults to 30000 ms without disturbing legacy council settings', () => {
+  const raw = {
+    enabled: false,
+    specialistsFirst: true,
+    delegationStrategy: 'aggressive',
+    activeScheme: 'custom',
+    schemes: [{ id: 'custom', name: 'Custom' }],
+    council: {
+      enabled: true,
+      useMain: false,
+      mainEffort: 'inherit',
+      seats: {
+        alpha: { enabled: true, model: { provider: 'p', model: 'm' }, effort: 'high', prompt: 'keep' },
+      },
+      synthesizer: { model: 'inherit', effort: 'inherit', prompt: 'keep synth' },
+      futureOption: { keep: true },
+    },
+    token: { keep: true },
+  }
+  const council = raw.council
+  const seats = council.seats
+  const config = normalizeConfig(raw)
+  assert.equal(config, raw)
+  assert.equal(config.council, council)
+  assert.equal(council.seats, seats)
+  assert.equal(council.admissionWaitMs, 30000)
+  assert.equal(council.enabled, true)
+  assert.equal(council.useMain, false)
+  assert.equal(council.mainEffort, 'inherit')
+  assert.equal(council.seats.alpha.prompt, 'keep')
+  assert.deepEqual(council.seats.alpha.model, { provider: 'p', model: 'm' })
+  assert.equal(council.seats.alpha.effort, 'high')
+  assert.equal(council.synthesizer.prompt, 'keep synth')
+  assert.deepEqual(council.futureOption, { keep: true })
+  assert.equal(config.enabled, false)
+  assert.equal(config.delegationStrategy, 'aggressive')
+  assert.deepEqual(config.token, { keep: true })
+})
+
+test('council admission wait treats missing or nullish values as the 30000 ms default', () => {
+  for (const value of [undefined, null]) {
+    const council = { enabled: true }
+    if (value !== undefined) council.admissionWaitMs = value
+    normalizeConfig({ council })
+    assert.equal(council.admissionWaitMs, 30000, String(value))
+  }
+})
+
+test('council admission wait keeps valid explicit values and leaves an absent council absent', () => {
+  for (const wait of [1, 30000, 600000, 2147483647]) {
+    const council = { enabled: true, admissionWaitMs: wait }
+    const config = normalizeConfig({ council })
+    assert.equal(config.council, council)
+    assert.equal(config.council.admissionWaitMs, wait)
+  }
+  const legacy = normalizeConfig({ enabled: true })
+  assert.equal('council' in legacy, false)
+})
+
+test('invalid explicit council admission wait is rejected before mutating any stored config', () => {
+  const invalid = [
+    0,
+    -1,
+    1.5,
+    2147483648,
+    Number.MAX_SAFE_INTEGER,
+    NaN,
+    Infinity,
+    -Infinity,
+    '30000',
+    true,
+    {},
+    [],
+  ]
+  for (const wait of invalid) {
+    const raw = {
+      enabled: false,
+      delegationStrategy: 'aggressive',
+      schemes: [{ id: 'custom', name: 'Custom', specialists: { fixer: { enabled: false } } }],
+      council: {
+        enabled: true,
+        useMain: false,
+        mainEffort: 'inherit',
+        seats: { alpha: { enabled: true } },
+        synthesizer: { model: 'inherit' },
+        admissionWaitMs: wait,
+      },
+      token: { keep: true },
+    }
+    const before = JSON.stringify(raw)
+    assert.throws(() => normalizeConfig(raw), /admissionWaitMs/, String(wait))
+    assert.equal(JSON.stringify(raw), before, String(wait))
+  }
+})
+
 test('lib/normalize-config.js has no imports (host- and upstream-independent)', async () => {
   const source = await readFile(new URL('../lib/normalize-config.js', import.meta.url), 'utf8')
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')

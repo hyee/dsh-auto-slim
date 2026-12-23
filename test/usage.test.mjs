@@ -89,9 +89,10 @@ function liveSession(sessionHeader, events, inheritedEventCount = 0) {
     inheritedEventCount,
     reads,
     rawEvents: events,
-    async readEvents(fromSeq = 0) {
+    get seq() { return events.length },
+    async readEvents(fromSeq = 0, toSeqExclusive = events.length) {
       reads.push(fromSeq)
-      return events.filter(item => item.seq >= fromSeq)
+      return events.filter(item => item.seq >= fromSeq && item.seq < toSeqExclusive)
     },
   }
 }
@@ -144,6 +145,16 @@ function makeHost({ live = [], cold = [] } = {}) {
           events: record.events,
         }
       },
+    },
+  }
+  // The rc.4 trusted header source: metadata only, never a log body.
+  ctx.sessionPersistence = {
+    async stat(id) {
+      const live = liveSessions.get(id)
+      if (live !== undefined) return { header: live.header, revision: 'test' }
+      const record = coldRecords.get(id)
+      if (record !== undefined) return { header: record.header, revision: 'test' }
+      return undefined
     },
   }
   return { ctx, calls, liveSessions, coldRecords }
@@ -228,7 +239,10 @@ function sumRows(rows) {
   return total
 }
 
-const BUCKET_KEYS = ['inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens', 'totalTokens', 'cacheHitRate', 'calls']
+const BUCKET_KEYS = [
+  'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
+  'reasoningTokens', 'reasoningReportedCalls', 'totalTokens', 'cacheHitRate', 'calls',
+]
 
 /** The standalone fixture for the documented 470 + 402 = 872 accounting. */
 function mainFixture() {
@@ -376,7 +390,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
 
   const report = await tracker.report('root-1')
   assert.deepEqual(Object.keys(report), [
-    'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent', 'judges', 'warnings',
+    'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent',
+    'judges', 'unavailable', 'range', 'warnings',
   ])
 
   const rootExpected = {
@@ -384,6 +399,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 35,
     cacheWrite: 35,
     outputTokens: 140,
+    reasoningTokens: 40,
+    reasoningReportedCalls: 2,
     totalTokens: 470,
     cacheHitRate: 35 / 330,
     calls: 4,
@@ -393,6 +410,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 70,
     cacheWrite: 22,
     outputTokens: 120,
+    reasoningTokens: 25,
+    reasoningReportedCalls: 1,
     totalTokens: 402,
     cacheHitRate: 70 / 282,
     calls: 3,
@@ -404,6 +423,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 105,
     cacheWrite: 57,
     outputTokens: 260,
+    reasoningTokens: 65,
+    reasoningReportedCalls: 3,
     totalTokens: 872,
     cacheHitRate: 105 / 612,
     calls: 7,
@@ -422,6 +443,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 20,
     cacheWrite: 30,
     outputTokens: 110,
+    reasoningTokens: 40,
+    reasoningReportedCalls: 2,
     totalTokens: 380,
     cacheHitRate: 20 / 270,
     calls: 3,
@@ -432,6 +455,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 15,
     cacheWrite: 5,
     outputTokens: 50,
+    reasoningTokens: 0,
+    reasoningReportedCalls: 0,
     totalTokens: 160,
     cacheHitRate: 15 / 110,
     calls: 2,
@@ -442,6 +467,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 70,
     cacheWrite: 22,
     outputTokens: 100,
+    reasoningTokens: 25,
+    reasoningReportedCalls: 1,
     totalTokens: 332,
     cacheHitRate: 70 / 232,
     calls: 2,
@@ -464,6 +491,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 0,
     cacheWrite: 0,
     outputTokens: 5,
+    reasoningTokens: 0,
+    reasoningReportedCalls: 0,
     totalTokens: 25,
     cacheHitRate: 0,
     calls: 1,
@@ -475,6 +504,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     cacheRead: 5,
     cacheWrite: 0,
     outputTokens: 10,
+    reasoningTokens: 4,
+    reasoningReportedCalls: 1,
     totalTokens: 45,
     cacheHitRate: 5 / 35,
     calls: 1,
@@ -518,7 +549,8 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   const again = await tracker.report('root-1', { refresh: true })
   assert.deepEqual(again, report)
   assert.equal(host.calls.readSession, 2)
-  assert.equal(root.reads.length, 2)
+  // A live session has no new tail; refresh only bypasses the cold child cache.
+  assert.equal(root.reads.length, 1)
   tracker.dispose()
 })
 
@@ -570,7 +602,8 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
     assert.equal(host.calls.list, 0)
     assert.equal(host.calls.readSession, 1)
     assert.equal(host.calls.readEvents, 1)
-    assert.equal(host.calls.get, 2)
+    // One live lookup for the root, one header peek and one load for the child.
+    assert.equal(host.calls.get, 3)
     assert.equal(descendants.listDescendants, 1)
   }
 
@@ -628,12 +661,12 @@ test('descendant listing preserves 470 + 402 = 872, exclusions, retries, cold re
   assert.equal(actualHost.calls.list, 0)
   assert.equal(actualHost.calls.readSession, 1)
   assert.equal(actualHost.calls.readEvents, 1)
-  assert.equal(actualHost.calls.get, 2)
+  assert.equal(actualHost.calls.get, 3)
   assert.equal(actualFixture.root.reads.length, 1)
   assert.equal(descendants.listDescendants, 1)
 })
 
-test('unusable or diagnostic descendant listings fall back to durable header discovery', async () => {
+test('unusable listings fall back, while valid diagnostics and spoofed links keep the catalog path', async () => {
   const build = () => {
     const root = liveSession(header('fallback-root'), [
       requestHeader(0, { provider: 'acme', model: 'fallback-model', reasoningEffort: 'high' }),
@@ -650,12 +683,6 @@ test('unusable or diagnostic descendant listings fall back to durable header dis
 
   const cases = [
     { name: 'a throwing walker', options: { failure: true } },
-    {
-      name: 'a diagnostic row',
-      options: {
-        entries: [{ kind: 'diagnostic', id: 'fallback-child', parentId: 'fallback-root', depth: 1, reason: 'unavailable' }],
-      },
-    },
     {
       name: 'a malformed child row',
       options: { entries: [{ kind: 'child', id: 'fallback-child', mode: 'continuable' }] },
@@ -677,6 +704,18 @@ test('unusable or diagnostic descendant listings fall back to durable header dis
     assert.equal(host.calls.readEvents, 2, name)
   }
 
+  // A valid diagnostic row does not force a corpus listing: the real child is
+  // still verified from its durable header and joined normally.
+  const diagnostic = build()
+  const diagnosticDescendants = attachDescendantLister(diagnostic.host, {
+    entries: [{ kind: 'diagnostic', id: 'fallback-child', parentId: 'fallback-root', depth: 1, reason: 'unavailable' }],
+  })
+  const diagnosticReport = await createUsageTracker(diagnostic.host.ctx).report('fallback-root')
+  assert.equal(diagnosticDescendants.listDescendants, 1)
+  assert.equal(diagnosticReport.totals.totalTokens, 10)
+  assert.deepEqual(diagnosticReport.unavailable, [])
+  assert.equal(diagnostic.host.calls.listSessions, 0)
+
   // A catalog row never overrides a durable header that says the session is a
   // side conversation rather than a real subagent child.
   const spoofed = build()
@@ -687,7 +726,9 @@ test('unusable or diagnostic descendant listings fall back to durable header dis
   assert.equal(spoofedReport.totals.totalTokens, 6)
   assert.deepEqual(spoofedReport.byAgent.map(row => [row.label, row.totalTokens]), [['main', 6]])
   assert.deepEqual(spoofedReport.warnings, [])
-  assert.equal(spoofed.host.calls.listSessions, 1)
+  assert.equal(spoofedReport.range.excludedNonSubagentCount, 1)
+  assert.equal(spoofed.host.calls.listSessions, 0)
+  assert.deepEqual(spoofed.child.reads, [])
 
   // External executions hold no local Session: the walker reports them as
   // leaves and the report skips them without reading or warning.
@@ -704,7 +745,7 @@ test('unusable or diagnostic descendant listings fall back to durable header dis
   assert.equal(external.host.calls.listSessions, 0)
   assert.equal(external.host.calls.list, 0)
   assert.equal(external.host.calls.readEvents, 2)
-  assert.equal(external.host.calls.get, 2)
+  assert.equal(external.host.calls.get, 3)
   assert.deepEqual(externalReport.warnings, [])
 })
 
@@ -917,6 +958,8 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
     cacheRead: 0,
     cacheWrite: 0,
     outputTokens: 0,
+    reasoningTokens: 0,
+    reasoningReportedCalls: 0,
     totalTokens: 0,
     cacheHitRate: null,
     calls: 0,
@@ -948,13 +991,36 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
   const empty = makeHost({ live: [liveSession(header('empty'), [])] })
   const emptyReport = await createUsageTracker(empty.ctx).report('empty')
   assert.deepEqual(emptyReport, {
-    totals: { inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, cacheHitRate: null, calls: 0 },
-    rootTotals: { inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, cacheHitRate: null, calls: 0 },
-    subagentTotals: { inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, cacheHitRate: null, calls: 0 },
+    totals: {
+      inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
+      reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 0, cacheHitRate: null, calls: 0,
+    },
+    rootTotals: {
+      inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
+      reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 0, cacheHitRate: null, calls: 0,
+    },
+    subagentTotals: {
+      inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
+      reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 0, cacheHitRate: null, calls: 0,
+    },
     byModel: [],
     byEffort: [],
     byAgent: [],
     judges: [],
+    unavailable: [],
+    range: {
+      sessionCount: 1,
+      subagentCount: 0,
+      excludedNonSubagentCount: 0,
+      activeSessionCount: 0,
+      idleSessionCount: 1,
+      calls: 0,
+      assistantCalls: 0,
+      attemptCalls: 0,
+      compactionCalls: 0,
+      otherCalls: 0,
+      assistantWithoutUsage: 0,
+    },
     warnings: [],
   })
 })

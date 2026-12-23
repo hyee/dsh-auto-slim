@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
+import { createTaskLedger } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { rolePrompt } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
@@ -76,23 +77,47 @@ function createLlm({ catalog, resolve } = {}) {
 function createRegistrySpy({ onClaim, onResume } = {}) {
   const inner = createTaskRegistry()
   const calls = { reserve: [], finish: [], lookup: [], claim: [], forget: [], resume: [], rollback: [] }
+  const wrapHandle = (handle, withRollback) => ({
+    id: handle.id,
+    finish(status) {
+      calls.finish.push({ id: handle.id, status })
+      return handle.finish(status)
+    },
+    ...(withRollback
+      ? {
+        rollback() {
+          calls.rollback.push({ id: handle.id })
+          return handle.rollback()
+        },
+      }
+      : {}),
+    ...(handle.logicalTaskId === undefined ? {} : { logicalTaskId: handle.logicalTaskId }),
+    ...(handle.stage === undefined ? {} : { stage: handle.stage }),
+    ...(handle.scopeKeys === undefined ? {} : { scopeKeys: handle.scopeKeys }),
+  })
+  const reserveWithStatus = (input) => {
+    calls.reserve.push(input)
+    const result = inner.reserveWithStatus(input)
+    return { created: result.created, handle: wrapHandle(result.handle, false) }
+  }
   return {
     inner,
     calls,
     reserve(input) {
-      calls.reserve.push(input)
-      const handle = inner.reserve(input)
-      return {
-        id: handle.id,
-        finish(status) {
-          calls.finish.push({ id: handle.id, status })
-          return handle.finish(status)
-        },
-      }
+      return reserveWithStatus(input).handle
+    },
+    reserveWithStatus(input) {
+      return reserveWithStatus(input)
     },
     lookup(childId) {
       calls.lookup.push(childId)
       return inner.lookup(childId)
+    },
+    identityOf(childId) {
+      return inner.identityOf(childId)
+    },
+    activeTaskIdOf(childId) {
+      return inner.activeTaskIdOf(childId)
     },
     claim(childId, input) {
       calls.claim.push({ childId, ...input })
@@ -103,17 +128,7 @@ function createRegistrySpy({ onClaim, onResume } = {}) {
       calls.resume.push({ childId, ...input })
       const handle = inner.resume(childId, input)
       if (typeof onResume === 'function') onResume(childId, input, handle)
-      return {
-        id: handle.id,
-        finish(status) {
-          calls.finish.push({ id: handle.id, status })
-          return handle.finish(status)
-        },
-        rollback() {
-          calls.rollback.push({ id: handle.id })
-          return handle.rollback()
-        },
-      }
+      return wrapHandle(handle, true)
     },
     forget(childId) {
       calls.forget.push(childId)
@@ -162,6 +177,7 @@ function createSubagents(events, parentId, {
   start,
   send,
   selectModel,
+  capacity,
   emitStart = true,
   emitEnd = true,
   lateEnd = false,
@@ -246,6 +262,15 @@ function createSubagents(events, parentId, {
           ? await selectModel(childId, selection, authority, signal)
           : selection
       },
+      ...(capacity === null
+        ? {}
+        : {
+          capacityOf(agent) {
+            return typeof capacity === 'function'
+              ? capacity(agent)
+              : { running: 0, limit: 4 }
+          },
+        }),
     },
   }
 }
@@ -268,6 +293,9 @@ function environment({
   registry: registryOptions,
   onJudge,
   store: providedStore,
+  ledger,
+  recordEvent,
+  mainTasks,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
@@ -291,7 +319,12 @@ function environment({
     subagents: subagents.api,
     llm: llmService,
   }
-  const dispatcher = createDispatcher(ctx, store, registry, { onJudge })
+  const dispatcher = createDispatcher(ctx, store, registry, {
+    onJudge,
+    ...(ledger === undefined ? {} : { ledger }),
+    ...(recordEvent === undefined ? {} : { recordEvent }),
+    ...(mainTasks === undefined ? {} : { mainTasks }),
+  })
   return {
     parent: parentAgent,
     store,
@@ -313,6 +346,55 @@ function deferred() {
   })
   return { promise, resolve, reject }
 }
+
+/**
+ * Real in-memory task ledger plus a transparent recorder. The ledger itself
+ * performs every state decision; tests can inspect the exact durable attempt
+ * history and optionally override one method to inject a storage failure.
+ */
+function createRecordingLedger(t, { recordEvent, beginAttempt, observe } = {}) {
+  const events = []
+  const real = createTaskLedger({}, {
+    recordEvent: event => {
+      events.push(event)
+      if (typeof recordEvent === 'function') return recordEvent(event)
+      return undefined
+    },
+  })
+  t.after(() => real.close())
+  const begins = []
+  const observes = []
+  return {
+    real,
+    events,
+    begins,
+    observes,
+    get mode() {
+      return real.mode
+    },
+    get degraded() {
+      return real.degraded
+    },
+    beginAttempt(input) {
+      begins.push(input)
+      return typeof beginAttempt === 'function' ? beginAttempt(input, real) : real.beginAttempt(input)
+    },
+    observe(input) {
+      observes.push(input)
+      return typeof observe === 'function' ? observe(input, real) : real.observe(input)
+    },
+    judgeOnce(input, fn) {
+      return real.judgeOnce(input, fn)
+    },
+    close() {
+      return real.close()
+    },
+  }
+}
+
+const EXEC_INFO = Object.freeze({
+  spawn: (callId, rootCallId = 'root-call-1') => ({ callId, rootCallId }),
+})
 
 function createSessionStore(globalConfig, overrides = new Map()) {
   const calls = []
@@ -377,6 +459,8 @@ test('first dispatch pre-claims the generated child, forwards the role prompt, a
     prompt: 'Inspect the parser.',
     scope: ['src'],
     cwd: CWD,
+    logicalTaskId: result.taskId,
+    stage: 'spawn',
   }])
   assert.equal(env.registry.calls.claim.length, 1)
   const claim = env.registry.calls.claim[0]
@@ -443,10 +527,10 @@ test('a preflight failure moves to the next configured fallback without starting
   assert.deepEqual(result.selection, { provider: 'p', model: 'good', reasoningEffort: 'high' })
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.host.starts[0].agentOptions.model, 'good')
-  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 2)
   assert.equal(env.registry.calls.claim.length, 1)
   assert.equal(env.registry.calls.forget.length, 0)
-  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
 })
 
 test('a runtime error finishes the failed task, reserves a fresh task, and starts the fallback', async () => {
@@ -517,7 +601,8 @@ test('all routes failing preflight returns failed with attempts and finishes the
   assert.equal(env.host.starts.length, 0)
   assert.equal(env.registry.calls.claim.length, 0)
   assert.equal(env.registry.calls.forget.length, 0)
-  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.registry.calls.reserve.length, 2)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'failed'])
 })
 
 test('a rejected startActivation releases the claim/task and the fallback claims a fresh task', async () => {
@@ -2591,4 +2676,1465 @@ test('B05: an abort after the host effort change retires the child when restore 
   assert.equal(env.registry.inner.lookup(childId), undefined)
   assert.equal(env.registry.calls.forget.includes(childId), true)
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+})
+
+async function settle(milliseconds = 10) {
+  await new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
+function ledgerConfig({ fallback = false } = {}) {
+  return makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: fallback ? 'bad' : 'm1' },
+      effort: 'low',
+      fallbacks: fallback ? [{ provider: 'p', model: 'good', effort: 'high' }] : [],
+    }),
+  })
+}
+
+test('ledger: first dispatch records one logical task, the real child lifecycle, and gates replays of the same call', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig(),
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const args = { role: 'explorer', prompt: 'Inspect the parser.', description: 'd', scope: ['src'] }
+  const info = EXEC_INFO.spawn('call-first')
+  const first = await env.dispatcher.execute(env.parent, args, undefined, info)
+
+  assert.equal(first.status, 'completed')
+  assert.match(first.taskId, /^[0-9a-f]{64}$/)
+  assert.equal(first.attemptId, 'a1')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  const begin = ledger.begins[0]
+  assert.equal(begin.taskId, first.taskId)
+  assert.equal(begin.parentId, 'parent-1')
+  assert.equal(begin.role, 'explorer')
+  assert.equal(begin.stage, 'spawn')
+  assert.equal(begin.revision, 0)
+  assert.equal(typeof begin.requestId, 'string')
+  assert.equal(begin.retry, undefined)
+  assert.equal(begin.continuation, undefined)
+  assert.deepEqual(begin.scopeKeys, ['posix:/repo/src'])
+
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.equal(ledger.observes[0].childId, undefined)
+  assert.equal(ledger.observes[1].childId, first.childId)
+  assert.equal(ledger.observes[2].childId, first.childId)
+  assert.equal(ledger.observes[3].childId, first.childId)
+  assert.ok(ledger.events.some(event => event.type === 'task.recorded'
+    && event.taskId === first.taskId && event.attemptId === 'a1' && event.state === 'planned'))
+  assert.ok(ledger.events.some(event => event.type === 'child.started'
+    && event.taskId === first.taskId && event.attemptId === 'a1' && event.childId === first.childId))
+  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
+    && event.taskId === first.taskId && event.attemptId === 'a1'
+    && event.state === 'succeeded' && event.childId === first.childId))
+
+  // Replaying the same host call id after completion cannot start another child.
+  const gatesBefore = recorded.filter(event => event.type === 'dispatch.gated').length
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(replay.status, 'failed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.reason, 'duplicate')
+  assert.equal(replay.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(ledger.begins[1].taskId, first.taskId)
+  assert.equal(ledger.begins[1].retry, undefined)
+  const gatesAfter = recorded.filter(event => event.type === 'dispatch.gated')
+  assert.equal(gatesAfter.length, gatesBefore + 1)
+  assert.equal(gatesAfter.at(-1).reason, 'duplicate')
+  assert.equal(gatesAfter.at(-1).taskId, first.taskId)
+
+  // A different host call is a different logical task and may run normally.
+  const next = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-second'))
+  assert.equal(next.status, 'completed')
+  assert.notEqual(next.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 2)
+  assert.equal(next.attemptId, 'a1')
+})
+
+test('ledger: direct internal calls without a trusted callId keep independent logical tasks', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({ config: ledgerConfig(), ledger })
+  const args = { role: 'explorer', prompt: 'Inspect parser internals.', description: 'd' }
+  const first = await env.dispatcher.execute(env.parent, args)
+  const second = await env.dispatcher.execute(env.parent, args)
+  assert.equal(first.status, 'completed')
+  assert.equal(second.status, 'completed')
+  assert.match(first.taskId, /^[0-9a-f]{64}$/)
+  assert.match(second.taskId, /^[0-9a-f]{64}$/)
+  assert.notEqual(first.taskId, second.taskId)
+  assert.equal(ledger.begins[0].requestId === ledger.begins[1].requestId, false)
+  assert.equal(env.host.starts.length, 2)
+})
+
+test('ledger: a preflight failure retries the same logical task with retry only after the failed attempt is recorded', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig({ fallback: true }),
+    ledger,
+    recordEvent: event => recorded.push(event),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Inspect with a fallback.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-preflight'))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.selection.model, 'good')
+  assert.equal(result.attemptId, 'a2')
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(ledger.begins[0].taskId, result.taskId)
+  assert.equal(ledger.begins[1].taskId, result.taskId)
+  assert.equal(ledger.begins[0].requestId, ledger.begins[1].requestId)
+  assert.equal(ledger.begins[0].retry, undefined)
+  assert.equal(ledger.begins[1].retry, true)
+  assert.equal(ledger.begins[1].continuation, undefined)
+  assert.equal(ledger.begins[1].stage, 'spawn')
+  assert.deepEqual(
+    ledger.observes.map(entry => `${entry.attemptId}:${entry.state}`),
+    ['a1:admitted', 'a1:failed', 'a2:admitted', 'a2:dispatched', 'a2:running', 'a2:succeeded'],
+  )
+  assert.equal(ledger.observes[1].childId, undefined)
+  assert.equal(ledger.observes[3].childId, result.childId)
+  assert.equal(ledger.observes[5].childId, result.childId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
+  assert.notEqual(env.registry.calls.finish[0].id, env.registry.calls.finish[1].id)
+  const preDispatchGate = ledger.events.find(event => event.type === 'dispatch.gated'
+    && event.attemptId === 'a1')
+  assert.equal(preDispatchGate.taskId, result.taskId)
+  assert.equal(preDispatchGate.reason, 'UNKNOWN_MODEL')
+  assert.equal(preDispatchGate.state, 'failed')
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated'
+    && event.attemptId === 'a1').length, 1)
+})
+
+test('ledger: a runtime failure keeps the logical task and uses a fresh lock and attempt for the fallback child', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec) {
+        if (spec.agentOptions.model === 'm1') {
+          return {
+            childId: spec.childId,
+            result: Promise.resolve({ output: [], stopReason: 'error' }),
+            async dispose() {},
+          }
+        }
+        return settledActivation(spec.childId, 'fallback ok')
+      },
+    },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Run with a runtime fallback.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-runtime'))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.attemptId, 'a2')
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(ledger.begins[0].taskId, result.taskId)
+  assert.equal(ledger.begins[1].taskId, result.taskId)
+  assert.equal(ledger.begins[1].requestId, ledger.begins[0].requestId)
+  assert.equal(ledger.begins[1].retry, true)
+  assert.deepEqual(
+    ledger.observes.map(entry => `${entry.attemptId}:${entry.state}`),
+    ['a1:admitted', 'a1:dispatched', 'a1:running', 'a1:failed',
+      'a2:admitted', 'a2:dispatched', 'a2:running', 'a2:succeeded'],
+  )
+  assert.equal(ledger.observes[3].childId, env.registry.calls.claim[0].childId)
+  assert.equal(ledger.observes[7].childId, result.childId)
+  assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
+  assert.notEqual(env.registry.calls.claim[0].childId, env.registry.calls.claim[1].childId)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
+  const failedTerminal = ledger.events.find(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a1')
+  assert.equal(failedTerminal.state, 'failed')
+  assert.ok(recorded.some(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a1' && event.childId === env.registry.calls.claim[0].childId))
+})
+
+test('ledger: a write-capable failure with observed side effects records failure and never authorizes a retry', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        tools.toolCall('write')
+        return {
+          childId: spec.childId,
+          result: Promise.resolve({ output: [], stopReason: 'error' }),
+          async dispose() {},
+        }
+      },
+    },
+    ledger,
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Write with an unsafe tool.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-unsafe'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SIDE_EFFECTS_OBSERVED')
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'failed'],
+  )
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+})
+
+test('ledger: a startActivation rejection before any start is retried as the same logical task after the failure is recorded', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec) {
+        if (spec.agentOptions.model === 'm1') {
+          const error = new Error('start rejected before a child was established')
+          error.code = 'START_REJECTED'
+          throw error
+        }
+        return settledActivation(spec.childId, 'fallback ok')
+      },
+    },
+    ledger,
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Start rejection with fallback.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-start-reject'))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fallback ok')
+  assert.equal(result.attemptId, 'a2')
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(ledger.begins[0].taskId, result.taskId)
+  assert.equal(ledger.begins[1].taskId, result.taskId)
+  assert.equal(ledger.begins[1].requestId, ledger.begins[0].requestId)
+  assert.equal(ledger.begins[1].retry, true)
+  assert.deepEqual(
+    ledger.observes.map(entry => `${entry.attemptId}:${entry.state}`),
+    ['a1:admitted', 'a1:failed', 'a2:admitted', 'a2:dispatched', 'a2:running', 'a2:succeeded'],
+  )
+  assert.equal(ledger.observes[1].childId, undefined)
+  assert.equal(env.host.starts.length, 2)
+  assert.equal(env.registry.calls.claim.length, 2)
+  assert.equal(env.registry.calls.forget.length, 1)
+  assert.equal(env.registry.calls.forget[0], env.registry.calls.claim[0].childId)
+  assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+})
+
+test('ledger: capacity is preflighted before an attempt, judge, or child can start', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig(),
+    host: { capacity: () => ({ running: 2, limit: 2 }) },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'No capacity task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-capacity'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(result.reason, 'no-capacity')
+  assert.equal(ledger.begins.length, 0)
+  assert.equal(ledger.observes.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.llm.catalogCalls.length, 0)
+  assert.equal(env.llm.configCalls.length, 0)
+  assert.equal(env.registry.calls.claim.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  const gate = recorded.find(event => event.type === 'dispatch.gated')
+  assert.equal(gate.reason, 'no-capacity')
+  assert.equal(gate.taskId, result.taskId)
+  assert.equal(gate.revision, 0)
+  assert.equal(typeof gate.at, 'number')
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated').length, 1)
+})
+
+test('ledger: unverifiable capacity blocks instead of being guessed and emits a gated diagnostic', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig(),
+    host: { capacity: () => ({ running: 'unknown', limit: 2 }) },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Capacity unknown task.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-capacity-unknown'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CAPACITY_UNAVAILABLE')
+  assert.equal(result.reason, 'capacity-unavailable')
+  assert.equal(ledger.begins.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.claim.length, 0)
+  assert.equal(recorded.find(event => event.type === 'dispatch.gated').reason, 'capacity-unavailable')
+})
+
+test('ledger: continuation preflights capacity before acquiring or sending to the child', async (t) => {
+  let capacity = { running: 0, limit: 2 }
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: { capacity: () => capacity },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  capacity = { running: 2, limit: 2 }
+
+  const busy = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment while full.',
+  }, undefined, EXEC_INFO.spawn('call-c-full'))
+  assert.equal(busy.status, 'failed')
+  assert.equal(busy.code, 'NO_CAPACITY')
+  assert.equal(busy.reason, 'no-capacity')
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(ledger.observes.length, 4)
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(recorded.at(-1).type, 'dispatch.gated')
+  assert.equal(recorded.at(-1).reason, 'no-capacity')
+  assert.equal(recorded.at(-1).taskId, first.taskId)
+})
+
+test('ledger: cancellation after start records a cancelled attempt with the real child and no fallback', async (t) => {
+  const started = deferred()
+  const terminal = deferred()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+    ledger,
+  })
+  const controller = new AbortController()
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Cancel this task.',
+    description: 'd',
+  }, controller.signal, EXEC_INFO.spawn('call-cancel'))
+  const spec = await withTimeout(started.promise, 'start')
+  controller.abort(new Error('parent cancelled'))
+  const result = await withTimeout(execution, 'cancelled dispatch')
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.childId, spec.childId)
+  assert.equal(result.attemptId, 'a1')
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'cancelled'],
+  )
+  assert.equal(ledger.observes[3].childId, spec.childId)
+  const terminalEvent = ledger.events.find(event => event.type === 'attempt.terminal')
+  assert.equal(terminalEvent.state, 'cancelled')
+  assert.equal(terminalEvent.childId, spec.childId)
+  assert.equal(env.host.starts.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'])
+})
+
+test('ledger: cancellation during route resolution records a pre-dispatch cancellation and releases the lock', async (t) => {
+  const controller = new AbortController()
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    llm: {
+      resolve(config) {
+        controller.abort(new Error('cancelled during preflight'))
+        return { ...config }
+      },
+    },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Cancel during preflight.',
+    description: 'd',
+  }, controller.signal, EXEC_INFO.spawn('call-cancel-preflight'))
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'cancelled'])
+  assert.equal(ledger.observes[1].childId, undefined)
+  assert.equal(env.host.starts.length, 0)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'])
+  const gate = ledger.events.find(event => event.type === 'dispatch.gated')
+  assert.equal(gate.state, 'cancelled')
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated').length, 1)
+})
+
+test('ledger: continuation shares the child logical task, increments attempts, and accepted is not completion', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First full task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment one.',
+  }, undefined, EXEC_INFO.spawn('call-continue-1'))
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.childId, childId)
+  assert.equal(second.taskId, first.taskId)
+  assert.equal(second.attemptId, 'a2')
+  assert.equal(ledger.begins.length, 2)
+  const continuationBegin = ledger.begins[1]
+  assert.equal(continuationBegin.taskId, first.taskId)
+  assert.equal(continuationBegin.requestId === ledger.begins[0].requestId, false)
+  assert.equal(continuationBegin.stage, 'continue')
+  assert.equal(continuationBegin.continuation, true)
+  assert.equal(continuationBegin.retry, undefined)
+  assert.equal(continuationBegin.revision, 0)
+  assert.deepEqual(continuationBegin.scopeKeys, ['posix:/repo/src'])
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted'],
+  )
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(env.events.total(), 2)
+
+  // An unpaired or late terminal event for another run does not complete the increment.
+  emitRun(env, 'subagent/end', { runId: 'late-run', childId, stopReason: 'completed' })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted'],
+  )
+  emitRun(env, 'subagent/start', { runId: 'run-2', childId })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+  assert.equal(ledger.observes.filter(entry => entry.attemptId === 'a2')[1].childId, childId)
+  emitRun(env, 'subagent/end', { runId: 'unpaired-run', childId, stopReason: 'completed' })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+  emitRun(env, 'subagent/end', { runId: 'run-2', childId, stopReason: 'completed' })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
+  assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'))
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.ok(env.registry.inner.lookup(childId))
+
+  // A later correction is a new request on the same logical task and attempt sequence.
+  const third = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Correction increment.',
+  }, undefined, EXEC_INFO.spawn('call-continue-2'))
+  assert.equal(third.status, 'accepted')
+  assert.equal(third.taskId, first.taskId)
+  assert.equal(third.attemptId, 'a3')
+  assert.equal(ledger.begins[2].continuation, true)
+  assert.equal(ledger.begins[2].taskId, first.taskId)
+  emitRun(env, 'subagent/start', { runId: 'run-3', childId })
+  emitRun(env, 'subagent/end', { runId: 'run-3', childId, stopReason: 'completed' })
+  await settle()
+  assert.equal(
+    ledger.observes.filter(entry => entry.attemptId === 'a3').at(-1).state,
+    'succeeded',
+  )
+
+  // Replaying an already-used continuation call id is refused and rolled back.
+  const beforeReplay = env.registry.inner.lookup(childId)
+  const sendsBefore = env.host.sends.length
+  const replay = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment one.',
+  }, undefined, EXEC_INFO.spawn('call-continue-1'))
+  assert.equal(replay.status, 'failed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.reason, 'duplicate')
+  assert.equal(replay.taskId, first.taskId)
+  assert.equal(env.host.sends.length, sendsBefore)
+  assert.deepEqual(env.registry.inner.lookup(childId), beforeReplay)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+})
+
+test('ledger: a failed continuation is terminal and a later correction cannot bypass it', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First full task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+
+  const failed = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment that fails.',
+  }, undefined, EXEC_INFO.spawn('call-continue-fail'))
+  assert.equal(failed.status, 'accepted')
+  emitRun(env, 'subagent/start', { runId: 'run-fail', childId })
+  emitRun(env, 'subagent/end', { runId: 'run-fail', childId, stopReason: 'error' })
+  await settle()
+  assert.equal(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).state,
+    'failed',
+  )
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  const before = env.registry.inner.lookup(childId)
+  const sendsBefore = env.host.sends.length
+
+  const correction = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Try to correct the failed increment.',
+  }, undefined, EXEC_INFO.spawn('call-continue-fix'))
+  assert.equal(correction.status, 'failed')
+  assert.equal(correction.code, 'TASK_CONTINUATION_DENIED')
+  assert.equal(correction.reason, 'continuation-denied')
+  assert.equal(correction.taskId, first.taskId)
+  assert.equal(env.host.sends.length, sendsBefore)
+  assert.equal(env.registry.calls.rollback.length, 1)
+  assert.deepEqual(env.registry.inner.lookup(childId), before)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(ledger.begins.at(-1).continuation, true)
+  assert.equal(ledger.begins.at(-1).taskId, first.taskId)
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a3').length, 0)
+})
+
+test('ledger: beginAttempt rejections map to explicit failures, release the lock, and never start a fallback', async () => {
+  const cases = [
+    ['invalid', 'TASK_REQUEST_INVALID'],
+    ['attempt-active', 'TASK_IN_PROGRESS'],
+    ['unreconciled', 'TASK_UNRECONCILED'],
+    ['duplicate', 'TASK_DUPLICATE'],
+    ['retry-denied', 'TASK_RETRY_DENIED'],
+    ['continuation-denied', 'TASK_CONTINUATION_DENIED'],
+    ['closed', 'TASK_LEDGER_CLOSED'],
+    ['storage-unavailable', 'TASK_LEDGER_UNAVAILABLE'],
+    ['persistence', 'TASK_LEDGER_PERSISTENCE'],
+  ]
+  for (const [reason, code] of cases) {
+    const ledger = {
+      begins: 0,
+      async beginAttempt() {
+        this.begins += 1
+        return { ok: false, reason }
+      },
+      async observe() {
+        throw new Error('observe must not be called after a rejected beginAttempt')
+      },
+      async judgeOnce() {
+        throw new Error('judge must not be called after a rejected beginAttempt')
+      },
+    }
+    const env = environment({
+      config: ledgerConfig({ fallback: true }),
+      ledger,
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Gate ${reason}.`,
+      description: 'd',
+    }, undefined, EXEC_INFO.spawn(`call-gate-${reason}`))
+    assert.equal(result.status, 'failed', reason)
+    assert.equal(result.code, code, reason)
+    assert.equal(result.reason, reason, reason)
+    assert.match(result.taskId, /^[0-9a-f]{64}$/, reason)
+    if (reason === 'unreconciled') {
+      assert.doesNotMatch(result.message, /start a new full task/i)
+      assert.match(result.message, /verify/i)
+    }
+    assert.equal(ledger.begins, 1, reason)
+    assert.equal(env.host.starts.length, 0, reason)
+    assert.equal(env.registry.calls.claim.length, 0, reason)
+    assert.equal(env.registry.calls.reserve.length, 1, reason)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'], reason)
+  }
+})
+
+test('ledger: observe failures stop a dispatch conservatively instead of falling back or reporting completion', async (t) => {
+  // admitted failure: no child may start.
+  {
+    const ledger = createRecordingLedger(t, {
+      observe(input, real) {
+        if (input.state === 'admitted') return Promise.resolve(false)
+        return real.observe(input)
+      },
+    })
+    const env = environment({ config: ledgerConfig({ fallback: true }), ledger })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Admitted write fails.',
+      description: 'd',
+    }, undefined, EXEC_INFO.spawn('call-observe-admitted'))
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'TASK_LEDGER_PERSISTENCE')
+    assert.equal(result.reason, 'persistence')
+    assert.equal(ledger.begins.length, 1)
+    assert.equal(env.host.starts.length, 0)
+    assert.equal(env.registry.calls.claim.length, 0)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  }
+
+  // failed-attempt write failure: the failed route may not authorize retry.
+  {
+    const ledger = createRecordingLedger(t, {
+      observe(input, real) {
+        if (input.attemptId === 'a1' && input.state === 'failed') return Promise.resolve(false)
+        return real.observe(input)
+      },
+    })
+    const env = environment({
+      config: ledgerConfig({ fallback: true }),
+      llm: { catalog: (provider, model) => model !== 'bad' },
+      ledger,
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Failed write blocks retry.',
+      description: 'd',
+    }, undefined, EXEC_INFO.spawn('call-observe-failed'))
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'TASK_LEDGER_PERSISTENCE')
+    assert.equal(ledger.begins.length, 1)
+    assert.equal(env.host.starts.length, 0)
+    assert.equal(env.registry.calls.claim.length, 0)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  }
+
+  // succeeded write failure: a completed child is not reported as completed.
+  {
+    const ledger = createRecordingLedger(t, {
+      observe(input, real) {
+        if (input.state === 'succeeded') return Promise.resolve(false)
+        return real.observe(input)
+      },
+    })
+    const env = environment({
+      config: ledgerConfig(),
+      ledger,
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Succeeded write fails.',
+      description: 'd',
+    }, undefined, EXEC_INFO.spawn('call-observe-succeeded'))
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'TASK_LEDGER_PERSISTENCE')
+    assert.equal(result.reason, 'persistence')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.registry.calls.claim.length, 1)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  }
+})
+
+test('ledger: a start rejection after a real subagent/start keeps the scope lock until the matching run ends', async (t) => {
+  const ledger = createRecordingLedger(t)
+  let startedRunId
+  let startedChildId
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        startedRunId = tools.runId
+        startedChildId = spec.childId
+        tools.startEvent()
+        const error = new Error('start rejected after the child started')
+        error.code = 'START_REJECTED'
+        throw error
+      },
+    },
+    ledger,
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Start rejects after start.',
+    description: 'd',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-uncertain-start'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'TASK_UNRECONCILED')
+  assert.doesNotMatch(result.message, /start a new full task/i)
+  assert.match(result.message, /verify/i)
+  assert.equal(result.attemptId, 'a1')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(result.childId, startedChildId)
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'unreconciled'],
+  )
+  assert.equal(ledger.observes[1].childId, startedChildId)
+  assert.equal(ledger.observes[2].childId, startedChildId)
+  const lockId = env.registry.inner.activeTaskIdOf(startedChildId)
+  assert.equal(typeof lockId, 'string')
+  assert.ok(env.registry.inner.lookup(startedChildId))
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  const childHeader = { parentSession: 'parent-1' }
+  assert.match(
+    guardWrite(env.registry, startedChildId, 'other/file.js', childHeader),
+    /outside the write scope/i,
+  )
+
+  // The retained execution lock also blocks a continuation from reopening it.
+  const blocked = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId: startedChildId,
+    prompt: 'Continue after uncertain start.',
+  }, undefined, EXEC_INFO.spawn('call-after-uncertain'))
+  assert.equal(blocked.status, 'failed')
+  assert.equal(blocked.code, 'CHILD_TASK_ACTIVE')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(ledger.begins.length, 1)
+
+  // Late ends for another run or another parent never release the real lock.
+  emitRun(env, 'subagent/end', { runId: 'other-run', childId: startedChildId, stopReason: 'completed' })
+  emitRun(env, 'subagent/end', {
+    runId: startedRunId,
+    childId: startedChildId,
+    parentId: 'other-parent',
+    stopReason: 'completed',
+  })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(startedChildId), lockId)
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'unreconciled'],
+  )
+
+  // Only the real end for the observed child/parent/run releases the scope lock.
+  emitRun(env, 'subagent/end', {
+    runId: startedRunId,
+    childId: startedChildId,
+    stopReason: 'completed',
+  })
+  assert.equal(env.registry.inner.activeTaskIdOf(startedChildId), undefined)
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.deepEqual(
+    env.registry.calls.finish.find(entry => entry.id === lockId),
+    { id: lockId, status: 'completed' },
+  )
+  await settle()
+  assert.deepEqual(
+    ledger.observes.map(entry => entry.state),
+    ['admitted', 'dispatched', 'unreconciled', 'succeeded'],
+  )
+  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a1' && event.state === 'succeeded'
+    && event.childId === startedChildId))
+  assert.ok(env.registry.inner.lookup(startedChildId))
+})
+
+test('ledger: an active input duplicate keeps TASK_IN_PROGRESS, reports the existing logical task, and consumes no attempt', async (t) => {
+  const started = deferred()
+  const terminal = deferred()
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig(),
+    host: {
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const args = { role: 'explorer', prompt: 'Active duplicate task.', description: 'd' }
+  const firstExecution = env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-active-1'))
+  const spec = await withTimeout(started.promise, 'first start')
+  const firstTaskId = ledger.begins[0].taskId
+
+  const duplicate = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-active-2'))
+  assert.equal(duplicate.status, 'accepted')
+  assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
+  assert.equal(duplicate.taskId, firstTaskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated'
+    && event.reason === 'attempt-active').length, 1)
+  assert.equal(recorded.find(event => event.type === 'dispatch.gated').taskId, firstTaskId)
+
+  terminal.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  const first = await withTimeout(firstExecution, 'first completion')
+  assert.equal(first.status, 'completed')
+  assert.equal(first.childId, spec.childId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+})
+
+test('ledger: revisions are passed to beginAttempt and the judge task id is the logical task, not the main task', async (t) => {
+  let revision = 3
+  const config = makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) })
+  const store = {
+    current: () => config,
+    revision: () => revision,
+    effectiveConfig: () => config,
+  }
+  const mainTasks = new WeakMap()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    store,
+    ledger,
+    mainTasks,
+  })
+  mainTasks.set(env.parent, 'MAIN-TASK-ID-DO-NOT-REUSE')
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Revisioned task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-revision-1'))
+  assert.equal(first.status, 'completed')
+  assert.notEqual(first.taskId, 'MAIN-TASK-ID-DO-NOT-REUSE')
+  assert.equal(ledger.begins[0].revision, 3)
+
+  revision = 4
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId: first.childId,
+    prompt: 'Revisioned increment.',
+  }, undefined, EXEC_INFO.spawn('call-revision-2'))
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.taskId, first.taskId)
+  assert.equal(ledger.begins[1].taskId, first.taskId)
+  assert.equal(ledger.begins[1].revision, 4)
+  assert.equal(ledger.begins[1].requestId === ledger.begins[0].requestId, false)
+})
+
+test('ledger: a rejected continuation send after a real start keeps the scope lock until the matching run ends', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send(parent, childId) {
+        emitRun(env, 'subagent/start', {
+          runId: 'started-before-reject',
+          childId,
+          parentId: parent.session.id,
+        })
+        const error = new Error('send rejected after the run started')
+        error.code = 'CONTINUATION_UNAVAILABLE'
+        throw error
+      },
+    },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First full task.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const before = env.registry.inner.lookup(childId)
+
+  const rejected = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment whose send rejects after start.',
+  }, undefined, EXEC_INFO.spawn('call-send-reject'))
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.code, 'TASK_UNRECONCILED')
+  assert.doesNotMatch(rejected.message, /start a new full task/i)
+  assert.match(rejected.message, /verify/i)
+  assert.equal(rejected.reason, 'started-before-reject')
+  assert.equal(rejected.childId, childId)
+  assert.equal(rejected.taskId, first.taskId)
+  assert.equal(rejected.attemptId, 'a2')
+  assert.equal(env.registry.calls.rollback.length, 0)
+  assert.equal(env.registry.calls.forget.length, 0)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  const lockId = env.registry.inner.activeTaskIdOf(childId)
+  assert.equal(typeof lockId, 'string')
+  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.registry.inner.lookup(childId).selection.reasoningEffort, before.selection.reasoningEffort)
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'unreconciled'],
+  )
+  assert.equal(ledger.observes.filter(entry => entry.attemptId === 'a2')[3].childId, childId)
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2').length, 0)
+
+  // The retained lock blocks another continuation while the real run is open.
+  const blocked = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Another increment while the rejected send run is open.',
+  }, undefined, EXEC_INFO.spawn('call-send-reject-blocked'))
+  assert.equal(blocked.status, 'failed')
+  assert.equal(blocked.code, 'CHILD_TASK_ACTIVE')
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(ledger.begins.length, 2)
+
+  // Late ends for a wrong run or a wrong parent never release the real lock.
+  emitRun(env, 'subagent/end', { runId: 'wrong-run', childId, stopReason: 'completed' })
+  emitRun(env, 'subagent/end', {
+    runId: 'started-before-reject',
+    childId,
+    parentId: 'other-parent',
+    stopReason: 'completed',
+  })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
+  assert.equal(env.registry.calls.finish.length, 1)
+  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+
+  // Only the matching real end releases the retained scope lock and reconciles.
+  emitRun(env, 'subagent/end', {
+    runId: 'started-before-reject',
+    childId,
+    stopReason: 'completed',
+  })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'unreconciled', 'succeeded'],
+  )
+  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
+  assert.ok(env.registry.inner.lookup(childId))
+})
+
+test('ledger: pipeline stages own independent logical tasks and a stage fallback keeps its stage and task', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'bad' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'good', effort: 'high' }],
+      }),
+      fixer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'low' }),
+    }),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+    ledger,
+  })
+  const args = {
+    pipeline: [
+      { role: 'explorer', prompt: 'First stage.' },
+      { role: 'fixer', prompt: 'Second stage.' },
+    ],
+    description: 'pipe',
+  }
+  const info = EXEC_INFO.spawn('call-pipeline')
+  const result = await env.dispatcher.execute(env.parent, args, undefined, info)
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.stages.length, 2)
+  assert.equal(result.stages[0].status, 'completed')
+  assert.equal(result.stages[0].attemptId, 'a2')
+  assert.equal(result.stages[1].status, 'completed')
+  assert.equal(result.stages[1].attemptId, 'a1')
+  assert.equal(result.attemptId, 'a1')
+  assert.equal(result.taskId, result.stages[1].taskId)
+  assert.notEqual(result.stages[0].taskId, result.stages[1].taskId)
+  assert.equal(ledger.begins.length, 3)
+  assert.equal(ledger.begins[0].stage, '0')
+  assert.equal(ledger.begins[1].stage, '0')
+  assert.equal(ledger.begins[2].stage, '1')
+  assert.equal(ledger.begins[0].taskId, result.stages[0].taskId)
+  assert.equal(ledger.begins[1].taskId, result.stages[0].taskId)
+  assert.equal(ledger.begins[2].taskId, result.stages[1].taskId)
+  assert.equal(ledger.begins[0].requestId, ledger.begins[1].requestId)
+  assert.notEqual(ledger.begins[0].requestId, ledger.begins[2].requestId)
+  assert.equal(ledger.begins[1].retry, true)
+  assert.equal(ledger.begins[2].retry, undefined)
+  assert.deepEqual(
+    ledger.observes.map(entry => `${entry.attemptId}:${entry.state}`),
+    ['a1:admitted', 'a1:failed', 'a2:admitted', 'a2:dispatched', 'a2:running', 'a2:succeeded',
+      'a1:admitted', 'a1:dispatched', 'a1:running', 'a1:succeeded'],
+  )
+  assert.equal(env.host.starts.length, 2)
+  assert.equal(env.registry.calls.claim.length, 2)
+  assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed', 'completed'])
+
+  // Replaying the pipeline call is gated at its first stage and never reaches stage two.
+  const startsBefore = env.host.starts.length
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(replay.status, 'failed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.stages.length, 1)
+  assert.equal(replay.taskId, result.stages[0].taskId)
+  assert.equal(env.host.starts.length, startsBefore)
+  assert.equal(ledger.begins.length, 4)
+  assert.equal(ledger.begins[3].taskId, result.stages[0].taskId)
+  assert.equal(ledger.begins[3].stage, '0')
+})
+
+test('ledger: pipeline preflights capacity before its first stage attempt', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ effort: 'low' }) }),
+    host: { capacity: () => ({ running: 4, limit: 4 }) },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    pipeline: [{ role: 'explorer', prompt: 'Stage one.' }],
+  }, undefined, EXEC_INFO.spawn('call-pipeline-capacity'))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(result.stages.length, 1)
+  assert.equal(result.stages[0].code, 'NO_CAPACITY')
+  assert.equal(ledger.begins.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  const gate = recorded.find(event => event.type === 'dispatch.gated')
+  assert.equal(gate.reason, 'no-capacity')
+  assert.equal(gate.taskId, result.stages[0].taskId)
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated').length, 1)
+})
+
+test('ledger: dispatch.requested is emitted only immediately before each real startActivation and sendMessage', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  let startsObserved = 0
+  let sendsObserved = 0
+  const requestedAtStart = []
+  const requestedAtSend = []
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'bad' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'good', effort: 'high' }],
+      }),
+      fixer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'low' }),
+    }),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+    ledger,
+    recordEvent: event => recorded.push(event),
+    host: {
+      start(spec) {
+        startsObserved += 1
+        requestedAtStart.push(recorded.filter(event => event.type === 'dispatch.requested').length)
+        return settledActivation(spec.childId, `started ${startsObserved}`)
+      },
+      send(parent, childId) {
+        sendsObserved += 1
+        requestedAtSend.push(recorded.filter(event => event.type === 'dispatch.requested').length)
+        return `message-${sendsObserved}`
+      },
+    },
+  })
+
+  // The first route fails preflight, so only the fallback's real start is requested.
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Spawn with a preflight fallback.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-requested-spawn'))
+  assert.equal(first.status, 'completed')
+  let requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 1)
+  assert.deepEqual(requested[0], {
+    type: 'dispatch.requested',
+    taskId: first.taskId,
+    attemptId: 'a2',
+    revision: 0,
+    stage: 'spawn',
+    at: requested[0].at,
+  })
+  assert.equal(typeof requested[0].at, 'number')
+  assert.equal(Object.hasOwn(requested[0], 'childId'), false)
+
+  // Pipeline stages each issue their own real request with their stage index.
+  const pipelineArgs = {
+    pipeline: [
+      { role: 'explorer', prompt: 'First pipeline stage.' },
+      { role: 'fixer', prompt: 'Second pipeline stage.' },
+    ],
+    description: 'pipe',
+  }
+  const pipeline = await env.dispatcher.execute(env.parent, pipelineArgs, undefined, EXEC_INFO.spawn('call-requested-pipe'))
+  assert.equal(pipeline.status, 'completed')
+  assert.deepEqual(requestedAtStart, [1, 2, 3])
+  requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 3)
+  assert.equal(requested[1].taskId, pipeline.stages[0].taskId)
+  assert.equal(requested[1].attemptId, 'a2')
+  assert.equal(requested[1].stage, '0')
+  assert.equal(requested[2].taskId, pipeline.stages[1].taskId)
+  assert.equal(requested[2].attemptId, 'a1')
+  assert.equal(requested[2].stage, '1')
+  assert.notEqual(requested[1].taskId, requested[2].taskId)
+  assert.equal(requested[1].revision, 0)
+  assert.equal(requested[2].revision, 0)
+  assert.equal(Object.hasOwn(requested[1], 'childId'), false)
+  assert.equal(Object.hasOwn(requested[2], 'childId'), false)
+
+  // A continuation is requested only immediately before sendMessage.
+  const childId = pipeline.childId
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment after the pipeline.',
+  }, undefined, EXEC_INFO.spawn('call-requested-continue'))
+  assert.equal(continued.status, 'accepted')
+  assert.deepEqual(requestedAtSend, [4])
+  requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 4)
+  assert.deepEqual(requested[3], {
+    type: 'dispatch.requested',
+    taskId: pipeline.taskId,
+    attemptId: 'a2',
+    revision: 0,
+    stage: 'continue',
+    at: requested[3].at,
+  })
+  assert.equal(Object.hasOwn(requested[3], 'childId'), false)
+  emitRun(env, 'subagent/start', { runId: 'requested-run', childId })
+  emitRun(env, 'subagent/end', { runId: 'requested-run', childId, stopReason: 'completed' })
+  await settle()
+})
+
+test('ledger: dispatch.requested is not emitted when capacity or a gate blocks before the host call', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: ledgerConfig(),
+    host: { capacity: () => ({ running: 2, limit: 2 }) },
+    ledger,
+    recordEvent: event => recorded.push(event),
+  })
+  const blocked = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Blocked before any host request.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-requested-blocked'))
+  assert.equal(blocked.status, 'failed')
+  assert.equal(blocked.code, 'NO_CAPACITY')
+  assert.equal(recorded.filter(event => event.type === 'dispatch.requested').length, 0)
+  assert.equal(ledger.begins.length, 0)
+  assert.equal(env.host.starts.length, 0)
+
+  // A duplicate active input is also gated without issuing a new request.
+  const started = deferred()
+  const terminal = deferred()
+  const recordedHealthy = []
+  const healthyEnv = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+      }),
+    }),
+    ledger: createRecordingLedger(t, { recordEvent: event => recordedHealthy.push(event) }),
+    recordEvent: event => recordedHealthy.push(event),
+    host: {
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {
+            terminal.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const args = { role: 'explorer', prompt: 'Active duplicate request.', description: 'd' }
+  const firstExecution = healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, EXEC_INFO.spawn('call-requested-active'))
+  await withTimeout(started.promise, 'active request start')
+  const requestedBeforeDuplicate = recordedHealthy.filter(event => event.type === 'dispatch.requested').length
+  const duplicate = await healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, EXEC_INFO.spawn('call-requested-active-2'))
+  assert.equal(duplicate.status, 'accepted')
+  assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
+  assert.equal(
+    recordedHealthy.filter(event => event.type === 'dispatch.requested').length,
+    requestedBeforeDuplicate,
+  )
+  terminal.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await withTimeout(firstExecution, 'active request completion')
+})
+
+test('dispatcher dispose removes retained start-after-reject watchers and releases their scope locks', async (t) => {
+  // A rejected spawn start that had already emitted subagent/start.
+  {
+    const ledger = createRecordingLedger(t)
+    let childId
+    const env = environment({
+      config: writeConfig(),
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          tools.startEvent()
+          const error = new Error('start rejected after start')
+          error.code = 'START_REJECTED'
+          throw error
+        },
+      },
+      ledger,
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'fixer',
+      prompt: 'Dispose a retained spawn lock.',
+      description: 'd',
+      scope: ['src'],
+    }, undefined, EXEC_INFO.spawn('call-dispose-spawn'))
+    assert.equal(result.code, 'TASK_UNRECONCILED')
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+    assert.ok(env.events.total() > 0)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+    assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+    assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
+    assert.ok(env.registry.inner.lookup(childId))
+  }
+
+  // A rejected continuation send that had already started its increment.
+  {
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      host: {
+        send(parent, childId) {
+          emitRun(env, 'subagent/start', {
+            runId: 'dispose-run',
+            childId,
+            parentId: parent.session.id,
+          })
+          const error = new Error('send rejected after start')
+          error.code = 'CONTINUATION_UNAVAILABLE'
+          throw error
+        },
+      },
+      ledger,
+    })
+    const first = await env.dispatcher.execute(env.parent, {
+      role: 'fixer',
+      prompt: 'First task before dispose.',
+      scope: ['src'],
+    }, undefined, EXEC_INFO.spawn('call-dispose-first'))
+    assert.equal(first.status, 'completed')
+    const childId = first.childId
+    const rejected = await env.dispatcher.execute(env.parent, {
+      role: 'fixer',
+      childId,
+      prompt: 'Rejected increment before dispose.',
+    }, undefined, EXEC_INFO.spawn('call-dispose-continue'))
+    assert.equal(rejected.code, 'TASK_UNRECONCILED')
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+    const finishesBefore = env.registry.calls.finish.length
+    assert.ok(env.events.total() > 0)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+    assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+    assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
+    assert.equal(env.registry.calls.finish.at(-1).status, 'aborted')
+    assert.ok(env.registry.inner.lookup(childId))
+  }
+})
+
+test('ledger: changing the memory-only main task anchor never makes the same host request runnable again', async (t) => {
+  const mainTasks = new WeakMap()
+  const ledger = createRecordingLedger(t)
+  const env = environment({ config: ledgerConfig(), ledger, mainTasks })
+  const args = { role: 'explorer', prompt: 'Stable host request identity.', description: 'd' }
+  const info = EXEC_INFO.spawn('call-anchor-stable')
+  mainTasks.set(env.parent, 'main-anchor-a')
+  const first = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(first.status, 'completed')
+  assert.equal(env.host.starts.length, 1)
+
+  // Re-hanging or losing the in-memory main-task anchor must not create a new
+  // request/task identity for the same host call.
+  mainTasks.set(env.parent, 'main-anchor-b')
+  const rehung = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(rehung.status, 'failed')
+  assert.equal(rehung.code, 'TASK_DUPLICATE')
+  assert.equal(rehung.reason, 'duplicate')
+  assert.equal(rehung.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(ledger.begins[1].taskId, first.taskId)
+  assert.equal(ledger.begins[1].requestId, ledger.begins[0].requestId)
+
+  mainTasks.delete(env.parent)
+  const unanchored = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(unanchored.status, 'failed')
+  assert.equal(unanchored.code, 'TASK_DUPLICATE')
+  assert.equal(unanchored.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 3)
+  assert.equal(ledger.begins[2].taskId, first.taskId)
+  assert.equal(ledger.begins[2].requestId, ledger.begins[0].requestId)
+})
+
+test('ledger: an async diagnostic failure on dispatch.requested cannot change the dispatch flow', async (t) => {
+  const ledger = createRecordingLedger(t)
+  let requestedDiagnostics = 0
+  const env = environment({
+    config: ledgerConfig(),
+    ledger,
+    recordEvent(event) {
+      if (event.type === 'dispatch.requested') {
+        requestedDiagnostics += 1
+        return Promise.reject(new Error('diagnostics consumer is down'))
+      }
+      return undefined
+    },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Dispatch despite rejecting diagnostics.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-requested-diagnostic-failure'))
+  assert.equal(result.status, 'completed')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(requestedDiagnostics, 1)
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'succeeded'])
+})
+
+test('ledger: invalid construction options and missing required ledger methods are rejected', () => {
+  const env = environment({ config: ledgerConfig() })
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { recordEvent: 'not-a-function' }),
+    /recordEvent/,
+  )
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { ledger: {} }),
+    /ledger/,
+  )
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { mainTasks: {} }),
+    /mainTasks/,
+  )
 })

@@ -31,12 +31,14 @@ function councilSnapshot({
   mainEffort = 'inherit',
   enabled = true,
   auto = { mode: 'local' },
+  admissionWaitMs = 100,
 } = {}) {
   return {
     auto,
     council: {
       enabled,
       useMain,
+      admissionWaitMs,
       ...(mainEffort === undefined ? {} : { mainEffort }),
       seats: {
         alpha: seat(),
@@ -328,6 +330,9 @@ function environment({
   host = {},
   onJudge,
   onRole,
+  recordEvent,
+  ledger,
+  mainTasks,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const snapshot = config ?? councilSnapshot()
@@ -350,7 +355,13 @@ function environment({
     subagents: subagents.api,
     llm: llmService,
   }
-  const council = createCouncil(ctx, configStore, registry, { onJudge, onRole })
+  const council = createCouncil(ctx, configStore, registry, {
+    onJudge,
+    onRole,
+    ...(recordEvent === undefined ? {} : { recordEvent }),
+    ...(ledger === undefined ? {} : { ledger }),
+    ...(mainTasks === undefined ? {} : { mainTasks }),
+  })
   return {
     parent: parentAgent,
     store: configStore,
@@ -609,7 +620,7 @@ test('each execute reads the configuration snapshot exactly once', async () => {
   assert.deepEqual(result.seats.map(entry => entry.selection.model), ['m1', 'm2'])
 })
 
-test('capacity bounds seat batches and a fully occupied tree reports blocked seats without spawning', async () => {
+test('capacity bounds seat batches and a fully occupied tree records admission-timeout start failures without spawning', async () => {
   const batched = environment({
     config: councilSnapshot({ useMain: true, synthesizer: null }),
     host: {
@@ -636,15 +647,18 @@ test('capacity bounds seat batches and a fully occupied tree reports blocked sea
     config: councilSnapshot({
       useMain: true,
       synthesizer: null,
+      admissionWaitMs: 20,
       seats: { gamma: seat({ enabled: false }) },
     }),
     host: { limit: 1, initialRunning: 1 },
   })
   const blockedResult = await blocked.council.execute(blocked.parent, { question: 'capacity blocked' })
   assert.equal(blockedResult.status, 'failed')
-  assert.equal(blockedResult.code, 'COUNCIL_CAPACITY_BLOCKED')
-  assert.deepEqual(blockedResult.seats.map(entry => entry.status), ['blocked', 'blocked'])
-  assert.equal(blockedResult.seats.every(entry => entry.code === 'NO_CAPACITY' && entry.started === false), true)
+  assert.equal(blockedResult.code, 'COUNCIL_ADMISSION_TIMEOUT')
+  assert.deepEqual(blockedResult.seats.map(entry => entry.status), ['failed', 'failed'])
+  assert.equal(blockedResult.seats.every(entry => entry.code === 'ADMISSION_TIMEOUT' && entry.started === false), true)
+  assert.equal(blockedResult.seats.every(entry => entry.attempts === 0 && entry.attemptHistory.length === 0), true)
+  assert.match(blockedResult.seats[0].message, /容量等待超时/)
   assert.equal(blocked.host.starts.length, 0)
   assert.equal(blocked.registry.calls.reserve.length, 0)
   assert.equal(blocked.registry.calls.claim.length, 0)
@@ -953,7 +967,10 @@ test('independent mode synthesizes with one valid seat, preserves failures, and 
   assert.ok(synthPrompt.includes('BETA ANALYSIS'))
   assert.match(synthPrompt, /Only one valid seat result is available/i)
   assert.match(synthPrompt, /No verified analysis/i)
-  assert.equal(synthPrompt.includes('failed alpha'), false)
+  // Raw text of failed attempts is retained (never truncated or discarded) and
+  // explicitly labelled as an unverified failed attempt.
+  assert.ok(synthPrompt.includes('failed alpha'))
+  assert.match(synthPrompt, /Raw output of this failed or unverified attempt/i)
   const claimRoles = env.registry.calls.claim.map(entry => entry.role)
   assert.equal(claimRoles.filter(role => role === 'council').length, 1)
   assert.equal(env.events.total(), 0)
@@ -1200,8 +1217,11 @@ test('per-role dynamic effort receives onJudge with the parent session id and th
   assert.equal(env.llm.calls.prepareCall.length, 1)
   assert.equal(env.llm.calls.streams.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
-  assert.ok(judgeTask.includes('Dynamic effort question'))
-  assert.ok(judgeTask.includes('ALPHA DYNAMIC GUIDE'))
+  // The judge receives a bounded summary derived from the seat prompt, not
+  // the raw seat guidance or full task text.
+  assert.ok(judgeTask.includes('Council seat alpha'))
+  assert.ok(judgeTask.length <= 250)
+  assert.equal(judgeTask.includes('ALPHA DYNAMIC GUIDE'), false)
 })
 
 test('createCouncil requires ctx.on and valid attribution callbacks', () => {
@@ -1387,6 +1407,7 @@ test('mainEffort default omits reasoning effort and native auto is a manual tier
 
 test('mainEffort dynamic resolves the synthesis task through resolveEffort and attributes onJudge to the parent session', async () => {
   const judgeCalls = []
+  const mainTasks = new WeakMap()
   const env = environment({
     config: councilSnapshot({
       useMain: true,
@@ -1396,7 +1417,9 @@ test('mainEffort dynamic resolves the synthesis task through resolveEffort and a
       seats: { gamma: seat({ enabled: false }) },
     }),
     onJudge: payload => judgeCalls.push(payload),
+    mainTasks,
   })
+  mainTasks.set(env.parent, 'main-task-1')
   const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model' } })
 
   const result = await env.council.execute(env.parent, {
@@ -1411,12 +1434,15 @@ test('mainEffort dynamic resolves the synthesis task through resolveEffort and a
   assert.equal(judgeCalls[0].sessionId, 'parent-1')
   assert.equal(judgeCalls[0].provider, 'p')
   assert.equal(judgeCalls[0].model, 'parent-model')
+  assert.equal(judgeCalls[0].taskId, 'main-task-1')
   assert.equal(typeof judgeCalls[0].taskId, 'string')
   assert.equal(env.llm.calls.prepareCall.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
-  assert.ok(judgeTask.includes('Dynamic main effort question'))
-  assert.ok(judgeTask.includes('Dynamic main evidence'))
-  assert.ok(judgeTask.includes('Seat alpha'))
+  // The main-synthesis judge shares the main task's budget and sees only the
+  // bounded summary of the synthesis task, never raw seat/question material.
+  assert.ok(judgeTask.includes('Synthesize the council results yourself'))
+  assert.equal(judgeTask.includes('Dynamic main effort question'), false)
+  assert.equal(judgeTask.includes('Seat alpha'), false)
   runnable.turnStopping()
   assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model' })
   assert.equal(env.events.total(), 0)

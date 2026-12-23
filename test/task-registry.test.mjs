@@ -1005,6 +1005,129 @@ function endedChildForResume(registry, overrides = {}) {
   return { task, ownership: registry.lookup('child-1') }
 }
 
+test('logical task identity, normalized scope keys, and reserve status stay separate from execution locks', () => {
+  const registry = createTaskRegistry()
+  const first = registry.reserveWithStatus({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Implement the bounded change.',
+    scope: ['/repo/docs', '/repo/src'],
+    cwd: '/repo',
+    logicalTaskId: 'logical-task-1',
+    stage: '0',
+  })
+  assert.equal(first.created, true)
+  assert.equal(first.handle.logicalTaskId, 'logical-task-1')
+  assert.equal(first.handle.stage, '0')
+  assert.deepEqual(first.handle.scopeKeys, ['posix:/repo/docs', 'posix:/repo/src'])
+
+  const duplicate = registry.reserveWithStatus({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Implement the bounded change.',
+    scope: ['/repo/src', '/repo/docs'],
+    cwd: '/repo',
+    logicalTaskId: 'logical-task-1',
+    stage: '0',
+  })
+  assert.equal(duplicate.created, false)
+  assert.equal(duplicate.handle.id, first.handle.id)
+  assert.equal(registry.activeTaskIdOf('child-logical'), undefined)
+
+  registry.claim('child-logical', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    selection: SELECTION,
+    taskId: first.handle.id,
+  })
+  assert.deepEqual(registry.identityOf('child-logical'), { taskId: 'logical-task-1', stage: '0' })
+  assert.equal(registry.activeTaskIdOf('child-logical'), first.handle.id)
+  // Existing lookup ownership stays in the execution-lock namespace.
+  assert.equal(registry.lookup('child-logical').taskId, first.handle.id)
+
+  assert.equal(first.handle.finish('completed'), true)
+  assert.equal(registry.activeTaskIdOf('child-logical'), undefined)
+  assert.deepEqual(registry.identityOf('child-logical'), { taskId: 'logical-task-1', stage: '0' })
+
+  const resumed = registry.resume('child-logical', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Continue the bounded change.',
+    selection: SELECTION,
+  })
+  assert.notEqual(resumed.id, first.handle.id)
+  assert.equal(resumed.logicalTaskId, 'logical-task-1')
+  assert.equal(resumed.stage, '0')
+  assert.deepEqual(resumed.scopeKeys, ['posix:/repo/docs', 'posix:/repo/src'])
+  assert.equal(registry.activeTaskIdOf('child-logical'), resumed.id)
+  assert.deepEqual(registry.identityOf('child-logical'), { taskId: 'logical-task-1', stage: '0' })
+
+  assert.equal(resumed.rollback(), true)
+  assert.deepEqual(registry.identityOf('child-logical'), { taskId: 'logical-task-1', stage: '0' })
+  assert.equal(registry.activeTaskIdOf('child-logical'), undefined)
+  assert.equal(registry.lookup('child-logical').taskId, first.handle.id)
+
+  const again = registry.resume('child-logical', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Continue again.',
+    selection: SELECTION,
+  })
+  assert.equal(again.logicalTaskId, 'logical-task-1')
+  assert.equal(registry.forget('child-logical'), true)
+  assert.equal(registry.identityOf('child-logical'), undefined)
+  assert.equal(registry.activeTaskIdOf('child-logical'), undefined)
+})
+
+test('logical task identity defaults to the first execution lock and is inherited across resumes', () => {
+  const registry = createTaskRegistry()
+  const original = reserveFor(registry)
+  assert.equal(original.logicalTaskId, original.id)
+  assert.equal(original.stage, undefined)
+  claimFor(registry, original, 'child-legacy')
+  assert.deepEqual(registry.identityOf('child-legacy'), { taskId: original.id })
+  assert.equal(original.finish('completed'), true)
+
+  const resumed = registry.resume('child-legacy', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Legacy continuation.',
+    selection: SELECTION,
+  })
+  assert.notEqual(resumed.id, original.id)
+  assert.equal(resumed.logicalTaskId, original.id)
+  assert.deepEqual(registry.identityOf('child-legacy'), { taskId: original.id })
+  assert.equal(resumed.finish('completed'), true)
+
+  const second = registry.resume('child-legacy', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Another legacy continuation.',
+    selection: SELECTION,
+  })
+  assert.equal(second.logicalTaskId, original.id)
+  assert.equal(second.finish('completed'), true)
+})
+
+test('reserve rejects invalid logical identity metadata without retaining a lock', () => {
+  const registry = createTaskRegistry()
+  const base = {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Invalid metadata.',
+    scope: ['/repo/src'],
+    cwd: '/repo',
+  }
+  assert.throws(() => registry.reserve({ ...base, logicalTaskId: '' }), /logicalTaskId/)
+  assert.throws(() => registry.reserve({ ...base, logicalTaskId: 7 }), /logicalTaskId/)
+  assert.throws(() => registry.reserve({ ...base, stage: '' }), /stage/)
+  assert.throws(() => registry.reserve({ ...base, stage: 7 }), /stage/)
+  const handle = registry.reserve(base)
+  assert.equal(handle.finish('completed'), true)
+  const probe = registry.reserve(base)
+  assert.equal(probe.finish('completed'), true)
+})
+
 test('B01: resume re-registers a continuation with inherited scope and keeps the child identity', () => {
   const registry = createTaskRegistry()
   const { task: original, ownership: originalOwnership } = endedChildForResume(registry)

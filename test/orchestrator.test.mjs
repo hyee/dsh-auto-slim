@@ -159,8 +159,8 @@ function createHarness(options = {}) {
   })
 
   const dispatcher = {
-    async execute(parent, args, signal) {
-      dispatcherCalls.push({ parent, args, signal })
+    async execute(parent, args, signal, call) {
+      dispatcherCalls.push({ parent, args, signal, call })
       return typeof dispatcherResult === 'function'
         ? dispatcherResult(parent, args, signal)
         : dispatcherResult
@@ -432,12 +432,22 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
   const tool = orchestratorTool(h, root)
   const args = { role: 'fixer', prompt: 'Change X', description: 'X', scope: ['src'] }
   const signal = new AbortController().signal
+  const exec = {
+    agent: root.agent,
+    signal,
+    callId: 'call-1',
+    rootCallId: 'root-call-1',
+    arguments: { secret: 'not-for-the-dispatcher' },
+    text: 'not-for-the-dispatcher',
+  }
 
-  const returned = await tool.execute(args, { agent: root.agent, signal })
+  const returned = await tool.execute(args, exec)
   assert.equal(h.dispatcherCalls.length, 1)
   assert.equal(h.dispatcherCalls[0].parent, root.agent)
   assert.equal(h.dispatcherCalls[0].args, args)
   assert.equal(h.dispatcherCalls[0].signal, signal)
+  assert.deepEqual(h.dispatcherCalls[0].call, { callId: 'call-1', rootCallId: 'root-call-1' })
+  assert.deepEqual(Object.keys(h.dispatcherCalls[0].call).sort(), ['callId', 'rootCallId'])
   assert.deepEqual(returned, result)
 
   await assert.rejects(
@@ -454,7 +464,12 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
     childId: 'slim-1',
     scope: ['src/narrow'],
   }
-  const continued = await tool.execute(continuation, { agent: root.agent, signal })
+  const continued = await tool.execute(continuation, {
+    agent: root.agent,
+    signal,
+    callId: 'call-2',
+    rootCallId: 'root-call-1',
+  })
   assert.deepEqual(continued, result)
   assert.equal(h.dispatcherCalls.length, 2)
   assert.equal(h.dispatcherCalls[1].parent, root.agent)
@@ -462,6 +477,7 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
   assert.deepEqual(h.dispatcherCalls[1].args.scope, ['src/narrow'])
   assert.equal(h.dispatcherCalls[1].args.childId, 'slim-1')
   assert.equal(h.dispatcherCalls[1].signal, signal)
+  assert.deepEqual(h.dispatcherCalls[1].call, { callId: 'call-2', rootCallId: 'root-call-1' })
 
   const ordinaryChild = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
   await assert.rejects(
@@ -1432,8 +1448,8 @@ test('slim_council is callable only from a root session and forwards its result 
     seats: [{ id: 'alpha', status: 'completed', text: 'raw alpha' }],
   }
   const council = {
-    async execute(parent, args, signal) {
-      calls.push({ parent, args, signal })
+    async execute(parent, args, signal, call) {
+      calls.push({ parent, args, signal, call })
       return expected
     },
   }
@@ -1461,12 +1477,21 @@ test('slim_council is callable only from a root session and forwards its result 
 
   const args = { question: 'Should we ship?', evidence: 'tests pass', seats: ['alpha', 'beta'] }
   const signal = new AbortController().signal
-  const returned = await tool.execute(args, { agent: root.agent, signal })
+  const returned = await tool.execute(args, {
+    agent: root.agent,
+    signal,
+    callId: 'council-call-1',
+    rootCallId: 'root-call-1',
+    arguments: { secret: 'not-for-the-council' },
+    text: 'not-for-the-council',
+  })
   assert.equal(returned, expected)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].parent, root.agent)
   assert.equal(calls[0].args, args)
   assert.equal(calls[0].signal, signal)
+  assert.deepEqual(calls[0].call, { callId: 'council-call-1', rootCallId: 'root-call-1' })
+  assert.deepEqual(Object.keys(calls[0].call).sort(), ['callId', 'rootCallId'])
 
   const child = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
   await assert.rejects(
