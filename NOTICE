@@ -58,3 +58,16 @@ Unlike the verbatim copies under upstream/, lib/normalize-config.js is part of
 the runtime package. The upstream/ directory is retained in this repository as
 a development reference only and is not included in the published package
 (package.json `files` excludes it).
+
+--------------------------------------------------------------------------------
+
+Runtime derivative notice for lib/roles.js and lib/orchestrator.js
+
+lib/roles.js is condensed from upstream/specialists.js and the upstream
+oh-my-opencode-slim role prompts of dsh-opencode-slim 1.1.5
+(https://github.com/liuliwang/dsh-opencode-slim, MIT), Copyright (c) 2026 the
+dsh-opencode-slim authors. lib/orchestrator.js is derived in part from
+delegation.js of dsh-opencode-slim 1.1.5. Both files remain under the MIT
+License reproduced above and ship as runtime modules; the upstream/ directory
+is retained in this repository as a development reference only and is not
+included in the published package.

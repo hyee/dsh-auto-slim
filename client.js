@@ -8,8 +8,11 @@ window.__ModuleLoader__.load({
     const ns = 'auto-slim'
     const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer']
     const strategies = ['conservative', 'balanced', 'aggressive']
-    const effortModes = ['default', 'inherit']
+    const effortModes = ['default', 'inherit', 'dynamic']
+    const mainModes = ['follow', 'default', 'dynamic']
+    const seats = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
     const cap = 3
+    const maxPrompt = 8000
     const labels = {
       nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
@@ -36,7 +39,32 @@ window.__ModuleLoader__.load({
       incomplete: ['请选择供应商和模型。', 'Select a provider and a model.'],
       missing: ['模型不可用，请重新选择或刷新目录。', 'Model unavailable. Choose another or refresh.'],
       unsupported: ['当前模型不支持此强度，请重新选择。', 'Unsupported effort. Choose another.'],
-      dynamic: ['跟随主模型时请选择模型默认或继承。', 'For a changing parent, use model default or inherit.'],
+      followHint: ['跟随模型时，手动档汇集自模型目录。请求时会按实际模型复核。', 'Manual levels come from across the catalog. The actual model is checked at request time.'],
+      noLevels: ['目录未提供此模型的手动强度档位。', 'The catalog lists no manual effort levels for this model.'],
+      noManual: ['当前模型目录未提供可选的手动强度档位。', 'No manual effort levels are listed in this catalog.'],
+      missingLevel: ['目录中找不到该强度档位，请刷新目录或重新选择。', 'Level not listed. Refresh the catalog or choose another.'],
+      prompt: ['附加提示词', 'Additional instructions'],
+      promptHint: ['补充角色指引。留空恢复默认，请勿填写密钥。', 'Add role guidance. Leave blank for defaults. Do not include secrets.'],
+      promptLimit: ['附加提示词不能超过 8000 个字符。', 'Additional instructions must not exceed 8000 characters.'],
+      scope: ['影响当前配置的所有会话', 'All sessions using this profile'],
+      pendingDraft: ['请先保存或放弃设置页草稿。', 'Save or discard your settings draft first.'],
+      toggleFailed: ['未能确认开关更改，请重试。', 'Could not confirm the change. Try again.'],
+      toggleStale: ['配置已更新，请确认最新状态后重试。', 'Settings changed. Check the current state and retry.'],
+      dynamic: ['动态 Auto', 'Dynamic Auto'], mainEffort: ['主模型推理强度', 'Main model effort'],
+      unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
+      manualHint: ['手动档来自模型目录，发起请求时按实际主模型复核。在宿主手动改档会接管自动选择。', 'Manual levels come from the catalog and are checked against the actual model at request time. A manual change in the host takes over from Auto.'],
+      automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
+      source: ['判断方式', 'Decision method'], taskModel: ['跟随任务模型', 'Follow task model'],
+      taskHint: ['请求时使用任务的供应商和模型，届时检查可用性。', 'The task provider and model are resolved and checked at request time.'],
+      available: ['目录可用', 'Available in catalog'],
+      autoHint: ['仅动态 Auto 使用判断设置。判断模型只选强度，不替换任务模型。固定供应商可能与任务供应商不同。', 'Only dynamic Auto uses these settings. The judge chooses effort, not the task model. A fixed judge may use a different provider.'],
+      timeout: ['判断超时（毫秒）', 'Timeout (ms)'], timeoutError: ['请输入 100 至 60000 之间的整数毫秒数。', 'Enter a whole number from 100 to 60000 ms.'],
+      failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
+      seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
+      meeting: ['仅在明确要求时召开。更改从下次会议生效，已开始的会议保持原设置。', 'Only convened on request. Changes apply to the next meeting, not one in progress.'],
+      useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
+      mainUsed: ['使用主模型及其强度设置，不调用独立合成器。', 'Uses the main model and its effort settings. No independent synthesizer is called.'],
+      verify: ['主模型须先派发全部选定席位，等待每席结束或明确失败，再逐项核验分歧和一致意见。', 'The main model must dispatch every selected seat and wait for each to finish or explicitly fail before checking both disagreements and consensus.'],
       invalidId: ['请检查服务 ID。', 'Check the service IDs.'],
       loading: ['正在读取委派设置…', 'Loading delegation settings…'],
       unavailable: ['此主机未提供委派设置。请检查插件是否启用。', 'Settings unavailable. Check that this plugin is enabled.'],
@@ -68,6 +96,8 @@ window.__ModuleLoader__.load({
 .das .switch{display:flex;align-items:center;justify-content:space-between;gap:10px;border:0;background:transparent;padding:4px;font-size:14px}.das .switch i{padding:3px;width:38px;height:22px;border-radius:14px;background:var(--muted);flex:none}.das .switch i:after{content:'';display:block;border-radius:50%;width:16px;height:16px;background:#fff;box-shadow:0 1px 3px #0002}.das .switch[aria-checked=true] i{background:var(--accent)}.das .switch[aria-checked=true] i:after{transform:translateX(16px)}
 .das .roles{padding-block:2px}.das .role+.role{border-top:1px solid var(--line)}.das .reveal{padding:10px 2px;text-align:start;display:flex;align-items:center;gap:10px}.das .reveal strong{font-weight:550}.das .reveal small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.das .badge{font:600 12px ui-monospace,monospace;background:var(--soft);color:var(--accent);padding:8px;border-radius:10px;flex:none}.das .reveal:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 6px 4px auto;flex:none}.das .reveal[aria-expanded=true]:after{transform:rotate(225deg);margin-bottom:-4px}.das .body{padding-bottom:16px}.das .backup{border-left:2px solid var(--accent);padding-left:10px}.das summary{font-size:13px;padding:4px 0}.das details[open]>summary{margin-bottom:10px}
 .das footer{position:sticky;bottom:0;background:var(--base);border-top:1px solid var(--line);padding:12px 0;z-index:1}.das .meta{font:11px ui-monospace,monospace;color:var(--muted);letter-spacing:.04em}.das .full{flex-basis:100%}
+.das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
+.das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
@@ -77,12 +107,12 @@ window.__ModuleLoader__.load({
 
     const copy = value => JSON.parse(JSON.stringify(value))
     const list = value => Array.isArray(value) ? value : []
-    const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', fallbacks: [], externalTools: 'all' })
+    const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
     const schemeOf = config => config.schemes.find(s => s.id === config.activeScheme)
     const title = (s, t) => s.name || (s.id === 'default' ? t('factory') : s.id)
     const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-    // Only project the six editable fields. Keep unknown scheme properties intact.
+    // Only project editable fields. Older snapshots can omit the newer groups.
     function draftOf(raw) {
       const schemes = copy(list(raw.schemes))
       if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
@@ -90,11 +120,19 @@ window.__ModuleLoader__.load({
         s.specialists ??= {}
         for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
       }
+      const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', ...copy(raw.auto ?? {}) }
+      const council = { enabled: true, useMain: false, ...copy(raw.council ?? {}) }
+      council.seats ??= {}
+      for (const [i, id] of seats.entries()) {
+        council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
+      }
+      council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
       return {
         enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
         delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
         activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
         externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
+        mainEffort: raw.mainEffort ?? 'follow', auto, council,
       }
     }
 
@@ -137,13 +175,23 @@ window.__ModuleLoader__.load({
       } catch { return null }
     }
 
-    const providerOf = (catalog, route) => catalog.groups.find(g => g.id === route.provider)
-    const modelOf = (catalog, route) => providerOf(catalog, route)?.models.find(m => m.id === route.model)
-    const levels = model => list(model?.reasoning?.efforts).filter(e => e.id && !effortModes.includes(e.id))
+    const providerOf = (catalog, route) => catalog.groups.find(g => g.id === route?.provider)
+    const modelOf = (catalog, route) => providerOf(catalog, route)?.models.find(m => m.id === route?.model)
+    // rc.4 exposes adapter-owned {id, name} entries per exact provider/model.
+    // For a moving parent we can only offer the union, never the host default.
+    const levels = model => list(model?.reasoning?.efforts).filter(e => typeof e?.id === 'string' && e.id && !effortModes.includes(e.id) && e.id !== 'follow')
+    const needsLevels = a => a.model !== 'inherit' || !effortModes.includes(a.effort)
+    const effortChoices = (t, items) => items.map(e => [e.id, e.id === 'auto' ? `${t('native')} · auto` : e.name || e.id])
+    const enabledSeats = council => seats.filter(id => council.seats[id].enabled)
+    const catalogError = catalog => catalog.status === 'error' ? 'catalogError' : 'catalogLoading'
     function routeError(catalog, route, effort) {
-      if (route === 'inherit') return effortModes.includes(effort) ? null : 'dynamic'
-      if (!route.provider || !route.model) return 'incomplete'
-      if (catalog.status !== 'ready') return catalog.status === 'error' ? 'catalogError' : 'catalogLoading'
+      if (route === 'inherit') {
+        if (effortModes.includes(effort)) return null
+        if (catalog.status !== 'ready') return catalogError(catalog)
+        return catalog.levels.some(e => e.id === effort) ? null : 'missingLevel'
+      }
+      if (!route?.provider || !route.model) return 'incomplete'
+      if (catalog.status !== 'ready') return catalogError(catalog)
       const model = modelOf(catalog, route)
       if (!model) return 'missing'
       if (!effortModes.includes(effort) && !levels(model).some(e => e.id === effort)) return 'unsupported'
@@ -151,11 +199,39 @@ window.__ModuleLoader__.load({
     }
     function errors(config, catalog) {
       const issues = []
+      const { auto, mainEffort, council } = config
+      if (config.enabled && !mainModes.includes(mainEffort) && !catalog.levels.some(e => e.id === mainEffort)) {
+        issues.push({ role: 'mainEffort', reason: catalog.status === 'ready' ? 'missingLevel' : catalogError(catalog) })
+      }
+      if (!Number.isInteger(auto.timeoutMs) || auto.timeoutMs < 100 || auto.timeoutMs > 60000) {
+        issues.push({ role: 'automation', reason: 'timeoutError' })
+      }
+      if (config.enabled && auto.mode === 'model' && auto.judgeModel !== 'model') {
+        const reason = routeError(catalog, auto.judgeModel, 'default')
+        if (reason) issues.push({ role: 'judge', reason })
+      }
+      if (config.enabled && council.enabled) {
+        const active = enabledSeats(council)
+        if (active.length < 2) issues.push({ role: 'council', reason: 'seatCount' })
+        for (const id of active) {
+          const seat = council.seats[id]
+          if (seat.prompt.length > maxPrompt) issues.push({ role: 'council', seat: id, reason: 'promptLimit' })
+          const reason = routeError(catalog, seat.model, seat.effort)
+          if (reason) issues.push({ role: 'council', seat: id, reason })
+        }
+        if (!council.useMain) {
+          const { model, effort } = council.synthesizer
+          if (council.synthesizer.prompt?.length > maxPrompt) issues.push({ role: 'synthesizer', reason: 'promptLimit' })
+          const reason = routeError(catalog, model, effort)
+          if (reason) issues.push({ role: 'synthesizer', reason })
+        }
+      }
       if (cleanIds(config.externalToolPolicies).some(id => ['__proto__', 'constructor', 'prototype'].includes(id))) {
         issues.push({ reason: 'invalidId' })
       }
       for (const scheme of config.schemes) for (const role of roles) {
         const a = scheme.specialists[role]
+        if (a.prompt.length > maxPrompt) issues.push({ scheme, role, reason: 'promptLimit' })
         const active = config.enabled && scheme.id === config.activeScheme && a.enabled
         const routes = [a.model, ...a.fallbacks]
         routes.forEach((route, i) => {
@@ -170,9 +246,9 @@ window.__ModuleLoader__.load({
     function controller(ctx) {
       const form = ctx.configForms.get(ns)
       const listeners = new Set()
-      const idle = () => ({ status: 'idle', groups: [] })
+      const idle = () => ({ status: 'idle', groups: [], levels: [] })
       let catalog = idle(), epoch = 0, request = 0, mounted = 0, wanted = false
-      let snapshot, base, draft, revision, saving = false, notice, waiting = false, disposed = false
+      let snapshot, base, draft, revision, saving = false, notice, menuError, waiting = false, disposed = false
 
       function publish() {
         if (disposed) return
@@ -182,6 +258,7 @@ window.__ModuleLoader__.load({
         const config = draft ?? (ready ? draftOf(host.value) : null)
         snapshot = {
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
+          persistedEnabled: !!ready && host.value.enabled !== false, menuError,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
           writable: !!(ready && host.writable), conflict, dirty: !!draft,
           issues: config ? errors(config, catalog) : [],
@@ -199,9 +276,11 @@ window.__ModuleLoader__.load({
           if (id !== request) return
           if (!result.ok || !Array.isArray(result.value.groups)) throw new Error()
           const { groups, failures, routableProviders } = result.value
+          const available = groups.filter(g => g.models?.length && (!routableProviders || routableProviders.includes(g.id)))
           catalog = {
             status: 'ready', partial: !!failures?.length,
-            groups: groups.filter(g => g.models?.length && (!routableProviders || routableProviders.includes(g.id))),
+            groups: available,
+            levels: [...new Map(available.flatMap(g => g.models.flatMap(levels)).map(e => [e.id, e])).values()],
           }
         } catch {
           if (id !== request) return
@@ -218,7 +297,7 @@ window.__ModuleLoader__.load({
         }
         const next = copy(draft ?? base)
         change(next, schemeOf(next))
-        notice = undefined
+        notice = menuError = undefined
         draft = next
         if (!operations(base, next).length) clear()
         publish()
@@ -238,18 +317,45 @@ window.__ModuleLoader__.load({
         notice = ok ? 'saved' : 'failed'
         publish()
       }
+      // The composer is a shortcut to the persisted flag, not a second editor.
+      // Never save, drop or silently rebase an outstanding settings draft here.
+      async function switchEnabled(view) {
+        if (disposed || saving || draft || view.epoch !== epoch || !view.writable || view.dirty) return
+        const host = form.getSnapshot()
+        if (waiting || host.status !== 'ready' || !host.writable || host.revision !== view.revision) {
+          menuError = 'toggleStale'
+          publish()
+          return menuError
+        }
+        const value = !view.persistedEnabled
+        saving = true
+        menuError = notice = undefined
+        publish()
+        let ok = false
+        try { ok = await form.mutate([{ op: 'set', path: ['enabled'], value }], view.revision) } catch { /* redacted */ }
+        if (disposed || epoch !== view.epoch) return
+        saving = false
+        const result = form.getSnapshot()
+        if (!ok || result.status !== 'ready' || result.value?.enabled !== value) {
+          menuError = result.revision !== view.revision ? 'toggleStale' : 'toggleFailed'
+        }
+        publish()
+        return menuError
+      }
       function reset() {
         ++epoch
         ++request
         saving = wanted = false
         waiting = true // the settings provider reloads this namespace on connection/reset
         clear()
+        menuError = undefined
         notice = 'reset'
         catalog = idle()
         publish()
       }
       const actions = {
-        edit, save, load,
+        edit, save, load, switchEnabled,
+        ensureCatalog() { if (catalog.status === 'idle') void load() },
         discard() { if (!saving) { clear(); publish() } },
         mount() {
           mounted++
@@ -263,6 +369,7 @@ window.__ModuleLoader__.load({
       publish()
       const off = [form.subscribe(() => {
         waiting = false
+        if (snapshot.revision !== form.getSnapshot().revision) menuError = undefined
         if (!draft && snapshot.revision !== form.getSnapshot().revision && notice === 'saved') notice = undefined
         publish()
       }), ctx.on('connection/reset', reset)]
@@ -281,10 +388,10 @@ window.__ModuleLoader__.load({
     const toggle = (name, checked, onClick, show = false) => button(
       h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), onClick,
       { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked })
-    function select(label, value, choices, change, disabled = false) {
+    function select(label, value, choices, change, disabled = false, props = {}) {
       const unknown = !choices.some(([id]) => id === value)
       return h('label', { className: 'grow' }, label,
-        h('select', { value, disabled, onChange: e => change(e.target.value) },
+        h('select', { value, disabled, onChange: disabled ? undefined : e => change(e.target.value), ...props },
           unknown && h('option', { value, disabled: true }, value),
           choices.map(([id, text]) => h('option', { key: id, value: id, disabled: id === '' }, text))))
     }
@@ -333,18 +440,30 @@ window.__ModuleLoader__.load({
         }, { className: 'danger' })))
     }
 
-    function Route({ t, catalog, a, index, update }) {
+    function Prompt({ t, context, value, update, disabled }) {
+      const text = typeof value === 'string' ? value : ''
+      return h('label', null, h('span', { className: 'row' }, h('span', { className: 'grow' }, t('prompt')), h('small', null, `${text.length}/${maxPrompt}`)),
+        h('textarea', {
+          className: 'prompt', 'aria-label': `${context} · ${t('prompt')}`, rows: 3, maxLength: maxPrompt,
+          value: text, disabled, spellCheck: false,
+          onChange: disabled ? undefined : e => update(a => { a.prompt = e.target.value }),
+        }), h('small', null, t('promptHint')))
+    }
+    const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
+    function Route({ t, catalog, a, index = -1, update, disabled = false, context = '' }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
       const effort = fallback ? route.effort : a.effort
       const fixed = route !== 'inherit'
       const group = providerOf(catalog, route)
-      const options = items => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
-      const problem = routeError(catalog, route, effort)
+      const available = fixed ? levels(modelOf(catalog, route)) : catalog.levels
+      const problem = !disabled && routeError(catalog, route, effort)
+      const field = (key, value, choices, change, blocked) => select(t(key), value, choices, change, disabled || blocked,
+        context ? { 'aria-label': `${context} · ${t(key)}` } : {})
       function patch(change) {
         update(target => {
-          const ref = fallback ? target.fallbacks[index] : target.model
-          Object.assign(ref, change)
+          if (fallback) Object.assign(target.fallbacks[index], change)
+          else target.model = { ...target.model, ...change }
         })
       }
       return h('div', { className: fallback ? 'stack backup' : 'stack' },
@@ -353,14 +472,17 @@ window.__ModuleLoader__.load({
             x.fallbacks.splice(index - 1, 0, ...x.fallbacks.splice(index, 1))
           })), button(t('remove'), () => update(x => x.fallbacks.splice(index, 1)))),
         h('div', { className: 'grid' },
-          !fallback && select(t('route'), fixed ? 'fixed' : 'follow', [['follow', t('follow')], ['fixed', t('fixed')]],
+          !fallback && field('route', fixed ? 'fixed' : 'follow', [['follow', t('follow')], ['fixed', t('fixed')]],
             mode => update(x => { x.model = mode === 'fixed' ? { provider: '', model: '' } : 'inherit' })),
-          fixed && select(t('provider'), route.provider, options(catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
-          fixed && select(t('model'), route.model, options(group?.models), model => patch({ model }), !group),
-          select(t('effort'), effort, [ ...effortModes.map(id => [id, t(id)]),
-            ...levels(modelOf(catalog, route)).map(e => [e.id, e.id === 'auto' ? `${t('native')} · auto` : e.name || e.id]),
+          fixed && field('provider', route?.provider || '', options(t, catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
+          fixed && field('model', route?.model || '', options(t, group?.models), model => patch({ model }), !group),
+          field('effort', effort, [ ...effortModes.map(id => [id, t(id)]),
+            ...effortChoices(t, available),
           ], value => update(x => { (fallback ? x.fallbacks[index] : x).effort = value }))),
-        problem && h('p', { className: 'error' }, t(problem)))
+        problem && h('p', { className: 'error' }, t(problem)),
+        !disabled && !problem && !fixed && note(t('followHint')),
+        !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
+        !fallback && h(Prompt, { t, context, value: a.prompt, update, disabled }))
     }
 
     function Role({ t, catalog, role, assignment: a, edit, expanded, expand }) {
@@ -375,7 +497,7 @@ window.__ModuleLoader__.load({
         expand, { className: 'grow quiet reveal', 'aria-expanded': expanded }),
         toggle(`${t(role)} · ${role}`, a.enabled, () => update(x => { x.enabled = !x.enabled }))),
         expanded && h('div', { className: 'stack body' },
-          h(Route, { t, catalog, a, index: -1, update }),
+          h(Route, { t, catalog, a, context: role, update }),
           a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
           button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(x => {
             if (x.fallbacks.length < cap) x.fallbacks.push({ provider: '', model: '', effort: 'default' })
@@ -385,22 +507,84 @@ window.__ModuleLoader__.load({
           !all && ids(t, a.externalTools, value => update(x => { x.externalTools = value }))))
     }
 
+    function EffortSettings({ t, catalog, config, edit, load }) {
+      const { auto, mainEffort } = config
+      const judge = auto.judgeModel
+      const fixed = judge !== 'model'
+      const problem = auto.mode === 'model' && fixed && routeError(catalog, judge, 'default')
+      const group = fixed && providerOf(catalog, judge)
+      const set = changes => edit(c => Object.assign(c.auto, changes))
+      return h('div', { className: 'panel stack' },
+        select(t('mainEffort'), mainEffort, [
+          ['follow', t('unchanged')], ['default', t('default')], ['dynamic', t('dynamic')], ...effortChoices(t, catalog.levels),
+        ], value => edit(c => { c.mainEffort = value }), false, { onFocus: load }),
+        note(t('manualHint')),
+        catalog.status === 'ready' && !catalog.levels.length && note(t('noManual')),
+        h('details', { className: 'subsection' }, h('summary', null, t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge')),
+          h('div', { className: 'stack' }, note(t('autoHint')),
+            select(t('source'), auto.mode, [['local', t('local')], ['model', t('judge')]], mode => set({ mode })),
+            auto.mode === 'model' && h(React.Fragment, null,
+              h('div', { className: 'grid' },
+                select(t('judge'), fixed ? 'fixed' : 'model', [['model', t('taskModel')], ['fixed', t('fixed')]],
+                  value => set({ judgeModel: value === 'model' ? 'model' : { provider: '', model: '' } })),
+                fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set({ judgeModel: { provider, model: '' } }), !catalog.groups.length),
+                fixed && select(t('model'), judge.model, options(t, group?.models), model => set({ judgeModel: { ...judge, model } }), !group)),
+              h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
+                `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`)),
+            h('div', { className: 'grid' },
+              h('label', null, t('timeout'), h('input', { type: 'number', min: 100, max: 60000, step: 1,
+                disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set({ timeoutMs: e.target.value === '' ? '' : Number(e.target.value) }) })),
+              select(t('failure'), auto.failure, [['local', t('local')], ['default', t('default')]], failure => set({ failure }), auto.mode !== 'model')))))
+    }
+
+    function Council({ t, catalog, council, edit, load }) {
+      const { enabled, useMain, synthesizer } = council
+      const active = enabledSeats(council)
+      const changeSeat = id => change => edit(c => change(c.council.seats[id]))
+      return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
+        h('summary', null, t('council'), ` · ${enabled ? `${active.length}/5` : t('off')}`),
+        h('div', { className: 'stack' },
+          toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true),
+          note(t('meeting')),
+          h('fieldset', { className: 'stack', disabled: !enabled },
+            h('p', { className: active.length < 2 ? 'error' : 'note' }, t('seatCount')),
+            seats.map(id => {
+              const seat = council.seats[id]
+              const label = `${t('seat')} · ${id}`
+              return h('div', { key: id, className: 'stack subsection' },
+                toggle(label, seat.enabled, () => changeSeat(id)(target => { target.enabled = !target.enabled }), true),
+                seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled }))
+            }),
+            h('label', { className: 'check subsection' }, h('input', {
+              type: 'checkbox', checked: useMain, 'aria-label': t('useMain'),
+              onChange: e => edit(c => { c.council.useMain = e.target.checked }),
+            }), t('useMain')),
+            useMain && h('div', { className: 'stack info', role: 'status' }, h('p', null, t('mainUsed')), note(t('verify'))),
+            h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
+              h('h3', { className: useMain ? 'muted' : undefined }, t('synthesizer')),
+              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled,
+                update: change => edit(c => { if (!c.council.useMain) change(c.council.synthesizer) }) })))))
+    }
+
     function Delegation({ t, page, actions }) {
       const [open, setOpen] = React.useState(null)
       React.useEffect(actions.mount, [actions])
       const { config, writable, catalog, issues, dirty, conflict, notice, saving } = page
       const scheme = schemeOf(config)
       const edit = change => actions.edit(page, change)
-      const needsCatalog = open || roles.some(role => {
+      const { auto, mainEffort, council } = config
+      const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && auto.judgeModel !== 'model') ||
+        (council.enabled && (enabledSeats(council).some(id => needsLevels(council.seats[id])) ||
+          (!council.useMain && needsLevels(council.synthesizer)))) || roles.some(role => {
         const a = scheme.specialists[role]
-        return a.enabled && (a.model !== 'inherit' || a.fallbacks.length)
+        return a.enabled && (needsLevels(a) || a.fallbacks.length)
       })
       React.useEffect(() => {
-        if (needsCatalog && catalog.status === 'idle') void actions.load()
+        if (needsCatalog) actions.ensureCatalog()
       }, [needsCatalog, catalog.status, actions])
       const issue = issues[0]
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
-        [issue.scheme && title(issue.scheme, t), issue.role && t(issue.role), issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
+        [issue.scheme && title(issue.scheme, t), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
       const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? 'dirty' : notice
       return h(React.Fragment, null,
         h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
@@ -410,6 +594,7 @@ window.__ModuleLoader__.load({
             note(t('timing')),
             h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(c => { c.specialistsFirst = !c.specialistsFirst }), true),
               select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k)]), value => edit(c => { c.delegationStrategy = value })))),
+          h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
           h(Schemes, { key: scheme.id, t, scheme, config, edit })),
         row(h('h3', { className: 'grow' }, t('roles'), ` · ${roles.filter(id => scheme.specialists[id].enabled).length}/${roles.length}`),
           button(t('refresh'), actions.load, { className: 'quiet' })),
@@ -420,6 +605,7 @@ window.__ModuleLoader__.load({
         h('fieldset', { className: 'panel roles', disabled: !writable || saving || conflict, 'aria-label': t('roles') },
           roles.map(role => h(Role, { key: role, t, catalog, role, assignment: scheme.specialists[role], edit,
             expanded: open === role, expand: () => setOpen(open === role ? null : role) }))),
+        h('fieldset', { disabled: !writable || saving || conflict }, h(Council, { t, catalog, council, edit, load: actions.ensureCatalog })),
         h('details', { className: 'panel' }, h('summary', null, t('policy')),
           h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
             ids(t, config.externalToolPolicies, value => edit(c => { c.externalToolPolicies = value })))),
@@ -436,6 +622,25 @@ window.__ModuleLoader__.load({
         page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions }) : h('p', { role: 'status' }, t(page.status)))
     }
 
+    function ModelMenu({ usePage, actions, t, locked, reportFailure }) {
+      const view = usePage(state => state)
+      if (view.status !== 'ready') return null
+      const blocked = !!locked || view.saving || view.dirty || !view.writable
+      const info = view.saving ? 'saving' : view.dirty ? 'pendingDraft' : !view.writable ? 'readonly' : null
+      async function toggleFromMenu(event) {
+        event.stopPropagation()
+        if (blocked) return
+        const failure = await actions.switchEnabled(view)
+        if (failure) reportFailure?.(`Auto Slim · ${t(failure)}`)
+      }
+      return h('div', { className: 'das menu' },
+        button(h(React.Fragment, null,
+          h('span', null, 'Auto Slim', h('small', null, t('scope')), info && h('small', null, t(info))),
+          h('i', { 'aria-hidden': true })), toggleFromMenu,
+        { className: 'switch', role: 'switch', 'aria-checked': view.persistedEnabled, disabled: blocked }),
+        view.menuError && h('p', { className: 'error', role: 'alert' }, t(view.menuError)))
+    }
+
     return {
       inject: ['slots', 'locale', 'remote', 'remote.models', 'configForms'],
       apply(ctx) {
@@ -446,6 +651,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: ns, label: () => t('nav'), order: 12, locale: ns, inject: editor.inject,
         }, Section))
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options', id: ns, label: 'Auto Slim', order: 20, locale: ns, inject: editor.inject,
+        }, ModelMenu))
       },
     }
   },

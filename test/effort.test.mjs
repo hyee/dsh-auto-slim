@@ -3,8 +3,9 @@
 // These use fake LLM and parent surfaces only. They cover default (omitted
 // effort, no default pinning), inherit (resolved parent effort, route intent
 // agreement, missing/unsupported fallback with reason, no maxTokens), manual
-// effort (including native 'auto'), error distinctions, dynamic rejection,
-// cancellation, and in-flight catalog sharing.
+// effort (including native 'auto'), error distinctions, dynamic selection and
+// its judge-route/caching boundaries, cancellation, and in-flight catalog
+// sharing.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveEffort } from '../lib/effort.js'
@@ -38,6 +39,57 @@ function createLlm(options = {}) {
     },
   }
   return { llm, catalogCalls, resolveCalls }
+}
+
+function createDynamicLlm(options = {}) {
+  const efforts = Array.isArray(options.efforts) ? options.efforts : ['low', 'high', 'max']
+  const replies = Array.isArray(options.replies) && options.replies.length > 0
+    ? options.replies
+    : [options.reply ?? 'high']
+  let replyIndex = 0
+  const catalogCalls = []
+  const resolveCalls = []
+  const modelInfoCalls = []
+  const prepareCalls = []
+  const streamCalls = []
+  const llm = {
+    async isModelInCatalog(provider, model) {
+      catalogCalls.push({ provider, model })
+      return options.catalog === undefined ? true : options.catalog
+    },
+    async resolveCallConfig(config, signal) {
+      resolveCalls.push({ config, signal })
+      return typeof options.resolve === 'function' ? options.resolve(config, signal) : { ...config }
+    },
+    async resolveModelInfo(provider, model, signal) {
+      modelInfoCalls.push({ provider, model, signal })
+      if (typeof options.modelInfo === 'function') return options.modelInfo(provider, model, signal)
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: efforts.map(id => ({ id, name: id })) },
+      }
+    },
+    async prepareCall(config, signal) {
+      prepareCalls.push({ config, signal })
+      if (typeof options.prepareCall === 'function') return await options.prepareCall(config, signal)
+      const reply = replies[Math.min(replyIndex, replies.length - 1)]
+      replyIndex += 1
+      return {
+        config: { ...config },
+        stream(streamOptions) {
+          streamCalls.push(streamOptions)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: reply }
+            yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      }
+    },
+  }
+  return { llm, catalogCalls, resolveCalls, modelInfoCalls, prepareCalls, streamCalls }
 }
 
 function createParent({ header, current } = {}) {
@@ -393,25 +445,321 @@ test('inherit propagates a failure of the fallback child default', async () => {
   ])
 })
 
-test('dynamic effort is rejected before any LLM or parent access', async () => {
-  const { llm, catalogCalls, resolveCalls } = createLlm()
+test('dynamic defaults to local mode and selects a target-supported tier without a judge call', async () => {
+  const fake = createDynamicLlm()
+  const judged = []
 
-  await assert.rejects(
-    resolveEffort({
-      llm,
-      route: routeOf(M, 'dynamic'),
-      parent: untouchedParent,
-      task: 'do something',
-      config: { dynamic: true },
-      taskId: 'task-1',
-    }),
-    (error) => {
-      assert.equal(error.code, 'EFFORT_DYNAMIC_NOT_ENABLED')
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'Fix a typo in README.md',
+    taskId: 'dynamic-local-1',
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(result, { selection: { provider: P, model: M, reasoningEffort: 'low' } })
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(judged.length, 0)
+  assert.equal(fake.modelInfoCalls.length, 1)
+  assert.deepEqual(fake.resolveCalls.map(call => call.config), [
+    { provider: P, model: M, reasoningEffort: 'low' },
+  ])
+})
+
+test('dynamic local mode falls back to the model default with a reason when the chosen tier is unsupported', async () => {
+  const fake = createDynamicLlm({ efforts: ['low', 'high'] })
+
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'Redesign the system architecture and root cause the failure across modules',
+  })
+
+  assert.deepEqual(result.selection, { provider: P, model: M })
+  assert.equal(Object.hasOwn(result.selection, 'reasoningEffort'), false)
+  assert.match(result.reason, /max/)
+  assert.match(result.reason, /default/)
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.deepEqual(fake.resolveCalls.map(call => call.config), [
+    { provider: P, model: M },
+  ])
+})
+
+test('dynamic model mode judge route follows each task route without replacing the task model', async () => {
+  const fake = createDynamicLlm({ replies: ['high', 'low'] })
+  const judged = []
+  const parent = { session: { id: 'judge-follow-parent' } }
+  const config = { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } }
+
+  const first = await resolveEffort({
+    llm: fake.llm,
+    route: { provider: 'route-a', model: 'task-a', effort: 'dynamic' },
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'judge-follow-a',
+    config,
+    onJudge: info => judged.push(info),
+  })
+  const second = await resolveEffort({
+    llm: fake.llm,
+    route: { provider: 'route-b', model: 'task-b', effort: 'dynamic' },
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'judge-follow-b',
+    config,
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(first.selection, { provider: 'route-a', model: 'task-a', reasoningEffort: 'high' })
+  assert.deepEqual(second.selection, { provider: 'route-b', model: 'task-b', reasoningEffort: 'low' })
+  assert.deepEqual(fake.prepareCalls.map(call => ({
+    provider: call.config.provider,
+    model: call.config.model,
+  })), [
+    { provider: 'route-a', model: 'task-a' },
+    { provider: 'route-b', model: 'task-b' },
+  ])
+  assert.deepEqual(judged.map(info => ({ provider: info.provider, model: info.model })), [
+    { provider: 'route-a', model: 'task-a' },
+    { provider: 'route-b', model: 'task-b' },
+  ])
+})
+
+test('changing only the judge model leaves the target task route unchanged', async () => {
+  const fake = createDynamicLlm({ replies: ['high', 'low'] })
+  const judged = []
+  const parent = { session: { id: 'judge-switch-parent' } }
+  const taskRoute = { provider: 'task-provider', model: 'task-model', effort: 'dynamic' }
+
+  const first = await resolveEffort({
+    llm: fake.llm,
+    route: taskRoute,
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'judge-switch-a',
+    config: { auto: { mode: 'model', judgeModel: { provider: 'judge-a', model: 'model-a' } } },
+    onJudge: info => judged.push(info),
+  })
+  const second = await resolveEffort({
+    llm: fake.llm,
+    route: taskRoute,
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'judge-switch-b',
+    config: { auto: { mode: 'model', judgeModel: 'judge-b/model-b' } },
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(first.selection, { provider: 'task-provider', model: 'task-model', reasoningEffort: 'high' })
+  assert.deepEqual(second.selection, { provider: 'task-provider', model: 'task-model', reasoningEffort: 'low' })
+  assert.deepEqual(fake.prepareCalls.map(call => ({
+    provider: call.config.provider,
+    model: call.config.model,
+  })), [
+    { provider: 'judge-a', model: 'model-a' },
+    { provider: 'judge-b', model: 'model-b' },
+  ])
+  assert.deepEqual(judged.map(info => ({ provider: info.provider, model: info.model })), [
+    { provider: 'judge-a', model: 'model-a' },
+    { provider: 'judge-b', model: 'model-b' },
+  ])
+})
+
+test('inherit, default, and manual modes add no judge calls even when auto is in model mode', async () => {
+  const fake = createDynamicLlm()
+  const judged = []
+  const { parent } = createParent({
+    header: { provider: P, model: M, reasoningEffort: 'high' },
+    current: { provider: P, model: M },
+  })
+  const config = { auto: { mode: 'model', judgeModel: 'judge-provider/judge-model' } }
+
+  const inherited = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'inherit'),
+    parent,
+    config,
+    task: 'anything',
+    taskId: 'no-judge-inherit',
+    onJudge: info => judged.push(info),
+  })
+  const manual = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'high'),
+    parent,
+    config,
+    task: 'anything',
+    taskId: 'no-judge-manual',
+    onJudge: info => judged.push(info),
+  })
+  const modelDefault = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'default'),
+    parent,
+    config,
+    task: 'anything',
+    taskId: 'no-judge-default',
+    onJudge: info => judged.push(info),
+  })
+  const nativeAuto = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'auto'),
+    parent,
+    config,
+    task: 'anything',
+    taskId: 'no-judge-native-auto',
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(inherited.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.deepEqual(manual.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.deepEqual(modelDefault.selection, { provider: P, model: M })
+  assert.deepEqual(nativeAuto.selection, { provider: P, model: M, reasoningEffort: 'auto' })
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(fake.modelInfoCalls.length, 0)
+  assert.equal(judged.length, 0)
+})
+
+test('multiple candidates for one task share one judge call through the task cache', async () => {
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const judged = []
+  const parent = { session: { id: 'shared-parent' } }
+  const config = { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } }
+
+  const first = await resolveEffort({
+    llm: fake.llm,
+    route: { provider: 'route-1', model: 'model-1', effort: 'dynamic' },
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'shared-task',
+    config,
+    onJudge: info => judged.push(info),
+  })
+  const second = await resolveEffort({
+    llm: fake.llm,
+    route: { provider: 'route-2', model: 'model-2', effort: 'dynamic' },
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'shared-task',
+    config,
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(first.selection, { provider: 'route-1', model: 'model-1', reasoningEffort: 'high' })
+  assert.deepEqual(second.selection, { provider: 'route-2', model: 'model-2', reasoningEffort: 'high' })
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.deepEqual(fake.prepareCalls.map(call => ({
+    provider: call.config.provider,
+    model: call.config.model,
+  })), [{ provider: 'route-1', model: 'model-1' }])
+  assert.equal(judged.length, 1)
+})
+
+test('dynamic cache shares across parent objects with the same explicit sessionId', async () => {
+  const fake = createDynamicLlm({ replies: ['high'] })
+  let judged = 0
+  const config = { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } }
+  const call = parent => resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent,
+    sessionId: 'shared-parent-session',
+    task: 'Fix a typo in README.md',
+    taskId: 'shared-session-task',
+    config,
+    onJudge: () => { judged += 1 },
+  })
+
+  const first = await call({ marker: 'parent-a' })
+  const second = await call({ marker: 'parent-b' })
+
+  assert.deepEqual(first.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.deepEqual(second.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(judged, 1)
+})
+
+test('dynamic judge failure falls back through local rules and validates the selected tier', async () => {
+  const fake = createDynamicLlm({ replies: ['I think the answer is high'] })
+  const judged = []
+  const parent = { session: { id: 'fallback-parent' } }
+
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'fallback-task',
+    config: { auto: { mode: 'model', judgeModel: 'model', failure: 'local' } },
+    onJudge: info => judged.push(info),
+  })
+
+  assert.deepEqual(result.selection, { provider: P, model: M, reasoningEffort: 'low' })
+  assert.equal(typeof result.reason, 'string')
+  assert.match(result.reason, /judge failed/)
+  assert.equal(fake.prepareCalls.length, 1)
+  assert.equal(judged.length, 1)
+  assert.deepEqual(fake.resolveCalls.at(-1).config, {
+    provider: P,
+    model: M,
+    reasoningEffort: 'low',
+  })
+})
+
+test('dynamic judge cancellation propagates through resolveEffort', async () => {
+  const started = deferred()
+  let judgeSignal
+  const llm = {
+    async isModelInCatalog() {
       return true
     },
-  )
-  assert.equal(catalogCalls.length, 0)
-  assert.equal(resolveCalls.length, 0)
+    async resolveCallConfig(config) {
+      return { ...config }
+    },
+    async resolveModelInfo(provider, model) {
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: {
+          efforts: [
+            { id: 'low', name: 'low' },
+            { id: 'high', name: 'high' },
+            { id: 'max', name: 'max' },
+          ],
+        },
+      }
+    },
+    prepareCall(config, signal) {
+      judgeSignal = signal
+      started.resolve()
+      return new Promise(() => {})
+    },
+  }
+  const parent = { session: { id: 'cancel-parent' } }
+  const controller = new AbortController()
+  const reason = new Error('caller cancelled dynamic judge')
+  const pending = resolveEffort({
+    llm,
+    route: routeOf(M, 'dynamic'),
+    parent,
+    task: 'Fix a typo in README.md',
+    taskId: 'cancel-task',
+    config: { auto: { mode: 'model', judgeModel: 'model' } },
+    signal: controller.signal,
+  })
+  pending.catch(() => {})
+
+  await started.promise
+  controller.abort(reason)
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, reason)
+    return true
+  })
+  assert.equal(judgeSignal.aborted, true)
 })
 
 test('a caller signal cancels catalog validation and already-aborted calls', async () => {

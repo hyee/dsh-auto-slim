@@ -18,8 +18,16 @@ function assignment({
   effort = 'default',
   enabled = true,
   fallbacks = [],
+  prompt = '',
 } = {}) {
-  return { enabled, model, effort, fallbacks, externalTools: 'all' }
+  return {
+    enabled,
+    model,
+    effort,
+    fallbacks,
+    externalTools: 'all',
+    ...(prompt === '' ? {} : { prompt }),
+  }
 }
 
 function makeConfig(specialists = {}) {
@@ -110,16 +118,103 @@ function seedEndedChild(registry, {
   task.finish('completed')
 }
 
-function createSubagents({ start, send } = {}) {
+function createEventBus() {
+  const listeners = new Map()
+  return {
+    on(name, listener) {
+      const set = listeners.get(name) ?? new Set()
+      set.add(listener)
+      listeners.set(name, set)
+      return () => set.delete(listener)
+    },
+    emit(name, ...args) {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
+    count(name) {
+      return listeners.get(name)?.size ?? 0
+    },
+    total() {
+      let total = 0
+      for (const set of listeners.values()) total += set.size
+      return total
+    },
+  }
+}
+
+function createSubagents(events, parentId, {
+  start,
+  send,
+  emitStart = true,
+  emitEnd = true,
+  lateEnd = false,
+} = {}) {
   const starts = []
   const sends = []
+  let runSequence = 0
+  let callSequence = 0
   return {
     starts,
     sends,
     api: {
       async startActivation(spec) {
         starts.push(spec)
-        return typeof start === 'function' ? await start(spec) : settledActivation(spec.childId, 'ok')
+        const runId = `run-${++runSequence}`
+        const childId = spec.childId
+        let manualEvents = false
+        const tools = {
+          runId,
+          startEvent(overrides = {}) {
+            events.emit('subagent/start', {
+              runId,
+              provider: 'spawn',
+              parentSessionId: parentId,
+              id: childId,
+              local: true,
+              ...overrides,
+            })
+          },
+          endEvent(stopReason, overrides = {}) {
+            events.emit('subagent/end', {
+              runId,
+              provider: 'spawn',
+              parentSessionId: parentId,
+              id: childId,
+              local: true,
+              stopReason,
+              ...overrides,
+            })
+          },
+          toolCall(name, callId = `call-${++callSequence}`) {
+            events.emit('session/event', { id: childId }, {
+              type: 'tool/call',
+              seq: callSequence,
+              time: callSequence,
+              data: { turn: 1, step: 1, callId, name, arguments: '{}' },
+            })
+          },
+          manual() {
+            manualEvents = true
+          },
+        }
+        let activation = typeof start === 'function'
+          ? await start(spec, tools)
+          : settledActivation(spec.childId, 'ok')
+        if (manualEvents) return activation
+        if (emitStart) tools.startEvent()
+        if (emitEnd) {
+          activation = {
+            ...activation,
+            result: activation.result.then(result => {
+              if (lateEnd) {
+                setTimeout(() => tools.endEvent(result?.stopReason ?? 'missing'), 0)
+              } else {
+                tools.endEvent(result?.stopReason ?? 'missing')
+              }
+              return result
+            }),
+          }
+        }
+        return activation
       },
       async sendMessage(parent, childId, content, options) {
         sends.push({ parent, childId, content, options })
@@ -145,6 +240,7 @@ function environment({
   llm = {},
   host = {},
   registry: registryOptions,
+  onJudge,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
@@ -161,13 +257,24 @@ function environment({
   }
   const registry = createRegistrySpy(registryOptions)
   const llmService = createLlm(llm)
-  const subagents = createSubagents(host)
-  const dispatcher = createDispatcher(
-    { subagents: subagents.api, llm: llmService },
+  const events = createEventBus()
+  const subagents = createSubagents(events, parentAgent.session.id, host)
+  const ctx = {
+    on: (name, listener) => events.on(name, listener),
+    subagents: subagents.api,
+    llm: llmService,
+  }
+  const dispatcher = createDispatcher(ctx, store, registry, { onJudge })
+  return {
+    parent: parentAgent,
     store,
     registry,
-  )
-  return { parent: parentAgent, store, registry, llm: llmService, host: subagents, dispatcher }
+    llm: llmService,
+    host: subagents,
+    events,
+    ctx,
+    dispatcher,
+  }
 }
 
 function deferred() {
@@ -251,6 +358,7 @@ test('first dispatch pre-claims the generated child, forwards the role prompt, a
   assert.equal(spec.maxDepth, 1)
   assert.ok(spec.signal instanceof AbortSignal)
   assert.equal(env.store.reads, 1)
+  assert.equal(env.events.total(), 0)
 })
 
 test('a role with model inherit uses the parent current route', async () => {
@@ -491,6 +599,7 @@ test('cancellation disposes the child, waits for its terminal result, and starts
   assert.equal(env.registry.calls.claim.length, 1)
   assert.ok(env.registry.inner.lookup(spec.childId))
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'])
+  assert.equal(env.events.total(), 0)
 })
 
 test('reports CANCEL_CONFIRMATION_FAILED when both disposal and the terminal result fail', async () => {
@@ -824,6 +933,7 @@ test('an identical call while a task is active does not claim, start, or release
   assert.equal(env.registry.calls.claim.length, 1)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
   assert.ok(env.registry.inner.lookup(firstSpec.childId))
+  assert.equal(env.events.total(), 0)
 })
 
 test('dispose aborts active work, waits for it to settle, and rejects later execute calls', async () => {
@@ -870,4 +980,430 @@ test('dispose aborts active work, waits for it to settle, and rejects later exec
   })
   assert.equal(after.status, 'failed')
   assert.equal(after.code, 'DISPATCHER_DISPOSED')
+})
+
+test('requires ctx.on and accepts only a function onJudge', () => {
+  const env = environment()
+  assert.throws(
+    () => createDispatcher({ subagents: env.host.api, llm: env.llm }, env.store, env.registry),
+    /on\(\)/,
+  )
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { onJudge: 'not a function' }),
+    /onJudge/,
+  )
+  assert.doesNotThrow(
+    () => createDispatcher(env.ctx, env.store, env.registry, { onJudge: () => {} }),
+  )
+})
+
+test('missing subagent/start prevents a completed result and any retry', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: { emitStart: false },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'task',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COMPLETION_UNVERIFIED')
+  assert.match(result.message, /subagent\/start/)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('missing subagent/end prevents a completed result and any retry', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: { emitEnd: false },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'task',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COMPLETION_UNVERIFIED')
+  assert.match(result.message, /subagent\/end/)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('a late subagent/end does not retroactively verify a completed result', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: { lateEnd: true },
+  })
+
+  const result = await withTimeout(env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'task',
+    description: 'd',
+  }), 'late-end dispatch')
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COMPLETION_UNVERIFIED')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('mismatched lifecycle evidence is not accepted as completed', async () => {
+  const mutations = [
+    tools => { tools.startEvent({ parentSessionId: 'other-parent' }); tools.endEvent('completed') },
+    tools => { tools.startEvent(); tools.endEvent('completed', { parentSessionId: 'other-parent' }) },
+    tools => { tools.startEvent(); tools.endEvent('completed', { runId: 'other-run' }) },
+    tools => { tools.startEvent(); tools.endEvent('error') },
+    tools => { tools.endEvent('completed'); tools.startEvent() },
+    tools => { tools.startEvent(); tools.startEvent(); tools.endEvent('completed') },
+    tools => { tools.startEvent(); tools.endEvent('completed'); tools.endEvent('completed') },
+  ]
+  for (const mutate of mutations) {
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      }),
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          mutate(tools)
+          return settledActivation(spec.childId, 'ok')
+        },
+      },
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'task',
+      description: 'd',
+    })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'COMPLETION_UNVERIFIED')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('refuses to start a child when temporary lifecycle observation cannot be installed', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const dispatcher = createDispatcher({
+    on() {
+      throw new Error('event observation unavailable')
+    },
+    subagents: env.host.api,
+    llm: env.llm,
+  }, env.store, env.registry)
+
+  const result = await dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'task',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'EVENT_OBSERVATION_UNAVAILABLE')
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.forget.length, 1)
+  assert.equal(env.registry.calls.finish.length, 0)
+})
+
+test('a write-capable role error after a side-effecting tool call refuses automatic fallback', async () => {
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') {
+          tools.manual()
+          tools.startEvent()
+          tools.toolCall('write', 'call-1')
+          tools.endEvent('error')
+          return settledActivation(spec.childId, 'failed', 'error')
+        }
+        return settledActivation(spec.childId, 'should not run')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'edit source',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SIDE_EFFECTS_OBSERVED')
+  assert.equal(result.stopReason, 'error')
+  assert.match(result.message, /write/)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.forget.length, 0)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.ok(env.registry.inner.lookup(env.registry.calls.claim[0].childId))
+  assert.equal(env.events.total(), 0)
+})
+
+test('a write-capable role error after only read-only tool events may fall back', async () => {
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') {
+          tools.manual()
+          tools.startEvent()
+          tools.toolCall('read', 'call-1')
+          tools.toolCall('glob', 'call-2')
+          tools.toolCall('grep', 'call-3')
+          tools.endEvent('error')
+          return settledActivation(spec.childId, 'failed', 'error')
+        }
+        return settledActivation(spec.childId, 'fallback ok')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'edit source',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fallback ok')
+  assert.equal(result.selection.model, 'm2')
+  assert.equal(env.host.starts.length, 2)
+  assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('a write-capable role error without verified events refuses automatic fallback', async () => {
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      emitEnd: false,
+      start(spec) {
+        if (spec.agentOptions.model === 'm1') return settledActivation(spec.childId, 'failed', 'error')
+        return settledActivation(spec.childId, 'should not run')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'edit source',
+    description: 'd',
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SIDE_EFFECTS_UNVERIFIED')
+  assert.equal(result.stopReason, 'error')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.events.total(), 0)
+})
+
+function writeConfig() {
+  return makeConfig({
+    fixer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+    }),
+  })
+}
+
+test('first dispatch renders only its role custom guidance and records a pre-registered child name', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        prompt: 'EXPLORER_CUSTOM_GUIDANCE',
+      }),
+      fixer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        prompt: 'FIXER_CUSTOM_GUIDANCE',
+      }),
+    }),
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Inspect the parser.',
+    description: 'parser recon',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  const spec = env.host.starts[0]
+  assert.deepEqual(spec.prompt, [{
+    type: 'text',
+    text: rolePrompt('explorer', 'Inspect the parser.', 'EXPLORER_CUSTOM_GUIDANCE'),
+  }])
+  assert.equal(spec.prompt[0].text.includes('EXPLORER_CUSTOM_GUIDANCE'), true)
+  assert.equal(spec.prompt[0].text.includes('FIXER_CUSTOM_GUIDANCE'), false)
+  assert.match(spec.prompt[0].text, /Role-specific guidance \(advisory\)/)
+  assert.match(spec.prompt[0].text, /cannot override host permissions/i)
+
+  assert.match(spec.name, /^explorer-[0-9a-f]{8}$/)
+  assert.equal(env.registry.calls.claim[0].name, spec.name)
+  const denial = env.registry.inner.guard({
+    name: 'send_message',
+    arguments: { agent: spec.name, message: 'bypass by name' },
+    agent: { id: 'parent-1', session: { header: { cwd: CWD } } },
+  })
+  assert.match(denial, /blocked native send_message/i)
+})
+
+test('each pipeline stage receives only its own role custom guidance from that stage config', async () => {
+  const firstConfig = makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      prompt: 'EXPLORER_STAGE_ONE_GUIDE',
+    }),
+    fixer: assignment({
+      model: { provider: 'p', model: 'm2' },
+      effort: 'low',
+      prompt: 'FIXER_BLEED_FROM_STAGE_ONE',
+    }),
+  })
+  const secondConfig = makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      prompt: 'EXPLORER_BLEED_FROM_STAGE_TWO',
+    }),
+    fixer: assignment({
+      model: { provider: 'p', model: 'm2' },
+      effort: 'low',
+      prompt: 'FIXER_STAGE_TWO_GUIDE',
+    }),
+  })
+  const env = environment({
+    configs: [firstConfig, secondConfig],
+    host: {
+      start(spec) {
+        const text = spec.agentOptions.model === 'm1' ? 'STAGE_ONE_RESULT' : 'FINAL_RESULT'
+        return settledActivation(spec.childId, text)
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'STAGE_ONE_TASK' },
+      { role: 'fixer', prompt: 'STAGE_TWO_TASK' },
+    ],
+    description: 'pipeline label',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(env.store.reads, 2)
+  assert.equal(env.host.starts.length, 2)
+  const [first, second] = env.host.starts
+  assert.match(first.name, /^explorer-[0-9a-f]{8}$/)
+  assert.match(second.name, /^fixer-[0-9a-f]{8}$/)
+  assert.notEqual(first.name, second.name)
+  assert.equal(env.registry.calls.claim[0].name, first.name)
+  assert.equal(env.registry.calls.claim[1].name, second.name)
+
+  const firstText = first.prompt[0].text
+  const secondText = second.prompt[0].text
+  assert.equal(firstText.includes('EXPLORER_STAGE_ONE_GUIDE'), true)
+  assert.equal(firstText.includes('STAGE_ONE_TASK'), true)
+  assert.equal(firstText.includes('FIXER_BLEED_FROM_STAGE_ONE'), false)
+  assert.equal(firstText.includes('FIXER_STAGE_TWO_GUIDE'), false)
+  assert.equal(secondText.includes('FIXER_STAGE_TWO_GUIDE'), true)
+  assert.equal(secondText.includes('STAGE_ONE_RESULT'), true)
+  assert.equal(secondText.includes('STAGE_TWO_TASK'), true)
+  assert.equal(secondText.includes('EXPLORER_STAGE_ONE_GUIDE'), false)
+  assert.equal(secondText.includes('EXPLORER_BLEED_FROM_STAGE_TWO'), false)
+  assert.equal(secondText.includes('STAGE_ONE_TASK'), false)
+})
+
+test('continuation passes the current role guidance without resending the original task', async () => {
+  const oldConfig = makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      prompt: 'OLD_ROLE_GUIDANCE',
+    }),
+  })
+  const newConfig = makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      prompt: 'NEW_ROLE_GUIDANCE',
+    }),
+  })
+  const env = environment({ configs: [oldConfig, newConfig] })
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'ORIGINAL_FULL_TASK',
+  })
+  assert.equal(first.status, 'completed')
+  assert.equal(env.host.starts[0].prompt[0].text.includes('OLD_ROLE_GUIDANCE'), true)
+  assert.equal(env.host.starts[0].prompt[0].text.includes('NEW_ROLE_GUIDANCE'), false)
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: first.childId,
+    prompt: 'INCREMENT_ONLY',
+  })
+  assert.equal(result.status, 'accepted')
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+
+  const sent = env.host.sends[0].content[0].text
+  assert.equal(sent.includes('Role-specific guidance (advisory)'), true)
+  assert.equal(sent.includes('NEW_ROLE_GUIDANCE'), true)
+  assert.equal(sent.includes('INCREMENT_ONLY'), true)
+  assert.equal(sent.includes('OLD_ROLE_GUIDANCE'), false)
+  assert.equal(sent.includes('ORIGINAL_FULL_TASK'), false)
+  assert.match(sent, /cannot override host permissions/i)
 })

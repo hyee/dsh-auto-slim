@@ -8,15 +8,16 @@ import { defaultConfig } from '../lib/normalize-config.js'
 const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 const catalog = { ok: true, value: {
   groups: [{ id: 'p', name: 'Provider', models: [
-    { id: 'a', name: 'A', reasoning: { efforts: [{ id: 'high', name: 'High' }] } },
+    { id: 'a', name: 'A', reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'auto', name: 'Auto' }] } },
     { id: 'b', name: 'B', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } },
+    { id: 'plain', name: 'Non-reasoning model' },
   ] }], failures: [], routableProviders: ['p'],
 } }
 
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
 function fixture(t, value = defaultConfig()) {
-  let slot, section, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const hooks = []
   let cursor, nodes
@@ -24,7 +25,7 @@ function fixture(t, value = defaultConfig()) {
     Fragment: Symbol('fragment'),
     createElement(type, props, ...children) {
       if (typeof type === 'function') return type(props)
-      const element = { type, ...props, children: children.flat(Infinity).filter(x => x != null && x !== false) }
+      const element = { tag: type, ...props, children: children.flat(Infinity).filter(x => x != null && x !== false) }
       nodes.push(element)
       return element
     },
@@ -72,10 +73,22 @@ function fixture(t, value = defaultConfig()) {
       cursor = 0
       return section({ ...face, t: k => dictionaries.en[k], usePage: selector => selector(face.hooks.page.getSnapshot()) })
     },
+    failures: [],
+    menu(locked = false) {
+      nodes = []
+      const injected = menu.options.inject()
+      menu.component({ ...injected, locked, t: k => dictionaries.en[k], reportFailure: message => host.failures.push(message),
+        usePage: selector => selector(injected.hooks.page.getSnapshot()) })
+      return nodes.find(n => n.role === 'switch')
+    },
+    prompt(id, value) {
+      host.find('textarea', `${id} · Additional instructions`).onChange({ target: { value } })
+      host.render()
+    },
     page: () => face.hooks.page.getSnapshot(),
     expand(index) { nodes.filter(n => n['aria-expanded'] === false)[index].onClick() },
     find(type, label, index = 0) {
-      const matches = nodes.filter(n => n.type === type && (label == null || (n['aria-label'] || n.children[0]) === label))
+      const matches = nodes.filter(n => n.tag === type && (label == null || (n['aria-label'] || n.children[0]) === label))
       assert.ok(matches[index], `missing ${type} ${label} ${index}`)
       return matches[index]
     },
@@ -88,6 +101,14 @@ function fixture(t, value = defaultConfig()) {
       host.find('label', label, index).children[1].onChange({ target: { value } })
       host.render()
     },
+    choose(name, value) {
+      host.find('select', name).onChange({ target: { value } })
+      host.render()
+    },
+    useMain(checked) {
+      host.find('input', 'Synthesize with the main model').onChange({ target: { checked } })
+      host.render()
+    },
   }
   plugin.apply({
     effect(fn) { effects.push(fn()) }, on,
@@ -96,8 +117,12 @@ function fixture(t, value = defaultConfig()) {
       bind: () => key => dictionaries.zh[key],
     },
     slots: {
-      inject(name, register) { assert.equal(name, 'settings.section'); register() },
-      register(options, component) { slot = options; section = component; return () => {} },
+      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options'].includes(name)); register() },
+      register(options, component) {
+        if (options.name === 'settings.section') { slot = options; section = component }
+        else menu = { options, component }
+        return () => {}
+      },
     },
     configForms: { get(ns) { assert.equal(ns, 'auto-slim'); return form } },
     remote: { $on: on, models: { catalog() { calls++; return host.catalog() } } },
@@ -105,6 +130,8 @@ function fixture(t, value = defaultConfig()) {
   assert.equal(slot.id, 'auto-slim')
   assert.equal(slot.name, 'settings.section')
   assert.equal(slot.label(), '专家委派')
+  assert.equal(menu.options.name, 'conversation.input.model.options')
+  assert.equal(menu.options.label, 'Auto Slim')
   const face = slot.inject()
   t.after(() => {
     for (const hook of hooks) hook?.cleanup?.()
@@ -230,7 +257,7 @@ test('model directory retry and host reset reject stale responses, including pen
 test('legacy preview clears pasted data, displays no secrets and never mutates', t => {
   const host = fixture(t)
   host.render()
-  const input = host.find('textarea', null, 1).ref
+  const input = host.find('label', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.').children[1].ref
   input.current = { value: JSON.stringify({ apiKey: 'private', schemes: [{ name: 'private', specialists: {
     fixer: { model: { provider: 'private', model: 'private' } },
   } }] }) }
@@ -241,4 +268,239 @@ test('legacy preview clears pasted data, displays no secrets and never mutates',
   assert.match(output, /Fixed routes/)
   assert.equal(host.writes.length, 0)
   assert.equal(host.page().dirty, false)
+})
+
+test('main effort distinguishes host, dynamic and native Auto; judge route and timeout are validated', async t => {
+  const host = fixture(t)
+  host.render()
+  const main = () => host.find('label', 'Main model effort').children[1]
+  assert.equal(main().value, 'follow')
+  main().onFocus()
+  await setImmediate()
+  host.render()
+  assert.deepEqual(main().children.map(o => o.value), ['follow', 'default', 'dynamic', 'high', 'auto', 'low'])
+  assert.equal(main().children.find(o => o.value === 'auto').children[0], 'Model native · auto')
+  host.change('Main model effort', 'dynamic')
+  host.change('Decision method', 'model')
+  assert.equal(host.page().config.auto.judgeModel, 'model')
+  host.change('Judge model', 'fixed')
+  assert.equal(host.page().issues[0].reason, 'incomplete')
+  host.change('Provider', 'p')
+  host.change('Model', 'missing')
+  assert.equal(host.page().issues[0].reason, 'missing')
+  host.change('Model', 'a')
+  host.change('If judging fails', 'default')
+  for (const invalid of ['99', '60001', '500.5', '']) {
+    host.change('Timeout (ms)', invalid)
+    assert.equal(host.find('button', 'Save changes').disabled, true)
+  }
+  host.change('Timeout (ms)', '60000')
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.mainEffort, 'dynamic')
+  assert.deepEqual(host.snapshot.value.auto, { mode: 'model', judgeModel: { provider: 'p', model: 'a' }, timeoutMs: 60000, failure: 'default' })
+  host.render()
+  host.change('Main model effort', 'auto')
+  host.expand(0)
+  host.render()
+  host.change('Reasoning effort', 'dynamic')
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.mainEffort, 'auto')
+  assert.equal(host.snapshot.value.schemes[0].specialists.explorer.effort, 'dynamic')
+})
+
+test('council accepts 2–5 active seats and checks each selected model and effort', async t => {
+  const host = fixture(t)
+  host.render()
+  const count = () => Object.values(host.page().config.council.seats).filter(s => s.enabled).length
+  assert.equal(count(), 3)
+  assert.equal(host.find('input', 'Synthesize with the main model').checked, false)
+  host.click('Read-only seat · gamma')
+  host.render()
+  assert.equal(count(), 2)
+  assert.equal(host.find('button', 'Save changes').disabled, false)
+  host.click('Read-only seat · beta')
+  host.render()
+  assert.equal(host.page().issues[0].reason, 'seatCount')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  for (const id of ['beta', 'gamma', 'delta', 'epsilon']) {
+    host.click(`Read-only seat · ${id}`)
+    host.render()
+  }
+  assert.equal(count(), 5)
+  host.choose('delta · Routing', 'fixed')
+  await setImmediate()
+  host.render()
+  host.choose('delta · Provider', 'p')
+  host.choose('delta · Model', 'a')
+  host.choose('delta · Reasoning effort', 'high')
+  host.choose('delta · Model', 'b')
+  assert.equal(host.page().issues[0].reason, 'unsupported')
+  host.choose('delta · Reasoning effort', 'dynamic')
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.council.seats.delta.effort, 'dynamic')
+  assert.equal(host.snapshot.value.council.seats.epsilon.enabled, true)
+})
+
+test('main synthesis disables every independent control, preserves invalid data and revalidates on restore', async t => {
+  const synthesizer = { model: { provider: 'p', model: 'removed' }, effort: 'high', prompt: 'Summarize independently.' }
+  const host = fixture(t, { ...defaultConfig(), council: { useMain: true, synthesizer } })
+  host.render()
+  assert.equal(host.calls, 0)
+  assert.equal(host.page().issues.length, 0)
+  host.useMain(false)
+  await setImmediate()
+  host.render()
+  assert.equal(host.page().issues[0].reason, 'missing')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.useMain(true)
+  assert.equal(host.find('fieldset', 'Independent synthesizer').disabled, true)
+  assert.equal(host.find('textarea', 'Independent synthesizer · Additional instructions').disabled, true)
+  for (const name of ['Routing', 'Provider', 'Model', 'Reasoning effort']) {
+    const control = host.find('select', `Independent synthesizer · ${name}`)
+    assert.equal(control.disabled, true)
+    assert.equal(control.onChange, undefined)
+  }
+  host.click('Read-only seat · delta')
+  host.render()
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.council.useMain, true)
+  assert.deepEqual(host.snapshot.value.council.synthesizer, synthesizer)
+  host.render()
+  host.useMain(false)
+  assert.equal(host.find('select', 'Independent synthesizer · Model').value, 'removed')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.choose('Independent synthesizer · Model', 'a')
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.council.useMain, false)
+  assert.equal(host.snapshot.value.council.synthesizer.model.model, 'a')
+})
+
+test('inherited models offer real manual levels for each role, seat and synthesizer; fixed routes narrow the list', async t => {
+  const host = fixture(t)
+  host.render()
+  host.find('details', null, 1).onToggle({ currentTarget: { open: true } })
+  await setImmediate()
+  assert.equal(host.calls, 1)
+  const choices = id => host.find('select', `${id} · Reasoning effort`).children.map(o => o.value)
+  const expected = ['default', 'inherit', 'dynamic', 'high', 'auto', 'low']
+  for (const id of ['explorer', 'oracle', 'designer', 'fixer', 'observer']) {
+    host.render()
+    const index = ['explorer', 'oracle', 'designer', 'fixer', 'observer'].indexOf(id)
+    host.expand(index ? index - 1 : 0)
+    host.render()
+    assert.deepEqual(choices(id), expected)
+    host.choose(`${id} · Reasoning effort`, 'high')
+    host.prompt(id, `${id}\nReview the evidence.`)
+  }
+  host.click('Read-only seat · delta')
+  host.render()
+  host.click('Read-only seat · epsilon')
+  host.render()
+  for (const id of ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'Independent synthesizer']) {
+    assert.deepEqual(choices(id), expected)
+    host.choose(`${id} · Reasoning effort`, 'low')
+    host.prompt(id, `Guidance: ${id}`)
+  }
+  await host.click('Save changes')
+  const saved = host.snapshot.value
+  for (const [id, a] of Object.entries(saved.schemes[0].specialists)) {
+    assert.equal(a.model, 'inherit')
+    assert.equal(a.effort, 'high')
+    assert.equal(a.prompt, `${id}\nReview the evidence.`)
+  }
+  for (const [id, seat] of Object.entries(saved.council.seats)) {
+    assert.equal(seat.effort, 'low')
+    assert.equal(seat.prompt, `Guidance: ${id}`)
+  }
+  assert.equal(saved.council.synthesizer.prompt, 'Guidance: Independent synthesizer')
+  host.render()
+  host.choose('observer · Routing', 'fixed')
+  host.choose('observer · Provider', 'p')
+  host.choose('observer · Model', 'a')
+  assert.deepEqual(choices('observer'), expected.slice(0, -1))
+  host.choose('observer · Model', 'plain')
+  assert.equal(host.page().issues[0].reason, 'unsupported')
+  host.choose('observer · Reasoning effort', 'default')
+  assert.deepEqual(choices('observer'), expected.slice(0, 3))
+  assert.match(JSON.stringify(host.render()), /no manual effort levels for this model/)
+  assert.equal(host.calls, 1)
+})
+
+test('prompt length, draft isolation across presets, and blank reset', async t => {
+  const host = fixture(t)
+  host.render()
+  host.expand(0)
+  host.render()
+  const field = () => host.find('textarea', 'explorer · Additional instructions')
+  assert.equal(field().maxLength, 8000)
+  assert.equal(field().value, '')
+  host.prompt('explorer', 'a'.repeat(8001))
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.prompt('explorer', 'a'.repeat(8000))
+  assert.equal(host.find('button', 'Save changes').disabled, false)
+  host.click('Duplicate')
+  host.render()
+  host.prompt('explorer', 'other preset')
+  host.change('Active preset', 'default')
+  assert.equal(field().value.length, 8000)
+  host.prompt('explorer', '')
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.schemes[0].specialists.explorer.prompt, '')
+  assert.equal(host.snapshot.value.schemes[1].specialists.explorer.prompt, 'other preset')
+})
+
+test('model menu toggles the persisted profile flag only and never replaces a draft', async t => {
+  const host = fixture(t)
+  const event = { stopPropagation() {} }
+  const control = host.menu()
+  assert.ok(control['aria-checked'])
+  assert.equal(host.menu(true).disabled, true)
+  assert.match(JSON.stringify(control), /Auto Slim.*All sessions using this profile/)
+  await control.onClick(event)
+  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['enabled'], value: false }], revision: 0 }])
+  assert.equal(host.menu()['aria-checked'], false)
+  host.render()
+  assert.equal(host.find('button', 'Enable delegation')['aria-checked'], false)
+  host.click('Enable delegation')
+  const dirty = host.menu()
+  assert.equal(dirty.disabled, true)
+  assert.equal(dirty['aria-checked'], false)
+  assert.match(JSON.stringify(dirty), /discard your settings draft/)
+  await dirty.onClick(event)
+  assert.equal(host.writes.length, 1)
+  assert.equal(host.page().config.enabled, true)
+  assert.equal(host.page().dirty, true)
+  host.render()
+  await host.click('Save changes')
+  assert.equal(host.menu()['aria-checked'], true)
+  assert.equal(host.calls, 0)
+})
+
+test('model menu handles stale revisions, refusal, transport errors, pending and read-only states', async t => {
+  const host = fixture(t)
+  const event = { stopPropagation() {} }
+  const stale = host.menu()
+  host.push({ revision: 3 })
+  await stale.onClick(event)
+  assert.equal(host.writes.length, 0)
+  assert.match(host.failures[0], /Settings changed/)
+  for (const reject of [() => false, () => { throw new Error('not for display') }]) {
+    host.reject = reject
+    await host.menu().onClick(event)
+    assert.equal(host.menu()['aria-checked'], true)
+    assert.match(host.failures.at(-1), /Could not confirm/)
+    assert.equal(host.writes.at(-1).revision, 3)
+  }
+  let resolve
+  host.reject = () => new Promise(done => { resolve = done })
+  const pending = host.menu().onClick(event)
+  assert.equal(host.menu().disabled, true)
+  host.push({ revision: 4 })
+  resolve(false)
+  await pending
+  assert.match(host.failures.at(-1), /Settings changed/)
+  host.push({ writable: false })
+  assert.equal(host.menu().disabled, true)
+  host.push({ status: 'unavailable' })
+  assert.equal(host.menu(), undefined)
 })

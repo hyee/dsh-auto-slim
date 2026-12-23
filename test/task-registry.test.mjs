@@ -694,3 +694,288 @@ test('guard blocks native send_message to registered plugin children and redirec
     /parentSession|identity claim/i,
   )
 })
+
+test('D1: locks dedupe by task, role, and scope from actual arguments only', () => {
+  const registry = createTaskRegistry()
+  const base = {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Prose says edit docs, but the actual scope is src.',
+    scope: ['/repo/src'],
+    cwd: '/repo',
+  }
+  const first = registry.reserve(base)
+  assert.equal(registry.reserve({ ...base, scope: ['src'] }).id, first.id)
+
+  // The LOCK follows actual arguments, not the prompt prose.
+  const parentExec = file => execFor('write', { file_path: file }, 'parent-1', '/repo')
+  assert.match(registry.guard(parentExec('/repo/src/a.js')), /delegated/i)
+  assert.equal(registry.guard(parentExec('/repo/docs/a.js')), undefined)
+
+  const differentRole = registry.reserve({
+    ...base,
+    role: 'explorer',
+    scope: ['/repo/docs'],
+  })
+  assert.notEqual(differentRole.id, first.id)
+  const differentScope = registry.reserve({
+    ...base,
+    scope: ['/repo/test'],
+  })
+  assert.notEqual(differentScope.id, first.id)
+})
+
+test('D2/D4: skill loading order and conflicting guidance never alter registered tasks', () => {
+  const { registry, handle } = setupGuard()
+  const before = registry.lookup('child-1')
+
+  // Skills loaded before or after the reservation, plus conflicting guidance
+  // telling the main model to do the work itself, cannot change the record.
+  const fresh = createTaskRegistry()
+  assert.equal(
+    fresh.guard(execFor('skill', { name: 'dsh-super-code' }, 'parent-1')),
+    undefined,
+  )
+  const late = reserveFor(fresh)
+  assert.notEqual(late.id, undefined)
+
+  for (const [name, args] of [
+    ['skill', { name: 'dsh-super-code', command: 'do-it-yourself' }],
+    ['skill', { name: 'another-skill' }],
+    ['read', { file_path: '/repo/src/a.js' }],
+    ['glob', { pattern: 'src/**' }],
+    ['grep', { pattern: 'x' }],
+    ['list_agents', {}],
+  ]) {
+    assert.equal(registry.guard(execFor(name, args, 'parent-1')), undefined)
+  }
+  assert.deepEqual(registry.lookup('child-1'), before)
+
+  // Conflicting skill advice does not unlock the delegated scope or shell.
+  assert.match(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    /delegated/i,
+  )
+  assert.match(
+    registry.guard(execFor('bash', { command: 'echo do-it-yourself > src/a.js' }, 'parent-1')),
+    /blocked shell tool/i,
+  )
+  assert.throws(
+    () => reserveFor(registry, {
+      role: 'oracle',
+      prompt: 'Skill says take over',
+      scope: ['/repo/src/takeover.js'],
+    }),
+    /overlap/i,
+  )
+
+  // Only the explicit terminal call releases the lock.
+  assert.equal(handle.finish('completed'), true)
+  assert.equal(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    undefined,
+  )
+})
+
+test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as complete', () => {
+  const registry = createTaskRegistry()
+  const task = reserveFor(registry)
+
+  // Reserved without a claim: parent is already locked, no child ownership exists.
+  assert.equal(registry.lookup(task.id), undefined)
+  assert.match(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    /delegated/i,
+  )
+
+  // Claiming does not mean started or completed: scope stays locked.
+  claimFor(registry, task, 'child-1')
+  assert.notEqual(registry.lookup('child-1'), undefined)
+  assert.match(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    /delegated/i,
+  )
+
+  // Explicit failure releases scope and keeps ended ownership for continuation only.
+  assert.equal(task.finish('failed'), true)
+  assert.equal(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    undefined,
+  )
+  assert.notEqual(registry.lookup('child-1'), undefined)
+  assert.equal(task.finish('completed'), false)
+
+  // An unstarted reservation forgotten is discarded, not completed.
+  const second = reserveFor(registry)
+  claimFor(registry, second, 'child-2')
+  assert.equal(registry.forget('child-2'), true)
+  assert.equal(registry.lookup('child-2'), undefined)
+  assert.equal(second.finish('aborted'), false)
+  assert.equal(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    undefined,
+  )
+
+  // An explicit user abort releases scope and retains the ended child.
+  const third = reserveFor(registry)
+  claimFor(registry, third, 'child-3')
+  assert.equal(third.finish('aborted'), true)
+  assert.equal(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
+    undefined,
+  )
+  assert.notEqual(registry.lookup('child-3'), undefined)
+})
+
+test('D5: no reservation and missing scope never create a global lock or affect unrelated sessions', () => {
+  const fresh = createTaskRegistry()
+  assert.equal(fresh.guard(execFor('write', { file_path: '/any/file.js' }, 'parent-1')), undefined)
+  assert.equal(fresh.guard(execFor('edit', { file_path: '/any/file.js' }, 'parent-1')), undefined)
+  assert.equal(fresh.guard(execFor('bash', { command: 'rm -rf /tmp/x' }, 'parent-1')), undefined)
+  assert.equal(fresh.guard(execFor('skill', { name: 'dsh-super-code' }, 'parent-1')), undefined)
+
+  // Explicit task with missing/empty scope: no file or shell lock anywhere.
+  const emptyScopeTask = reserveFor(fresh, { role: 'explorer', prompt: 'Read and report', scope: [] })
+  claimFor(fresh, emptyScopeTask, 'empty-child', { role: 'explorer' })
+  assert.equal(fresh.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
+  assert.equal(fresh.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
+  assert.equal(
+    fresh.guard(execFor('write', { file_path: '/anywhere/out.js' }, 'empty-child')),
+    undefined,
+  )
+  const missingScopeTask = fresh.reserve({
+    parentId: 'parent-1',
+    role: 'explorer',
+    prompt: 'Read without an explicit scope',
+    cwd: '/repo',
+  })
+  claimFor(fresh, missingScopeTask, 'no-scope-child', { role: 'explorer' })
+  assert.equal(
+    fresh.guard(execFor('write', { file_path: '/anywhere/missing-scope.js' }, 'parent-1')),
+    undefined,
+  )
+  assert.equal(fresh.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
+
+  // A scoped task locks only its own delegating parent and its own scope.
+  const scoped = createTaskRegistry()
+  const handle = reserveFor(scoped)
+  claimFor(scoped, handle, 'child-1')
+  assert.equal(
+    scoped.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-2')),
+    undefined,
+  )
+  assert.equal(scoped.guard(execFor('bash', { command: 'ls' }, 'parent-2')), undefined)
+  assert.equal(
+    scoped.guard(execFor('write', { file_path: '/other/root/a.js' }, 'parent-1')),
+    undefined,
+  )
+  assert.equal(
+    scoped.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'unrelated-agent')),
+    undefined,
+  )
+})
+
+test('a verified child cannot write outside its delegated scope', () => {
+  const { registry, handle } = setupGuard()
+  const childExec = (name, args) => execFor(name, args, 'child-1', '/repo', { parentSession: 'parent-1' })
+
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/a.js' })), undefined)
+  assert.equal(registry.guard(childExec('edit', { file_path: 'src/a.js' })), undefined)
+
+  assert.match(
+    registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })),
+    /outside the write scope/i,
+  )
+  assert.match(
+    registry.guard(childExec('edit', { file_path: '/repo/src2/a.js' })),
+    /outside the write scope/i,
+  )
+  assert.match(
+    registry.guard(childExec('write', { file_path: '/repo/src/../docs/a.js' })),
+    /outside the write scope/i,
+  )
+  assert.match(
+    registry.guard(childExec('apply_patch', {
+      input: '*** Begin Patch\n*** Update File: docs/a.md\n-x\n+y\n*** End Patch',
+    })),
+    /outside the write scope/i,
+  )
+  assert.match(
+    registry.guard(childExec('apply_patch', {
+      input: '*** Begin Patch\n*** Update File: /repo/src/a.js\n*** Move to: /repo/docs/a.md\n*** End Patch',
+    })),
+    /outside the write scope/i,
+  )
+  assert.match(
+    registry.guard(childExec('write', { file_path: 'bad\u0000path' })),
+    /ambiguous/i,
+  )
+
+  // Shell is restricted by the orchestrator policy; this guard's file-tool scope check stays path-based.
+  assert.equal(registry.guard(childExec('bash', { command: 'ls' })), undefined)
+
+  handle.finish('completed')
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), undefined)
+})
+
+test('guard blocks same-tree name and session message bypasses without affecting unrelated trees', () => {
+  const registry = createTaskRegistry()
+  const first = reserveFor(registry)
+  registry.claim('child-1', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    selection: SELECTION,
+    taskId: first.id,
+    name: 'agent-1',
+  })
+  const sibling = reserveFor(registry, {
+    role: 'oracle',
+    prompt: 'Review the docs',
+    scope: ['/repo/docs'],
+  })
+  registry.claim('child-2', {
+    parentId: 'parent-1',
+    role: 'oracle',
+    selection: SELECTION,
+    taskId: sibling.id,
+    name: 'agent-2',
+  })
+  const send = (sender, target, header = {}) => registry.guard(
+    execFor('send_message', { agent: target, message: 'hi' }, sender, '/repo', header),
+  )
+
+  for (const target of ['agent-1', 'lead/agent-1', 'child-1', 'lead/child-1', 'fixer']) {
+    assert.match(send('parent-1', target), /blocked native send_message/i)
+  }
+  for (const target of ['agent-1', 'lead/agent-1', 'child-1']) {
+    assert.match(
+      send('child-2', target, { parentSession: 'parent-1' }),
+      /verified direct parent|same-tree non-parent|cross-parent/i,
+    )
+  }
+  assert.match(
+    registry.guard(execFor(
+      'send_message',
+      { agent: 'agent-1', message: 'hi' },
+      'native-sibling',
+      '/repo',
+      { parentSession: 'parent-1' },
+    )),
+    /blocked native send_message/i,
+  )
+
+  // A colliding name in another tree is unaffected; a globally unique childId is not.
+  assert.equal(send('parent-2', 'agent-1'), undefined)
+  assert.match(send('parent-2', 'child-1'), /blocked native send_message/i)
+
+  // The independent-session messaging tool cannot bypass the same ownership check.
+  assert.match(
+    registry.guard(execFor('session_send_message', { session_id: 'child-1', message: 'hi' }, 'parent-1')),
+    /blocked session_send_message.*orchestrator.*childId "child-1"/i,
+  )
+  assert.equal(
+    registry.guard(execFor('session_send_message', { session_id: 'other-session', message: 'hi' }, 'parent-1')),
+    undefined,
+  )
+  assert.equal(send('parent-1', 'unregistered-target'), undefined)
+})

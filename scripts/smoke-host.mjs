@@ -13,8 +13,8 @@
  * and mounted by the real host runProfile()/Loader. The child checks the
  * auto-slim entry, dispatches simulated subagent lifecycle events to
  * auto-slim/evidence (no real subagent is started), updates the temporary
- * entry config through the Loader, runs the real spawn-isolation probe, and
- * runs probeRoute().
+ * entry config through the Loader, runs the real spawn-isolation and main
+ * Auto-effort probes, and runs probeRoute().
  */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -254,10 +254,10 @@ async function runParent(options) {
   }
   process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
   if (!pass) {
-    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, or route probe did not pass\n')
+    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, or route probe did not pass\n')
     process.exitCode = 1
   } else {
-    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, and route probe matched\n')
+    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, and route probe matched\n')
   }
 }
 
@@ -385,6 +385,7 @@ function failedResult(error) {
     evidenceProbe: { pass: false },
     configProbe: { pass: false },
     spawnProbe: { pass: false },
+    autoProbe: { pass: false },
     routeProbe: null,
     pass: false,
     error: error instanceof Error ? error.message : String(error),
@@ -416,6 +417,8 @@ async function runChild(hostRoot) {
     const configProbe = await probeConfig(booted.ctx, hostRequire)
     const { probeSpawn } = await import('./probe-spawn.mjs')
     const spawnProbe = await probeSpawn(booted.ctx, hostRequire)
+    const { probeAuto } = await import('./probe-auto.mjs')
+    const autoProbe = await probeAuto(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
     result = {
@@ -423,8 +426,10 @@ async function runChild(hostRoot) {
       evidenceProbe,
       configProbe,
       spawnProbe,
+      autoProbe,
       routeProbe,
-      pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass && routeProbe?.pass === true,
+      pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass
+        && autoProbe.pass && routeProbe?.pass === true,
     }
   } catch (error) {
     result = failedResult(error)

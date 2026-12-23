@@ -10,7 +10,7 @@ import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as indexEntry from '../index.js'
 import { defaultConfig } from '../lib/normalize-config.js'
 
@@ -39,6 +39,9 @@ const HOST_CONFIG_FIELDS = [
   'activeScheme',
   'schemes',
   'externalToolPolicies',
+  'mainEffort',
+  'auto',
+  'council',
 ]
 
 const STUB_STATE_KEY = '__dshAutoSlimPackageTestStubs'
@@ -158,6 +161,19 @@ export function mountOrchestrator(ctx, store, deps) {
 }
 `
 
+const MAIN_EFFORT_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+export function mountMainEffort(ctx, store, options) {
+  state.events.push('mountMainEffort')
+  state.calls.mountMainEffort = { ctx, store, options }
+  if (state.failOn === 'mountMainEffort') throw new Error('mountMainEffort failed')
+  return function disposeMainEffort() {
+    state.events.push('disposeMainEffort')
+    if (state.failOn === 'disposeMainEffort') throw new Error('disposeMainEffort failed')
+  }
+}
+`
+
 const STUB_URLS = new Map(Object.entries({
   '@deepseek-ai/schemastery': SCHEMA_STUB,
   '@deepseek-ai/dsh-tools': TOOLS_STUB,
@@ -165,6 +181,7 @@ const STUB_URLS = new Map(Object.entries({
   './dispatcher.js': DISPATCHER_STUB,
   './compatibility.js': COMPATIBILITY_STUB,
   './orchestrator.js': ORCHESTRATOR_STUB,
+  './main-effort.js': MAIN_EFFORT_STUB,
 }).map(([specifier, source]) => [specifier, 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')]))
 
 let hostEntryPromise
@@ -189,6 +206,44 @@ function loadHostEntry() {
     })()
   }
   return hostEntryPromise
+}
+
+function findLocalSchemastery() {
+  try {
+    return import.meta.resolve('@deepseek-ai/schemastery')
+  } catch {
+    // The host peer is not installed in this package; fall back to the local host.
+  }
+  for (const host of [process.env.DSH_HOST_ROOT, 'F:/dsh']) {
+    if (typeof host !== 'string' || host.trim() === '') continue
+    const file = join(host, 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs')
+    if (existsSync(file)) return pathToFileURL(file).href
+  }
+  return undefined
+}
+
+const LOCAL_SCHEMASTERY_URL = findLocalSchemastery()
+
+let realSettingsSchemaPromise
+function loadRealSettingsSchema() {
+  if (realSettingsSchemaPromise === undefined) {
+    realSettingsSchemaPromise = (async () => {
+      const hooks = registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier === '@deepseek-ai/schemastery') {
+            return { url: LOCAL_SCHEMASTERY_URL, shortCircuit: true }
+          }
+          return nextResolve(specifier, context)
+        },
+      })
+      try {
+        return await import(new URL('../lib/settings-schema.js?real-schemastery', import.meta.url).href)
+      } finally {
+        hooks.deregister()
+      }
+    })()
+  }
+  return realSettingsSchemaPromise
 }
 
 function createEntryContext() {
@@ -310,7 +365,7 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(hostEntry.selectRoute, indexEntry.selectRoute)
   assert.equal(typeof hostEntry.apply, 'function')
   assert.notEqual(hostEntry.apply, indexEntry.apply)
-  assert.deepEqual(hostEntry.inject, ['llm', 'subagents'])
+  assert.deepEqual(hostEntry.inject, ['llm', 'subagents', 'tools'])
 
   assert.equal(hostEntry.Config.kind, 'object')
   const fields = hostEntry.Config.payload
@@ -325,6 +380,158 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(fields.activeScheme.defaultValue, 'default')
   assert.deepEqual(fields.schemes.defaultValue, defaultConfig().schemes)
   assert.deepEqual(fields.externalToolPolicies.defaultValue, {})
+
+  assert.equal(fields.mainEffort.kind, 'string')
+  assert.equal(fields.mainEffort.defaultValue, 'follow')
+
+  assert.equal(fields.auto.kind, 'object')
+  assert.deepEqual(fields.auto.defaultValue, {
+    mode: 'local',
+    judgeModel: 'model',
+    timeoutMs: 5000,
+    failure: 'local',
+  })
+  assert.equal(fields.auto.payload.mode.kind, 'union')
+  assert.deepEqual(fields.auto.payload.mode.payload.map(node => node.payload), ['local', 'model'])
+  assert.equal(fields.auto.payload.mode.defaultValue, 'local')
+  assert.equal(fields.auto.payload.judgeModel.kind, 'union')
+  assert.equal(fields.auto.payload.judgeModel.defaultValue, 'model')
+  assert.equal(fields.auto.payload.judgeModel.payload.some(node => node.kind === 'object'), true)
+  assert.equal(fields.auto.payload.judgeModel.payload.some(node => node.kind === 'string'), true)
+  assert.equal(fields.auto.payload.timeoutMs.kind, 'number')
+  const timeoutCalls = Object.fromEntries(fields.auto.payload.timeoutMs.calls)
+  assert.equal(timeoutCalls.min, 100)
+  assert.equal(timeoutCalls.max, 60000)
+  assert.equal(timeoutCalls.step, 1)
+  assert.equal(fields.auto.payload.timeoutMs.defaultValue, 5000)
+  assert.equal(fields.auto.payload.failure.defaultValue, 'local')
+  assert.deepEqual(fields.auto.payload.failure.payload.map(node => node.payload), ['local', 'default'])
+
+  const expectedCouncil = {
+    enabled: true,
+    useMain: false,
+    seats: {
+      alpha: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
+      beta: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
+      gamma: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
+      delta: { enabled: false, model: 'inherit', effort: 'inherit', prompt: '' },
+      epsilon: { enabled: false, model: 'inherit', effort: 'inherit', prompt: '' },
+    },
+    synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' },
+  }
+  assert.equal(fields.council.kind, 'union')
+  assert.deepEqual(fields.council.defaultValue, expectedCouncil)
+  const [independentCouncil, mainCouncil] = fields.council.payload
+  assert.equal(independentCouncil.payload.useMain.defaultValue, false)
+  assert.equal(independentCouncil.payload.synthesizer.kind, 'object')
+  assert.deepEqual(independentCouncil.payload.seats.defaultValue, expectedCouncil.seats)
+  assert.equal(mainCouncil.payload.useMain.kind, 'const')
+  assert.equal(mainCouncil.payload.useMain.payload, true)
+  assert.equal(mainCouncil.payload.synthesizer.kind, 'any')
+  assert.deepEqual(mainCouncil.payload.seats.defaultValue, expectedCouncil.seats)
+
+  const assignmentShape = fields.schemes.payload.payload.specialists.payload.payload
+  assert.equal(assignmentShape.prompt.kind, 'string')
+  assert.equal(assignmentShape.prompt.defaultValue, '')
+  assert.equal(Object.fromEntries(assignmentShape.prompt.calls).max, 8000)
+  const seatShape = independentCouncil.payload.seats.payload.alpha.payload
+  assert.equal(seatShape.prompt.kind, 'string')
+  assert.equal(seatShape.prompt.defaultValue, '')
+  assert.equal(Object.fromEntries(seatShape.prompt.calls).max, 8000)
+  const synthesizerShape = independentCouncil.payload.synthesizer.payload
+  assert.equal(synthesizerShape.prompt.kind, 'string')
+  assert.equal(synthesizerShape.prompt.defaultValue, '')
+  assert.equal(Object.fromEntries(synthesizerShape.prompt.calls).max, 8000)
+})
+
+test('settings schema adds role prompts without losing stored routing or validating stale independent config', {
+  skip: LOCAL_SCHEMASTERY_URL === undefined ? 'local host @deepseek-ai/schemastery not found' : false,
+}, async () => {
+  const { Config } = await loadRealSettingsSchema()
+  const longPrompt = 'x'.repeat(8000)
+  const stored = {
+    enabled: true,
+    specialistsFirst: true,
+    delegationStrategy: 'aggressive',
+    activeScheme: 'custom',
+    schemes: [
+      { id: 'default', name: '', specialists: {} },
+      {
+        id: 'custom',
+        name: 'Custom',
+        specialists: {
+          fixer: {
+            enabled: true,
+            model: { provider: 'p', model: 'm' },
+            effort: 'high',
+            prompt: longPrompt,
+            fallbacks: [{ provider: 'q', model: 'n', effort: 'low' }],
+            externalTools: ['get_x'],
+          },
+        },
+      },
+    ],
+    externalToolPolicies: { docs: 'read-only' },
+    mainEffort: 'default',
+    auto: { mode: 'model', judgeModel: 'org/legacy', timeoutMs: 5000, failure: 'default' },
+    council: {
+      enabled: true,
+      useMain: false,
+      seats: { alpha: { enabled: true, model: { provider: 'p', model: 'm' }, effort: 'high', prompt: longPrompt } },
+      synthesizer: { model: 'inherit', effort: 'inherit', prompt: longPrompt },
+    },
+  }
+  const parsed = Config(stored)
+  assert.equal(parsed.activeScheme.get(), 'custom')
+  assert.equal(parsed.delegationStrategy.get(), 'aggressive')
+  assert.equal(parsed.mainEffort.get(), 'default')
+  assert.equal(parsed.auto.get().judgeModel, 'org/legacy')
+  assert.equal(parsed.externalToolPolicies.get().docs, 'read-only')
+  const fixer = parsed.schemes.get().find(scheme => scheme.id === 'custom').specialists.fixer
+  assert.equal(fixer.prompt, longPrompt)
+  assert.deepEqual(fixer.model, { provider: 'p', model: 'm' })
+  assert.equal(fixer.effort, 'high')
+  assert.deepEqual(fixer.fallbacks, [{ provider: 'q', model: 'n', effort: 'low' }])
+  assert.deepEqual(fixer.externalTools, ['get_x'])
+  assert.equal(parsed.council.get().seats.alpha.prompt, longPrompt)
+  assert.equal(parsed.council.get().synthesizer.prompt, longPrompt)
+
+  const legacy = Config({
+    schemes: [{
+      id: 'default',
+      name: '',
+      specialists: {
+        explorer: { enabled: true, model: 'inherit', effort: 'default', fallbacks: [], externalTools: 'all' },
+      },
+    }],
+  })
+  const explorer = legacy.schemes.get()[0].specialists.explorer
+  assert.equal(explorer.prompt, '')
+  assert.equal(explorer.model, 'inherit')
+  assert.equal(explorer.externalTools, 'all')
+
+  const defaults = Config({})
+  assert.equal(defaults.schemes.get()[0].specialists.fixer.prompt, '')
+  assert.equal(defaults.council.get().seats.alpha.prompt, '')
+  assert.equal(defaults.council.get().seats.delta.prompt, '')
+  assert.equal(defaults.council.get().synthesizer.prompt, '')
+
+  const withFixerPrompt = prompt => ({
+    schemes: [{ id: 'default', name: '', specialists: { fixer: { prompt } } }],
+  })
+  Config(withFixerPrompt('x'.repeat(8000)))
+  assert.throws(() => Config(withFixerPrompt('x'.repeat(8001))))
+
+  const withSeatPrompt = prompt => ({ council: { useMain: false, seats: { alpha: { prompt } } } })
+  Config(withSeatPrompt('x'.repeat(8000)))
+  assert.throws(() => Config(withSeatPrompt('x'.repeat(8001))))
+
+  const withSynthesizerPrompt = (prompt, useMain) => ({ council: { useMain, synthesizer: { prompt } } })
+  Config(withSynthesizerPrompt('x'.repeat(8000), false))
+  assert.throws(() => Config(withSynthesizerPrompt('x'.repeat(8001), false)))
+  const held = Config(withSynthesizerPrompt('x'.repeat(8001), true)).council.get()
+  assert.equal(held.useMain, true)
+  assert.equal(held.synthesizer.prompt.length, 8001)
 })
 
 test('host apply mounts runtime wiring, keeps settings optional, and unmounts in reverse order', async () => {
@@ -338,7 +545,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(host.injected.length, 1)
   assert.deepEqual(host.injected[0].deps, ['settings', 'clientModules'])
   assert.equal(host.configureCalls.length, 0)
-  assert.deepEqual(stubState.events, ['createTaskRegistry', 'createDispatcher', 'mountOrchestrator'])
+  assert.deepEqual(stubState.events, ['mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'mountOrchestrator'])
   assert.equal(host.listeners.get('loader/volatile-update')?.size, 1)
   assert.deepEqual([...host.listeners.keys()].sort(), [
     'llm/stream',
@@ -351,6 +558,11 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.notEqual(store, undefined)
   assert.equal(store.current().enabled, false)
 
+  const mainEffortCall = stubState.calls.mountMainEffort
+  assert.equal(mainEffortCall.ctx, host.ctx)
+  assert.equal(mainEffortCall.store, store)
+  assert.equal(Object.hasOwn(mainEffortCall.options, 'onJudge'), true)
+  assert.equal(mainEffortCall.options.onJudge, undefined)
   const dispatcherCall = stubState.calls.createDispatcher
   assert.equal(dispatcherCall.ctx, host.ctx)
   assert.equal(dispatcherCall.store, store)
@@ -371,26 +583,29 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
 
   await dispose()
   assert.deepEqual(stubState.events, [
+    'mountMainEffort',
     'createTaskRegistry',
     'createDispatcher',
     'mountOrchestrator',
     'unmount',
     'dispatcher.dispose',
     'registry.dispose',
+    'disposeMainEffort',
   ])
   assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
   assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
 
   await dispose()
-  assert.equal(stubState.events.length, 6)
+  assert.equal(stubState.events.length, 8)
 })
 
 test('host apply cleans up created runtime parts when a factory fails', async () => {
   const hostEntry = await loadHostEntry()
   const cases = [
-    ['createTaskRegistry', ['createTaskRegistry']],
-    ['createDispatcher', ['createTaskRegistry', 'createDispatcher', 'registry.dispose']],
-    ['mountOrchestrator', ['createTaskRegistry', 'createDispatcher', 'mountOrchestrator', 'dispatcher.dispose', 'registry.dispose']],
+    ['mountMainEffort', ['mountMainEffort']],
+    ['createTaskRegistry', ['mountMainEffort', 'createTaskRegistry', 'disposeMainEffort']],
+    ['createDispatcher', ['mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'registry.dispose', 'disposeMainEffort']],
+    ['mountOrchestrator', ['mountMainEffort', 'createTaskRegistry', 'createDispatcher', 'mountOrchestrator', 'dispatcher.dispose', 'registry.dispose', 'disposeMainEffort']],
   ]
   for (const [failOn, expectedEvents] of cases) {
     resetStubState()
@@ -404,30 +619,37 @@ test('host apply cleans up created runtime parts when a factory fails', async ()
 })
 
 test('host apply continues reverse-order teardown when a disposer throws', async () => {
-  resetStubState()
   const hostEntry = await loadHostEntry()
-  const host = createEntryContext()
-  const dispose = await hostEntry.apply(host.ctx, {})
+  for (const failOn of ['unmount', 'disposeMainEffort']) {
+    resetStubState()
+    const host = createEntryContext()
+    const dispose = await hostEntry.apply(host.ctx, {})
+    stubState.failOn = failOn
+    const failure = new RegExp(`${failOn} failed`)
 
-  stubState.failOn = 'unmount'
-  await assert.rejects(dispose(), /unmount failed/)
-  assert.deepEqual(stubState.events, [
-    'createTaskRegistry',
-    'createDispatcher',
-    'mountOrchestrator',
-    'unmount',
-    'dispatcher.dispose',
-    'registry.dispose',
-  ])
-  assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
-  assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
-  await assert.rejects(dispose(), /unmount failed/)
-  assert.equal(stubState.events.length, 6)
+    await assert.rejects(dispose(), failure)
+    assert.deepEqual(stubState.events, [
+      'mountMainEffort',
+      'createTaskRegistry',
+      'createDispatcher',
+      'mountOrchestrator',
+      'unmount',
+      'dispatcher.dispose',
+      'registry.dispose',
+      'disposeMainEffort',
+    ])
+    assert.equal([...host.listeners.values()].every(set => set.size === 0), true, failOn)
+    assert.equal(hostEntry.getConfigStore(host.ctx), undefined, failOn)
+    await assert.rejects(dispose(), failure)
+    assert.equal(stubState.events.length, 8)
+  }
 })
 
-test('NOTICE attributes the runtime normalizer and marks upstream/ repo-only', () => {
+test('NOTICE attributes runtime derivatives and marks upstream/ repo-only', () => {
   const notice = readFileSync(join(ROOT, 'NOTICE'), 'utf8')
   assert.match(notice, /lib\/normalize-config\.js is a modified derivative of config\.js/)
+  assert.match(notice, /lib\/roles\.js is condensed from upstream\/specialists\.js/)
+  assert.match(notice, /lib\/orchestrator\.js is derived in part from\s+delegation\.js/)
   assert.match(notice, /upstream\/ directory is retained in this repository as\s+a development reference only/)
   assert.match(notice, /not included in the published package/)
 })
