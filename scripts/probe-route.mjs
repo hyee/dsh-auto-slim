@@ -29,6 +29,8 @@
  * The coordinator under test is the loaded plugin's own exported
  * `selectRoute()`, read from its loader entry, so this probe calls the same
  * module instance that registers the `auto-slim/evidence` observers.
+ * The stage-4 default mainEffort is dynamic; the probe forces `follow` for
+ * its fixed-route turns and restores the caller's value in finally.
  *
  * The returned JSON report carries `pass`, `failures`, and per-phase evidence.
  */
@@ -262,6 +264,10 @@ export async function probeRoute(ctx, hostRequire) {
   let offEvidence
   let offGuard
   let disposeAdapter
+  let configStore
+  let initialMainEffort
+  let configChanged = false
+  const configGuard = { initialMainEffort: null, forcedMainEffort: null, restoredMainEffort: null, restored: false }
 
   try {
     hostVersions = { dsh: hostRequire('@deepseek-ai/dsh/package.json').version, dshLlm: hostRequire('@deepseek-ai/dsh-llm/package.json').version }
@@ -282,6 +288,26 @@ export async function probeRoute(ctx, hostRequire) {
     if (agents === undefined || agents === null || typeof agents.create !== 'function') {
       throw new Error('ctx.agents with create() is unavailable; the Agent loop is not mounted')
     }
+
+    // The stage-4 default mainEffort is dynamic. Keep this route probe's
+    // fixed explicit/default effort assertions by forcing follow for its real
+    // turns, then restore the caller's value in finally.
+    const getConfigStore = pluginEntry?.moduleNamespace?.getConfigStore
+    if (typeof getConfigStore !== 'function') {
+      throw new Error('probeRoute: the loaded auto-slim plugin does not export getConfigStore()')
+    }
+    configStore = getConfigStore(pluginEntry.fiber.ctx)
+    if (configStore === undefined) throw new Error('probeRoute: the loaded auto-slim plugin has no config store')
+    initialMainEffort = configStore.current().mainEffort
+    configGuard.initialMainEffort = initialMainEffort ?? null
+    configGuard.forcedMainEffort = 'follow'
+    const pluginFiberUid = pluginEntry.fiber?.uid
+    await pluginEntry.update({ config: { ...configStore.current(), mainEffort: 'follow' } })
+    configChanged = true
+    check(configStore.current().mainEffort === 'follow',
+      `probe-route: expected mainEffort follow, got ${JSON.stringify(configStore.current().mainEffort)}`)
+    check(pluginEntry.fiber?.uid === pluginFiberUid, 'probe-route: mainEffort update remounted the plugin')
+    check(getConfigStore(pluginEntry.fiber.ctx) === configStore, 'probe-route: mainEffort update replaced the config store')
 
     // Outermost guard: only this probe's tool-free main turns may reach an
     // adapter. Every real provider route and every auxiliary call is refused
@@ -635,6 +661,17 @@ export async function probeRoute(ctx, hostRequire) {
         failures.push(`probe-route: agent dispose failed: ${errorMessage(error)}`)
       }
     }
+    if (configChanged && configStore !== undefined) {
+      try {
+        await pluginEntry.update({ config: { ...configStore.current(), mainEffort: initialMainEffort } })
+        configGuard.restoredMainEffort = configStore.current().mainEffort ?? null
+        configGuard.restored = configGuard.restoredMainEffort === initialMainEffort
+        check(configGuard.restored,
+          `probe-route: mainEffort restore left ${JSON.stringify(configGuard.restoredMainEffort)}, expected ${JSON.stringify(initialMainEffort)}`)
+      } catch (error) {
+        failures.push(`probe-route: mainEffort restore failed: ${errorMessage(error)}`)
+      }
+    }
     for (const [name, dispose] of [['evidence listener', offEvidence], ['llm/stream guard', offGuard], ['mock adapter', disposeAdapter]]) {
       if (typeof dispose !== 'function') continue
       try { dispose() } catch (error) { failures.push(`probe-route: ${name} cleanup failed: ${errorMessage(error)}`) }
@@ -650,6 +687,6 @@ export async function probeRoute(ctx, hostRequire) {
       blockedOther: blocked.other,
       blockedSamples: blocked.samples.filter(sample => !(sample.provider === GUARD_CHECK_PROVIDER && sample.model === GUARD_CHECK_MODEL)),
     },
-    guardCheck, unsupportedMax, selectionRace, abaSelection, stepSelection, failures,
+    guardCheck, configGuard, unsupportedMax, selectionRace, abaSelection, stepSelection, failures,
   }
 }

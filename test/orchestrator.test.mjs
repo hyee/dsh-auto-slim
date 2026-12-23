@@ -78,6 +78,10 @@ function createHarness(options = {}) {
   const dispatcherCalls = []
   const lookupCalls = []
   const storeState = { config: options.config ?? makeConfig(), reads: 0 }
+  const sessionOverrides = new Map()
+  const sessionSubscribers = new Set()
+  const effectiveConfigCalls = []
+  let offSessionCalls = 0
 
   let dispatcherResult = options.dispatcherResult ?? {
     status: 'completed',
@@ -102,6 +106,19 @@ function createHarness(options = {}) {
       storeState.reads += 1
       return storeState.config
     },
+  }
+  if (options.sessionApi === true) {
+    store.effectiveConfig = (sessionId) => {
+      effectiveConfigCalls.push(sessionId)
+      const override = sessionOverrides.get(sessionId)
+      return override === undefined ? storeState.config : { ...storeState.config, ...override }
+    }
+    store.subscribeSession = (fn) => {
+      sessionSubscribers.add(fn)
+      return () => {
+        if (sessionSubscribers.delete(fn)) offSessionCalls += 1
+      }
+    }
   }
 
   const toolsService = {
@@ -291,9 +308,20 @@ function createHarness(options = {}) {
     activeSections,
     activeGuards,
     globalActiveGuards: () => globalGuards.filter(entry => entry.active),
+    effectiveConfigCalls,
+    sessionSubscriberCount: () => sessionSubscribers.size,
+    offSessionCalls: () => offSessionCalls,
     reads: () => storeState.reads,
     setConfig: (next) => {
       storeState.config = next
+    },
+    setSessionConfig: (sessionId, override) => {
+      if (override === undefined) sessionOverrides.delete(sessionId)
+      else sessionOverrides.set(sessionId, override)
+      for (const fn of [...sessionSubscribers]) fn(sessionId, override ?? {})
+    },
+    notifySession: (sessionId, value = {}) => {
+      for (const fn of [...sessionSubscribers]) fn(sessionId, value)
     },
     setDispatcherResult: (next) => {
       dispatcherResult = next
@@ -535,6 +563,172 @@ test('config changes re-read the same session and stay reversible', () => {
   assert.equal(h.activeTools(root).length, 1)
   assert.match(section.text(), /Delegation strategy: aggressive\./)
   assert.equal(h.activeRestrictions(root).length, 1)
+})
+
+test('session menu switches only that session and stale tools honour the effective config', async () => {
+  const councilCalls = []
+  const council = {
+    async execute(parent, args, signal) {
+      councilCalls.push({ parent, args, signal })
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    sessionApi: true,
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  assert.equal(h.sessionSubscriberCount(), 1)
+  const a = createRoot(h, 'session-A')
+  const b = createRoot(h, 'session-B')
+  const bothTools = [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME].sort()
+  assert.deepEqual(h.activeTools(a).map(entry => entry.tool.name).sort(), bothTools)
+  assert.deepEqual(h.activeTools(b).map(entry => entry.tool.name).sort(), bothTools)
+  const staleAOrchestrator = h.activeTools(a)
+    .find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).tool
+  const staleACouncil = h.activeTools(a)
+    .find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const sectionA = h.activeSections(a)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  const sectionB = h.activeSections(b)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  const signal = new AbortController().signal
+
+  h.setSessionConfig('session-A', { enabled: false })
+  assert.equal(h.activeTools(a).length, 0)
+  assert.equal(h.activeRestrictions(a).length, 0)
+  assert.equal(h.activeSections(a).some(entry => entry.definition.name === 'auto-slim:council'), false)
+  assert.equal(sectionA.text(), '')
+  assert.deepEqual(h.activeTools(b).map(entry => entry.tool.name).sort(), bothTools)
+  assert.equal(h.activeRestrictions(b).length, 1)
+  assert.match(sectionB.text(), /## Delegating work to specialists/)
+  assert.equal(h.effectiveConfigCalls.includes('session-A'), true)
+  assert.equal(h.effectiveConfigCalls.includes('session-B'), true)
+
+  await assert.rejects(
+    () => staleAOrchestrator.execute({ role: 'explorer', prompt: 'task' }, { agent: a.agent, signal }),
+    /specialist delegation is unavailable/i,
+  )
+  await assert.rejects(
+    () => staleACouncil.execute({ question: 'question' }, { agent: a.agent, signal }),
+    /council review is unavailable/i,
+  )
+  assert.equal(councilCalls.length, 0)
+
+  h.setSessionConfig('session-A', { enabled: true })
+  assert.deepEqual(h.activeTools(a).map(entry => entry.tool.name).sort(), bothTools)
+  assert.equal(h.activeRestrictions(a).length, 1)
+  h.setSessionConfig('session-B', { enabled: false })
+  assert.equal(h.activeTools(b).length, 0)
+  assert.deepEqual(h.activeTools(a).map(entry => entry.tool.name).sort(), bothTools)
+  assert.match(sectionA.text(), /## Delegating work to specialists/)
+  assert.equal(sectionB.text(), '')
+})
+
+test('global default off can be overridden on for one session and refreshes per effective value', async () => {
+  const h = createHarness({ sessionApi: true })
+  const a = createRoot(h, 'session-A')
+  const b = createRoot(h, 'session-B')
+  const staleB = h.activeTools(b)
+    .find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).tool
+  const sectionB = h.activeSections(b)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  const signal = new AbortController().signal
+
+  h.setSessionConfig('session-A', { enabled: true })
+  h.setConfig(makeConfig({ enabled: false }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(b).length, 0)
+  assert.equal(h.activeRestrictions(b).length, 0)
+  assert.equal(sectionB.text(), '')
+  assert.equal(h.activeTools(a).length, 1)
+  assert.equal(h.activeRestrictions(a).length, 1)
+  assert.match(
+    h.activeSections(a)
+      .map(entry => entry.definition)
+      .find(definition => definition.name === 'auto-slim:delegation')
+      .text(),
+    /## Delegating work to specialists/,
+  )
+
+  await assert.rejects(
+    () => staleB.execute({ role: 'explorer', prompt: 'task' }, { agent: b.agent, signal }),
+    /specialist delegation is unavailable/i,
+  )
+  const aTool = h.activeTools(a)[0].tool
+  const result = await aTool.execute({ role: 'explorer', prompt: 'task' }, { agent: a.agent, signal })
+  assert.equal(result.status, 'completed')
+
+  h.setSessionConfig('session-A', undefined)
+  assert.equal(h.activeTools(a).length, 0)
+  h.setConfig(makeConfig({ enabled: true }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(a).length, 1)
+  assert.equal(h.activeTools(b).length, 1)
+})
+
+test('session switches never loosen started child guards and subscriptions are cleaned up', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ sessionApi: true, lookup: id => lookupTable.get(id) })
+  const a = createRoot(h, 'session-A')
+  lookupTable.set('child-A', childRecord('session-A', 'explorer'))
+  const child = h.addAgent({ id: 'child-A', parentId: 'session-A' })
+  h.emit('agent/created', { agent: child.agent })
+  assert.equal(h.activeGuards(child).length, 1)
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
+  const childGuard = h.activeGuards(child)[0]
+  assert.match(childGuard({ agent: child.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+
+  h.setSessionConfig('session-A', { enabled: false })
+  assert.equal(h.activeTools(a).length, 0)
+  assert.equal(h.activeGuards(child).length, 1)
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
+  assert.match(childGuard({ agent: child.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+  assert.equal(h.activeTools(child).length, 0)
+
+  const guardCount = h.globalActiveGuards().length
+  assert.equal(guardCount, 1)
+  h.dispose()
+  assert.equal(h.offSessionCalls(), 1)
+  assert.equal(h.sessionSubscriberCount(), 0)
+  assert.equal(h.globalActiveGuards().length, 0)
+  assert.equal(h.listenerCount(), 0)
+  h.setSessionConfig('session-A', { enabled: true })
+  assert.equal(h.activeTools(a).length, 0)
+})
+
+test('an in-flight council call is not cancelled by its session switch', async () => {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const council = {
+    async execute() {
+      await gate
+      return { status: 'completed', mode: 'independent', text: 'late synthesis' }
+    },
+  }
+  const h = createHarness({
+    sessionApi: true,
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  const root = createRoot(h, 'session-A')
+  const tool = h.activeTools(root)
+    .find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const pending = tool.execute(
+    { question: 'question' },
+    { agent: root.agent, signal: new AbortController().signal },
+  )
+  h.setSessionConfig('session-A', { enabled: false })
+  assert.equal(h.activeTools(root).length, 0)
+  release()
+  const result = await pending
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'late synthesis')
 })
 
 test('existing conflicting tool names block registration without being overwritten', () => {

@@ -1,6 +1,7 @@
 /**
  * Real rc.4 stage-3 council probe: main-model and independent synthesis modes,
- * read-only seats, zero-tool synthesis, and usage attribution.
+ * read-only seats, zero-tool synthesis, usage attribution, and a real parent
+ * turn that exercises council.mainEffort during main-model synthesis.
  */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -36,6 +37,16 @@ function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
   return typeof error.message === 'string' ? error.message : String(error)
 }
+function projectRoute(source) {
+  if (source === null || typeof source !== 'object') return undefined
+  const { provider, model, reasoningEffort } = source
+  if (typeof provider !== 'string' || provider.length === 0 || typeof model !== 'string' || model.length === 0) return undefined
+  return { provider, model, ...(typeof reasoningEffort === 'string' && reasoningEffort.length > 0 ? { reasoningEffort } : {}) }
+}
+function sameRoute(actual, expected) {
+  return actual !== undefined && expected !== undefined && actual.provider === expected.provider
+    && actual.model === expected.model && actual.reasoningEffort === expected.reasoningEffort
+}
 async function withTimeout(promise, milliseconds, label) {
   let timer
   try {
@@ -70,22 +81,46 @@ function createMockAdapter(LlmAdapter, calls, state) {
         ? options.tools.map(tool => (tool !== null && typeof tool === 'object' && typeof tool.name === 'string' ? tool.name : '')).filter(Boolean)
         : []
       const sessionId = typeof options?.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : null
-      const kind = tools.length === 0 ? 'synth' : 'seat'
+      const reasoningEffort = typeof options?.reasoningEffort === 'string' && options.reasoningEffort.length > 0
+        ? options.reasoningEffort
+        : undefined
+      const isTurnParent = sessionId !== null && typeof state.parentSessionId === 'string' && sessionId === state.parentSessionId
+      const kind = isTurnParent ? 'parent' : tools.length === 0 ? 'synth' : 'seat'
       const callIndex = calls.length
       const usage = {
         inputTokens: 10 + callIndex,
-        outputTokens: kind === 'synth' ? 4 : 2,
+        outputTokens: kind === 'synth' ? 4 : kind === 'parent' ? 3 : 2,
         cacheReadTokens: 1,
         cacheWriteTokens: 0,
-        reasoningTokens: kind === 'synth' ? 2 : 1,
+        reasoningTokens: kind === 'synth' ? 2 : kind === 'parent' ? 2 : 1,
       }
-      const call = { sessionId, model: options?.model, provider: options?.provider, tools, kind, usage, finished: false }
+      const call = { sessionId, model: options?.model, provider: options?.provider, reasoningEffort, tools, kind, usage, finished: false }
       calls.push(call)
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`council probe mock adapter received non-local provider "${String(options?.provider)}"`)
+      if (kind === 'parent') {
+        state.parentCalls = (state.parentCalls ?? 0) + 1
+        call.parentCall = state.parentCalls
+        call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
+        if (state.parentCalls === 1) {
+          const id = `council-probe-call-${randomUUID()}`
+          const args = JSON.stringify({ question: QUESTION, evidence: EVIDENCE, seats: ['alpha', 'beta'] })
+          call.toolCall = true
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id, name: TOOL_NAME, argumentsDelta: args }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: TOOL_NAME, arguments: args } }
+          yield { type: 'usage', usage }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          call.finished = true
+          return
+        }
+        call.text = state.parentCalls === 2 ? 'MAIN_MODEL_SYNTHESIS_OK' : 'MAIN_MODEL_RESTORED_OK'
+      }
       let text
       if (kind === 'synth') {
         call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
         text = SYNTH_TEXT
+      } else if (kind === 'parent') {
+        text = call.text
       } else {
         const texts = state.mode === 'main' ? MAIN_SEATS : INDEPENDENT_SEATS
         text = texts[state.seatIndex]
@@ -110,24 +145,33 @@ export async function probeCouncil(ctx, hostRequire) {
   const failures = []
   const expect = (condition, message) => { if (!condition) failures.push(message) }
   const calls = []
-  const adapterState = { mode: 'main', seatIndex: 0, seatCalls: [] }
-  const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false, auxiliaryBlocked: false, parentBlocked: false }
+  const evidence = []
+  const adapterState = { mode: 'main', seatIndex: 0, seatCalls: [], parentSessionId: undefined, parentCalls: 0 }
+  const guard = {
+    blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false,
+    auxiliaryBlocked: false, parentBlocked: false, mainTurnParentBlocked: false,
+  }
   let parentHandle
   let parent
   let parentSessionId
+  let mainTurnParentHandle
+  let mainTurnParentSessionId
+  let allowMainTurnParent = false
   let entry
   let store
   let initialConfig
   let configChanged = false
   let offGuard
+  let offEvidence
   let disposeAdapter
   let toolAvailable = false
   let main = null
   let independent = null
+  let mainEffortTurn = null
 
   try {
     expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
-    const { LlmAdapter, isAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
+    const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
     const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
     expect(llm && typeof llm.registerAdapter === 'function' && typeof llm.stream === 'function', 'ctx.llm is unavailable')
@@ -138,8 +182,11 @@ export async function probeCouncil(ctx, hostRequire) {
       const provider = typeof options?.provider === 'string' ? options.provider : ''
       const hasPurpose = typeof options?.purpose === 'string' && options.purpose.length > 0
       const marked = isAgentLoopRequest(options)
-      const isParent = typeof options?.sessionId === 'string' && options.sessionId === parentSessionId
-      if (provider === MOCK_PROVIDER && marked && !hasPurpose && !isParent) return next()
+      const sessionId = typeof options?.sessionId === 'string' ? options.sessionId : undefined
+      const isParent = sessionId === parentSessionId
+        || (mainTurnParentSessionId !== undefined && sessionId === mainTurnParentSessionId)
+      const allowParent = allowMainTurnParent && sessionId === mainTurnParentSessionId
+      if (provider === MOCK_PROVIDER && marked && !hasPurpose && (!isParent || allowParent)) return next()
       if (provider !== MOCK_PROVIDER) guard.blockedNonLocal++
       else guard.blockedOther++
       return blockedStream(provider !== MOCK_PROVIDER ? 'non-local provider' : isParent ? 'parent-session request' : hasPurpose ? 'auxiliary purpose' : 'unmarked request')
@@ -147,6 +194,9 @@ export async function probeCouncil(ctx, hostRequire) {
 
     const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, adapterState))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
+    offEvidence = ctx.on('auto-slim/evidence', (record) => {
+      if (record !== null && typeof record === 'object') evidence.push({ ...record })
+    })
 
     entry = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
     expect(entry !== undefined, 'entry auto-slim not found')
@@ -309,17 +359,19 @@ export async function probeCouncil(ctx, hostRequire) {
       expect(getConfigStore(current?.fiber?.ctx) === store, 'config store replaced after council config update')
       expect(agents.get(parentSessionId) === parent && parent.session.id === parentSessionId, 'parent agent or session changed after council config update')
     }
-    const setCouncil = async (useMain) => {
+    const setCouncil = async (useMain, options = {}) => {
       const before = calls.length
       const current = store.current()
       const seats = current.council?.seats ?? {}
       await entry.update({
         config: {
           ...current,
+          ...(options.mainEffort === undefined ? {} : { mainEffort: options.mainEffort }),
           council: {
             ...(current.council ?? {}),
             enabled: true,
             useMain,
+            ...(options.councilMainEffort === undefined ? {} : { mainEffort: options.councilMainEffort }),
             seats: {
               ...seats,
               alpha: { ...(seats.alpha ?? {}), enabled: true },
@@ -335,6 +387,12 @@ export async function probeCouncil(ctx, hostRequire) {
       assertNoRemount()
       const snapshot = store.current()
       expect(snapshot.council?.useMain === useMain, `store council.useMain ${JSON.stringify(snapshot.council?.useMain)}, expected ${useMain}`)
+      if (options.mainEffort !== undefined) {
+        expect(snapshot.mainEffort === options.mainEffort, `store mainEffort ${JSON.stringify(snapshot.mainEffort)}, expected ${options.mainEffort}`)
+      }
+      if (options.councilMainEffort !== undefined) {
+        expect(snapshot.council?.mainEffort === options.councilMainEffort, `store council.mainEffort ${JSON.stringify(snapshot.council?.mainEffort)}, expected ${options.councilMainEffort}`)
+      }
       expect(snapshot.council?.seats?.alpha?.enabled === true && snapshot.council?.seats?.beta?.enabled === true
         && snapshot.council?.seats?.gamma?.enabled === false && snapshot.council?.seats?.delta?.enabled === false
         && snapshot.council?.seats?.epsilon?.enabled === false, 'store council seats are not alpha/beta only')
@@ -460,11 +518,140 @@ export async function probeCouncil(ctx, hostRequire) {
       }
     }
 
+    const runMainEffortTurn = async () => {
+      await setCouncil(true, { mainEffort: 'follow', councilMainEffort: 'high' })
+      mainTurnParentSessionId = `council-probe-main-turn-${randomUUID()}`
+      mainTurnParentHandle = await withTimeout(agents.create({
+        sessionId: mainTurnParentSessionId,
+        agentOptions: { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'low' },
+        meta: { cwd: process.cwd() },
+      }), CREATE_TIMEOUT_MS, 'main-effort parent agent creation')
+      const turnParent = mainTurnParentHandle.agent
+      const originalRoute = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'low' }
+      expect(sameRoute(projectRoute(turnParent.model.current()), originalRoute),
+        `main-effort turn: initial parent route ${JSON.stringify(projectRoute(turnParent.model.current()))}`)
+      // Pin a title so the base profile does not schedule an auxiliary title LLM request.
+      const sessionTitle = (typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined) ?? ctx.sessionTitle
+      if (sessionTitle !== null && sessionTitle !== undefined && typeof sessionTitle.rename === 'function') {
+        try {
+          sessionTitle.rename(turnParent.session, 'council probe main effort')
+        } catch (error) {
+          failures.push(`main-effort turn: could not pin the session title: ${errorMessage(error)}`)
+        }
+      }
+      adapterState.parentSessionId = mainTurnParentSessionId
+      adapterState.parentCalls = 0
+      adapterState.mode = 'main'
+      adapterState.seatIndex = 0
+      adapterState.seatCalls = []
+      const callsBefore = calls.length
+      const evidenceBefore = evidence.length
+      const blockedBefore = { nonLocal: guard.blockedNonLocal, other: guard.blockedOther }
+      let afterSynthesis
+      let afterRestore
+      allowMainTurnParent = true
+      try {
+        turnParent.followup(createUserMessage({
+          content: [{ type: 'text', text: 'Council probe: run the council for 2 + 2, then write the main synthesis. Reply with ok.' }],
+          source: { kind: 'user' },
+        }))
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort synthesis turn')
+        afterSynthesis = projectRoute(turnParent.model.current())
+        turnParent.followup(createUserMessage({
+          content: [{ type: 'text', text: 'Council probe: confirm the restored main effort. Reply with ok.' }],
+          source: { kind: 'user' },
+        }))
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort restored turn')
+        afterRestore = projectRoute(turnParent.model.current())
+      } finally {
+        allowMainTurnParent = false
+      }
+      const scenarioCalls = calls.slice(callsBefore)
+      const parentCalls = scenarioCalls.filter(call => call.sessionId === mainTurnParentSessionId)
+      const childCalls = scenarioCalls.filter(call => call.sessionId !== null && call.sessionId !== mainTurnParentSessionId)
+      const seatCalls = childCalls.filter(call => call.kind === 'seat')
+      const synthCalls = childCalls.filter(call => call.kind === 'synth')
+      const parentEvidence = evidence.slice(evidenceBefore).filter(record => record.sessionId === mainTurnParentSessionId)
+      const headers = parentEvidence.filter(record => record.event === 'request/header')
+      const streams = parentEvidence.filter(record => record.event === 'llm/stream')
+      const expectedRoutes = [
+        originalRoute,
+        { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'high' },
+        originalRoute,
+      ]
+      const expectRoutes = (records, label) => {
+        expect(records.length === expectedRoutes.length, `${label}: got ${records.length} route(s), expected ${expectedRoutes.length}`)
+        for (let index = 0; index < expectedRoutes.length; index += 1) {
+          expect(sameRoute(projectRoute(records[index]), expectedRoutes[index]),
+            `${label} ${index + 1}: ${JSON.stringify(projectRoute(records[index]))} != ${JSON.stringify(expectedRoutes[index])}`)
+        }
+      }
+      expect(parentCalls.length === 3, `main-effort turn: parent calls ${parentCalls.length}, expected 3`)
+      expect(parentCalls.every(call => call.kind === 'parent'), 'main-effort turn: unexpected parent call kind')
+      expect(parentCalls[0]?.tools?.includes(TOOL_NAME) === true, 'main-effort turn: slim_council is not visible to the parent model')
+      expect(parentCalls[0]?.toolCall === true, 'main-effort turn: first parent response is not a slim_council tool call')
+      expect(parentCalls[1]?.seatsFinishedBeforeStart === true, 'main-effort turn: the high-effort request started before both seats finished')
+      expect(sameRoute(afterSynthesis, originalRoute),
+        `main-effort turn: route after synthesis ${JSON.stringify(afterSynthesis)} != ${JSON.stringify(originalRoute)}`)
+      expect(sameRoute(afterRestore, originalRoute),
+        `main-effort turn: route after restore ${JSON.stringify(afterRestore)} != ${JSON.stringify(originalRoute)}`)
+      expectRoutes(parentCalls, 'main-effort turn adapter routes')
+      expectRoutes(headers, 'main-effort turn header routes')
+      expectRoutes(streams, 'main-effort turn stream routes')
+      expect(seatCalls.length === 2 && synthCalls.length === 0 && childCalls.length === 2,
+        `main-effort turn: child calls seats=${seatCalls.length}, synth=${synthCalls.length}, total=${childCalls.length}`)
+      const parentEvents = turnParent.session.snapshotEvents()
+      const sessionHeaderRoutes = parentEvents.filter(event => event.type === 'request/header')
+        .map(event => projectRoute(event.data?.header?.config))
+      expectRoutes(sessionHeaderRoutes, 'main-effort turn Session header routes')
+      const toolCallEvents = parentEvents.filter(event => event.type === 'tool/call')
+      const toolResultEvents = parentEvents.filter(event => event.type === 'tool/result')
+      expect(toolCallEvents.length === 1 && toolCallEvents[0].data?.name === TOOL_NAME,
+        `main-effort turn: parent tool/call events ${JSON.stringify(toolCallEvents.map(event => event.data?.name ?? null))}`)
+      expect(toolResultEvents.length === 1 && toolResultEvents[0].data?.message?.isError !== true
+        && toolResultEvents[0].data?.message?.toolCallId === toolCallEvents[0]?.data?.callId,
+      'main-effort turn: parent tool/result is missing or does not match the tool call')
+      expect(JSON.stringify(toolResultEvents[0]?.data?.message?.content ?? '').includes('ready_for_main'),
+        'main-effort turn: tool result is not a ready_for_main council result')
+      expect(guard.blockedNonLocal === blockedBefore.nonLocal && guard.blockedOther === blockedBefore.other,
+        'main-effort turn: guard blocked a request during the scenario')
+      return {
+        config: { mainEffort: 'follow', councilUseMain: true, councilMainEffort: 'high' },
+        parentSessionId: mainTurnParentSessionId,
+        originalRoute,
+        selectionAfterSynthesis: afterSynthesis ?? null,
+        selectionAfterRestore: afterRestore ?? null,
+        parentCalls: parentCalls.map(call => ({
+          parentCall: call.parentCall ?? null,
+          route: projectRoute(call) ?? null,
+          toolCall: call.toolCall === true,
+          hasCouncilTool: call.tools.includes(TOOL_NAME),
+          seatsFinishedBeforeStart: call.seatsFinishedBeforeStart ?? null,
+        })),
+        headers: headers.map(record => projectRoute(record) ?? null),
+        streams: streams.map(record => projectRoute(record) ?? null),
+        sessionHeaders: sessionHeaderRoutes.map(route => route ?? null),
+        seatCalls: seatCalls.length,
+        synthCalls: synthCalls.length,
+        tool: {
+          callName: toolCallEvents[0]?.data?.name ?? null,
+          resultIsError: toolResultEvents[0]?.data?.message?.isError === true,
+          resultCallIdMatches: toolResultEvents[0]?.data?.message?.toolCallId === toolCallEvents[0]?.data?.callId,
+          readyForMain: JSON.stringify(toolResultEvents[0]?.data?.message?.content ?? '').includes('ready_for_main'),
+        },
+        guardBlockedDuringTurn: {
+          nonLocal: guard.blockedNonLocal - blockedBefore.nonLocal,
+          other: guard.blockedOther - blockedBefore.other,
+        },
+      }
+    }
+
     if (toolAvailable) {
       await setCouncil(true)
       main = await runCouncil('main', 'ready_for_main', true)
       await setCouncil(false)
       independent = await runCouncil('independent', 'completed', false)
+      mainEffortTurn = await runMainEffortTurn()
     }
 
     const checkGuardStream = async (options) => {
@@ -482,16 +669,26 @@ export async function probeCouncil(ctx, hostRequire) {
     expect(guard.auxiliaryBlocked, 'auxiliary session-scoped mock request was not blocked')
     guard.parentBlocked = await checkGuardStream({ provider: MOCK_PROVIDER, model: EXEC_MODEL, sessionId: parentSessionId, messages: [] })
     expect(guard.parentBlocked, 'parent-session mock request was not blocked')
+    guard.mainTurnParentBlocked = mainTurnParentSessionId === undefined
+      ? false
+      : await checkGuardStream({ provider: MOCK_PROVIDER, model: EXEC_MODEL, sessionId: mainTurnParentSessionId, messages: [] })
+    if (mainTurnParentSessionId !== undefined) {
+      expect(guard.mainTurnParentBlocked, 'main-turn parent-session mock request was not blocked after the scenario')
+    }
   } catch (error) {
     failures.push(`probe-council: ${errorMessage(error)}`)
   } finally {
+    allowMainTurnParent = false
     if (configChanged && entry !== undefined) {
       try { await entry.update({ config: structuredClone(initialConfig) }) } catch (error) { failures.push(`probe-council config restore: ${errorMessage(error)}`) }
     }
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'parent dispose') } catch (error) { failures.push(`probe-council parent dispose: ${errorMessage(error)}`) }
     }
-    for (const [name, dispose] of [['guard', offGuard], ['adapter', disposeAdapter]]) {
+    if (mainTurnParentHandle !== undefined) {
+      try { await withTimeout(mainTurnParentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'main-effort parent dispose') } catch (error) { failures.push(`probe-council main-effort parent dispose: ${errorMessage(error)}`) }
+    }
+    for (const [name, dispose] of [['evidence', offEvidence], ['guard', offGuard], ['adapter', disposeAdapter]]) {
       if (typeof dispose !== 'function') continue
       try { dispose() } catch (error) { failures.push(`probe-council ${name} cleanup: ${errorMessage(error)}`) }
     }
@@ -504,17 +701,20 @@ export async function probeCouncil(ctx, hostRequire) {
     toolAvailable,
     main,
     independent,
+    mainEffortTurn,
     guard: {
       blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0),
-      blockedOther: guard.blockedOther - (guard.auxiliaryBlocked ? 1 : 0) - (guard.parentBlocked ? 1 : 0),
+      blockedOther: guard.blockedOther - (guard.auxiliaryBlocked ? 1 : 0) - (guard.parentBlocked ? 1 : 0) - (guard.mainTurnParentBlocked ? 1 : 0),
       guardCheckBlocked: guard.guardCheckBlocked,
       auxiliaryBlocked: guard.auxiliaryBlocked,
       parentBlocked: guard.parentBlocked,
+      mainTurnParentBlocked: guard.mainTurnParentBlocked,
     },
     notes: [
-      'The main-mode check inspects the returned verification instructions and both seat originals; it does not execute or simulate the main model reasoning.',
-      'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}); mock usage is reported by every seat and synthesis call.',
-      'No external provider or network; the mock adapter and global llm/stream guard keep all calls local.',
+      'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_council tool call.',
+      'The main-effort turn uses a separate parent session and asserts request/header, llm/stream and adapter routes: original low, council mainEffort high for the next main request, then the restored original low; it also requires no independent synthesis call.',
+      'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort turn uses a separate parent and does not alter those reports.',
+      'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort turn scenario.',
     ],
     failures,
   }

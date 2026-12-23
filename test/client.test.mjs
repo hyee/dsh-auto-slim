@@ -18,7 +18,7 @@ const catalog = { ok: true, value: {
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
 function fixture(t, value = defaultConfig()) {
-  let slot, section, menu, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
   const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
@@ -86,12 +86,18 @@ function fixture(t, value = defaultConfig()) {
       return usage.component({ ...injected, sessionId, t: key => dictionaries[language][key],
         usePage: selector => selector(injected.hooks.page.getSnapshot()) })
     },
-    menu(locked = false) {
+    directories: new Map(),
+    menu(sessionId, detail = false, locked = false) {
       nodes = []
-      const injected = menu.options.inject()
-      menu.component({ ...injected, locked, t: k => dictionaries.en[k], reportFailure: message => host.failures.push(message),
-        usePage: selector => selector(injected.hooks.page.getSnapshot()) })
-      return nodes.find(n => n.role === 'switch')
+      cursor = 100 // model menu is a separate mounted component
+      const entry = detail ? pane : menu
+      const injected = entry.options.inject(sessionId)
+      entry.component({ ...injected, sessionId, locked, t: k => dictionaries.en[k], reportFailure: message => host.failures.push(message),
+        openPane: ref => { host.opened = ref },
+        usePage: selector => selector(injected.hooks.page.getSnapshot()),
+        useSlimOptions: selector => selector(injected.hooks.slimOptions.getSnapshot()),
+        useSlimDirectory: selector => selector(injected.hooks.slimDirectory.getSnapshot()) })
+      return nodes.find(n => detail ? n.tag === 'select' : n.role === 'switch')
     },
     prompt(id, value) {
       host.find('textarea', `${id} · Additional instructions`).onChange({ target: { value } })
@@ -129,15 +135,24 @@ function fixture(t, value = defaultConfig()) {
       bind: () => key => dictionaries.zh[key],
     },
     slots: {
-      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.view'].includes(name)); register() },
+      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.input.model.pane', 'conversation.view'].includes(name)); register() },
       register(options, component) {
         if (options.name === 'settings.section') { slot = options; section = component }
         else if (options.name === 'conversation.view') usage = { options, component }
+        else if (options.name === 'conversation.input.model.pane') pane = { options, component }
         else menu = { options, component }
         return () => {}
       },
     },
     configForms: { get(ns) { assert.equal(ns, 'auto-slim'); return form } },
+    modelDirectories: { directoryFor(id) {
+      assert.ok(id)
+      if (!host.directories.has(id)) {
+        const state = { groups: catalog.value.groups, current: { provider: 'p', model: 'a' }, routable: true, status: 'ready' }
+        host.directories.set(id, { store: { getSnapshot: () => state } })
+      }
+      return host.directories.get(id)
+    } },
     remote: { $on: on, models: { catalog() { calls++; return host.catalog() } } },
   })
   assert.equal(slot.id, 'auto-slim')
@@ -145,6 +160,7 @@ function fixture(t, value = defaultConfig()) {
   assert.equal(slot.label(), '专家委派')
   assert.equal(menu.options.name, 'conversation.input.model.options')
   assert.equal(menu.options.label, 'Auto Slim')
+  assert.equal(pane.options.key, 'auto-slim-effort')
   assert.equal(usage.options.name, 'conversation.view')
   assert.equal(usage.options.label(), 'Token 用量')
   const face = slot.inject()
@@ -292,7 +308,7 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   const host = fixture(t)
   host.render()
   const main = () => host.find('label', 'Main model effort').children[1]
-  assert.equal(main().value, 'follow')
+  assert.equal(main().value, 'dynamic')
   main().onFocus()
   await setImmediate()
   host.render()
@@ -314,7 +330,8 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   }
   host.change('Timeout (ms)', '60000')
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.mainEffort, 'dynamic')
+  assert.equal(host.page().config.mainEffort, 'dynamic')
+  assert.ok(host.writes[0].ops.every(op => op.path[0] !== 'mainEffort'), 'implicit defaults should not create overrides')
   assert.deepEqual(host.snapshot.value.auto, { mode: 'model', judgeModel: { provider: 'p', model: 'a' }, timeoutMs: 60000, failure: 'default' })
   host.render()
   host.change('Main model effort', 'auto')
@@ -359,7 +376,7 @@ test('council accepts 2–5 active seats and checks each selected model and effo
   assert.equal(host.snapshot.value.council.seats.epsilon.enabled, true)
 })
 
-test('main synthesis disables every independent control, preserves invalid data and revalidates on restore', async t => {
+test('main synthesis can choose its own effort and keeps disabled independent data until restore', async t => {
   const synthesizer = { model: { provider: 'p', model: 'removed' }, effort: 'high', prompt: 'Summarize independently.' }
   const host = fixture(t, { ...defaultConfig(), council: { useMain: true, synthesizer } })
   host.render()
@@ -373,15 +390,24 @@ test('main synthesis disables every independent control, preserves invalid data 
   host.useMain(true)
   assert.equal(host.find('fieldset', 'Independent synthesizer').disabled, true)
   assert.equal(host.find('textarea', 'Independent synthesizer · Additional instructions').disabled, true)
-  for (const name of ['Routing', 'Provider', 'Model', 'Reasoning effort']) {
+  for (const name of ['Routing', 'Provider', 'Model']) {
     const control = host.find('select', `Independent synthesizer · ${name}`)
     assert.equal(control.disabled, true)
     assert.equal(control.onChange, undefined)
   }
+  assert.throws(() => host.find('select', 'Independent synthesizer · Reasoning effort'), /missing select/)
+  const level = host.find('label', 'Main synthesis effort').children[1]
+  assert.equal(level.disabled, false)
+  assert.equal(level.value, 'inherit')
+  assert.deepEqual(level.children.map(item => item.value), ['inherit', 'default', 'dynamic', 'high', 'auto', 'low'])
+  host.change('Main synthesis effort', 'nonexistent')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.change('Main synthesis effort', 'low')
   host.click('Read-only seat · delta')
   host.render()
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.useMain, true)
+  assert.equal(host.snapshot.value.council.mainEffort, 'low')
   assert.deepEqual(host.snapshot.value.council.synthesizer, synthesizer)
   host.render()
   host.useMain(false)
@@ -390,6 +416,8 @@ test('main synthesis disables every independent control, preserves invalid data 
   host.choose('Independent synthesizer · Model', 'a')
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.useMain, false)
+  assert.equal(host.snapshot.value.council.mainEffort, 'low')
+  assert.equal(host.snapshot.value.council.synthesizer.effort, 'high')
   assert.equal(host.snapshot.value.council.synthesizer.model.model, 'a')
 })
 
@@ -523,60 +551,101 @@ test('empty and new presets provide exactly six ordinary specialists, with indep
   assert.equal(created.specialists.librarian.enabled, false)
 })
 
-test('model menu toggles the persisted profile flag only and never replaces a draft', async t => {
+test('model menu only changes the addressed session, leaves defaults and unsaved drafts intact', async t => {
   const host = fixture(t)
-  const event = { stopPropagation() {} }
-  const control = host.menu()
-  assert.ok(control['aria-checked'])
-  assert.equal(host.menu(true).disabled, true)
-  assert.match(JSON.stringify(control), /Auto Slim.*All sessions using this profile/)
-  await control.onClick(event)
-  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['enabled'], value: false }], revision: 0 }])
-  assert.equal(host.menu()['aria-checked'], false)
   host.render()
-  assert.equal(host.find('button', 'Enable delegation')['aria-checked'], false)
-  host.click('Enable delegation')
-  const dirty = host.menu()
-  assert.equal(dirty.disabled, true)
-  assert.equal(dirty['aria-checked'], false)
-  assert.match(JSON.stringify(dirty), /discard your settings draft/)
-  await dirty.onClick(event)
-  assert.equal(host.writes.length, 1)
-  assert.equal(host.page().config.enabled, true)
+  host.click('Prefer specialists')
+  assert.equal(host.menu(), undefined)
+  assert.equal(host.requests.length, 0)
+  const id = 'A &?'
+  host.menu(id)
+  assert.equal(host.requests[0].url, 'api/dsh-auto-slim/session?sessionId=A%20%26%3F')
+  assert.equal(host.requests[0].init.method, 'GET')
+  host.requests[0].reply({ enabled: false, mainEffort: 'follow' })
+  await setImmediate()
+  assert.ok(host.menu(id, false, true).disabled)
+  const control = host.menu(id)
+  assert.equal(control['aria-checked'], false)
+  assert.match(JSON.stringify(control), /Auto Slim.*This session only/)
+  const save = control.onClick()
+  assert.ok(host.menu(id).disabled)
+  await control.onClick()
+  assert.equal(host.requests.length, 2)
+  assert.equal(host.requests[1].url, host.requests[0].url)
+  assert.equal(host.requests[1].init.method, 'POST')
+  assert.equal(host.requests[1].init.headers['Content-Type'], 'application/json')
+  assert.deepEqual(JSON.parse(host.requests[1].init.body), { enabled: true })
+  host.requests[1].reply({ enabled: true, mainEffort: 'dynamic' })
+  await save
+  assert.equal(host.menu(id)['aria-checked'], true)
+  host.click('Thinking level · Auto  ›')
+  assert.equal(host.opened.key, 'auto-slim-effort')
+  const pane = host.menu(id, true)
+  assert.equal(pane.value, 'dynamic')
+  assert.ok(pane.autoFocus)
+  assert.deepEqual(pane.children.map(o => o.value), ['dynamic', 'default', 'follow', 'high', 'auto'])
+  assert.equal(pane.children.find(o => o.value === 'auto').children[0], 'Model native · auto')
+  const manual = pane.onChange({ target: { value: 'high' } })
+  assert.deepEqual(JSON.parse(host.requests[2].init.body), { mainEffort: 'high' })
+  host.requests[2].reply({ enabled: true, mainEffort: 'high' })
+  await manual
+  assert.equal(host.menu(id, true).value, 'high')
   assert.equal(host.page().dirty, true)
-  host.render()
-  await host.click('Save changes')
-  assert.equal(host.menu()['aria-checked'], true)
+  assert.equal(host.page().config.specialistsFirst, false)
+  assert.equal(host.snapshot.value.specialistsFirst, true)
+  assert.equal(host.writes.length, 0)
   assert.equal(host.calls, 0)
 })
 
-test('model menu handles stale revisions, refusal, transport errors, pending and read-only states', async t => {
+test('menu isolates sessions, ignores stale callbacks and cancels responses after host changes', async t => {
   const host = fixture(t)
-  const event = { stopPropagation() {} }
-  const stale = host.menu()
-  host.push({ revision: 3 })
-  await stale.onClick(event)
-  assert.equal(host.writes.length, 0)
-  assert.match(host.failures[0], /Settings changed/)
-  for (const reject of [() => false, () => { throw new Error('not for display') }]) {
-    host.reject = reject
-    await host.menu().onClick(event)
-    assert.equal(host.menu()['aria-checked'], true)
-    assert.match(host.failures.at(-1), /Could not confirm/)
-    assert.equal(host.writes.at(-1).revision, 3)
-  }
-  let resolve
-  host.reject = () => new Promise(done => { resolve = done })
-  const pending = host.menu().onClick(event)
-  assert.equal(host.menu().disabled, true)
-  host.push({ revision: 4 })
-  resolve(false)
+  host.menu('A')
+  host.menu('B')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  host.requests[1].reply({ enabled: true, mainEffort: 'follow' })
+  host.requests[0].reply({ enabled: false, mainEffort: 'high' })
+  await setImmediate()
+  const stale = host.menu('B')
+  assert.equal(stale['aria-checked'], true)
+  host.find('button', 'Thinking level · Follow manual selection  ›')
+  host.menu('C')
+  await stale.onClick()
+  assert.equal(host.requests.length, 3)
+  host.requests[2].reply({ enabled: true, mainEffort: 'dynamic' })
+  await setImmediate()
+  const pending = host.menu('C').onClick()
+  host.events.get('connection/reset')()
+  assert.equal(host.requests[3].init.signal.aborted, true)
+  host.requests[3].reply({ enabled: false, mainEffort: 'follow' })
   await pending
-  assert.match(host.failures.at(-1), /Settings changed/)
-  host.push({ writable: false })
-  assert.equal(host.menu().disabled, true)
-  host.push({ status: 'unavailable' })
-  assert.equal(host.menu(), undefined)
+  assert.equal(host.menu('C'), undefined)
+  host.requests[4].reply({ enabled: true, mainEffort: 'default' })
+  await setImmediate()
+  assert.equal(host.menu('C')['aria-checked'], true)
+  assert.equal(host.writes.length, 0)
+})
+
+test('session menu offers exact route levels, retries failed reads and preserves confirmed values on write failure', async t => {
+  const host = fixture(t)
+  host.menu('A')
+  host.requests[0].fail()
+  await setImmediate()
+  host.menu('A')
+  const retry = host.click('Auto Slim · Could not load session settings. Retry')
+  host.requests[1].reply({ enabled: true, mainEffort: 'dynamic' })
+  await retry
+  const state = host.directories.get('A').store.getSnapshot()
+  state.current.model = 'b'
+  const pane = host.menu('A', true)
+  assert.deepEqual(pane.children.map(o => o.value), ['dynamic', 'default', 'follow', 'low'])
+  await pane.onChange({ target: { value: 'high' } })
+  assert.equal(host.requests.length, 2)
+  const pending = pane.onChange({ target: { value: 'low' } })
+  host.requests[2].fail()
+  await pending
+  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.match(host.failures.at(-1), /Could not confirm/)
+  assert.equal(host.writes.length, 0)
 })
 
 function usageReport(label = 'Model A') {

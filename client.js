@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
       nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
       conservative: ['保守', 'Conservative'], balanced: ['均衡', 'Balanced'], aggressive: ['积极', 'Aggressive'],
-      timing: ['保存后从下一次相关操作开始生效，不影响正在执行的请求。', 'Saved changes apply to the next operation, not requests in progress.'],
+      timing: ['此处的开关和主模型强度是会话默认值。模型菜单可单独覆盖当前会话。保存后从下次操作生效。', 'The switch and main effort here are defaults. Override them for one session in its model menu. Changes apply on the next operation.'],
       scheme: ['当前方案', 'Active preset'], factory: ['默认方案', 'Default'],
       create: ['新建', 'New'], copy: ['复制', 'Duplicate'], name: ['方案名称', 'Preset name'],
       remove: ['删除', 'Delete'], confirm: ['确认删除', 'Confirm deletion'], cancel: ['取消', 'Cancel'],
@@ -48,10 +48,13 @@ window.__ModuleLoader__.load({
       prompt: ['附加提示词', 'Additional instructions'],
       promptHint: ['补充角色指引。留空恢复默认，请勿填写密钥。', 'Add role guidance. Leave blank for defaults. Do not include secrets.'],
       promptLimit: ['附加提示词不能超过 8000 个字符。', 'Additional instructions must not exceed 8000 characters.'],
-      scope: ['影响当前配置的所有会话', 'All sessions using this profile'],
-      pendingDraft: ['请先保存或放弃设置页草稿。', 'Save or discard your settings draft first.'],
-      toggleFailed: ['未能确认开关更改，请重试。', 'Could not confirm the change. Try again.'],
-      toggleStale: ['配置已更新，请确认最新状态后重试。', 'Settings changed. Check the current state and retry.'],
+      scope: ['仅当前会话', 'This session only'],
+      sessionLoading: ['正在读取会话设置…', 'Loading session settings…'],
+      sessionFailed: ['无法读取当前会话设置。', 'Could not load session settings.'],
+      toggleFailed: ['未能确认更改，请重试。', 'Could not confirm the change. Try again.'],
+      retry: ['重试', 'Retry'], thinking: ['思考等级', 'Thinking level'],
+      manual: ['跟随手动', 'Follow manual selection'],
+      sessionHint: ['仅影响当前会话的下一次及后续请求。Auto 按任务选择强度，不是模型原生 auto。', 'Applies from the next request in this session. Auto chooses a level per task, distinct from the model’s native auto.'],
       dynamic: ['动态 Auto', 'Dynamic Auto'], mainEffort: ['主模型推理强度', 'Main model effort'],
       unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
       manualHint: ['手动档来自模型目录，发起请求时按实际主模型复核。在宿主手动改档会接管自动选择。', 'Manual levels come from the catalog and are checked against the actual model at request time. A manual change in the host takes over from Auto.'],
@@ -65,7 +68,9 @@ window.__ModuleLoader__.load({
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
       meeting: ['仅在明确要求时召开。更改从下次会议生效，已开始的会议保持原设置。', 'Only convened on request. Changes apply to the next meeting, not one in progress.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
-      mainUsed: ['使用主模型及其强度设置，不调用独立合成器。', 'Uses the main model and its effort settings. No independent synthesizer is called.'],
+      mainUsed: ['使用主模型合成，不调用独立合成器。', 'Uses the main model without calling an independent synthesizer.'],
+      synthesisEffort: ['主模型合成强度', 'Main synthesis effort'],
+      useCurrent: ['沿用主模型当前强度', 'Use current main effort'],
       verify: ['主模型须先派发全部选定席位，等待每席结束或明确失败，再逐项核验分歧和一致意见。', 'The main model must dispatch every selected seat and wait for each to finish or explicitly fail before checking both disagreements and consensus.'],
       invalidId: ['请检查服务 ID。', 'Check the service IDs.'],
       loading: ['正在读取委派设置…', 'Loading delegation settings…'],
@@ -113,6 +118,7 @@ window.__ModuleLoader__.load({
 .das footer{position:sticky;bottom:0;background:var(--base);border-top:1px solid var(--line);padding:12px 0;z-index:1}.das .meta{font:11px ui-monospace,monospace;color:var(--muted);letter-spacing:.04em}.das .full{flex-basis:100%}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
+.das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
@@ -144,7 +150,7 @@ window.__ModuleLoader__.load({
         for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
       }
       const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', ...copy(raw.auto ?? {}) }
-      const council = { enabled: true, useMain: false, ...copy(raw.council ?? {}) }
+      const council = { enabled: true, useMain: false, mainEffort: 'inherit', ...copy(raw.council ?? {}) }
       council.seats ??= {}
       for (const [i, id] of seats.entries()) {
         council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
@@ -155,7 +161,7 @@ window.__ModuleLoader__.load({
         delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
         activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
         externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
-        mainEffort: raw.mainEffort ?? 'follow', auto, council,
+        mainEffort: raw.mainEffort ?? 'dynamic', auto, council,
       }
     }
 
@@ -251,7 +257,10 @@ window.__ModuleLoader__.load({
           const reason = routeError(catalog, seat.model, seat.effort)
           if (reason) issues.push({ role: 'council', seat: id, reason })
         }
-        if (!council.useMain) {
+        if (council.useMain) {
+          const reason = routeError(catalog, 'inherit', council.mainEffort)
+          if (reason) issues.push({ role: 'synthesisEffort', reason })
+        } else {
           const { model, effort } = council.synthesizer
           if (council.synthesizer.prompt?.length > maxPrompt) issues.push({ role: 'synthesizer', reason: 'promptLimit' })
           const reason = routeError(catalog, model, effort)
@@ -280,7 +289,7 @@ window.__ModuleLoader__.load({
       const listeners = new Set()
       const idle = () => ({ status: 'idle', groups: [], levels: [] })
       let catalog = idle(), epoch = 0, request = 0, mounted = 0, wanted = false
-      let snapshot, base, draft, revision, saving = false, notice, menuError, waiting = false, disposed = false
+      let snapshot, base, draft, revision, saving = false, notice, waiting = false, disposed = false
 
       function publish() {
         if (disposed) return
@@ -290,7 +299,6 @@ window.__ModuleLoader__.load({
         const config = draft ?? (ready ? draftOf(host.value) : null)
         snapshot = {
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
-          persistedEnabled: !!ready && host.value.enabled !== false, menuError,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
           writable: !!(ready && host.writable), conflict, dirty: !!draft,
           issues: config ? errors(config, catalog) : [],
@@ -329,7 +337,7 @@ window.__ModuleLoader__.load({
         }
         const next = copy(draft ?? base)
         change(next, schemeOf(next))
-        notice = menuError = undefined
+        notice = undefined
         draft = next
         if (JSON.stringify(base) === JSON.stringify(next)) clear()
         publish()
@@ -349,44 +357,18 @@ window.__ModuleLoader__.load({
         notice = ok ? 'saved' : 'failed'
         publish()
       }
-      // The composer is a shortcut to the persisted flag, not a second editor.
-      // Never save, drop or silently rebase an outstanding settings draft here.
-      async function switchEnabled(view) {
-        if (disposed || saving || draft || view.epoch !== epoch || !view.writable || view.dirty) return
-        const host = form.getSnapshot()
-        if (waiting || host.status !== 'ready' || !host.writable || host.revision !== view.revision) {
-          menuError = 'toggleStale'
-          publish()
-          return menuError
-        }
-        const value = !view.persistedEnabled
-        saving = true
-        menuError = notice = undefined
-        publish()
-        let ok = false
-        try { ok = await form.mutate([{ op: 'set', path: ['enabled'], value }], view.revision) } catch { /* redacted */ }
-        if (disposed || epoch !== view.epoch) return
-        saving = false
-        const result = form.getSnapshot()
-        if (!ok || result.status !== 'ready' || result.value?.enabled !== value) {
-          menuError = result.revision !== view.revision ? 'toggleStale' : 'toggleFailed'
-        }
-        publish()
-        return menuError
-      }
       function reset() {
         ++epoch
         ++request
         saving = wanted = false
         waiting = true // the settings provider reloads this namespace on connection/reset
         clear()
-        menuError = undefined
         notice = 'reset'
         catalog = idle()
         publish()
       }
       const actions = {
-        edit, save, load, switchEnabled,
+        edit, save, load,
         ensureCatalog() { if (catalog.status === 'idle') void load() },
         discard() { if (!saving) { clear(); publish() } },
         mount() {
@@ -401,7 +383,6 @@ window.__ModuleLoader__.load({
       publish()
       const off = [form.subscribe(() => {
         waiting = false
-        if (snapshot.revision !== form.getSnapshot().revision) menuError = undefined
         if (!draft && snapshot.revision !== form.getSnapshot().revision && notice === 'saved') notice = undefined
         publish()
       }), ctx.on('connection/reset', reset)]
@@ -482,7 +463,7 @@ window.__ModuleLoader__.load({
         }), h('small', null, t('promptHint')))
     }
     const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
-    function Route({ t, catalog, a, index = -1, update, disabled = false, context = '' }) {
+    function Route({ t, catalog, a, index = -1, update, disabled = false, context = '', hideEffort = false }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
       const effort = fallback ? route.effort : a.effort
@@ -508,7 +489,7 @@ window.__ModuleLoader__.load({
             mode => update(x => { x.model = mode === 'fixed' ? { provider: '', model: '' } : 'inherit' })),
           fixed && field('provider', route?.provider || '', options(t, catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
           fixed && field('model', route?.model || '', options(t, group?.models), model => patch({ model }), !group),
-          field('effort', effort, [ ...effortModes.map(id => [id, t(id)]),
+          !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id)]),
             ...effortChoices(t, available),
           ], value => update(x => { (fallback ? x.fallbacks[index] : x).effort = value }))),
         problem && h('p', { className: 'error' }, t(problem)),
@@ -592,10 +573,14 @@ window.__ModuleLoader__.load({
               type: 'checkbox', checked: useMain, 'aria-label': t('useMain'),
               onChange: e => edit(c => { c.council.useMain = e.target.checked }),
             }), t('useMain')),
-            useMain && h('div', { className: 'stack info', role: 'status' }, h('p', null, t('mainUsed')), note(t('verify'))),
+            useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')),
+              select(t('synthesisEffort'), council.mainEffort, [
+                ['inherit', t('useCurrent')], ['default', t('default')], ['dynamic', t('dynamic')], ...effortChoices(t, catalog.levels),
+              ], value => edit(c => { c.council.mainEffort = value }), !enabled, { onFocus: load }),
+              note(t('followHint')), note(t('verify'))),
             h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
               h('h3', { className: useMain ? 'muted' : undefined }, t('synthesizer')),
-              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled,
+              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, hideEffort: useMain,
                 update: change => edit(c => { if (!c.council.useMain) change(c.council.synthesizer) }) })))))
     }
 
@@ -608,7 +593,7 @@ window.__ModuleLoader__.load({
       const { auto, mainEffort, council } = config
       const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && auto.judgeModel !== 'model') ||
         (council.enabled && (enabledSeats(council).some(id => needsLevels(council.seats[id])) ||
-          (!council.useMain && needsLevels(council.synthesizer)))) || roles.some(role => {
+          (council.useMain ? !effortModes.includes(council.mainEffort) : needsLevels(council.synthesizer)))) || roles.some(role => {
         const a = scheme.specialists[role]
         return a.enabled && (needsLevels(a) || a.fallbacks.length)
       })
@@ -655,23 +640,124 @@ window.__ModuleLoader__.load({
         page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions }) : h('p', { role: 'status' }, t(page.status)))
     }
 
-    function ModelMenu({ usePage, actions, t, locked, reportFailure }) {
-      const view = usePage(state => state)
-      if (view.status !== 'ready') return null
-      const blocked = !!locked || view.saving || view.dirty || !view.writable
-      const info = view.saving ? 'saving' : view.dirty ? 'pendingDraft' : !view.writable ? 'readonly' : null
-      async function toggleFromMenu(event) {
-        event.stopPropagation()
-        if (blocked) return
-        const failure = await actions.switchEnabled(view)
-        if (failure) reportFailure?.(`Auto Slim · ${t(failure)}`)
+    // Root menu and detail pane are separate mounts. Share only the session's
+    // confirmed overrides and in-flight write; never submit a settings draft.
+    const effortPane = 'auto-slim-effort'
+    function sessionOptions(id, page) {
+      const listeners = new Set()
+      let state = {}, active, mounts = 0
+      const publish = next => {
+        state = next
+        for (const listener of listeners) listener()
+      }
+      async function request(epoch, patch) {
+        if (!mounts || !id || page.getSnapshot().epoch !== epoch || active) return
+        const pending = new AbortController()
+        active = pending
+        const previous = epoch === state.epoch ? state.value : undefined
+        publish({ epoch, value: previous, busy: patch ? 'saving' : 'sessionLoading' })
+        const unsubscribe = page.subscribe(() => {
+          if (page.getSnapshot().epoch !== epoch) {
+            pending.abort()
+            if (active === pending) active = null
+          }
+        })
+        try {
+          const response = await fetch(`api/dsh-auto-slim/session?sessionId=${encodeURIComponent(id)}`, {
+            signal: pending.signal, mode: 'same-origin', cache: 'no-store',
+            ...patch ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) } : { method: 'GET' },
+          })
+          if (!response.ok) throw new Error()
+          const { enabled, mainEffort } = await response.json()
+          if (typeof enabled !== 'boolean' || typeof mainEffort !== 'string' || !mainEffort ||
+            (patch?.enabled !== undefined && enabled !== patch.enabled) || (patch?.mainEffort && mainEffort !== patch.mainEffort)) throw new Error()
+          if (!pending.signal.aborted) publish({ epoch, value: { enabled, mainEffort } })
+        } catch {
+          if (pending.signal.aborted) return
+          const error = patch ? 'toggleFailed' : 'sessionFailed'
+          publish({ epoch, value: previous, error })
+          if (mounts) return error
+        } finally {
+          unsubscribe()
+          if (active === pending) active = null
+        }
+      }
+      return {
+        source: { getSnapshot: () => state, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) } },
+        mount(epoch, detail) {
+          mounts++
+          if (!detail || state.epoch !== epoch || !state.value) void request(epoch)
+          return () => {
+            // An accepted POST can outlive a pane. Do not race it with a new GET.
+            if (!--mounts && state.busy === 'sessionLoading') {
+              active?.abort()
+              active = null
+            }
+          }
+        },
+        retry: epoch => request(epoch),
+        save: (expected, patch) => expected === state && state.value && !state.busy && request(state.epoch, patch),
+      }
+    }
+
+    function menuInjection(ctx, editor) {
+      const page = editor.inject().hooks.page
+      const byDirectory = new WeakMap()
+      return id => {
+        if (typeof id !== 'string' || !id.trim()) return {}
+        const directory = ctx.modelDirectories.directoryFor(id).store
+        let session = byDirectory.get(directory)
+        if (!session || session.id !== id) {
+          session = { id, ...sessionOptions(id, page) }
+          byDirectory.set(directory, session)
+        }
+        return { sessionOptions: session, hooks: { page, slimDirectory: directory, slimOptions: session.source } }
+      }
+    }
+    function SessionControls({ usePage, useSlimOptions, useSlimDirectory, sessionOptions: api, t, locked, openPane, reportFailure, detail }) {
+      const epoch = usePage(state => state.epoch)
+      const view = useSlimOptions(state => state)
+      const directory = useSlimDirectory(state => state)
+      React.useEffect(() => api.mount(epoch, detail), [api, epoch, detail])
+      const current = view.epoch === epoch
+      const value = current && view.value
+      const error = current && view.error
+      const blocked = !!(locked || view.busy || directory.status === 'selecting')
+      const model = directory.routable === true && modelOf(directory, directory.current)
+      const choices = [['dynamic', 'Auto'], ['default', t('default')], ['follow', t('manual')], ...effortChoices(t, levels(model))]
+      const level = value && choices.find(([id]) => id === value.mainEffort)?.[1]
+      async function save(patch) {
+        if (!value || blocked) return
+        const failed = await api.save(view, patch)
+        if (failed) reportFailure?.(`Auto Slim · ${t(failed)}`)
+      }
+      if (!value) return h('div', { className: 'das menu' }, error
+        ? button(`Auto Slim · ${t(error)} ${t('retry')}`, () => api.retry(epoch), { role: 'menuitem', className: 'detail' })
+        : h('small', { role: 'status' }, `Auto Slim · ${t('sessionLoading')}`))
+      const title = `Auto Slim · ${t('thinking')}`
+      const failure = error && h('p', { className: 'error', role: 'alert' }, t(error))
+      if (detail) {
+        return h('div', { className: 'das menu' }, h('div', { className: 'pane stack' },
+          select(title, value.mainEffort, choices, mainEffort => {
+            if (choices.some(([id]) => id === mainEffort)) return save({ mainEffort })
+          }, blocked || !value.enabled, { autoFocus: true }),
+          note(t('sessionHint')),
+          !level && note(t('unsupported')),
+          !model ? note(t(directory.routable === null ? 'catalogLoading' : 'missing')) : !levels(model).length && note(t('noLevels')),
+          view.busy && h('small', { role: 'status' }, t(view.busy)), failure))
       }
       return h('div', { className: 'das menu' },
         button(h(React.Fragment, null,
-          h('span', null, 'Auto Slim', h('small', null, t('scope')), info && h('small', null, t(info))),
-          h('i', { 'aria-hidden': true })), toggleFromMenu,
-        { className: 'switch', role: 'switch', 'aria-checked': view.persistedEnabled, disabled: blocked }),
-        view.menuError && h('p', { className: 'error', role: 'alert' }, t(view.menuError)))
+          h('span', null, 'Auto Slim', h('small', null, t('scope'))), h('i', { 'aria-hidden': true })),
+        () => save({ enabled: !value.enabled }),
+        { className: 'switch', role: 'switch', 'aria-checked': value.enabled, disabled: blocked }),
+        value.enabled && button(`${t('thinking')} · ${level || value.mainEffort}  ›`,
+          () => openPane({ key: effortPane, title }),
+          { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: !!locked || view.busy === 'saving' }),
+        failure)
+    }
+    function ModelMenu(props) {
+      return props.sessionOptions?.id && props.sessionOptions.id === props.sessionId ? h(SessionControls, props) : null
     }
 
     // conversation.view mounts only the selected tab. A request belongs to
@@ -779,7 +865,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.models', 'configForms'],
+      inject: ['slots', 'locale', 'remote', 'remote.models', 'configForms', 'modelDirectories'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, { zh: dictionary(0), en: dictionary(1) }), 'auto-slim: locale')
         const t = ctx.locale.bind(ns)
@@ -788,9 +874,13 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: ns, label: () => t('nav'), order: 12, locale: ns, inject: editor.inject,
         }, Section))
+        const injectMenu = menuInjection(ctx, editor)
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
-          name: 'conversation.input.model.options', id: ns, label: 'Auto Slim', order: 20, locale: ns, inject: editor.inject,
+          name: 'conversation.input.model.options', id: ns, label: 'Auto Slim', order: 20, locale: ns, inject: injectMenu,
         }, ModelMenu))
+        ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
+          name: 'conversation.input.model.pane', key: effortPane, locale: ns, inject: injectMenu,
+        }, props => h(ModelMenu, { ...props, detail: true })))
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
         }, UsageView))

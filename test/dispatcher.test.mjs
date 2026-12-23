@@ -30,9 +30,9 @@ function assignment({
   }
 }
 
-function makeConfig(specialists = {}) {
+function makeConfig(specialists = {}, enabled = true) {
   return normalizeConfig({
-    enabled: true,
+    enabled,
     specialistsFirst: true,
     delegationStrategy: 'balanced',
     activeScheme: 'default',
@@ -241,11 +241,12 @@ function environment({
   host = {},
   registry: registryOptions,
   onJudge,
+  store: providedStore,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
   let reads = 0
-  const store = {
+  const store = providedStore ?? {
     current() {
       const index = Math.min(reads, sequence.length - 1)
       reads += 1
@@ -285,6 +286,23 @@ function deferred() {
     reject = rej
   })
   return { promise, resolve, reject }
+}
+
+function createSessionStore(globalConfig, overrides = new Map()) {
+  const calls = []
+  return {
+    globalConfig,
+    overrides,
+    calls,
+    current() {
+      return globalConfig
+    },
+    effectiveConfig(sessionId) {
+      calls.push(sessionId)
+      const override = overrides.get(sessionId)
+      return override === undefined ? globalConfig : { ...globalConfig, ...override }
+    },
+  }
 }
 
 function withTimeout(promise, label, milliseconds = 1000) {
@@ -684,6 +702,145 @@ test('pipeline rereads config per stage and passes only the previous stage text'
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
   assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
   assert.equal(env.host.starts[0].delivery, 'caller')
+})
+
+test('session effective config gates first dispatch and continuation by parent.session.id', async () => {
+  const globalConfig = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const store = createSessionStore(globalConfig)
+  const parent = createParent({ id: 'session-A' })
+  const env = environment({ store, parent })
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+
+  store.overrides.set('session-A', { enabled: false })
+  const denied = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'task' })
+  assert.equal(denied.status, 'failed')
+  assert.equal(denied.code, 'ROLE_CONFIG_DISABLED')
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 0)
+
+  // Global default off, but this session is explicitly enabled.
+  globalConfig.enabled = false
+  store.overrides.set('session-A', { enabled: true })
+  const allowed = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'task 2' })
+  assert.equal(allowed.status, 'completed')
+  assert.equal(allowed.text, 'ok')
+  assert.equal(env.host.starts.length, 1)
+
+  seedEndedChild(env.registry, {
+    childId: 'child-A',
+    parentId: 'session-A',
+    role: 'explorer',
+    selection,
+  })
+  globalConfig.enabled = true
+  store.overrides.set('session-A', { enabled: false })
+  const deniedContinue = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-A',
+    prompt: 'increment',
+  })
+  assert.equal(deniedContinue.status, 'failed')
+  assert.equal(deniedContinue.code, 'ROLE_CONFIG_DISABLED')
+  assert.equal(env.host.sends.length, 0)
+
+  globalConfig.enabled = false
+  store.overrides.set('session-A', { enabled: true })
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-A',
+    prompt: 'increment',
+  })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(continued.childId, 'child-A')
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(store.calls.length >= 4, true)
+  assert.equal(store.calls.every(sessionId => sessionId === 'session-A'), true)
+})
+
+test('every pipeline stage reads effective config for parent.session.id', async () => {
+  const parent = createParent({ id: 'session-A' })
+  const globalConfig = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const calls = []
+  let reads = 0
+  const store = {
+    current() {
+      return globalConfig
+    },
+    effectiveConfig(sessionId) {
+      calls.push(sessionId)
+      reads += 1
+      return reads === 1 ? globalConfig : { ...globalConfig, enabled: false }
+    },
+  }
+  const env = environment({
+    store,
+    parent,
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, 'STAGE_ONE')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'STAGE_ONE_TASK' },
+      { role: 'explorer', prompt: 'STAGE_TWO_TASK' },
+    ],
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'ROLE_CONFIG_DISABLED')
+  assert.deepEqual(calls, ['session-A', 'session-A'])
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(result.stages.length, 2)
+  assert.equal(result.stages[0].status, 'completed')
+  assert.equal(result.stages[1].status, 'failed')
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+})
+
+test('a session switch during an in-flight dispatch does not release its task lock', async () => {
+  const started = deferred()
+  const terminal = deferred()
+  const globalConfig = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const store = createSessionStore(globalConfig)
+  const env = environment({
+    store,
+    host: {
+      start(spec) {
+        started.resolve(spec)
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: terminal.promise,
+          async dispose() {},
+        }
+      },
+    },
+  })
+
+  const execution = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'long task' })
+  const spec = await started.promise
+  store.overrides.set('parent-1', { enabled: false })
+  assert.ok(env.registry.inner.lookup(spec.childId))
+  assert.equal(env.registry.calls.finish.length, 0)
+
+  const blocked = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'new task' })
+  assert.equal(blocked.status, 'failed')
+  assert.equal(blocked.code, 'ROLE_CONFIG_DISABLED')
+  assert.equal(env.host.starts.length, 1)
+
+  terminal.resolve({ output: [{ type: 'text', text: 'finished' }], stopReason: 'completed' })
+  const result = await execution
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'finished')
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  assert.ok(env.registry.inner.lookup(spec.childId))
 })
 
 test('pipeline stops at the first failed stage and reports the completed prefix', async () => {

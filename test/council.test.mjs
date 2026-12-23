@@ -5,7 +5,7 @@
 // and real roles/effort modules are used. No DSH host or subagent is started.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCouncil } from '../lib/council.js'
+import { createCouncil, isInternalSelection } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
 const CWD = '/repo'
@@ -28,6 +28,7 @@ function councilSnapshot({
   seats = {},
   synthesizer = { model: 'inherit', effort: 'default', prompt: '' },
   useMain = false,
+  mainEffort = 'inherit',
   enabled = true,
   auto = { mode: 'local' },
 } = {}) {
@@ -36,6 +37,7 @@ function councilSnapshot({
     council: {
       enabled,
       useMain,
+      ...(mainEffort === undefined ? {} : { mainEffort }),
       seats: {
         alpha: seat(),
         beta: seat(),
@@ -61,6 +63,73 @@ function createParent({
       requestHeader: () => ({ config: { ...route } }),
     },
     model: { current: () => route },
+  }
+}
+
+function sameSelection(left, right) {
+  return left !== undefined && right !== undefined
+    && left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null)
+}
+
+// Give a fake parent Agent the live shape used by the synthesis-effort
+// controller: mutable AgentModel with durable model/selection events and a
+// running turn status.
+function makeRunnable(env, options = {}) {
+  const selection = options.selection ?? { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
+  const status = Object.hasOwn(options, 'status') ? options.status : 'running'
+  const parent = env.parent
+  const session = parent.session
+  const initial = { ...selection }
+  let current = { ...selection }
+  let seq = 0
+  const log = []
+  const selectCalls = []
+  session.seq = 0
+  session.snapshotEvents = (fromSeq = 0) => log.slice(Number(fromSeq))
+  session.requestHeader = () => ({
+    config: {
+      provider: current.provider,
+      model: current.model,
+      ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+    },
+  })
+  parent.model.current = () => ({ ...current })
+  parent.model.select = candidate => {
+    selectCalls.push({ ...candidate })
+    if (candidate.provider !== initial.provider || candidate.model !== initial.model) {
+      throw new Error('model.select must never change provider/model')
+    }
+    if (sameSelection(current, candidate)) return
+    current = { ...candidate }
+    const event = { type: 'model/selection', seq, data: { ...candidate } }
+    log.push(event)
+    seq += 1
+    session.seq = seq
+    env.events.emit('session/event', session, event)
+  }
+  parent.status = status
+  return {
+    get current() {
+      return { ...current }
+    },
+    log,
+    selectCalls,
+    session,
+    userSelect(next) {
+      parent.model.select(next)
+    },
+    turnStopping() {
+      env.events.emit('agent/turn-stopping', { agent: parent, turn: 1, signal: new AbortController().signal })
+    },
+    turnEnd(reason = 'aborted') {
+      const event = { type: 'turn/end', seq, data: { reason: { kind: reason } } }
+      log.push(event)
+      seq += 1
+      session.seq = seq
+      env.events.emit('session/event', session, event)
+    },
   }
 }
 
@@ -1057,4 +1126,496 @@ test('createCouncil requires ctx.on and valid attribution callbacks', () => {
     () => createCouncil(env.ctx, env.store, env.registry, { onRole: 'nope' }),
     /onRole/,
   )
+})
+
+test('execute reads one effectiveConfig(sessionId) snapshot or falls back to current()', async () => {
+  const effectiveCalls = []
+  const snapshot = councilSnapshot({
+    useMain: true,
+    synthesizer: null,
+    seats: { gamma: seat({ enabled: false }) },
+  })
+  const effective = environment({
+    store: {
+      effectiveConfig(sessionId) {
+        effectiveCalls.push(sessionId)
+        return snapshot
+      },
+    },
+  })
+  const result = await effective.council.execute(effective.parent, { question: 'effective config' })
+  assert.equal(result.status, 'ready_for_main')
+  assert.deepEqual(effectiveCalls, ['parent-1'])
+  assert.equal(effective.events.total(), 0)
+
+  let currentCalls = 0
+  const fallback = environment({
+    store: {
+      current() {
+        currentCalls += 1
+        return snapshot
+      },
+    },
+  })
+  const fallbackResult = await fallback.council.execute(fallback.parent, { question: 'fallback config' })
+  assert.equal(fallbackResult.status, 'ready_for_main')
+  assert.equal(currentCalls, 1)
+
+  let nullFallbackCalls = 0
+  const nullEffective = environment({
+    store: {
+      effectiveConfig() {
+        return undefined
+      },
+      current() {
+        nullFallbackCalls += 1
+        return snapshot
+      },
+    },
+  })
+  const nullResult = await nullEffective.council.execute(nullEffective.parent, { question: 'null effective config' })
+  assert.equal(nullResult.status, 'ready_for_main')
+  assert.equal(nullFallbackCalls, 1)
+
+  const broken = environment({
+    store: {
+      effectiveConfig() {
+        throw new Error('effective config unavailable')
+      },
+    },
+  })
+  const failed = await broken.council.execute(broken.parent, { question: 'broken config' })
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.code, 'COUNCIL_CONFIG_UNAVAILABLE')
+})
+
+test('main synthesis effort applies before ready_for_main and restores at turn-stopping', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      mainEffort: 'high',
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec, tools) {
+        return settledActivation(spec.childId, 'seat result')
+      },
+    },
+  })
+  const runnable = makeRunnable(env, {
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+  })
+  const observed = []
+  const off = env.events.on('session/event', (session, event) => {
+    if (session === env.parent.session && event.type === 'model/selection') {
+      observed.push(isInternalSelection(env.parent))
+    }
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'main effort question' })
+
+  assert.equal(result.status, 'ready_for_main')
+  assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+  assert.deepEqual(runnable.selectCalls, [{ provider: 'p', model: 'parent-model', reasoningEffort: 'high' }])
+  assert.deepEqual(result.synthesisEffort, {
+    requested: 'high',
+    applied: true,
+    status: 'applied',
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
+    previous: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+  })
+  assert.equal(result.warnings.some(warning => /^synthesis effort:/.test(warning)), false)
+  assert.equal(isInternalSelection(env.parent), true)
+  assert.deepEqual(observed, [true])
+
+  runnable.turnStopping()
+
+  assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+  assert.deepEqual(runnable.selectCalls.map(call => call.reasoningEffort), ['high', 'low'])
+  assert.deepEqual(observed, [true, true])
+  assert.equal(isInternalSelection(env.parent), true)
+  runnable.turnStopping()
+  assert.equal(runnable.selectCalls.length, 2)
+  off()
+  assert.equal(env.events.total(), 0)
+})
+
+test('mainEffort default omits reasoning effort and native auto is a manual tier, not dynamic', async () => {
+  {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'default',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+    })
+    const runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: 'default effort question' })
+    assert.equal(result.status, 'ready_for_main')
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model' })
+    assert.equal(Object.hasOwn(runnable.current, 'reasoningEffort'), false)
+    assert.deepEqual(runnable.selectCalls, [{ provider: 'p', model: 'parent-model' }])
+    assert.deepEqual(result.synthesisEffort.selection, { provider: 'p', model: 'parent-model' })
+    assert.equal(result.synthesisEffort.requested, 'default')
+    runnable.turnStopping()
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+    assert.equal(env.events.total(), 0)
+  }
+  {
+    const judgeCalls = []
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'auto',
+        auto: { mode: 'local' },
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      onJudge: payload => judgeCalls.push(payload),
+    })
+    const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model' } })
+    const result = await env.council.execute(env.parent, { question: 'native auto question' })
+    assert.equal(result.status, 'ready_for_main')
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'auto' })
+    assert.deepEqual(runnable.selectCalls, [{ provider: 'p', model: 'parent-model', reasoningEffort: 'auto' }])
+    assert.deepEqual(result.synthesisEffort.selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'auto' })
+    assert.equal(judgeCalls.length, 0)
+    assert.equal(env.llm.calls.prepareCall.length, 0)
+    assert.equal(env.llm.calls.streams.length, 0)
+    runnable.turnStopping()
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model' })
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('mainEffort dynamic resolves the synthesis task through resolveEffort and attributes onJudge to the parent session', async () => {
+  const judgeCalls = []
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      mainEffort: 'dynamic',
+      auto: { mode: 'model', judgeModel: 'model', timeoutMs: 1000, failure: 'local' },
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    onJudge: payload => judgeCalls.push(payload),
+  })
+  const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model' } })
+
+  const result = await env.council.execute(env.parent, {
+    question: 'Dynamic main effort question',
+    evidence: 'Dynamic main evidence',
+  })
+
+  assert.equal(result.status, 'ready_for_main')
+  assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+  assert.deepEqual(result.synthesisEffort.selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+  assert.equal(judgeCalls.length, 1)
+  assert.equal(judgeCalls[0].sessionId, 'parent-1')
+  assert.equal(judgeCalls[0].provider, 'p')
+  assert.equal(judgeCalls[0].model, 'parent-model')
+  assert.equal(typeof judgeCalls[0].taskId, 'string')
+  assert.equal(env.llm.calls.prepareCall.length, 1)
+  const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
+  assert.ok(judgeTask.includes('Dynamic main effort question'))
+  assert.ok(judgeTask.includes('Dynamic main evidence'))
+  assert.ok(judgeTask.includes('Seat alpha'))
+  runnable.turnStopping()
+  assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model' })
+  assert.equal(env.events.total(), 0)
+})
+
+test('mainEffort inherit, independent mode, and failed councils never apply a main selection', async () => {
+  {
+    const config = councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    })
+    delete config.council.mainEffort
+    const env = environment({ config })
+    const result = await env.council.execute(env.parent, { question: 'inherit effort' })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(result.synthesisEffort, undefined)
+    assert.equal(result.warnings.some(warning => /^synthesis effort:/.test(warning)), false)
+    assert.equal(env.events.total(), 0)
+  }
+  {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: false,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          return settledActivation(
+            spec.childId,
+            spec.prompt[0].text.includes('independent Council synthesizer') ? 'independent text' : 'seat ok',
+          )
+        },
+      },
+    })
+    const result = await env.council.execute(env.parent, { question: 'independent ignores mainEffort' })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.text, 'independent text')
+    assert.equal(result.synthesisEffort, undefined)
+    assert.equal(result.warnings.some(warning => /^synthesis effort:/.test(warning)), false)
+    assert.equal(env.events.total(), 0)
+  }
+  {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          return settledActivation(spec.childId, 'failed', 'error')
+        },
+      },
+    })
+    const runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: 'failed council' })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'COUNCIL_NO_VALID_OPINIONS')
+    assert.equal(runnable.selectCalls.length, 0)
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+    assert.equal(result.synthesisEffort, undefined)
+    assert.equal(env.events.total(), 0)
+  }
+  {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          if (spec.prompt[0].text.includes('Council seat alpha')) {
+            return settledActivation(spec.childId, 'failed', 'error')
+          }
+          return settledActivation(spec.childId, 'beta ok')
+        },
+      },
+    })
+    const runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: 'explicit failure still applies effort' })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(result.validSeats, 1)
+    assert.equal(runnable.selectCalls.length, 1)
+    assert.equal(runnable.current.reasoningEffort, 'high')
+    runnable.turnStopping()
+    assert.equal(runnable.current.reasoningEffort, 'low')
+  }
+})
+
+test('non-running direct calls, capability failures, and external selection changes warn without applying', async () => {
+  for (const status of [undefined, 'idle']) {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+    })
+    const runnable = makeRunnable(env, {
+      status,
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: `not running ${status}` })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(result.synthesisEffort.applied, false)
+    assert.equal(result.synthesisEffort.code, 'PARENT_NOT_RUNNING')
+    assert.equal(runnable.selectCalls.length, 0)
+    assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+    const warning = result.warnings.find(entry => entry.startsWith('synthesis effort:'))
+    assert.match(warning, /not running/i)
+    assert.ok(result.instructions.includes(warning))
+    assert.equal(env.events.total(), 0)
+  }
+  {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      llm: {
+        resolve(config) {
+          if (config.reasoningEffort === 'high') {
+            const error = new Error('effort high is not supported by this model')
+            error.code = 'UNSUPPORTED_REASONING_EFFORT'
+            throw error
+          }
+          return { ...config }
+        },
+      },
+    })
+    const runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: 'unsupported effort' })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(result.synthesisEffort.applied, false)
+    assert.equal(result.synthesisEffort.code, 'UNSUPPORTED_REASONING_EFFORT')
+    assert.equal(runnable.selectCalls.length, 0)
+    const warning = result.warnings.find(entry => entry.startsWith('synthesis effort:'))
+    assert.match(warning, /high/)
+    assert.match(warning, /effort high is not supported/)
+    assert.ok(result.instructions.includes(warning))
+    assert.equal(env.events.total(), 0)
+  }
+  for (const variant of ['changed', 'aba']) {
+    let runnable
+    let changed = false
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          if (!changed) {
+            changed = true
+            runnable.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
+            if (variant === 'aba') {
+              runnable.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'low' })
+            }
+          }
+          return settledActivation(spec.childId, 'seat ok')
+        },
+      },
+    })
+    runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const result = await env.council.execute(env.parent, { question: `external change ${variant}` })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(result.synthesisEffort.applied, false)
+    assert.equal(result.synthesisEffort.code, 'EXTERNAL_SELECTION_CHANGED')
+    assert.equal(runnable.selectCalls.length, variant === 'aba' ? 2 : 1)
+    assert.equal(runnable.selectCalls.some(call => call.reasoningEffort === 'high'), false)
+    assert.deepEqual(
+      runnable.current,
+      variant === 'aba'
+        ? { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
+        : { provider: 'p', model: 'parent-model', reasoningEffort: 'medium' },
+    )
+    const warning = result.warnings.find(entry => entry.startsWith('synthesis effort:'))
+    assert.match(warning, /selection changed/)
+    assert.ok(result.instructions.includes(warning))
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('a user selection during synthesis wins, including ABA back to the temporary value', async () => {
+  for (const selections of [['medium'], ['medium', 'high'], ['medium', 'low']]) {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        mainEffort: 'high',
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+    })
+    const runnable = makeRunnable(env, {
+      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+    })
+    const flags = []
+    const off = env.events.on('session/event', (session, event) => {
+      if (session === env.parent.session && event.type === 'model/selection') {
+        flags.push(isInternalSelection(env.parent))
+      }
+    })
+    const result = await env.council.execute(env.parent, { question: `takeover ${selections.join('-')}` })
+    assert.equal(result.status, 'ready_for_main')
+    assert.equal(runnable.current.reasoningEffort, 'high')
+    assert.equal(isInternalSelection(env.parent), true)
+    for (const effort of selections) {
+      runnable.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: effort })
+    }
+    assert.equal(isInternalSelection(env.parent), false)
+    runnable.turnStopping()
+    const expectedLast = selections[selections.length - 1]
+    assert.equal(runnable.current.reasoningEffort, expectedLast)
+    assert.deepEqual(
+      runnable.selectCalls.map(call => call.reasoningEffort),
+      ['high', ...selections],
+    )
+    assert.deepEqual(flags, [true, ...selections.map(() => false)])
+    off()
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('abnormal turn/end restore is deferred and ignores other sessions and agents', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      mainEffort: 'high',
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+  })
+  const runnable = makeRunnable(env, {
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+  })
+  const result = await env.council.execute(env.parent, { question: 'turn end fallback' })
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(runnable.current.reasoningEffort, 'high')
+  assert.equal(runnable.selectCalls.length, 1)
+
+  env.events.emit('agent/turn-stopping', { agent: {}, turn: 1, signal: new AbortController().signal })
+  env.events.emit('session/event', { id: 'other-session' }, { type: 'model/selection', seq: 99, data: {} })
+  env.events.emit('session/event', { id: 'other-session' }, { type: 'turn/end', seq: 100, data: { reason: { kind: 'aborted' } } })
+  await Promise.resolve()
+  assert.equal(runnable.current.reasoningEffort, 'high')
+  assert.equal(runnable.selectCalls.length, 1)
+
+  runnable.turnEnd('aborted')
+  assert.equal(runnable.current.reasoningEffort, 'high')
+  assert.equal(runnable.selectCalls.length, 1)
+  await Promise.resolve()
+  assert.equal(runnable.current.reasoningEffort, 'low')
+  assert.equal(runnable.selectCalls.length, 2)
+  assert.equal(isInternalSelection(env.parent), true)
+  assert.equal(env.events.total(), 0)
+})
+
+test('dispose restores a pending main synthesis selection and removes its listeners', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      mainEffort: 'high',
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+  })
+  const runnable = makeRunnable(env, {
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
+  })
+  const result = await env.council.execute(env.parent, { question: 'dispose restores effort' })
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(runnable.current.reasoningEffort, 'high')
+  await env.council.dispose()
+  assert.equal(runnable.current.reasoningEffort, 'low')
+  assert.deepEqual(runnable.selectCalls.map(call => call.reasoningEffort), ['high', 'low'])
+  assert.equal(env.events.total(), 0)
 })

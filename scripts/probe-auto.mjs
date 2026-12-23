@@ -1,9 +1,11 @@
 /**
- * Real rc.4 main Auto-effort probe: fixed execution model, judge A -> B, and
- * manual takeover. Runs in the isolated smoke child.
+ * Real rc.4 main Auto-effort probe: fixed execution model, judge A -> B,
+ * manual takeover, and session-scoped enabled/mainEffort settings on two root
+ * sessions (A/B) without writing the global config store.
  */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'auto-probe'
@@ -21,6 +23,8 @@ const CREATE_TIMEOUT_MS = 15_000
 const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const MANUAL_SETTLE_MS = 50
+const TOOL_SYNC_TIMEOUT_MS = 3_000
+const PLUGIN_TOOLS = ['orchestrator', 'slim_council']
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -45,6 +49,33 @@ async function withTimeout(promise, milliseconds, label) {
     ])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+  }
+}
+async function waitFor(predicate, milliseconds, label) {
+  const deadline = Date.now() + milliseconds
+  let last
+  while (Date.now() < deadline) {
+    try {
+      const value = predicate()
+      if (value === true) return true
+      last = value
+    } catch (error) {
+      last = error
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  throw new Error(`${label} timed out after ${milliseconds} ms${last === undefined ? '' : ` (last ${String(last)})`}`)
+}
+function visibleToolNames(tools, scope) {
+  if (typeof tools?.getAll !== 'function') return undefined
+  try {
+    const listed = scope === undefined ? tools.getAll() : tools.getAll(scope)
+    if (!Array.isArray(listed)) return undefined
+    return new Set(listed
+      .map(entry => (typeof entry === 'string' ? entry : entry?.name))
+      .filter(name => typeof name === 'string' && name !== ''))
+  } catch {
+    return undefined
   }
 }
 function blockedStream(reason) {
@@ -116,13 +147,20 @@ export async function probeAuto(ctx, hostRequire) {
   let parentHandle
   let parent
   let parentSessionId
+  let peerHandle
+  let peer
+  let peerSessionId
   let entry
   let store
   let initialConfig
+  let sessionSettings
+  let sessionSettingsAvailable = false
+  let sessionSettingsReport = null
   let configChanged = false
   let offEvidence
   let offGuard
   let disposeAdapter
+  const toolVisibility = { pluginTools: [...PLUGIN_TOOLS], aInitial: null, aOff: null, aOn: null, bOn: null, bAfter: null }
 
   try {
     expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
@@ -160,6 +198,18 @@ export async function probeAuto(ctx, hostRequire) {
     const pluginFiber = entry.fiber
     const pluginUid = pluginFiber.uid
     initialConfig = store.current()
+    expect(initialConfig.mainEffort === 'dynamic',
+      `initial store mainEffort ${JSON.stringify(initialConfig.mainEffort)}, expected default dynamic`)
+    const getSessionSettings = entry.moduleNamespace?.getSessionSettings
+    expect(typeof getSessionSettings === 'function', 'entry module does not export getSessionSettings')
+    const rawSessionSettings = typeof getSessionSettings === 'function' ? getSessionSettings(entry.fiber.ctx) : undefined
+    sessionSettings = rawSessionSettings && typeof rawSessionSettings.setSession === 'function' && typeof rawSessionSettings.getSession === 'function'
+      ? rawSessionSettings
+      : rawSessionSettings?.sessions
+    sessionSettingsAvailable = sessionSettings !== undefined
+      && typeof sessionSettings.setSession === 'function'
+      && typeof sessionSettings.getSession === 'function'
+    expect(sessionSettingsAvailable, 'session settings API is unavailable')
 
     parentSessionId = `auto-probe-parent-${randomUUID()}`
     parentHandle = await withTimeout(agents.create({
@@ -171,6 +221,20 @@ export async function probeAuto(ctx, hostRequire) {
 
     const expectRoute = (actual, expected, label) => expect(sameRoute(actual, expected),
       `${label}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`)
+    const tools = parent.ctx?.tools ?? (typeof ctx.get === 'function' ? ctx.get('tools') : undefined)
+    const checkTools = async (label, scope, present) => {
+      try {
+        await waitFor(() => {
+          const names = visibleToolNames(tools, scope)
+          return names !== undefined && PLUGIN_TOOLS.every(name => names.has(name) === present)
+        }, TOOL_SYNC_TIMEOUT_MS, label)
+      } catch (error) {
+        failures.push(`${label}: ${errorMessage(error)}`)
+      }
+      const names = visibleToolNames(tools, scope)
+      return names === undefined ? [] : PLUGIN_TOOLS.filter(name => names.has(name))
+    }
+    toolVisibility.aInitial = await checkTools('A initial plugin tools', parent, true)
     const assertNoRemount = () => {
       const current = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
       expect(current === entry && current?.fiber === pluginFiber && current?.fiber?.uid === pluginUid,
@@ -184,7 +248,6 @@ export async function probeAuto(ctx, hostRequire) {
       await entry.update({
         config: {
           ...store.current(),
-          mainEffort: 'dynamic',
           auto: {
             mode: 'model',
             judgeModel: { provider: MOCK_PROVIDER, model: judgeModel },
@@ -201,9 +264,13 @@ export async function probeAuto(ctx, hostRequire) {
         && snapshot.auto?.judgeModel?.model === judgeModel, 'store auto config mismatch')
       configChanged = true
     }
-    const runTurn = async (label, judgeModel, expectedEffort, manual = false) => {
+    const runTurn = async (label, actor, sessionId, expectedEffort, judgeModel, options = {}) => {
+      const noJudge = judgeModel === null
+      const manualTakeover = options.manualTakeover === true
+      const actorName = options.actor ?? (actor === parent ? 'A' : 'B')
+      const sessionMode = options.sessionMode ?? (noJudge ? 'manual' : 'dynamic')
       const beforeCalls = calls.length
-      const beforeEvents = parent.session.snapshotEvents().length
+      const beforeEvents = actor.session.snapshotEvents().length
       const beforeEvidence = evidence.length
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -216,19 +283,19 @@ export async function probeAuto(ctx, hostRequire) {
       }
       gates.push(gate)
       gateQueue.push(gate)
-      parent.followup(createUserMessage({ content: [{ type: 'text', text: `auto probe ${label}` }], source: { kind: 'user' } }))
+      actor.followup(createUserMessage({ content: [{ type: 'text', text: `auto probe ${label}` }], source: { kind: 'user' } }))
       await withTimeout(gate.entered, TURN_TIMEOUT_MS, `auto ${label} main request`)
-      expect(gate.sessionId === parentSessionId, `auto ${label}: gate paused ${JSON.stringify(gate.sessionId)}`)
+      expect(gate.sessionId === sessionId, `auto ${label}: gate paused ${JSON.stringify(gate.sessionId)}, expected ${JSON.stringify(sessionId)}`)
       const newCalls = calls.slice(beforeCalls)
       const judgeCalls = newCalls.filter(call => call.judge === true)
-      const mainCalls = newCalls.filter(call => call.sessionId === parentSessionId)
+      const mainCalls = newCalls.filter(call => call.sessionId === sessionId)
       const mainCall = mainCalls[0]
       const expectedRoute = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: expectedEffort }
       expect(mainCalls.length === 1, `auto ${label}: main calls ${mainCalls.length}, expected 1`)
       expectRoute(projectRoute(mainCall), expectedRoute, `auto ${label}: adapter`)
       expect(mainCall?.purpose === undefined, `auto ${label}: main call purpose ${JSON.stringify(mainCall?.purpose)}`)
-      if (manual) {
-        expect(judgeCalls.length === 0, `auto ${label}: manual takeover still made ${judgeCalls.length} judge call(s)`)
+      if (noJudge) {
+        expect(judgeCalls.length === 0, `auto ${label}: no-judge turn made ${judgeCalls.length} judge call(s)`)
       } else {
         expect(judgeCalls.length === 1, `auto ${label}: judge calls ${judgeCalls.length}, expected 1`)
         expect(judgeCalls[0]?.model === judgeModel, `auto ${label}: judge model ${judgeCalls[0]?.model}, expected ${judgeModel}`)
@@ -236,25 +303,26 @@ export async function probeAuto(ctx, hostRequire) {
         expect(newCalls.indexOf(judgeCalls[0]) < newCalls.indexOf(mainCall), `auto ${label}: judge call did not precede the main call`)
       }
       gate.release()
-      await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, `auto ${label} idle`)
-      const events = parent.session.snapshotEvents().slice(beforeEvents)
+      await withTimeout(actor.whenIdle(), TURN_TIMEOUT_MS, `auto ${label} idle`)
+      const events = actor.session.snapshotEvents().slice(beforeEvents)
       const headerEvent = events.find(event => event.type === 'request/header')
       const headerRoute = projectRoute(headerEvent?.data?.header?.config)
-      const turnEvidence = evidence.slice(beforeEvidence).filter(record => record.sessionId === parentSessionId)
+      const turnEvidence = evidence.slice(beforeEvidence).filter(record => record.sessionId === sessionId)
       const headerEvidence = turnEvidence.find(record => record.event === 'request/header')
       const streamEvidence = turnEvidence.find(record => record.event === 'llm/stream')
-      const current = projectRoute(parent.model.current())
+      const current = projectRoute(actor.model.current())
       expectRoute(headerRoute, expectedRoute, `auto ${label}: header`)
       expectRoute(projectRoute(headerEvidence), expectedRoute, `auto ${label}: header evidence`)
       expectRoute(projectRoute(streamEvidence), expectedRoute, `auto ${label}: stream evidence`)
       expect(current?.model === EXEC_MODEL, `auto ${label}: current model ${JSON.stringify(current?.model)}, expected ${EXEC_MODEL}`)
       const afterCalls = calls.slice(beforeCalls)
-      expect(afterCalls.filter(call => call.judge === true).length === (manual ? 0 : 1),
+      expect(afterCalls.filter(call => call.judge === true).length === (noJudge ? 0 : 1),
         `auto ${label}: extra judge call after the main request`)
-      expect(afterCalls.filter(call => call.sessionId === parentSessionId).length === 1,
+      expect(afterCalls.filter(call => call.sessionId === sessionId).length === 1,
         `auto ${label}: extra main call after idle`)
       turns.push({
-        label, manualTakeover: manual, expectedEffort, judgeModel: manual ? null : judgeModel,
+        label, actor: actorName, sessionId, sessionMode, manualTakeover,
+        expectedEffort: expectedEffort ?? null, judgeModel: noJudge ? null : judgeModel,
         judgeCalls: judgeCalls.map(call => ({ provider: call.provider, model: call.model, sessionId: call.sessionId ?? null, purpose: call.purpose ?? null })),
         mainCalls: mainCalls.map(call => ({ provider: call.provider, model: call.model, reasoningEffort: call.reasoningEffort ?? null })),
         header: headerRoute ?? null, stream: projectRoute(streamEvidence) ?? null, current: current ?? null,
@@ -262,15 +330,117 @@ export async function probeAuto(ctx, hostRequire) {
     }
 
     await setAuto(JUDGE_A)
-    await runTurn('auto-a', JUDGE_A, 'low')
+    await runTurn('auto-a', parent, parentSessionId, 'low', JUDGE_A)
     await setAuto(JUDGE_B)
-    await runTurn('auto-b', JUDGE_B, 'high')
+    await runTurn('auto-b', parent, parentSessionId, 'high', JUDGE_B)
 
     const beforeManual = calls.length
     parent.model.select({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'max' })
     await new Promise(resolve => setTimeout(resolve, MANUAL_SETTLE_MS))
     expect(calls.length === beforeManual, 'manual takeover selection triggered an LLM call')
-    await runTurn('manual', null, 'max', true)
+    await runTurn('manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
+
+    if (sessionSettingsAvailable) {
+      peerSessionId = `auto-probe-peer-${randomUUID()}`
+      const beforePeer = calls.length
+      peerHandle = await withTimeout(agents.create({
+        sessionId: peerSessionId,
+        agentOptions: { provider: MOCK_PROVIDER, model: EXEC_MODEL },
+        meta: { cwd: process.cwd() },
+      }), CREATE_TIMEOUT_MS, 'peer agent creation')
+      peer = peerHandle.agent
+      expect(calls.length === beforePeer, 'peer agent creation triggered an LLM call')
+
+      const globalBeforeSession = structuredClone(store.current())
+      const globalRevisionBeforeSession = store.revision()
+      const sessionSummary = value => (value !== null && typeof value === 'object'
+        ? { enabled: value.enabled ?? null, mainEffort: value.mainEffort ?? null }
+        : (value ?? null))
+      const globalSummary = () => ({
+        mainEffort: store.current().mainEffort ?? null,
+        autoJudgeModel: store.current().auto?.judgeModel?.model ?? null,
+        revision: store.revision(),
+      })
+      const readSession = async (label, id) => {
+        const result = await withTimeout(Promise.resolve().then(() => sessionSettings.getSession(id)), TURN_TIMEOUT_MS, `${label} getSession`)
+        return sessionSummary(result)
+      }
+      const setSession = async (label, id, patch) => {
+        const before = calls.length
+        await withTimeout(Promise.resolve().then(() => sessionSettings.setSession(id, patch)), TURN_TIMEOUT_MS, `${label} setSession`)
+        expect(calls.length === before, `${label}: setSession triggered an LLM call`)
+      }
+      const sessionReport = {
+        available: true,
+        initialMainEffort: initialConfig.mainEffort ?? null,
+        globalBefore: globalSummary(),
+        globalAfter: null,
+        globalUnchanged: false,
+        globalRevisionUnchanged: false,
+        aBefore: null,
+        aDisabled: null,
+        bEnabled: null,
+        aEnabled: null,
+        aManual: null,
+        aAuto: null,
+        bAfter: null,
+      }
+      sessionSettingsReport = sessionReport
+
+      sessionReport.aBefore = await readSession('A before session settings', parentSessionId)
+      await setSession('A disable', parentSessionId, { enabled: false })
+      sessionReport.aDisabled = await readSession('A disabled', parentSessionId)
+      expect(sessionReport.aDisabled?.enabled === false,
+        `A session after disable: ${JSON.stringify(sessionReport.aDisabled)}, expected enabled false`)
+
+      await setSession('B enable', peerSessionId, { enabled: true })
+      sessionReport.bEnabled = await readSession('B enabled', peerSessionId)
+      expect(sessionReport.bEnabled?.enabled === true && sessionReport.bEnabled?.mainEffort === 'dynamic',
+        `B session after enable: ${JSON.stringify(sessionReport.bEnabled)}, expected enabled dynamic`)
+      toolVisibility.aOff = await checkTools('A plugin tools disabled (B enabled)', parent, false)
+      toolVisibility.bOn = await checkTools('B plugin tools enabled', peer, true)
+
+      const aOffCurrent = projectRoute(parent.model.current())
+      await runTurn('a-disabled', parent, parentSessionId, aOffCurrent?.reasoningEffort, null, { actor: 'A', sessionMode: 'disabled' })
+      await runTurn('b-dynamic', peer, peerSessionId, 'high', JUDGE_B, { actor: 'B', sessionMode: 'dynamic' })
+
+      await setSession('A enable', parentSessionId, { enabled: true })
+      sessionReport.aEnabled = await readSession('A enabled', parentSessionId)
+      expect(sessionReport.aEnabled?.enabled === true && sessionReport.aEnabled?.mainEffort === 'dynamic',
+        `A session after enable: ${JSON.stringify(sessionReport.aEnabled)}, expected enabled dynamic`)
+      toolVisibility.aOn = await checkTools('A plugin tools re-enabled', parent, true)
+      await runTurn('a-default-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic' })
+
+      await setSession('A manual max', parentSessionId, { mainEffort: 'max' })
+      sessionReport.aManual = await readSession('A manual', parentSessionId)
+      expect(sessionReport.aManual?.enabled === true && sessionReport.aManual?.mainEffort === 'max',
+        `A session after manual: ${JSON.stringify(sessionReport.aManual)}, expected enabled max`)
+      await runTurn('a-session-manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
+
+      await setSession('A back to dynamic', parentSessionId, { mainEffort: 'dynamic' })
+      sessionReport.aAuto = await readSession('A back to dynamic', parentSessionId)
+      expect(sessionReport.aAuto?.enabled === true && sessionReport.aAuto?.mainEffort === 'dynamic',
+        `A session after dynamic: ${JSON.stringify(sessionReport.aAuto)}, expected enabled dynamic`)
+      await runTurn('a-session-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic' })
+
+      sessionReport.bAfter = await readSession('B after A toggles', peerSessionId)
+      expect(sessionReport.bAfter?.enabled === true && sessionReport.bAfter?.mainEffort === 'dynamic',
+        `B session after A toggles: ${JSON.stringify(sessionReport.bAfter)}, expected enabled dynamic`)
+      toolVisibility.bAfter = await checkTools('B plugin tools after A toggles', peer, true)
+
+      sessionReport.globalAfter = globalSummary()
+      sessionReport.globalUnchanged = isDeepStrictEqual(store.current(), globalBeforeSession)
+      sessionReport.globalRevisionUnchanged = store.revision() === globalRevisionBeforeSession
+      expect(sessionReport.globalUnchanged, 'session settings wrote the global config store')
+      expect(sessionReport.globalRevisionUnchanged, 'session settings bumped the global config revision')
+      expect(store.current().mainEffort === 'dynamic', `global mainEffort after session settings ${JSON.stringify(store.current().mainEffort)}, expected dynamic`)
+      const currentEntry = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
+      expect(currentEntry === entry && currentEntry?.fiber === pluginFiber && currentEntry?.fiber?.uid === pluginUid,
+        'plugin remounted after session settings')
+      expect(getConfigStore(currentEntry?.fiber?.ctx) === store, 'config store replaced after session settings')
+      expect(agents.get(parentSessionId) === parent && agents.get(peerSessionId) === peer,
+        'agents changed after session settings')
+    }
 
     let guardCheckBlocked = false
     try {
@@ -297,6 +467,9 @@ export async function probeAuto(ctx, hostRequire) {
     if (configChanged && entry !== undefined) {
       try { await entry.update({ config: structuredClone(initialConfig) }) } catch (error) { failures.push(`probe-auto config restore: ${errorMessage(error)}`) }
     }
+    if (peerHandle !== undefined) {
+      try { await withTimeout(peerHandle.dispose(), DISPOSE_TIMEOUT_MS, 'peer dispose') } catch (error) { failures.push(`probe-auto peer dispose: ${errorMessage(error)}`) }
+    }
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'parent dispose') } catch (error) { failures.push(`probe-auto parent dispose: ${errorMessage(error)}`) }
     }
@@ -310,6 +483,9 @@ export async function probeAuto(ctx, hostRequire) {
     pass: failures.length === 0,
     probe: 'main-auto',
     parent: { sessionId: parentSessionId ?? null, executionModel: EXEC_MODEL },
+    peer: { sessionId: peerSessionId ?? null, executionModel: EXEC_MODEL },
+    sessionSettings: sessionSettingsReport,
+    toolVisibility,
     turns,
     guard: {
       blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0),
@@ -318,8 +494,9 @@ export async function probeAuto(ctx, hostRequire) {
       auxiliaryBlocked: guard.auxiliaryBlocked,
     },
     notes: [
-      'Auto judge calls are independent no-sessionId calls; main execution calls are marked agent-loop requests for the parent session.',
+      'Auto judge calls are independent no-sessionId calls; main execution calls are marked agent-loop requests for the selected session.',
       'The probe waits for the actual main request at the mock adapter, then releases it and waits for idle; it does not rely on whenIdle() alone.',
+      'Session-scoped settings come from getSessionSettings(entry.fiber.ctx); A off/B on is checked at the actual tools surface, and the global ConfigStore is verified unchanged.',
       'No external provider or network; the mock adapter and global llm/stream guard keep all calls local.',
     ],
     failures,

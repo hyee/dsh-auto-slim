@@ -92,6 +92,59 @@ function createStore(initial = {}, { revisions = true } = {}) {
   return store
 }
 
+function createSessionStore(initial = {}, { manualFollow = true } = {}) {
+  let config = { ...initial }
+  const overrides = new Map()
+  const subscribers = new Set()
+  const manual = []
+  const manualSessions = new Set()
+  let offCalls = 0
+  const store = {
+    current() {
+      return config
+    },
+    effectiveConfig(sessionId) {
+      const override = overrides.get(sessionId)
+      const effective = override === undefined ? { ...config } : { ...config, ...override }
+      if (manualFollow && manualSessions.has(sessionId)) effective.mainEffort = 'follow'
+      return effective
+    },
+    subscribeSession(fn) {
+      if (typeof fn !== 'function') throw new TypeError('subscribeSession requires a function')
+      subscribers.add(fn)
+      return () => {
+        if (subscribers.delete(fn)) offCalls += 1
+      }
+    },
+    setManual(sessionId) {
+      manual.push(sessionId)
+      manualSessions.add(sessionId)
+    },
+    write(sessionId, patch) {
+      const next = { ...(overrides.get(sessionId) ?? {}), ...patch }
+      overrides.set(sessionId, next)
+      if (patch.mainEffort !== undefined || patch.enabled === true) manualSessions.delete(sessionId)
+      const effective = store.effectiveConfig(sessionId)
+      for (const fn of [...subscribers]) {
+        fn(sessionId, { enabled: effective.enabled, mainEffort: effective.mainEffort })
+      }
+    },
+    setGlobal(patch) {
+      config = { ...config, ...patch }
+    },
+    manualCalls() {
+      return manual.slice()
+    },
+    subscriberCount() {
+      return subscribers.size
+    },
+    offCalls() {
+      return offCalls
+    },
+  }
+  return store
+}
+
 function createLlm(handlers = {}) {
   const calls = []
   return {
@@ -128,6 +181,7 @@ function createAgent(host, options = {}) {
     depth,
     status = 'idle',
     current = { provider: 'provider-a', model: 'model-a' },
+    noCurrent = false,
     lifetime = new AbortController(),
     withSession = true,
     withModel = true,
@@ -136,7 +190,7 @@ function createAgent(host, options = {}) {
     onDeliver,
   } = options
 
-  let selection = current === undefined ? undefined : { ...current }
+  let selection = noCurrent || current === undefined ? undefined : { ...current }
   let currentStatus = status
   const delivered = []
   const selections = []
@@ -1175,6 +1229,328 @@ test('a volatile enabled=false during selection validation delivers the message 
   dispose()
 })
 
+test('one session switch drains only that Agent while the other keeps judging, and re-enable recovers', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const pendingA = deferred()
+  const pendingB = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'A1') return pendingA.promise
+    if (options.task === 'B1') return pendingB.promise
+    return selectionFromRoute(options, 'high')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: a.agent, source: 'startup' })
+  host.emit('agent/created', { agent: b.agent, source: 'startup' })
+
+  const aMessage = userMessage('A1')
+  const bMessage = userMessage('B1')
+  a.agent.followup(aMessage)
+  b.agent.followup(bMessage)
+  await until(() => resolver.calls.length === 2, 'both judgements did not start')
+  const aCall = resolver.calls.find(call => call.task === 'A1')
+  const bCall = resolver.calls.find(call => call.task === 'B1')
+  assert.equal(aCall.route.effort, 'dynamic')
+  assert.equal(bCall.route.effort, 'dynamic')
+
+  store.write('session-a', { enabled: false, mainEffort: 'dynamic' })
+  assert.equal(aCall.signal.aborted, true)
+  assert.equal(aCall.signal.reason?.kind, 'disabled')
+  assert.deepEqual(a.delivered.map(entry => entry.message), [aMessage])
+  assert.equal(bCall.signal.aborted, false, 'B must keep its pending judgement')
+  assert.equal(b.delivered.length, 0)
+  assert.deepEqual(store.manualCalls(), [])
+
+  pendingA.resolve(selectionFromRoute(aCall, 'high'))
+  pendingB.resolve(selectionFromRoute(bCall, 'high'))
+  await until(() => b.delivered.length === 1, 'B was not delivered after A was disabled')
+  await sleep(20)
+  assert.equal(a.selections.length, 0, 'A must not commit the old automatic selection')
+  assert.equal(a.delivered.length, 1, 'A must not be sent twice')
+  assert.deepEqual(b.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  }])
+
+  store.write('session-a', { enabled: true, mainEffort: 'dynamic' })
+  a.agent.followup(userMessage('A2'))
+  await until(() => a.delivered.length === 2, 're-enabled A did not run Auto')
+  assert.equal(resolver.calls.length, 3)
+  assert.equal(resolver.calls.at(-1).task, 'A2')
+  assert.equal(resolver.calls.at(-1).route.effort, 'dynamic')
+  assert.equal(a.selections.length, 1)
+  assert.equal(b.selections.length, 1)
+  assert.equal(b.delivered.length, 1)
+
+  dispose()
+  assert.equal(store.subscriberCount(), 0)
+  assert.equal(store.offCalls(), 1)
+})
+
+test('a per-session mainEffort choice changes only that Agent mode', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: a.agent, source: 'startup' })
+  host.emit('agent/created', { agent: b.agent, source: 'startup' })
+
+  store.write('session-a', { mainEffort: 'high' })
+  a.agent.followup(userMessage('A'))
+  b.agent.followup(userMessage('B'))
+  await until(() => a.delivered.length === 1 && b.delivered.length === 1, 'both session messages were not delivered')
+  const aCall = resolver.calls.find(call => call.task === 'A')
+  const bCall = resolver.calls.find(call => call.task === 'B')
+  assert.equal(aCall.route.effort, 'high')
+  assert.equal(bCall.route.effort, 'dynamic', 'B must keep the global dynamic default')
+  assert.deepEqual(store.manualCalls(), [])
+  dispose()
+})
+
+test('an external host selection stops only that Agent and re-enabling clears its manual stop', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const pendingA = deferred()
+  const pendingB = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'A1') return pendingA.promise
+    if (options.task === 'B1') return pendingB.promise
+    return selectionFromRoute(options, 'high')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: a.agent, source: 'startup' })
+  host.emit('agent/created', { agent: b.agent, source: 'startup' })
+
+  a.agent.followup(userMessage('A1'))
+  b.agent.followup(userMessage('B1'))
+  await until(() => resolver.calls.length === 2, 'judgements did not start')
+  const aCall = resolver.calls.find(call => call.task === 'A1')
+  const bCall = resolver.calls.find(call => call.task === 'B1')
+
+  const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
+  a.agent.model.select(manual)
+  assert.equal(aCall.signal.aborted, true)
+  assert.equal(aCall.signal.reason?.kind, 'manual')
+  assert.equal(bCall.signal.aborted, false, 'B must not be affected by A manual takeover')
+  assert.deepEqual(store.manualCalls(), ['session-a'])
+  await until(() => a.delivered.length === 1, 'A message was lost after manual takeover')
+
+  pendingA.resolve(selectionFromRoute(aCall, 'high'))
+  await sleep(20)
+  assert.deepEqual(a.selections, [manual], 'only the external manual selection may be recorded')
+  assert.equal(a.delivered.length, 1)
+
+  const callsBefore = resolver.calls.length
+  a.agent.followup(userMessage('A2'))
+  assert.equal(a.delivered.length, 2, 'manually stopped A must pass messages through')
+  assert.equal(resolver.calls.length, callsBefore)
+  assert.deepEqual(a.selections, [manual])
+
+  pendingB.resolve(selectionFromRoute(bCall, 'high'))
+  await until(() => b.delivered.length === 1, 'B was affected by A manual takeover')
+  assert.deepEqual(b.selections, [{
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  }])
+
+  // A manual takeover leaves the switch itself on; turning it off and on is
+  // the explicit re-enable that clears the stopped state for this session.
+  store.write('session-a', { enabled: false })
+  store.write('session-a', { enabled: true })
+  a.agent.followup(userMessage('A3'))
+  await until(() => a.delivered.length === 3, 're-enable did not resume A')
+  assert.equal(resolver.calls.length, callsBefore + 1)
+  assert.equal(resolver.calls.at(-1).task, 'A3')
+  assert.equal(resolver.calls.at(-1).route.effort, 'dynamic')
+  assert.deepEqual(a.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  })
+  assert.deepEqual(store.manualCalls(), ['session-a'], 'menu writes are not external manual changes')
+  dispose()
+})
+
+test('explicit Auto clears manual takeover even when the effective mode was already Auto', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore(
+    { enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } },
+    { manualFollow: false },
+  )
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+  assert.deepEqual(store.manualCalls(), ['session-a'])
+  fixture.agent.followup(userMessage('stopped'))
+  assert.equal(fixture.delivered.length, 1)
+  assert.equal(resolver.calls.length, 0)
+
+  store.write('session-a', { mainEffort: 'dynamic' })
+  fixture.agent.followup(userMessage('resumed'))
+  await until(() => fixture.delivered.length === 2, 'explicit Auto did not clear the manual stop')
+  assert.equal(resolver.calls.length, 1)
+  assert.equal(resolver.calls[0].route.effort, 'dynamic')
+  dispose()
+})
+
+test('council temporary selections and restores are not external manual takeovers', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const first = deferred()
+  const second = deferred()
+  const resolver = createResolver((options) => {
+    if (options.task === 'one') return first.promise
+    if (options.task === 'two') return second.promise
+    return selectionFromRoute(options, 'high')
+  })
+  let internal = false
+  const seenAgents = []
+  const dispose = mount(host, store, {
+    resolveEffort: resolver,
+    isInternalSelection(agent) {
+      seenAgents.push(agent)
+      return internal
+    },
+  })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('one'))
+  await until(() => resolver.calls.length === 1, 'judgement did not start')
+  const firstSignal = resolver.calls[0].signal
+
+  internal = true
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a' })
+  internal = false
+  assert.equal(firstSignal.aborted, false, 'an internal council selection must not cancel the judge')
+  assert.deepEqual(store.manualCalls(), [])
+  assert.equal(fixture.delivered.length, 0)
+  assert.deepEqual(fixture.agent.model.current(), { provider: 'provider-a', model: 'model-a' })
+
+  first.resolve(selectionFromRoute(resolver.calls[0], 'high'))
+  await until(() => fixture.delivered.length === 1, 'judgement did not finish after internal selections')
+  assert.deepEqual(fixture.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  })
+  assert.equal(seenAgents.length > 0, true)
+  assert.equal(seenAgents.every(agent => agent === fixture.agent), true)
+
+  fixture.agent.followup(userMessage('two'))
+  await until(() => resolver.calls.length === 2, 'second judgement did not start')
+  const secondSignal = resolver.calls[1].signal
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'max' })
+  assert.equal(secondSignal.aborted, true, 'a real external selection must still take over')
+  assert.deepEqual(store.manualCalls(), ['session-a'])
+  await until(() => fixture.delivered.length === 2, 'manual message was lost')
+  dispose()
+})
+
+test('the initial host model allocation and a repeated route do not stop Auto', async () => {
+  for (const variant of ['no-current', 'same-current', 'pre-attach']) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host, {
+      sessionId: 'session-a',
+      ...(variant === 'no-current' ? { noCurrent: true } : {}),
+    })
+    const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+    const dispose = mount(host, store, { resolveEffort: resolver })
+
+    const initial = { provider: 'provider-a', model: 'model-a' }
+    if (variant === 'pre-attach') fixture.agent.model.select(initial)
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    if (variant !== 'pre-attach') fixture.agent.model.select(initial)
+    assert.deepEqual(store.manualCalls(), [], `${variant}: initial assignment must not be manual`)
+
+    fixture.agent.followup(userMessage('task'))
+    await until(() => fixture.delivered.length === 1, `${variant}: Auto was stopped by initial assignment`)
+    assert.equal(resolver.calls.length, 1, variant)
+    assert.equal(resolver.calls[0].route.effort, 'dynamic', variant)
+    dispose()
+  }
+})
+
+test('a session-scoped store defaults an enabled config to dynamic and preserves explicit follow', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('default dynamic'))
+  await until(() => fixture.delivered.length === 1, 'the default dynamic session was not judged')
+  assert.equal(resolver.calls.length, 1)
+  assert.equal(resolver.calls[0].route.effort, 'dynamic')
+  assert.deepEqual(store.manualCalls(), [], 'the plugin own selection is not an external takeover')
+
+  store.write('session-a', { enabled: true, mainEffort: 'follow' })
+  const callsBefore = resolver.calls.length
+  fixture.agent.followup(userMessage('explicit follow'))
+  assert.equal(fixture.delivered.length, 2, 'explicit follow must pass through synchronously')
+  assert.equal(resolver.calls.length, callsBefore)
+  assert.equal(fixture.selections.length, 1)
+  assert.deepEqual(store.manualCalls(), [])
+  dispose()
+})
+
+test('the session-menu subscription is released on mount disposal', () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic' })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const dispose = mount(host, store, { resolveEffort: createResolver(() => ({ selection: {} })) })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+  assert.equal(store.subscriberCount(), 1)
+
+  dispose()
+  dispose()
+  assert.equal(store.subscriberCount(), 0)
+  assert.equal(store.offCalls(), 1)
+})
+
+test('a session settings store without current() is supported through effectiveConfig', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const backing = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const store = {
+    effectiveConfig: sessionId => backing.effectiveConfig(sessionId),
+    subscribeSession: fn => backing.subscribeSession(fn),
+    setManual: sessionId => backing.setManual(sessionId),
+  }
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('task'))
+  await until(() => fixture.delivered.length === 1, 'the session-only store did not judge its message')
+  assert.equal(resolver.calls.length, 1)
+  assert.equal(resolver.calls[0].route.effort, 'dynamic')
+  dispose()
+})
+
 test('mount disposal hands held messages to the host, aborts pending selection, restores methods and removes listeners', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()
@@ -1343,6 +1719,7 @@ test('mount validates its inputs', () => {
   assert.throws(() => mountMainEffort(null, store), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, null), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, { onJudge: 'x' }), TypeError)
+  assert.throws(() => mountMainEffort(host.ctx, store, { isInternalSelection: 'x' }), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, { resolveEffort: 'x' }), TypeError)
   assert.throws(() => mountMainEffort(host.ctx, store, null), TypeError)
 })
