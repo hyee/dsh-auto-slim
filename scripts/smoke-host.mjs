@@ -13,7 +13,8 @@
  * and mounted by the real host runProfile()/Loader. The child checks the
  * auto-slim entry, dispatches simulated subagent lifecycle events to
  * auto-slim/evidence (no real subagent is started), updates the temporary
- * entry config through the Loader, and runs probeRoute().
+ * entry config through the Loader, runs the real spawn-isolation probe, and
+ * runs probeRoute().
  */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -253,10 +254,10 @@ async function runParent(options) {
   }
   process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
   if (!pass) {
-    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, or route probe did not pass\n')
+    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, or route probe did not pass\n')
     process.exitCode = 1
   } else {
-    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, and route probe matched\n')
+    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, and route probe matched\n')
   }
 }
 
@@ -383,6 +384,7 @@ function failedResult(error) {
     entry: { id: null, name: null, fiberState: null, inject: [], missingServices: [] },
     evidenceProbe: { pass: false },
     configProbe: { pass: false },
+    spawnProbe: { pass: false },
     routeProbe: null,
     pass: false,
     error: error instanceof Error ? error.message : String(error),
@@ -412,14 +414,17 @@ async function runChild(hostRoot) {
     // and hostRequire and must contribute to the combined pass below.
     const { probeConfig } = await import('./probe-config.mjs')
     const configProbe = await probeConfig(booted.ctx, hostRequire)
+    const { probeSpawn } = await import('./probe-spawn.mjs')
+    const spawnProbe = await probeSpawn(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
     result = {
       entry: loaded.entry,
       evidenceProbe,
       configProbe,
+      spawnProbe,
       routeProbe,
-      pass: loaded.pass && evidenceProbe.pass && configProbe.pass && routeProbe?.pass === true,
+      pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass && routeProbe?.pass === true,
     }
   } catch (error) {
     result = failedResult(error)
