@@ -60,6 +60,15 @@ async function settleWithin(promise, milliseconds) {
     if (timer !== undefined) clearTimeout(timer)
   }
 }
+async function waitFor(predicate, milliseconds, label) {
+  const deadline = Date.now() + milliseconds
+  while (Date.now() < deadline) {
+    const value = predicate()
+    if (value !== undefined) return value
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`${label} timed out after ${milliseconds} ms`)
+}
 function roleRoute(config, role) {
   const scheme = config.schemes?.find(candidate => candidate.id === config.activeScheme) ?? config.schemes?.[0]
   const assignment = scheme?.specialists?.[role]
@@ -91,11 +100,13 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden) {
       calls.push({
         ...route,
         ...(typeof options?.sessionId === 'string' ? { sessionId: options.sessionId } : {}),
+        tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: JSON.stringify(options?.messages ?? []).includes(forbidden),
       })
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`spawn probe mock adapter received non-local provider "${String(options?.provider)}"`)
-      const gate = gateQueue.shift()
-      if (gate !== undefined) {
+      const gate = gateQueue[0]
+      if (gate !== undefined && options?.sessionId !== gate.skipSessionId) {
+        gateQueue.shift()
         gate.markEntered(options?.sessionId)
         await gate.awaitRelease
       }
@@ -123,9 +134,16 @@ export async function probeSpawn(ctx, hostRequire) {
   const evidence = []
   const gates = []
   const gateQueue = []
+  const dropGate = gate => {
+    const index = gateQueue.indexOf(gate)
+    if (index !== -1) gateQueue.splice(index, 1)
+  }
   const children = []
   const activations = []
+  const orchestratorExecutions = []
+  const pendingToolExecutions = []
   const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false }
+  let orchestratorToolAvailable = false
   let cancellation = null
   let parentHandle
   let parent
@@ -211,6 +229,40 @@ export async function probeSpawn(ctx, hostRequire) {
       if (route === undefined) throw new Error(`role ${ROLE} route is not explicit`)
       return route
     }
+    const inspectChildStart = (label, child, childId, expectedSelection, expectedEffective, readOnly = false, promptText) => {
+      const events = child.session.snapshotEvents()
+      const header = child.session.header
+      const selection = projectRoute(events.find(event => event.type === 'model/selection')?.data)
+      const childCalls = calls.filter(call => call.sessionId === childId)
+      const effective = projectRoute(childCalls[0])
+      const start = eventOf(childId, 'subagent/start')
+      const leaked = JSON.stringify(events).includes(parentPrivateText) || childCalls.some(call => call.leakedForbidden === true)
+      const tools = childCalls[0]?.tools ?? []
+      const forbiddenTools = tools.filter(name => !['read', 'glob', 'grep'].includes(name))
+      const promptVisible = promptText === undefined ? null : JSON.stringify(events).includes(promptText)
+      expect(header?.parentSession === parentSessionId, `${label}: parentSession ${JSON.stringify(header?.parentSession)} != ${JSON.stringify(parentSessionId)}`)
+      expectRoute(selection, expectedSelection, `${label}: model/selection`)
+      expectRoute(effective, expectedEffective, `${label}: adapter`)
+      expect(childCalls.length === 1, `${label}: adapter calls ${childCalls.length}, expected 1`)
+      expect(start?.parentSessionId === parentSessionId && start?.childId === childId
+        && start?.provider === 'spawn' && start?.local === true, `${label}: subagent/start evidence mismatch`)
+      expectRoute(projectRoute(eventOf(childId, 'request/header')), expectedEffective, `${label}: request/header evidence`)
+      expectRoute(projectRoute(eventOf(childId, 'llm/stream')), expectedEffective, `${label}: llm/stream evidence`)
+      expect(!leaked, `${label}: child carries the parent private message`)
+      if (readOnly) expect(tools.length > 0 && forbiddenTools.length === 0, `${label}: read-only tools ${JSON.stringify(tools)}`)
+      if (promptText !== undefined) expect(promptVisible === true, `${label}: child prompt is missing`)
+      return {
+        childId, parentSessionId: header?.parentSession ?? null, selection, effective, adapterCalls: childCalls.length,
+        ...(readOnly ? { tools, forbiddenTools } : {}),
+        ...(promptText !== undefined ? { promptVisible } : {}),
+        evidence: {
+          start: start ? { parentSessionId: start.parentSessionId, childId: start.childId, provider: start.provider, local: start.local } : null,
+          header: projectRoute(eventOf(childId, 'request/header')) ?? null,
+          stream: projectRoute(eventOf(childId, 'llm/stream')) ?? null,
+        },
+        privateMessageLeaked: leaked,
+      }
+    }
     const spawnAndInspect = async (label, route, expectedSelection, expectedEffective) => {
       const controller = new AbortController()
       const activation = await withTimeout(subagents.startActivation({
@@ -221,51 +273,122 @@ export async function probeSpawn(ctx, hostRequire) {
       const child = agents.get(activation.childId)
       if (child === undefined) throw new Error(`spawn ${label}: child agent not live after start`)
       const result = await withTimeout(activation.result, TURN_TIMEOUT_MS, `spawn ${label} result`)
-      const events = child.session.snapshotEvents()
-      const header = child.session.header
-      const selection = projectRoute(events.find(event => event.type === 'model/selection')?.data)
-      const childCalls = calls.filter(call => call.sessionId === activation.childId)
-      const effective = projectRoute(childCalls[0])
-      const start = eventOf(activation.childId, 'subagent/start')
+      const report = inspectChildStart(`spawn ${label}`, child, activation.childId, expectedSelection, expectedEffective)
       const end = eventOf(activation.childId, 'subagent/end')
-      const leaked = JSON.stringify(events).includes(parentPrivateText) || childCalls.some(call => call.leakedForbidden === true)
+      report.evidence.end = end ? { stopReason: end.stopReason } : null
       expect(result?.stopReason === 'completed', `spawn ${label}: result ${JSON.stringify(result?.stopReason)}, expected completed`)
-      expect(header?.parentSession === parentSessionId, `spawn ${label}: parentSession ${JSON.stringify(header?.parentSession)} != ${JSON.stringify(parentSessionId)}`)
-      expectRoute(selection, expectedSelection, `spawn ${label}: model/selection`)
-      expectRoute(effective, expectedEffective, `spawn ${label}: adapter`)
-      expect(childCalls.length === 1, `spawn ${label}: adapter calls ${childCalls.length}, expected 1`)
-      expect(start?.parentSessionId === parentSessionId && start?.childId === activation.childId, `spawn ${label}: subagent/start evidence mismatch`)
-      expect(end?.stopReason === 'completed', `spawn ${label}: subagent/end evidence mismatch`)
-      expectRoute(projectRoute(eventOf(activation.childId, 'request/header')), expectedEffective, `spawn ${label}: request/header evidence`)
-      expectRoute(projectRoute(eventOf(activation.childId, 'llm/stream')), expectedEffective, `spawn ${label}: llm/stream evidence`)
-      expect(!leaked, `spawn ${label}: child carries the parent private message`)
-      children.push({
-        label, childId: activation.childId, parentSessionId: header?.parentSession ?? null, selection, effective,
-        adapterCalls: childCalls.length, result: result?.stopReason ?? null,
-        evidence: {
-          start: start ? { parentSessionId: start.parentSessionId, childId: start.childId } : null,
-          end: end ? { stopReason: end.stopReason } : null,
-          header: projectRoute(eventOf(activation.childId, 'request/header')) ?? null,
-          stream: projectRoute(eventOf(activation.childId, 'llm/stream')) ?? null,
-        },
-        privateMessageLeaked: leaked,
+      expect(end?.stopReason === 'completed', `spawn ${label}: subagent/end ${JSON.stringify(end?.stopReason)}`)
+      children.push({ ...report, label, result: result?.stopReason ?? null })
+    }
+
+    const parentTools = parent.ctx.tools
+    let orchestratorTool
+    try {
+      orchestratorTool = parentTools?.get('orchestrator', parent) ?? parentTools?.get('orchestrator')
+    } catch (error) {
+      failures.push(`orchestrator tool lookup: ${errorMessage(error)}`)
+    }
+    orchestratorToolAvailable = orchestratorTool !== undefined && typeof parentTools?.execute === 'function'
+    expect(orchestratorToolAvailable, 'orchestrator tool is not mounted on the parent tools root')
+    const runOrchestrator = async (label, expectedSelection, expectedEffective) => {
+      if (!orchestratorToolAvailable) return
+      const args = { role: ROLE, prompt: `spawn probe orchestrator ${label}. Report only.`, description: `spawn-probe-orchestrator-${label}` }
+      const controller = new AbortController()
+      const entered = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      const gate = {
+        skipSessionId: parentSessionId,
+        sessionId: undefined,
+        entered: entered.promise,
+        awaitRelease: release.promise,
+        markEntered(sessionId) { gate.sessionId = sessionId; entered.resolve() },
+        release: release.resolve,
+      }
+      gates.push(gate)
+      gateQueue.push(gate)
+      const executePromise = parentTools.execute({
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        signal: controller.signal,
+        agent: parent,
+      }).then(value => ({ value }), error => ({ error }))
+      pendingToolExecutions.push(executePromise)
+      const gateWait = Promise.race([
+        gate.entered,
+        executePromise.then(outcome => outcome.error === undefined ? new Promise(() => {}) : Promise.reject(outcome.error)),
+      ])
+      try {
+        await withTimeout(gateWait, TURN_TIMEOUT_MS, `orchestrator ${label} child request`)
+      } catch (error) {
+        const settled = await settleWithin(executePromise, 0)
+        const result = settled.settled ? settled.value?.value?.results?.[0]?.result : undefined
+        if (settled.settled && settled.value?.error !== undefined) {
+          failures.push(`orchestrator ${label}: tool execute failed: ${errorMessage(settled.value.error)}`)
+        } else if (result?.isError) {
+          failures.push(`orchestrator ${label}: tool error: ${result.error?.message ?? 'unknown'}`)
+        } else {
+          failures.push(`orchestrator ${label}: ${errorMessage(error)}`)
+        }
+        dropGate(gate)
+        gate.release()
+        return
+      }
+      const childId = gate.sessionId
+      const child = agents.get(childId)
+      if (child === undefined) {
+        failures.push(`orchestrator ${label}: child agent not live after gate`)
+        dropGate(gate)
+        gate.release()
+        return
+      }
+      const startReport = inspectChildStart(`orchestrator ${label}`, child, childId, expectedSelection, expectedEffective, true, `spawn probe orchestrator ${label}`)
+      gate.release()
+      const outcome = await executePromise
+      const toolResult = outcome.value?.results?.[0]?.result
+      if (outcome.error !== undefined) failures.push(`orchestrator ${label}: tool execute failed: ${errorMessage(outcome.error)}`)
+      else if (toolResult === undefined) failures.push(`orchestrator ${label}: tool returned no result`)
+      else if (toolResult.isError) failures.push(`orchestrator ${label}: tool error: ${toolResult.error?.message ?? 'unknown'}`)
+      let end
+      try {
+        end = await waitFor(() => eventOf(childId, 'subagent/end'), TURN_TIMEOUT_MS, `orchestrator ${label} end`)
+      } catch (error) {
+        failures.push(`orchestrator ${label}: ${errorMessage(error)}`)
+      }
+      expect(end?.stopReason === 'completed', `orchestrator ${label}: subagent/end ${JSON.stringify(end?.stopReason)}`)
+      startReport.evidence.end = end ? { stopReason: end.stopReason } : null
+      const turnEnd = child.session.snapshotEvents().filter(event => event.type === 'turn/end').at(-1)?.data?.reason?.kind
+      expect(turnEnd === 'completed', `orchestrator ${label}: turn/end ${JSON.stringify(turnEnd)}`)
+      try {
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, `orchestrator ${label} parent idle`)
+      } catch (error) {
+        failures.push(`orchestrator ${label}: ${errorMessage(error)}`)
+      }
+      orchestratorExecutions.push({
+        label, ...startReport, args, terminal: end?.stopReason ?? null, turnEndReason: turnEnd ?? null,
+        toolResult: toolResult?.isError
+          ? { isError: true, error: toolResult.error?.message ?? null }
+          : { isError: false, receipt: toolResult?.value ?? null },
       })
     }
 
     const routeA = await updateRole(MODEL_A, 'default')
     expectRoute(routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, 'role route A')
     await spawnAndInspect('a', routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
+    await runOrchestrator('a', { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
     const routeB = await updateRole(MODEL_B, 'max')
     expectRoute(routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, 'role route B')
     await spawnAndInspect('b', routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
+    await runOrchestrator('b', { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
 
+    const allChildIds = [...children.map(child => child.childId), ...orchestratorExecutions.map(execution => execution.childId)]
     expect(agents.get(parentSessionId) === parent && parent.session.id === parentSessionId, 'parent agent or session changed after spawns')
-    expect(children.length === 2 && children[0].childId !== children[1].childId, 'two spawns did not produce distinct child ids')
+    expect(children.length === 2 && orchestratorExecutions.length === (orchestratorToolAvailable ? 2 : 0)
+      && new Set(allChildIds).size === allChildIds.length, 'spawn children did not have the expected distinct child ids')
 
     const cancelController = new AbortController()
     const entered = Promise.withResolvers()
     const release = Promise.withResolvers()
     const gate = {
+      skipSessionId: parentSessionId,
       sessionId: undefined,
       entered: entered.promise,
       awaitRelease: release.promise,
@@ -327,6 +450,9 @@ export async function probeSpawn(ctx, hostRequire) {
     for (const activation of activations) {
       try { await withTimeout(activation.dispose(), DISPOSE_TIMEOUT_MS, 'activation cleanup') } catch (error) { failures.push(`probe-spawn cleanup: ${errorMessage(error)}`) }
     }
+    for (const pending of pendingToolExecutions) {
+      try { await withTimeout(pending, DISPOSE_TIMEOUT_MS, 'orchestrator cleanup') } catch (error) { failures.push(`probe-spawn orchestrator cleanup: ${errorMessage(error)}`) }
+    }
     if (configChanged && entry !== undefined) {
       try { await entry.update({ config: structuredClone(initialConfig) }) } catch (error) { failures.push(`probe-spawn config restore: ${errorMessage(error)}`) }
     }
@@ -345,11 +471,13 @@ export async function probeSpawn(ctx, hostRequire) {
     parent: { sessionId: parentSessionId ?? null, privateMessageRecorded: parentPrivateRecorded },
     role: ROLE,
     children,
+    orchestrator: { toolAvailable: orchestratorToolAvailable, executions: orchestratorExecutions },
     cancellation,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
       'Role routes are read from the live ConfigStore and passed as agentOptions to startActivation; automatic role routing is not wired in this P0.5 plugin.',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
+      'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
     ],
     failures,
   }
