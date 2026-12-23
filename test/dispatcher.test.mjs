@@ -4181,7 +4181,7 @@ test('onProgress reports a pre-attempt capacity refusal without duplicating a le
   }])
 })
 
-test('onProgress reports a pre-attempt role route refusal with a fixed code', async () => {
+test('onProgress reports a pre-attempt role route refusal with its safe specific code', async () => {
   const progress = []
   const env = environment({
     config: makeConfig({}, false),
@@ -4201,8 +4201,107 @@ test('onProgress reports a pre-attempt role route refusal with a fixed code', as
     taskId: stableTaskId('dispatch-task', 'parent-1', requestId, 'spawn', 'explorer'),
     role: 'explorer',
     stage: 'failed',
-    reasonCode: 'ROLE_ROUTE_UNAVAILABLE',
+    reasonCode: 'ROLE_CONFIG_DISABLED',
   }])
+})
+
+test('onProgress maps every known roleRoutes refusal to its specific safe code', async () => {
+  const cases = [
+    {
+      label: 'disabled role',
+      options: { config: makeConfig({ explorer: assignment({ enabled: false }) }) },
+      code: 'ROLE_DISABLED',
+    },
+    {
+      label: 'missing scheme',
+      options: { config: { enabled: true, activeScheme: 'absent', schemes: [] } },
+      code: 'ROLE_SCHEME_MISSING',
+    },
+    {
+      label: 'missing role assignment',
+      options: {
+        config: { enabled: true, activeScheme: 'default', schemes: [{ id: 'default', specialists: {} }] },
+      },
+      code: 'ROLE_NOT_CONFIGURED',
+    },
+    {
+      label: 'invalid role assignment',
+      options: {
+        config: {
+          enabled: true,
+          activeScheme: 'default',
+          schemes: [{ id: 'default', specialists: { explorer: { enabled: true, model: { provider: 'p' }, effort: 'low' } } }],
+        },
+      },
+      code: 'ROLE_ROUTE_INVALID',
+    },
+    {
+      label: 'invalid inherited parent route',
+      options: {
+        config: makeConfig({ explorer: assignment({ model: 'inherit', effort: 'low' }) }),
+        parent: createParent({ route: {} }),
+      },
+      code: 'ROLE_PARENT_ROUTE_INVALID',
+    },
+    {
+      label: 'invalid configuration object',
+      options: { configs: [null] },
+      code: 'ROLE_CONFIG_INVALID',
+    },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const progress = []
+    const env = environment({
+      ...entry.options,
+      onProgress: event => { progress.push(event) },
+    })
+    const callId = `call-progress-route-${index}`
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Route failure ${entry.label}.`,
+      description: 'd',
+    }, undefined, EXEC_INFO.spawn(callId))
+
+    assert.equal(result.status, 'failed', entry.label)
+    assert.equal(result.code, entry.code, entry.label)
+    const requestId = stableTaskId('dispatch-request', 'parent-1', 'root-call-1', callId, 'spawn')
+    assert.deepEqual(progress, [{
+      parentId: 'parent-1',
+      taskId: stableTaskId('dispatch-task', 'parent-1', requestId, 'spawn', 'explorer'),
+      role: 'explorer',
+      stage: 'failed',
+      reasonCode: entry.code,
+    }], entry.label)
+  }
+})
+
+test('onProgress replaces unknown or unsafe route failure codes with a fixed fallback', async () => {
+  const progress = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => { progress.push(event) },
+  })
+  env.parent.model.current = () => {
+    const error = new Error('raw user text that must not become a progress reason')
+    error.code = 'RAW_UNTRUSTED_CODE'
+    throw error
+  }
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Unsafe route failure.',
+    description: 'd',
+  }, undefined, EXEC_INFO.spawn('call-progress-route-unsafe'))
+
+  // Existing public failure shape is preserved; only progress is mapped.
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'RAW_UNTRUSTED_CODE')
+  assert.equal(progress.length, 1)
+  assert.equal(progress[0].stage, 'failed')
+  assert.equal(progress[0].role, 'explorer')
+  assert.equal(progress[0].reasonCode, 'ROLE_ROUTE_UNAVAILABLE')
+  const serialized = JSON.stringify(progress)
+  assert.equal(serialized.includes('RAW_UNTRUSTED_CODE'), false)
+  assert.equal(serialized.includes('raw user text'), false)
 })
 
 test('onProgress reports a cancelled first dispatch before any ledger attempt', async () => {

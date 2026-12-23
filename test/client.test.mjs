@@ -804,8 +804,9 @@ test('progress separates multiple attempts, known past steps and unconfirmed out
   assert.ok(rows.includes('席位 epsilon · 已取消'))
   assert.ok(rows.includes('设计 · 重试中 · 第 2 次尝试'))
   assert.ok(rows.includes('审查 · 切换备选 · 备选 1'))
-  assert.ok(rows.includes('文献检索 · 已完成 · 第 3 次尝试 · 备选 2 · 曾等待 · 已判断'))
+  assert.ok(rows.includes('文献检索 · 已完成 · 第 3 次尝试 · 备选 2 · 曾等待 · 曾调用判断模型'))
   assert.match(textOf(view()), /Council synthesis · Unreconciled/)
+  assert.match(textOf(view()), /Waited · Judge model called/)
 })
 
 test('progress explains allowed reasons without echoing exceptions, unsupported codes or guessed causes', async t => {
@@ -872,7 +873,7 @@ test('progress reads only a visible bound session, aborts on hide or switch, and
   assert.equal(host.requests.length, 6)
 })
 
-test('progress polls active work only, backs off without stale execution, and stops for unreconciled work', async t => {
+function progressClock() {
   const timers = new Map()
   const clock = {
     setTimeout(fn, delay) { const id = {}; timers.set(id, { fn, delay }); return id },
@@ -885,6 +886,11 @@ test('progress polls active work only, backs off without stale execution, and st
     task.fn()
     return task.delay
   }
+  return { clock, timers, advance }
+}
+
+test('progress polls active work, backs off without stale execution, and stops on the first confirmed outcome', async t => {
+  const { clock, timers, advance } = progressClock()
   const host = fixture(t, undefined, clock)
   const view = running => host.progress('A', { running })
   async function reply(stage) {
@@ -916,9 +922,58 @@ test('progress polls active work only, backs off without stale execution, and st
   assert.ok(advance() > backoff)
   await reply('unreconciled')
   assert.match(textOf(view(false)), /Unreconciled/)
+  assert.equal(advance(), 2000)
+  await reply('completed')
+  assert.match(textOf(view(false)), /Oracle · Completed/)
   assert.equal(timers.size, 0)
   view(true)
   await reply('waiting')
+  host.closeDock()
+  assert.equal(timers.size, 0)
+  assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
+})
+
+test('progress limits idle rechecks even on errors; focus wakes them and visibility or unmount cancels them', async t => {
+  const { clock, timers, advance } = progressClock()
+  const window = new EventTarget()
+  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => true })
+  const host = fixture(t, undefined, { ...clock, window, document })
+  const view = () => host.progress('A')
+  const unknown = async () => {
+    host.requests.at(-1).reply({ sessionId: 'A', items: [{ id: '1', role: 'oracle', stage: 'unreconciled', attempt: 2 }] })
+    await setImmediate()
+    assert.match(textOf(view()), /Oracle · Unreconciled · Attempt 2/)
+    assert.doesNotMatch(textOf(view()), /Running|Completed/)
+  }
+  view()
+  await unknown()
+  for (const delay of [2000, 5000, 10000]) {
+    assert.equal(advance(), delay)
+    await unknown()
+  }
+  assert.equal(host.requests.length, 4)
+  assert.equal(timers.size, 0, 'passive checks must stop even if the record has not settled')
+  window.dispatchEvent(new Event('focus'))
+  await unknown()
+  assert.equal(advance(), 2000)
+  host.requests.at(-1).fail({ message: 'private' })
+  await setImmediate()
+  assert.equal(advance(), 5000, 'a failed check consumes one of the three attempts')
+  await unknown()
+  assert.equal(advance(), 10000)
+  host.requests.at(-1).fail()
+  await setImmediate()
+  assert.equal(timers.size, 0)
+  window.dispatchEvent(new Event('focus'))
+  await unknown()
+  document.hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(timers.size, 0)
+  assert.equal(view(), null)
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  await unknown()
+  assert.equal(timers.size, 1)
   host.closeDock()
   assert.equal(timers.size, 0)
   assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
@@ -937,7 +992,8 @@ test('progress never publishes contradictory or unidentified tasks as running', 
 })
 
 function usageReport(label = 'Model A') {
-  const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5, cacheHitRate: 0.5 }
+  const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5,
+    cacheReadReportedCalls: 5, cacheWriteReportedCalls: 5, cacheHitRate: 0.5 }
   return {
     totals: bucket, rootTotals: { ...bucket, totalTokens: 470 }, subagentTotals: { ...bucket, totalTokens: 402 },
     byModel: [{ label, ...bucket }], byEffort: [{ label: 'high', ...bucket }],
@@ -997,6 +1053,51 @@ test('usage handles malformed responses and reports a missing cache rate without
   assert.match(recovered, /Cache hit rate.*—/)
   assert.match(recovered, /Only reported usage is shown/)
   assert.doesNotMatch(recovered, /internal details/)
+})
+
+test('usage shows only reported cache values and withholds rates without complete coverage and input', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const data = usageReport()
+  const zero = { calls: 2, totalTokens: 8, inputTokens: 8, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cacheHitRate: 0 }
+  const full = { ...zero, cacheReadReportedCalls: 2, cacheWriteReportedCalls: 2 }
+  data.totals = { ...full, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0 }
+  data.byModel = [
+    { label: 'Legacy report', ...zero }, { label: 'Reported zero', ...full },
+    { label: 'No prompt', ...full, inputTokens: 0, outputTokens: 8 },
+    { label: 'No write field', ...full, cacheWriteReportedCalls: 0 },
+  ]
+  data.judges = [{ label: 'Judge', ...full, cacheReadReportedCalls: 0 }]
+  host.requests[0].reply(data)
+  await setImmediate()
+  const view = textOf(host.usage('A'))
+  const metrics = i => textOf(host.find('dl', null, i))
+  assert.match(view, /Total tokens8/)
+  assert.match(metrics(0), /Cache readNot reportedCache writeNot reportedCache hit rate—/)
+  assert.match(metrics(1), /Cache readNot reportedCache writeNot reportedCache hit rate—/)
+  assert.match(metrics(2), /Cache read0Cache write0Cache hit rate0%/)
+  assert.match(metrics(3), /Cache read0Cache write0Cache hit rate—/)
+  assert.match(metrics(4), /Cache read0Cache writeNot reportedCache hit rate—/)
+  assert.match(metrics(5), /Cache readNot reportedCache write0Cache hit rate—/)
+})
+
+test('usage marks partial cache reporting per field, also within a confirmed council seat', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const data = usageReport()
+  data.totals = { ...data.totals, cacheReadReportedCalls: 3 }
+  data.council = [{ ...data.subagentTotals, label: 'councillor-alpha', cacheWriteReportedCalls: 1, cacheWrite: 0 }]
+  host.requests[0].reply(data)
+  await setImmediate()
+  const initial = textOf(host.usage('A'))
+  assert.match(initial, /Total tokens872/)
+  assert.match(textOf(host.find('dl')), /Cache read400 · Partial: 3 \/ 5Cache write100Cache hit rate—/)
+  host.click('Agent')
+  host.usage('A')
+  host.find('label').children[0].onChange({ target: { checked: true } })
+  const view = textOf(host.usage('A', 'zh'))
+  assert.match(view, /席位 alpha.*缓存读取400缓存写入0 · 部分上报：1 \/ 5缓存命中率—/)
+  assert.equal(host.requests.length, 1)
 })
 
 test('usage distinguishes explicit zeros from absent reports, including mixed judge and reasoning coverage', async t => {

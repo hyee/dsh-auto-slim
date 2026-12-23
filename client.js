@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
       waiting: ['等待中', 'Waiting'], judging: ['判断中', 'Judging'], starting: ['启动中', 'Starting'], running: ['执行中', 'Running'],
       retrying: ['重试中', 'Retrying'], switching: ['切换备选', 'Switching models'], completed: ['已完成', 'Completed'],
       taskFailed: ['失败', 'Failed'], cancelled: ['已取消', 'Cancelled'], unreconciled: ['未对账', 'Unreconciled'],
-      attemptPrefix: ['第 ', 'Attempt '], attemptSuffix: [' 次尝试', ''], waited: ['曾等待', 'Waited'], judged: ['已判断', 'Judged'],
+      attemptPrefix: ['第 ', 'Attempt '], attemptSuffix: [' 次尝试', ''], waited: ['曾等待', 'Waited'], judged: ['曾调用判断模型', 'Judge model called'],
       whyCapacity: ['没有可用名额', 'No capacity available'], whyTimeout: ['等待名额超时', 'Timed out waiting for capacity'],
       whyJudge: ['判断超时', 'Judging timed out'], whyAborted: ['任务已中止', 'Task stopped'],
       whyCancel: ['未能确认取消', 'Cancellation not confirmed'], whyStart: ['未能启动', 'Could not start'],
@@ -121,8 +121,9 @@ window.__ModuleLoader__.load({
       inputTokens: ['未缓存输入', 'Uncached input'], outputTokens: ['输出', 'Output'], calls: ['已上报调用', 'Reported calls'],
       reasoningTokens: ['推理 Token', 'Reasoning tokens'], reasoningReportedCalls: ['上报推理的调用', 'Reasoning reported'],
       cacheRead: ['缓存读取', 'Cache read'], cacheWrite: ['缓存写入', 'Cache write'], cacheHitRate: ['缓存命中率', 'Cache hit rate'],
+      cachePartial: ['部分上报：', 'Partial: '],
       groupBy: ['用量分组', 'Group usage by'], byModel: ['模型', 'Model'], byEffort: ['推理强度', 'Effort'], byAgent: ['代理', 'Agent'],
-      filter: ['筛选分组', 'Filter groups'], usageHint: ['输出已含推理，推理用量仅列已上报部分。无可用输入时不计算命中率。筛选不改变总用量。', 'Output includes reasoning. Only reported reasoning is shown. Cache hit rate needs input tokens. Filters do not change totals.'],
+      filter: ['筛选分组', 'Filter groups'], usageHint: ['输出已含推理，推理用量仅列已上报部分。仅在有输入且缓存读写均完整上报时显示命中率。筛选不改变总用量。', 'Output includes reasoning. Only reported reasoning is shown. Cache hit rate requires input tokens and complete cache read and write reports. Filters do not change totals.'],
       judges: ['Auto 判断调用', 'Auto judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Shown separately, excluded from session totals.'],
       unreported: ['未上报', 'Not reported'], usageWarnings: ['部分记录无法统计，请以已上报的用量为准。', 'Some records could not be included. Only reported usage is shown.'],
       coverage: ['统计范围与缺报', 'Coverage and gaps'], noRange: ['未提供统计范围。', 'Coverage unavailable.'],
@@ -875,7 +876,12 @@ window.__ModuleLoader__.load({
         if (!eligible) { setSnapshot({}); return }
         const page = typeof document !== 'undefined' ? document : null
         const interval = 1800
-        let pending, timer, failures = 0
+        const checkDelays = [2000, 5000, 10000]
+        let pending, timer, failures = 0, checks = 0
+        // A late settlement can correct an unknown outcome. Recheck briefly, never mark it live.
+        function recheck() {
+          if (checks < checkDelays.length) timer = setTimeout(read, checkDelays[checks++])
+        }
         function stop() {
           clearTimeout(timer)
           pending?.abort()
@@ -884,6 +890,7 @@ window.__ModuleLoader__.load({
         function failed() {
           stop()
           setSnapshot({}) // Never leave a stale Running label on screen.
+          if (checks) return recheck()
           failures++
           if (running || failures <= 3) timer = setTimeout(read, Math.min(30000, interval * 2 ** failures))
         }
@@ -913,17 +920,24 @@ window.__ModuleLoader__.load({
             pending = null
             failures = 0
             setSnapshot({ sessionId, epoch, items })
-            if (running || items.some(live)) timer = setTimeout(read, interval)
+            if (running || items.some(live)) {
+              checks = 0
+              timer = setTimeout(read, interval)
+            } else if (items.some(item => item.stage === 'unreconciled')) recheck()
           } catch {
             if (pending === request) failed()
           }
         }
-        page?.addEventListener('visibilitychange', read)
-        window.addEventListener?.('focus', read)
+        function wake() {
+          checks = 0
+          void read()
+        }
+        page?.addEventListener('visibilitychange', wake)
+        window.addEventListener?.('focus', wake)
         void read()
         return () => {
-          page?.removeEventListener('visibilitychange', read)
-          window.removeEventListener?.('focus', read)
+          page?.removeEventListener('visibilitychange', wake)
+          window.removeEventListener?.('focus', wake)
           stop()
         }
       }, [sessionId, epoch, eligible, running])
@@ -952,7 +966,20 @@ window.__ModuleLoader__.load({
     const reported = bucket => Number.isSafeInteger(bucket.calls) && bucket.calls > 0
     function Metrics({ t, bucket }) {
       if (!reported(bucket)) return note(t('usageEmpty'))
+      const cacheFields = ['cacheRead', 'cacheWrite']
+      function cacheCount(field) {
+        const count = bucket[`${field}ReportedCalls`]
+        return Number.isSafeInteger(count) && count > 0 && count <= bucket.calls && Number.isFinite(bucket[field]) ? count : 0
+      }
       function metric(field) {
+        if (cacheFields.includes(field)) {
+          const count = cacheCount(field)
+          if (!count) return t('unreported')
+          if (count < bucket.calls) return h(React.Fragment, null, amount(bucket[field]),
+            h('small', null, ` · ${t('cachePartial')}${amount(count)} / ${amount(bucket.calls)}`))
+        }
+        if (field === 'cacheHitRate' && (!cacheFields.every(key => cacheCount(key) === bucket.calls) ||
+          !Number.isFinite(bucket.inputTokens) || bucket.inputTokens + bucket.cacheRead + bucket.cacheWrite <= 0)) return '—'
         if (field === 'reasoningTokens' && !(bucket.reasoningReportedCalls > 0)) return t('unreported')
         if (field === 'reasoningReportedCalls') return `${amount(bucket.reasoningReportedCalls)} / ${amount(bucket.calls)}`
         return amount(bucket[field], field === 'cacheHitRate')

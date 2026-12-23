@@ -1061,9 +1061,10 @@ test('private progress facts follow persisted attempt writes while public diagno
     { taskId, revision: 3, sessionId: 'parent-1' },
     async () => ({ ok: true, effort: 'high' }),
   ), { ok: true, effort: 'high' })
-  assert.deepEqual(progressEvents.at(-1), {
-    type: 'attempt.judge', taskId, attemptId: 'a1', parentId: 'parent-1',
-  })
+  assert.deepEqual(progressEvents.slice(1), [
+    { type: 'attempt.judge', taskId, attemptId: 'a1', parentId: 'parent-1' },
+    { type: 'attempt.judge-end', taskId, attemptId: 'a1', parentId: 'parent-1' },
+  ])
 
   assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
   assert.deepEqual(progressEvents.at(-1), {
@@ -1113,13 +1114,13 @@ test('private progress facts follow persisted attempt writes while public diagno
     childId,
     reason: 'child-error',
   })
-  assert.equal(progressEvents.length, 6)
+  assert.equal(progressEvents.length, 7)
 
   // Refused, stale, duplicate and unknown-attempt observations never emit.
   assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'failed', childId }), false)
   assert.equal(await ledger.observe({ taskId, attemptId: 'a9', state: 'running' }), false)
   assert.equal(await ledger.observe({ taskId: 'task-missing', attemptId: 'a1', state: 'admitted' }), false)
-  assert.equal(progressEvents.length, 6)
+  assert.equal(progressEvents.length, 7)
 
   // Existing public diagnostics keep their exact sanitized fields.
   for (const event of publicEvents) {
@@ -1250,7 +1251,7 @@ test('private progress failures, gate refusals and reopen facts are emitted with
     onProgress: event => reopenedEvents.push(event),
   })
   assert.deepEqual(await reopened.beginAttempt({
-    taskId: 'task-reopen', requestId: 'r2', parentId: 'p1', role: 'explorer',
+    taskId: 'task-reopen', requestId: 'r2', parentId: 'other-parent', role: 'oracle',
   }), { ok: false, reason: 'unreconciled' })
   assert.deepEqual(reopenedEvents, [{
     type: 'attempt.gate',
@@ -1258,6 +1259,7 @@ test('private progress failures, gate refusals and reopen facts are emitted with
     parentId: 'p1',
     role: 'explorer',
     reason: 'unreconciled',
+    attemptId: 'a1',
     attempt: 1,
     state: 'running',
   }])
@@ -1302,10 +1304,96 @@ test('throwing or rejecting private progress listeners never alter ledger result
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
-  assert.equal(progressEvents.length, 5)
+  assert.equal(progressEvents.length, 6)
   assert.equal(publicEvents.filter(event => event.type === 'task.recorded').length, 1)
   assert.equal(publicEvents.filter(event => event.type === 'auto.judge.used').length, 1)
   assert.equal(JSON.stringify(progressEvents).includes('SECRET_PROGRESS_SINK'), false)
   assert.throws(() => createTaskLedger(ctxFor(storage), { onProgress: 'nope' }), TypeError)
+  await ledger.close()
+})
+
+test('private judgement end facts follow the persisted outcome and propagate judge errors', async () => {
+  const storage = createStorage()
+  const progressEvents = []
+  const publicEvents = []
+  const judgementAtEnd = new Map()
+  const ledger = createTaskLedger(ctxFor(storage), {
+    recordEvent: event => publicEvents.push(event),
+    onProgress(event) {
+      progressEvents.push(event)
+      if (event.type === 'attempt.judge-end') {
+        judgementAtEnd.set(event.taskId, recordOf(storage, event.taskId)?.judgement?.status)
+      }
+    },
+  })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'judge-end-ok', requestId: 'r1', parentId: 'p1', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await ledger.observe({ taskId: 'judge-end-ok', attemptId: 'a1', state: 'admitted' }), true)
+
+  let started
+  const startedPromise = new Promise(resolve => { started = resolve })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const pending = ledger.judgeOnce({ taskId: 'judge-end-ok', revision: 2 }, async () => {
+    started()
+    await gate
+    return { ok: true, effort: 'low' }
+  })
+  await startedPromise
+  assert.equal(progressEvents.at(-1).type, 'attempt.judge')
+  assert.equal(progressEvents.some(event => event.type === 'attempt.judge-end'), false)
+  release()
+  assert.deepEqual(await pending, { ok: true, effort: 'low' })
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.judge-end', taskId: 'judge-end-ok', attemptId: 'a1', parentId: 'p1',
+  })
+  assert.equal(judgementAtEnd.get('judge-end-ok'), 'done')
+
+  const cachedBefore = progressEvents.length
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'judge-end-ok', revision: 3 }, async () => {
+    throw new Error('cached judge must not run')
+  }), { ok: true, effort: 'low' })
+  assert.equal(progressEvents.length, cachedBefore, 'a cached judgement emits no private judge facts')
+
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'judge-end-throw', requestId: 'r2', parentId: 'p1', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await ledger.observe({ taskId: 'judge-end-throw', attemptId: 'a1', state: 'admitted' }), true)
+  await assert.rejects(ledger.judgeOnce({ taskId: 'judge-end-throw', revision: 2 }, async () => {
+    throw new Error('judge exploded')
+  }), /judge exploded/)
+  assert.deepEqual(progressEvents.at(-1), {
+    type: 'attempt.judge-end', taskId: 'judge-end-throw', attemptId: 'a1', parentId: 'p1',
+  })
+  assert.equal(judgementAtEnd.get('judge-end-throw'), 'failed')
+  assert.equal(JSON.stringify(progressEvents).includes('judge exploded'), false)
+  assert.equal(publicEvents.filter(event => event.type === 'auto.judge.used'
+    && event.taskId === 'judge-end-ok').length, 1)
+  assert.equal(publicEvents.filter(event => event.type === 'auto.judge.used'
+    && event.taskId === 'judge-end-throw').length, 1)
+  await ledger.close()
+})
+
+test('an unreconciled gate never attaches a persisted attempt without identity to the refused request', async () => {
+  const storage = createStorage()
+  const events = []
+  const ledger = createTaskLedger(ctxFor(storage), { onProgress: event => events.push(event) })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'no-identity', requestId: 'r1',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await ledger.observe({ taskId: 'no-identity', attemptId: 'a1', state: 'unreconciled' }), true)
+  events.length = 0
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'no-identity', requestId: 'r2', parentId: 'refused-parent', role: 'oracle',
+  }), { ok: false, reason: 'unreconciled' })
+  assert.deepEqual(events, [{
+    type: 'attempt.gate',
+    taskId: 'no-identity',
+    reason: 'unreconciled',
+    attemptId: 'a1',
+    attempt: 1,
+    state: 'unreconciled',
+  }])
   await ledger.close()
 })

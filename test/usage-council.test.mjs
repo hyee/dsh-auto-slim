@@ -11,7 +11,9 @@ import { createUsageHandler } from '../lib/usage-api.js'
 const T0 = 1_700_000_000_000
 const BUCKET_KEYS = [
   'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
-  'reasoningTokens', 'reasoningReportedCalls', 'totalTokens', 'cacheHitRate', 'calls',
+  'reasoningTokens', 'reasoningReportedCalls',
+  'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+  'totalTokens', 'cacheHitRate', 'calls',
 ]
 
 function header(id, extra = {}) {
@@ -206,6 +208,8 @@ test('council rows trust only registered roles whose parent matches the durable 
       outputTokens: 1,
       reasoningTokens: 0,
       reasoningReportedCalls: 0,
+      cacheReadReportedCalls: 0,
+      cacheWriteReportedCalls: 0,
       totalTokens: 3,
       cacheHitRate: 0,
       calls: 1,
@@ -219,6 +223,8 @@ test('council rows trust only registered roles whose parent matches the durable 
       outputTokens: 20,
       reasoningTokens: 0,
       reasoningReportedCalls: 0,
+      cacheReadReportedCalls: 0,
+      cacheWriteReportedCalls: 0,
       totalTokens: 60,
       cacheHitRate: 0,
       calls: 2,
@@ -232,6 +238,8 @@ test('council rows trust only registered roles whose parent matches the durable 
       outputTokens: 0,
       reasoningTokens: 0,
       reasoningReportedCalls: 0,
+      cacheReadReportedCalls: 0,
+      cacheWriteReportedCalls: 0,
       totalTokens: 0,
       cacheHitRate: null,
       calls: 0,
@@ -402,5 +410,155 @@ test('evicted role registrations are not reused as stale council attribution', a
     ['councillor-beta', 8, 1],
   ])
   assert.equal(report.totals.totalTokens, 20)
+  tracker.dispose()
+})
+
+test('cache reporting counts distinguish explicit zero, partial and missing usage in every bucket', async () => {
+  const rootId = 'cache-root'
+  const bucket = ({
+    inputTokens = 0,
+    cacheRead = 0,
+    cacheWrite = 0,
+    outputTokens = 0,
+    reasoningTokens = 0,
+    reasoningReportedCalls = 0,
+    cacheReadReportedCalls = 0,
+    cacheWriteReportedCalls = 0,
+    calls = 0,
+  }) => {
+    const promptTokens = inputTokens + cacheRead + cacheWrite
+    return {
+      inputTokens,
+      cacheRead,
+      cacheWrite,
+      outputTokens,
+      reasoningTokens,
+      reasoningReportedCalls,
+      cacheReadReportedCalls,
+      cacheWriteReportedCalls,
+      totalTokens: promptTokens + outputTokens,
+      cacheHitRate: promptTokens > 0 ? cacheRead / promptTokens : null,
+      calls,
+    }
+  }
+  const host = makeHost([
+    {
+      header: header(rootId),
+      events: [
+        requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+        // Explicit zero cache fields are reported values.
+        assistantMessage(1, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }),
+        // Partial: cacheRead explicit zero, cacheWrite absent.
+        assistantMessage(2, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }),
+        catalog(3, 'seat-cache', 'councillor-alpha'),
+        catalog(4, 'seat-cache-2', 'spoof-alpha'),
+      ],
+    },
+    childRecord('seat-cache', rootId, [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      // Like the independent synthesizer example: only input/output reported.
+      assistantMessage(1, { inputTokens: 2, outputTokens: 1 }),
+      // Partial: cacheRead reported, cacheWrite absent.
+      assistantMessage(2, { inputTokens: 3, outputTokens: 2, cacheReadTokens: 4 }),
+      missingUsageMessage(3),
+    ]),
+    childRecord('seat-cache-2', rootId, [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }),
+    ]),
+  ])
+  const tracker = createUsageTracker(host.ctx)
+  tracker.onRole({ childId: 'seat-cache', role: 'councillor-alpha', parentId: rootId })
+  tracker.onRole({ childId: 'seat-cache-2', role: 'councillor-alpha', parentId: rootId })
+  tracker.onJudge({
+    sessionId: rootId,
+    provider: 'j',
+    model: 'm',
+    usage: { inputTokens: 1, outputTokens: 1 },
+  })
+  tracker.onJudge({
+    sessionId: 'seat-cache',
+    provider: 'j',
+    model: 'm',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  })
+  tracker.onJudge({ sessionId: 'seat-cache-2', provider: 'j', model: 'm' })
+
+  const handle = createUsageHandler(tracker)
+  const response = await handle(new Request(
+    `http://localhost/api/dsh-auto-slim/usage?sessionId=${rootId}`,
+  ))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+
+  const rootBucket = bucket({
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheReadReportedCalls: 2,
+    cacheWriteReportedCalls: 1,
+    calls: 2,
+  })
+  const seatBucket = bucket({
+    inputTokens: 6,
+    cacheRead: 4,
+    outputTokens: 3,
+    cacheReadReportedCalls: 2,
+    cacheWriteReportedCalls: 1,
+    calls: 3,
+  })
+  const totalBucket = bucket({
+    inputTokens: 16,
+    cacheRead: 4,
+    outputTokens: 8,
+    cacheReadReportedCalls: 4,
+    cacheWriteReportedCalls: 2,
+    calls: 5,
+  })
+
+  assert.deepEqual(body.rootTotals, rootBucket)
+  assert.deepEqual(body.subagentTotals, seatBucket)
+  assert.deepEqual(body.totals, totalBucket)
+  // cacheHitRate stays the existing arithmetic; the new counts reveal when it
+  // was computed from unreported cache fields (synthesizer-style partial).
+  assert.equal(body.rootTotals.cacheHitRate, 0)
+  assert.equal(body.rootTotals.cacheReadReportedCalls, 2)
+  assert.equal(body.rootTotals.cacheWriteReportedCalls, 1)
+  assert.equal(body.totals.cacheHitRate, 4 / 20)
+
+  assert.deepEqual(body.byModel, [{ label: 'p/m', ...totalBucket }])
+  assert.deepEqual(body.byEffort, [{ label: 'high', ...totalBucket }])
+  assert.deepEqual(body.byAgent, [
+    { label: 'councillor-alpha', ...seatBucket },
+    { label: 'main', ...rootBucket },
+  ])
+  assert.deepEqual(body.council, [
+    { label: 'councillor-alpha', ...seatBucket, unreported: 1 },
+  ])
+  assert.deepEqual(body.judges, [{
+    label: 'j/m',
+    ...bucket({
+      inputTokens: 2,
+      outputTokens: 2,
+      cacheReadReportedCalls: 1,
+      cacheWriteReportedCalls: 1,
+      calls: 2,
+    }),
+    unreported: 1,
+  }])
+
+  // Every group row carries both counts; explicit zeros counted, omissions not.
+  for (const row of [
+    body.byModel[0],
+    body.byEffort[0],
+    ...body.byAgent,
+    ...body.council,
+    ...body.judges,
+  ]) {
+    assert.equal(typeof row.cacheReadReportedCalls, 'number')
+    assert.equal(typeof row.cacheWriteReportedCalls, 'number')
+  }
+  assert.equal(body.council[0].cacheReadReportedCalls, 2)
+  assert.equal(body.council[0].cacheWriteReportedCalls, 1)
+  assert.equal(body.council[0].calls, 3)
   tracker.dispose()
 })

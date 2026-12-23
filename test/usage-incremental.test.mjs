@@ -244,9 +244,9 @@ test('live reports fold only new tails, keep attribution across reports, and ski
   assert.equal(host.calls.listSessions, 0)
   assert.equal(host.calls.listDescendants, 1)
   assert.deepEqual(first.byEffort, [
-    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 18, cacheHitRate: 0, calls: 2 },
-    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 10, cacheHitRate: 0, calls: 1 },
-    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, totalTokens: 25, cacheHitRate: 0, calls: 1 },
+    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 18, cacheHitRate: 0, calls: 2 },
+    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 10, cacheHitRate: 0, calls: 1 },
+    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 25, cacheHitRate: 0, calls: 1 },
   ])
 
   // Only the live tail is requested; the cold child/grandchild stay cached.

@@ -457,6 +457,9 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   })
   tracker.onLedgerEvent(state(started, { state: 'succeeded', childId: 'child-s' }))
   assert.equal(itemOf(tracker, 's1', started).stage, 'unreconciled')
+  host.emit('subagent/start', { id: 'child-s', parentSessionId: 's1', runId: 'run-s-late' })
+  assert.equal(itemOf(tracker, 's1', started).stage, 'unreconciled',
+    'a persistence-degraded item is never revived by a host start')
 
   // An attempt-creation persistence failure degrades to a failed item.
   const neverCreated = digest('persist-create')
@@ -608,7 +611,7 @@ test('the real task ledger and progress tracker project a verified delegation en
       ok: true, effort: 'high',
     })), { ok: true, effort: 'high' })
     assert.deepEqual(tracker.snapshot(parentId).items, [{
-      id: taskId, role: 'explorer', stage: 'judging', attempt: 1, judged: true,
+      id: taskId, role: 'explorer', stage: 'starting', attempt: 1, judged: true,
     }])
 
     assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
@@ -726,6 +729,271 @@ test('a pre-opened council seat leaves waiting when its real admission is grante
       id: taskId, role: 'councillor-beta', stage: 'starting', attempt: 1, waited: true,
     }])
     assert.equal(tracker.snapshot(parentId).items[0].stage === 'waiting', false)
+  } finally {
+    await ledger.close()
+    tracker.dispose()
+  }
+})
+
+test('a replayed request never rewrites the real role, waiting layer, or reconciled outcome', async () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const ledger = createTaskLedger(host.ctx, { onProgress: tracker.onLedgerEvent })
+  const parentId = 'probe'
+  const otherParent = 'other-parent'
+  const taskId = stableTaskId('replay-probe')
+  const role = 'councillor-beta'
+  const childId = 'child-replay'
+  try {
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    tracker.onProgress({ parentId, taskId, role, stage: 'waiting', attempt: 1 })
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'waiting', attempt: 1, waited: true,
+    })
+
+    // Replaying the same logical task under another role is refused while active.
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req-replay', parentId, role: 'councillor-alpha', scopeKeys: [],
+    }), { ok: false, reason: 'attempt-active' })
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'waiting', attempt: 1, waited: true,
+    })
+    assert.deepEqual(tracker.snapshot(otherParent), { sessionId: otherParent, items: [] })
+
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'starting', attempt: 1, waited: true,
+    })
+    host.emit('subagent/start', {
+      id: childId, parentSessionId: parentId, runId: 'run-replay-1', provider: 'spawn', local: true,
+    })
+    assert.equal(await ledger.observe({
+      taskId, attemptId: 'a1', state: 'dispatched', childId,
+    }), true)
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'running', attempt: 1, waited: true,
+    })
+    assert.equal(await ledger.observe({
+      taskId, attemptId: 'a1', state: 'unreconciled', childId, reason: 'started-before-reject',
+    }), true)
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'unreconciled', attempt: 1, reasonCode: 'started-before-reject', waited: true,
+    })
+
+    // A late matching start cannot revive an unreconciled attempt.
+    host.emit('subagent/start', {
+      id: childId, parentSessionId: parentId, runId: 'run-replay-2', provider: 'spawn', local: true,
+    })
+    assert.equal(itemOf(tracker, parentId, taskId).stage, 'unreconciled')
+
+    // A replay from another session and role is refused without attaching there.
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req-other', parentId: otherParent, role: 'councillor-alpha', scopeKeys: [],
+    }), { ok: false, reason: 'unreconciled' })
+    assert.deepEqual(tracker.snapshot(otherParent), { sessionId: otherParent, items: [] })
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'unreconciled', attempt: 1, reasonCode: 'started-before-reject', waited: true,
+    })
+
+    // Only the same persisted attempt's terminal fact reconciles the item.
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'succeeded', childId }), true)
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'completed', attempt: 1, waited: true,
+    })
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req', parentId, role: 'councillor-alpha', scopeKeys: [],
+    }), { ok: false, reason: 'duplicate' })
+    assert.deepEqual(itemOf(tracker, parentId, taskId), {
+      id: taskId, role, stage: 'completed', attempt: 1, waited: true,
+    })
+  } finally {
+    await ledger.close()
+    tracker.dispose()
+  }
+})
+
+test('a reopened progress tracker restores only the persisted attempt identity', async () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const ledger = createTaskLedger(host.ctx, { onProgress: tracker.onLedgerEvent })
+  const parentId = 'real-parent'
+  const stranger = 'stranger-session'
+  const role = 'councillor-gamma'
+  const taskId = stableTaskId('reopen-progress')
+  const childId = 'child-reopen'
+  let next
+  try {
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req1', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
+    assert.equal(await ledger.observe({
+      taskId, attemptId: 'a1', state: 'dispatched', childId,
+    }), true)
+    assert.equal(await ledger.observe({
+      taskId, attemptId: 'a1', state: 'unreconciled', childId, reason: 'cancel-unconfirmed',
+    }), true)
+
+    tracker.dispose()
+    next = createProgressTracker(host.ctx)
+    assert.equal(createTaskLedger(host.ctx, { onProgress: next.onLedgerEvent }), ledger)
+    assert.deepEqual(next.snapshot(parentId), { sessionId: parentId, items: [] })
+
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, requestId: 'req2', parentId: stranger, role: 'oracle', scopeKeys: [],
+    }), { ok: false, reason: 'unreconciled' })
+    assert.deepEqual(next.snapshot(stranger), { sessionId: stranger, items: [] })
+    assert.deepEqual(next.snapshot(parentId), {
+      sessionId: parentId,
+      items: [{
+        id: taskId, role, stage: 'unreconciled', attempt: 1, reasonCode: 'cancel-unconfirmed',
+      }],
+    })
+
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'succeeded', childId }), true)
+    assert.deepEqual(next.snapshot(parentId), {
+      sessionId: parentId,
+      items: [{ id: taskId, role, stage: 'completed', attempt: 1 }],
+    })
+
+    // A persisted attempt with no parent or role cannot be attached to the
+    // refused request's session.
+    const orphanTask = stableTaskId('missing-identity')
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: orphanTask, requestId: 'm1', scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: orphanTask, attemptId: 'a1', state: 'unreconciled' }), true)
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: orphanTask, requestId: 'm2', parentId: stranger, role: 'oracle', scopeKeys: [],
+    }), { ok: false, reason: 'unreconciled' })
+    assert.deepEqual(next.snapshot(stranger), { sessionId: stranger, items: [] })
+  } finally {
+    await ledger.close()
+    next?.dispose()
+  }
+})
+
+test('judging ends when the real judgement settles or throws, not only at dispatch', async () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const ledger = createTaskLedger(host.ctx, { onProgress: tracker.onLedgerEvent })
+  const parentId = 'parent-judge'
+  const role = 'explorer'
+  const okTask = stableTaskId('judge-settles')
+  const failTask = stableTaskId('judge-throws')
+  try {
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: okTask, requestId: 'r1', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: okTask, attemptId: 'a1', state: 'admitted' }), true)
+    let started
+    const startedPromise = new Promise(resolve => { started = resolve })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    const pending = ledger.judgeOnce({ taskId: okTask, revision: 1, sessionId: parentId }, async () => {
+      started()
+      await gate
+      return { ok: true, effort: 'low' }
+    })
+    await startedPromise
+    assert.deepEqual(itemOf(tracker, parentId, okTask), {
+      id: okTask, role, stage: 'judging', attempt: 1, judged: true,
+    })
+    release()
+    assert.deepEqual(await pending, { ok: true, effort: 'low' })
+    assert.deepEqual(itemOf(tracker, parentId, okTask), {
+      id: okTask, role, stage: 'starting', attempt: 1, judged: true,
+    })
+
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: failTask, requestId: 'r2', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: failTask, attemptId: 'a1', state: 'admitted' }), true)
+    await assert.rejects(ledger.judgeOnce({ taskId: failTask, revision: 1, sessionId: parentId }, async () => {
+      throw new Error('SECRET_JUDGE_FAILURE')
+    }), /SECRET_JUDGE_FAILURE/)
+    assert.deepEqual(itemOf(tracker, parentId, failTask), {
+      id: failTask, role, stage: 'starting', attempt: 1, judged: true,
+    })
+    assert.equal(JSON.stringify(tracker.snapshot(parentId)).includes('SECRET'), false)
+  } finally {
+    await ledger.close()
+    tracker.dispose()
+  }
+})
+
+test('unnumbered early failures never replace a confirmed outcome while a numbered second wait still ends', async () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const ledger = createTaskLedger(host.ctx, { onProgress: tracker.onLedgerEvent })
+  const parentId = 'parent-wait'
+  const role = 'fixer'
+  const failedTask = stableTaskId('wait-failed')
+  const cancelledTask = stableTaskId('wait-cancelled')
+  try {
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: failedTask, requestId: 'req-f', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: failedTask, attemptId: 'a1', state: 'admitted' }), true)
+    assert.equal(await ledger.observe({
+      taskId: failedTask, attemptId: 'a1', state: 'failed', reason: 'preflight-failed',
+    }), true)
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'failed', attempt: 1, reasonCode: 'preflight-failed',
+    })
+
+    // Unnumbered early refusals must not replace the confirmed failed attempt.
+    tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'failed', reasonCode: 'NO_CAPACITY' })
+    tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'cancelled', reasonCode: 'aborted' })
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'failed', attempt: 1, reasonCode: 'preflight-failed',
+    })
+
+    // A legitimate numbered second wait still appears and can settle.
+    tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'waiting', attempt: 2 })
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'waiting', attempt: 2, waited: true,
+    })
+    tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'starting', attempt: 2 })
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'starting', attempt: 2, waited: true,
+    })
+    tracker.onProgress({
+      parentId, taskId: failedTask, role, stage: 'failed', attempt: 2, reasonCode: 'NO_CAPACITY',
+    })
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'failed', attempt: 2, reasonCode: 'NO_CAPACITY', waited: true,
+    })
+    // A later unnumbered refusal cannot replace the numbered second outcome.
+    tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'failed', reasonCode: 'CAPACITY_UNAVAILABLE' })
+    assert.deepEqual(itemOf(tracker, parentId, failedTask), {
+      id: failedTask, role, stage: 'failed', attempt: 2, reasonCode: 'NO_CAPACITY', waited: true,
+    })
+
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: cancelledTask, requestId: 'req-c', parentId, role, scopeKeys: [],
+    }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: cancelledTask, attemptId: 'a1', state: 'admitted' }), true)
+    assert.equal(await ledger.observe({
+      taskId: cancelledTask, attemptId: 'a1', state: 'cancelled', reason: 'aborted',
+    }), true)
+    assert.deepEqual(itemOf(tracker, parentId, cancelledTask), {
+      id: cancelledTask, role, stage: 'cancelled', attempt: 1, reasonCode: 'aborted',
+    })
+    tracker.onProgress({ parentId, taskId: cancelledTask, role, stage: 'failed', reasonCode: 'NO_CAPACITY' })
+    tracker.onProgress({ parentId, taskId: cancelledTask, role, stage: 'cancelled', reasonCode: 'NO_CAPACITY' })
+    assert.deepEqual(itemOf(tracker, parentId, cancelledTask), {
+      id: cancelledTask, role, stage: 'cancelled', attempt: 1, reasonCode: 'aborted',
+    })
+    tracker.onProgress({ parentId, taskId: cancelledTask, role, stage: 'waiting', attempt: 2 })
+    tracker.onProgress({
+      parentId, taskId: cancelledTask, role, stage: 'cancelled', attempt: 2, reasonCode: 'COUNCIL_ABORTED',
+    })
+    assert.deepEqual(itemOf(tracker, parentId, cancelledTask), {
+      id: cancelledTask, role, stage: 'cancelled', attempt: 2, reasonCode: 'COUNCIL_ABORTED', waited: true,
+    })
   } finally {
     await ledger.close()
     tracker.dispose()
