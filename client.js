@@ -88,6 +88,7 @@ window.__ModuleLoader__.load({
       helpIds: ['每行填写一个允许的服务 ID。留空禁用外部服务，不改变宿主权限。', 'One allowed service ID per line. An empty list disables external services. Host limits still apply.'],
       helpCouncil: ['仅在明确要求时召开议会。会议开始时固定席位与合成设置，中途修改不影响本次会议。', 'Council meets only on explicit request. Seats and synthesis settings are fixed at the start.'],
       helpCouncilEnable: ['允许下次明确要求时召开议会。关闭不会改变已开始的会议。', 'Allow the next meeting on request. Turning this off does not change a meeting in progress.'],
+      helpAdmissionWait: ['议会等待空闲席位的最长时间（毫秒），范围 1–2147483647，默认 30000（30 秒）。修改仅影响下一场。截止只结束未准入等待，不停止进行中的席位。', 'Max wait for a free council seat in ms (1–2147483647, default 30000 / 30 s). Changes affect only the next meeting. Timeout ends waiting, not active seats.'],
       helpSeat: ['选择参与下次会议的只读席位。每次会议需要 2 至 5 席，各自提供意见。', 'Include this read-only seat in the next meeting. Choose 2 to 5 seats for separate opinions.'],
       helpUseMain: ['主模型核验各席意见并合成结论。暂时禁用独立合成器，保留其设置。', 'The main model checks and combines replies. Disable the independent synthesizer but keep its settings.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
@@ -148,6 +149,8 @@ window.__ModuleLoader__.load({
       autoHint: ['仅动态 Auto 使用。判断模型不替换任务模型，可另选供应商。本地规则也能让短追问沿用本会话上一轮的档位；未命中词表的复杂短句或疑问句回退到模型默认。', 'Only Dynamic Auto uses these settings. A judge may use another provider without replacing the task model. Local rules can reuse the previous level in this session for short follow-ups. Unmatched complex phrases or questions use the model default.'],
       timeout: ['判断超时（毫秒）', 'Timeout (ms)'], timeoutError: ['请输入 100 至 60000 之间的整数毫秒数。', 'Enter a whole number from 100 to 60000 ms.'],
       failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
+      admissionWait: ['席位等待上限（毫秒）', 'Seat wait limit (ms)'],
+      admissionWaitHint: ['默认 30000（30 秒），范围 1–2147483647。仅影响下一场；超时只结束等待，不停止进行中的席位。', 'Default 30000 (30 s), range 1–2147483647. Next meeting only; timeout ends waiting, not active seats.'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
       meeting: ['仅在明确要求时召开。更改从下次会议生效，已开始的会议保持原设置。', 'Only convened on request. Changes apply to the next meeting, not one in progress.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
@@ -707,6 +710,13 @@ window.__ModuleLoader__.load({
           toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true, t('helpCouncilEnable')),
           note(t('meeting')),
           h('fieldset', { className: 'stack', disabled: !enabled },
+            h('label', null, t('admissionWait'), h('input', {
+              type: 'number', min: 1, max: 2147483647, step: 1,
+              'aria-label': t('admissionWait'), ...describe(disabledHint || t('helpAdmissionWait')),
+              value: council.admissionWaitMs ?? 30000,
+              onChange: e => edit(c => { c.council.admissionWaitMs = e.target.value === '' ? '' : Number(e.target.value) }),
+            })),
+            note(t('admissionWaitHint')),
             h('p', { className: active.length < 2 ? 'error' : 'note' }, t('seatCount')),
             seats.map(id => {
               const seat = council.seats[id]

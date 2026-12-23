@@ -1439,6 +1439,32 @@ test('judge and task card prefer reasoningEffort off and retry once when unsuppo
   assert.equal(cardSeen[0].reasoningEffort, 'off')
 })
 
+test('judge returning off for a short follow-up keeps the previous higher effort', async () => {
+  const fake = createJudgeLlm({ replies: ['off'] })
+  const kept = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'judge-followup-guard',
+      task: '继续',
+      supportedEfforts: ['off', 'low', 'high', 'max'],
+      autoContext: { previousEffort: 'max' },
+    }),
+  })
+  assert.equal(kept.effort, 'max')
+  assert.match(kept.reason, /kept previous effort "max"/)
+
+  const small = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'judge-small-question-off',
+      task: '顺便谢谢你',
+      supportedEfforts: ['off', 'low', 'high', 'max'],
+      autoContext: { previousEffort: 'max' },
+    }),
+  })
+  assert.equal(small.effort, 'off')
+})
+
 test('updateTaskCard is off by default and makes no model call', async () => {
   for (const config of [
     { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
