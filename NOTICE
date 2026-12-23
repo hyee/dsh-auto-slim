@@ -1,0 +1,60 @@
+dsh-opencode-slim
+Copyright (c) 2026 the dsh-opencode-slim authors
+
+This product contains software derived from oh-my-opencode-slim
+(https://github.com/alvinunreal/oh-my-opencode-slim), which in turn is based
+on oh-my-opencode (https://github.com/code-yeongyu/oh-my-opencode). Both
+upstream projects are licensed under the MIT License; the specialist prompts
+ported from them remain MIT-licensed. Their full license text follows.
+
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2025
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+dsh-auto-slim derivation notice
+
+dsh-auto-slim is an independent derivative of dsh-opencode-slim 1.1.5
+(https://github.com/liuliwang/dsh-opencode-slim, MIT), which is itself derived
+from oh-my-opencode-slim and oh-my-opencode as described above. The
+server-side modules under upstream/ (config.js, delegation.js, specialists.js,
+root-context.js) are copied verbatim from the installed dsh-opencode-slim
+1.1.5 package. dsh-auto-slim is not published or endorsed by the
+dsh-opencode-slim authors.
+
+--------------------------------------------------------------------------------
+
+Runtime derivative notice for lib/normalize-config.js
+
+lib/normalize-config.js is a modified derivative of config.js from
+dsh-opencode-slim 1.1.5 (https://github.com/liuliwang/dsh-opencode-slim, MIT),
+Copyright (c) 2026 the dsh-opencode-slim authors, and remains under the MIT
+License reproduced above. Its modifications are noted in the file header:
+in-place configuration normalization without JSON/deep cloning, preservation
+of unknown non-upstream configuration, and a cached activeSchemeOf lookup.
+
+Unlike the verbatim copies under upstream/, lib/normalize-config.js is part of
+the runtime package. The upstream/ directory is retained in this repository as
+a development reference only and is not included in the published package
+(package.json `files` excludes it).

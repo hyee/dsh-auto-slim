@@ -1,0 +1,38 @@
+{
+  "name": "dsh-auto-slim",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness P0.5 observation, config snapshot, and route protection; independent derivative of dsh-opencode-slim 1.1.5 (MIT).",
+  "license": "MIT",
+  "main": "./lib/host-entry.js",
+  "exports": {
+    ".": "./lib/host-entry.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "cordis.patch.yml",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:host": "node scripts/run-host-test.mjs",
+    "test:regression": "node --test test/select-route.test.mjs test/config-snapshot.test.mjs test/config-store.test.mjs test/entry.test.mjs test/subagent-events.test.mjs",
+    "test:perf": "node --test test/config-snapshot.test.mjs test/config-store.test.mjs test/normalize-config.test.mjs",
+    "check": "node --test test/*.test.mjs && node scripts/run-host-test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "0.3.0-rc.4"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "*"
+  }
+}
