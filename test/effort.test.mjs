@@ -467,6 +467,88 @@ test('dynamic defaults to local mode and selects a target-supported tier without
   ])
 })
 
+test('dynamic reuses autoContext for short follow-ups while other modes ignore it', async () => {
+  const fake = createDynamicLlm()
+  const follow = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: '继续',
+    autoContext: { previousEffort: 'high' },
+  })
+  assert.deepEqual(follow.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.match(follow.reason, /follow-up/)
+  assert.match(follow.reason, /high/)
+
+  const noContext = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: '继续',
+  })
+  assert.deepEqual(noContext.selection, { provider: P, model: M })
+  assert.match(noContext.reason, /follow-up/)
+  assert.match(noContext.reason, /default/)
+
+  const small = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: '顺便问一下几点了',
+    autoContext: { previousEffort: 'max' },
+  })
+  assert.deepEqual(small.selection, { provider: P, model: M, reasoningEffort: 'low' })
+
+  const unsupported = await resolveEffort({
+    llm: createDynamicLlm({ efforts: ['low', 'high'] }).llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'go on',
+    autoContext: { previousEffort: 'max' },
+  })
+  assert.deepEqual(unsupported.selection, { provider: P, model: M })
+  assert.match(unsupported.reason, /not supported/)
+  assert.match(unsupported.reason, /default/)
+
+  const manual = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'high'),
+    parent: untouchedParent,
+    task: '继续',
+    autoContext: { previousEffort: 'max' },
+  })
+  assert.deepEqual(manual.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.equal(fake.prepareCalls.length, 0)
+})
+
+test('dynamic model mode forwards autoContext to the judge without changing the target route', async () => {
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const result = await resolveEffort({
+    llm: fake.llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'context-parent' } },
+    task: '继续',
+    taskId: 'context-task',
+    config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    autoContext: {
+      previousEffort: 'max',
+      previousSummary: 'Investigate the login timeout.',
+      taskCard: 'Fix the login timeout in src/session.js',
+    },
+  })
+
+  assert.deepEqual(result, { selection: { provider: P, model: M, reasoningEffort: 'high' } })
+  assert.equal(fake.prepareCalls.length, 1)
+  const stream = fake.streamCalls[0]
+  assert.match(stream.system, /Task card:/)
+  assert.match(stream.system, /Previous summary:/)
+  assert.match(stream.system, /Previous effort: max/)
+  assert.equal(stream.messages[0].content[0].text, '继续')
+  assert.deepEqual(fake.prepareCalls[0].config.provider, P)
+  assert.deepEqual(fake.prepareCalls[0].config.model, M)
+  assert.equal(Object.hasOwn(stream, 'sessionId'), false)
+})
+
 test('dynamic local mode falls back to the model default with a reason when the chosen tier is unsupported', async () => {
   const fake = createDynamicLlm({ efforts: ['low', 'high'] })
 

@@ -17,6 +17,83 @@ window.__ModuleLoader__.load({
       nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
       conservative: ['保守', 'Conservative'], balanced: ['均衡', 'Balanced'], aggressive: ['积极', 'Aggressive'],
+      helpEnabled: ['设置专家委派的默认开关。当前会话可在模型菜单中单独调整。', 'Set the delegation default. Override it for one session in the model menu.'],
+      helpIdle: ['将鼠标停在选项上，或按 Tab 键查看说明。', 'Hover over an option or press Tab for help.'],
+      helpFirst: ['建议主模型优先考虑匹配的专家，不强制每个请求都委派。', 'Ask the main model to consider matching specialists first. This does not force delegation.'],
+      helpStrategy: ['保守：只派不依赖上下文的匹配任务。均衡：独立子任务并行。积极：委派优先，主模型整合。', 'Conservative: self-contained tasks. Balanced: parallel subtasks. Aggressive: delegate first, then integrate.'],
+      helpConservative: ['仅委派与已启用角色匹配且无需父会话上下文的任务。明确的小事由主模型处理。', 'Delegate only to matching enabled roles when no parent context is needed. Keep small, clear tasks with the main model.'],
+      helpBalanced: ['默认策略。将独立子任务并行交给匹配专家，明确的小事由主模型处理。', 'Default. Give independent subtasks to matching specialists in parallel. Keep small, clear tasks with the main model.'],
+      helpAggressive: ['明确的任务优先交给匹配专家并行处理，主模型负责整合。只需确认或表达观点时由主模型回答。', 'Delegate clear tasks to matching roles in parallel. The main model integrates results and handles pure confirmations or opinions.'],
+      helpMainEffort: ['跟随宿主不改档。默认由模型决定，动态 Auto 按任务选档，原生 auto 是模型自己的档位。', 'Follow the host or use model defaults. Dynamic Auto picks per task; native auto is the model’s own level.'],
+      helpHost: ['沿用宿主设置，Auto Slim 不接管强度。', 'Keep the host setting without an Auto Slim override.'],
+      helpDefault: ['使用模型的默认推理强度，不指定手动档位。', 'Use the model’s default reasoning effort instead of a manual level.'],
+      helpDynamic: ['由 Auto Slim 按任务选择推理强度。', 'Let Auto Slim choose the reasoning effort for each task.'],
+      helpNative: ['使用模型原生 auto，不由 Auto Slim 选档。', 'Use the model’s native auto rather than asking Auto Slim to choose.'],
+      helpLevel: ['指定目录中的手动档位，请求时按实际模型复核。', 'Request this manual level. Support is checked against the actual model.'],
+      helpAutomation: ['动态 Auto 只调整推理强度，不会替换任务模型。短追问可沿用上一轮档位。', 'Dynamic Auto adjusts effort, not the task model. Short follow-ups can reuse the previous level.'],
+      helpSource: ['本地规则可沿用上一轮档位。判断模型每个逻辑任务最多选档一次，维护便签另计。', 'Local rules can reuse prior effort. A judge picks once at most per logical task. Card updates are extra.'],
+      helpLocal: ['短追问可沿用本会话上一轮的强度。未匹配规则的复杂短句或疑问句回退到模型默认。', 'Short follow-ups can reuse prior effort. Unmatched complex phrases or questions use the model default.'],
+      helpTaskCard: ['默认关闭以节省调用。每轮未取消时，结束后额外调用一次判断模型，帮助判断下一轮短追问的难度。', 'Off by default. One extra judge call after each uncancelled turn helps assess the next short follow-up.'],
+      helpLocalCard: ['仅判断模型模式可编辑。使用本地规则时不维护便签，保留已保存的选择。', 'Select a judge model to edit this. Local rules keep your choice but do not update the card.'],
+      taskCardNote: ['每次更新额外调用一次判断模型。脱敏便签最多 120 字，仅存于内存，重启清空。纯确认和闲聊跳过。额外用量单列在判断调用中，不计入会话总量。', 'Each update adds one judge call. Redacted cards hold up to 120 characters in memory and clear on restart. Pure confirmations and casual chat are skipped. Usage is listed under judge calls, outside session totals.'],
+      helpJudge: ['跟随任务模型，或另选固定模型来判断强度。两者都不更换执行任务的模型。', 'Use the task model or a fixed judge to pick effort. Neither changes the model doing the task.'],
+      helpJudgeFixed: ['另选判断用的供应商和模型，可以与任务模型不同。', 'Choose a separate judge. Its provider and model can differ from the task’s.'],
+      helpJudgeProvider: ['选择判断模型的供应商。更换供应商后需要重新选模型。', 'Choose a provider for the judge. After switching providers, select a model again.'],
+      helpJudgeModel: ['选择只用于判断强度的模型，不会替换任务模型。', 'Choose the model that judges effort only. It does not replace the task model.'],
+      helpTimeout: ['最多等待判断结果的时间（100 至 60000 毫秒），不限制任务执行时长。', 'Wait 100 to 60000 ms for a decision. This does not limit task execution time.'],
+      helpFailure: ['判断失败或超时后，改用本地规则选档，或使用模型默认强度。', 'If judging fails or times out, use local rules or fall back to the model default.'],
+      helpLocalTimeout: ['这里设置等待判断结果的时间。当前使用本地规则，无需等待判断模型。', 'Set how long to wait for the judge. Local rules do not need this timeout.'],
+      helpLocalFailure: ['这里选择判断失败后的替代方式。当前使用本地规则，不会调用判断模型。', 'Select a fallback if judging fails. Local rules do not call a judge.'],
+      helpScheme: ['切换要编辑的专家方案。保存后按该方案委派，议会设置不随方案切换。', 'Choose a preset for specialists. Save to apply it. Council settings are separate.'],
+      helpNew: ['用六个专家的初始设置新建方案并切换到它。', 'Start a new preset with the default settings for all six specialists.'],
+      helpCopy: ['复制当前方案的专家设置，另存为可独立编辑的新方案。', 'Copy the current preset’s specialists into a new, editable preset.'],
+      helpName: ['修改当前方案的显示名称，不改变其中的专家设置。', 'Rename this preset without changing its specialists.'],
+      helpRemove: ['下一步需要确认删除。默认方案不能删除。', 'Ask for confirmation before deleting this preset. The default cannot be deleted.'],
+      helpConfirm: ['从草稿中删除这个方案并切回默认方案。保存前可放弃草稿撤销。', 'Remove this preset and switch to the default. Discard the draft to undo before saving.'],
+      helpCancel: ['取消删除并保留当前方案。', 'Cancel deletion and keep this preset.'],
+      helpRefresh: ['重新读取可用的供应商、模型和强度档位，不保存或清空草稿。', 'Refresh providers, models and effort levels without saving or clearing the draft.'],
+      helpPolicy: ['指定可供只读角色使用的外部服务。还须符合角色范围和宿主权限。', 'Mark services for read-only roles. Role limits and host permissions still apply.'],
+      helpTrusted: ['每行只填一个已核实为只读的服务 ID。这不是角色的服务允许列表。', 'Enter one verified read-only service ID per line. This is separate from the role’s allow list.'],
+      helpPreview: ['在本页查看旧设置的摘要，不读取旧配置文件，也不导入或写入。', 'Preview a summary here. This does not import settings, read old files or write changes.'],
+      helpPaste: ['仅粘贴脱敏的插件 JSON，最多 128 KiB。不要包含密钥。', 'Paste only redacted plugin JSON, up to 128 KiB. Omit secrets.'],
+      helpInspect: ['预览可识别的开关、策略和数量。即使无法识别，也会清空输入。', 'Show recognized switches, strategy and counts. Clear the input even if it cannot be read.'],
+      helpSave: ['仅保存改动，下次相关操作生效。不改变已准备或发出的请求，也不影响已开始的会议。', 'Save for the next operation. Prepared or sent requests and ongoing meetings stay unchanged.'],
+      helpSaveClean: ['请先更改设置。保存后从下次相关操作生效，不改变已准备或发出的请求和已开始的会议。', 'Change a setting before saving for the next operation. Existing requests and meetings stay unchanged.'],
+      helpSaveInvalid: ['请先解决标出的设置问题，再保存草稿。', 'Resolve the reported setting issue before saving the draft.'],
+      helpDiscard: ['放弃本页所有未保存的更改，恢复主机上的最新设置。', 'Discard all unsaved edits here and return to the latest host settings.'],
+      helpExplorer: ['定位相关文件和代码，梳理调用关系。展开配置这位专家。', 'Find files and trace how code fits together. Expand to configure this specialist.'],
+      helpOracle: ['分析复杂问题，提供技术方案和取舍建议。展开配置这位专家。', 'Get advice on complex problems and technical trade-offs. Expand to configure this specialist.'],
+      helpDesigner: ['设计或改进界面、布局和交互。展开配置这位专家。', 'Design or refine interfaces, layouts and interactions. Expand to configure this specialist.'],
+      helpFixer: ['根据明确要求实现功能或修复问题。展开配置这位专家。', 'Implement a specified change or fix a bug. Expand to configure this specialist.'],
+      helpObserver: ['审查改动，指出风险和遗漏。展开配置这位专家。', 'Review changes for risks and omissions. Expand to configure this specialist.'],
+      helpLibrarian: ['只读检索官方文档和源码示例，核对 API 并引用出处。展开配置这位专家。', 'Read-only research in official documentation and code examples, with API checks and citations.'],
+      helpRole: ['允许或停用当前方案中的这位专家，不删除其设置。', 'Enable or disable this specialist in the current preset without losing its settings.'],
+      helpRoute: ['跟随主模型会随主模型切换。固定模型需另选供应商和模型。', 'Follow the parent as it changes, or choose a fixed provider and model.'],
+      helpParent: ['使用委派时主模型的供应商和模型。', 'Use the parent’s provider and model at delegation time.'],
+      helpFixed: ['指定供应商与模型，不随主模型切换。', 'Use a specific provider and model even when the parent changes.'],
+      helpProvider: ['选择模型供应商。更换供应商将清空此处已选的模型。', 'Choose a provider. Changing it clears this model selection.'],
+      helpModel: ['从所选供应商的目录中选择模型。可用的手动强度档位取决于模型。', 'Choose a model from this provider. Its capabilities determine the available effort levels.'],
+      helpPickProvider: ['先选择供应商，再从其目录中选择模型。', 'Select a provider first to see its models.'],
+      helpCatalog: ['暂无可选供应商。刷新模型目录或在模型设置中添加模型。', 'No providers available. Refresh the catalog or add a model in Models.'],
+      helpEffort: ['默认由模型决定，继承沿用主模型强度。动态 Auto 按任务选档，原生 auto 由模型处理。', 'Use the model default or inherit parent effort. Dynamic Auto picks per task; native auto is model-driven.'],
+      helpInherit: ['沿用主模型当前的推理强度。', 'Use the main model’s current reasoning effort.'],
+      helpPrompt: ['最多 8000 个字符。只补充指引，不改变权限。留空使用默认提示词，不要填写密钥。', 'Add up to 8000 characters of guidance, not permissions. Leave blank for defaults. Omit secrets.'],
+      helpAdd: ['最多添加 3 个备选模型。允许重试时按顺序尝试，不保证每次失败都切换。', 'Add up to 3 fallbacks. They are tried in order only when a retry is allowed.'],
+      helpAtLimit: ['已有 3 个备选模型。先删除一个，再添加新的备选。', 'All 3 fallback slots are in use. Remove one before adding another.'],
+      helpUp: ['将这个备选模型前移一位，让它在允许重试时更早被尝试。', 'Move this fallback one place earlier in the retry order.'],
+      helpDeleteFallback: ['只删除这个备选，不改变主选模型和其他备选的相对顺序。', 'Remove this fallback only. Keep the primary model and the order of other fallbacks.'],
+      helpTools: ['使用全部可用外部服务，或只允许列表内的服务。仍受宿主权限与只读限制。', 'Use all eligible services or only those on the list. Host and read-only limits still apply.'],
+      helpAll: ['允许使用权限范围内的全部外部服务。', 'Allow all external services permitted for this role.'],
+      helpSelected: ['仅允许下方列表中的服务。列表留空时禁用该角色的外部服务。', 'Allow listed services only. An empty list disables external services for this role.'],
+      helpIds: ['每行填写一个允许的服务 ID。留空禁用外部服务，不改变宿主权限。', 'One allowed service ID per line. An empty list disables external services. Host limits still apply.'],
+      helpCouncil: ['仅在明确要求时召开议会。会议开始时固定席位与合成设置，中途修改不影响本次会议。', 'Council meets only on explicit request. Seats and synthesis settings are fixed at the start.'],
+      helpCouncilEnable: ['允许下次明确要求时召开议会。关闭不会改变已开始的会议。', 'Allow the next meeting on request. Turning this off does not change a meeting in progress.'],
+      helpSeat: ['选择参与下次会议的只读席位。每次会议需要 2 至 5 席，各自提供意见。', 'Include this read-only seat in the next meeting. Choose 2 to 5 seats for separate opinions.'],
+      helpUseMain: ['主模型核验各席意见并合成结论。暂时禁用独立合成器，保留其设置。', 'The main model checks and combines replies. Disable the independent synthesizer but keep its settings.'],
+      helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
+      helpSynthesizer: ['独立合成器汇总各席意见。可单独指定模型、推理强度与附加指引。', 'The independent synthesizer combines seat replies using its own model, effort and instructions.'],
+      helpMainUsed: ['主模型负责合成，独立合成器设置已保留。取消勾选后可编辑。', 'The main model synthesizes. Independent settings are kept. Uncheck to edit.'],
+      helpCouncilOff: ['请先启用议会，再设置席位和合成方式。', 'Enable council first to edit seats and synthesis.'],
       timing: ['此处的开关和主模型强度是会话默认值。模型菜单可单独覆盖当前会话。保存后从下次操作生效。', 'The switch and main effort here are defaults. Override them for one session in its model menu. Changes apply on the next operation.'],
       scheme: ['当前方案', 'Active preset'], factory: ['默认方案', 'Default'],
       create: ['新建', 'New'], copy: ['复制', 'Duplicate'], name: ['方案名称', 'Preset name'],
@@ -64,10 +141,11 @@ window.__ModuleLoader__.load({
       unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
       manualHint: ['手动档来自模型目录，发起请求时按实际主模型复核。在宿主手动改档会接管自动选择。', 'Manual levels come from the catalog and are checked against the actual model at request time. A manual change in the host takes over from Auto.'],
       automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
+      taskCard: ['跨轮任务便签', 'Cross-turn task card'],
       source: ['判断方式', 'Decision method'], taskModel: ['跟随任务模型', 'Follow task model'],
       taskHint: ['请求时使用任务的供应商和模型，届时检查可用性。', 'The task provider and model are resolved and checked at request time.'],
       available: ['目录可用', 'Available in catalog'],
-      autoHint: ['仅动态 Auto 使用判断设置。判断模型只选强度，不替换任务模型。固定供应商可能与任务供应商不同。', 'Only dynamic Auto uses these settings. The judge chooses effort, not the task model. A fixed judge may use a different provider.'],
+      autoHint: ['仅动态 Auto 使用。判断模型不替换任务模型，可另选供应商。本地规则也能让短追问沿用本会话上一轮的档位；未命中词表的复杂短句或疑问句回退到模型默认。', 'Only Dynamic Auto uses these settings. A judge may use another provider without replacing the task model. Local rules can reuse the previous level in this session for short follow-ups. Unmatched complex phrases or questions use the model default.'],
       timeout: ['判断超时（毫秒）', 'Timeout (ms)'], timeoutError: ['请输入 100 至 60000 之间的整数毫秒数。', 'Enter a whole number from 100 to 60000 ms.'],
       failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
@@ -152,6 +230,9 @@ window.__ModuleLoader__.load({
 .das .switch{display:flex;align-items:center;justify-content:space-between;gap:10px;border:0;background:transparent;padding:4px;font-size:14px}.das .switch i{padding:3px;width:38px;height:22px;border-radius:14px;background:var(--muted);flex:none}.das .switch i:after{content:'';display:block;border-radius:50%;width:16px;height:16px;background:#fff;box-shadow:0 1px 3px #0002}.das .switch[aria-checked=true] i{background:var(--accent)}.das .switch[aria-checked=true] i:after{transform:translateX(16px)}
 .das .roles{padding-block:2px}.das .role+.role{border-top:1px solid var(--line)}.das .reveal{padding:10px 2px;text-align:start;display:flex;align-items:center;gap:10px}.das .reveal strong{font-weight:550}.das .reveal small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.das .badge{font:600 12px ui-monospace,monospace;background:var(--soft);color:var(--accent);padding:8px;border-radius:10px;flex:none}.das .reveal:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 6px 4px auto;flex:none}.das .reveal[aria-expanded=true]:after{transform:rotate(225deg);margin-bottom:-4px}.das .body{padding-bottom:16px}.das .backup{border-left:2px solid var(--accent);padding-left:10px}.das summary{font-size:13px;padding:4px 0}.das details[open]>summary{margin-bottom:10px}
 .das footer{position:sticky;bottom:0;background:var(--base);border-top:1px solid var(--line);padding:12px 0;z-index:1}.das .meta{font:11px ui-monospace,monospace;color:var(--muted);letter-spacing:.04em}.das .full{flex-basis:100%}
+.das.settings footer{padding:8px 0;gap:6px}.das.settings :is(button,select,textarea,input,summary){scroll-margin-bottom:168px}
+.das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
+@container (max-width:490px){.das .help{height:calc(4.5em + 12px)}}@container (max-width:355px){.das .help{height:calc(6em + 12px)}}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 .das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
@@ -191,7 +272,7 @@ window.__ModuleLoader__.load({
         s.specialists ??= {}
         for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
       }
-      const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', ...copy(raw.auto ?? {}) }
+      const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copy(raw.auto ?? {}) }
       const council = { enabled: true, useMain: false, mainEffort: 'inherit', ...copy(raw.council ?? {}) }
       council.seats ??= {}
       for (const [i, id] of seats.entries()) {
@@ -207,17 +288,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function operations(base, draft, storedSchemes) {
+    function operations(base, draft, stored) {
       const changes = []
       for (const field of Object.keys(base)) {
         if (JSON.stringify(base[field]) === JSON.stringify(draft[field])) continue
         let value = copy(draft[field])
+        // Do not materialize an implicit opt-out when editing another Auto setting on older hosts.
+        if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) delete value.taskCard
         if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
         if (field === 'schemes') for (const scheme of value) {
           // Keep untouched legacy assignments as stored, including omitted fields.
           // A missing specialist (e.g. Librarian in a five-role preset) gets its
           // own defaults on the next preset write, never on page load.
-          const original = list(storedSchemes).find(s => s.id === scheme.id)?.specialists
+          const original = list(stored.schemes).find(s => s.id === scheme.id)?.specialists
           const before = base.schemes.find(s => s.id === scheme.id)?.specialists
           for (const role of roles) {
             const a = scheme.specialists[role]
@@ -263,6 +346,7 @@ window.__ModuleLoader__.load({
     const needsLevels = a => a.model !== 'inherit' || !effortModes.includes(a.effort)
     const effortLabel = (t, id, name) => id === 'auto' ? `${t('native')} · auto` : name || id
     const effortChoices = (t, items) => items.map(e => [e.id, effortLabel(t, e.id, e.name)])
+    const settingLevels = (t, items) => effortChoices(t, items).map(([id, label]) => [id, label, t(id === 'auto' ? 'helpNative' : 'helpLevel')])
     const enabledSeats = council => seats.filter(id => council.seats[id].enabled)
     const catalogError = catalog => catalog.status === 'error' ? 'catalogError' : 'catalogLoading'
     function routeError(catalog, route, effort) {
@@ -393,7 +477,7 @@ window.__ModuleLoader__.load({
         saving = true
         publish()
         let ok = false
-        try { ok = await form.mutate(operations(base, draft, form.getSnapshot().value.schemes), revision) } catch { /* redacted */ }
+        try { ok = await form.mutate(operations(base, draft, form.getSnapshot().value), revision) } catch { /* redacted */ }
         if (generation !== epoch || disposed) return
         saving = false
         if (ok) clear()
@@ -441,30 +525,33 @@ window.__ModuleLoader__.load({
     const row = (...items) => h('div', { className: 'row' }, ...items)
     const note = text => h('p', { className: 'note' }, text)
     const button = (text, onClick, props) => h('button', { type: 'button', onClick, ...props }, text)
-    const toggle = (name, checked, onClick, show = false) => button(
+    const describe = text => ({ 'aria-description': text })
+    const helpFor = (t, id) => t(`help${id[0].toUpperCase()}${id.slice(1)}`)
+    const toggle = (name, checked, onClick, show, hint) => button(
       h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), onClick,
-      { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked })
+      { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked, ...describe(hint) })
     function select(label, value, choices, change, disabled = false, { retained = value, ...props } = {}) {
       const unknown = !choices.some(([id]) => id === value)
       return h('label', { className: 'grow' }, label,
         h('select', { value, disabled, onChange: disabled ? undefined : e => change(e.target.value), ...props },
-          unknown && h('option', { value, disabled: true }, retained),
-          choices.map(([id, text]) => h('option', { key: id, value: id, disabled: id === '' }, text))))
+          unknown && h('option', { value, disabled: true, title: props['aria-description'] }, retained),
+          choices.map(([id, text, title = props['aria-description']]) => h('option', { key: id, value: id, disabled: id === '', title }, text))))
     }
-    const ids = (t, value, change) => h('label', null, t('ids'), h('textarea', {
+    const ids = (t, value, change, hint) => h('label', null, t('ids'), h('textarea', {
+      ...describe(hint),
       spellCheck: false, rows: 2, value: value.join('\n'), onChange: e => change(e.target.value.split('\n')),
     }))
 
     function Preview({ t }) {
       const [summary, setSummary] = React.useState()
       const input = React.useRef(null)
-      return h('details', { className: 'panel' }, h('summary', null, t('preview')),
+      return h('details', { className: 'panel' }, h('summary', describe(t('helpPreview')), t('preview')),
         h('div', { className: 'stack' }, h('label', null, t('paste'), h('textarea', {
-          ref: input, rows: 3, spellCheck: false, autoComplete: 'off', onChange: () => setSummary(undefined),
+          ...describe(t('helpPaste')), ref: input, rows: 3, spellCheck: false, autoComplete: 'off', onChange: () => setSummary(undefined),
         })), button(t('inspect'), () => {
           setSummary(preview(input.current.value))
           input.current.value = ''
-        }), h('div', { role: 'status' }, summary === null ? t('invalid') : summary &&
+        }, describe(t('helpInspect'))), h('div', { role: 'status' }, summary === null ? t('invalid') : summary &&
           Object.entries(summary).map(([k, v]) => h('p', { key: k }, t(k), ' · ', k === 'strategy' ? t(v) : String(v))))))
     }
 
@@ -482,31 +569,31 @@ window.__ModuleLoader__.load({
         })
       }
       return h('div', { className: 'panel stack' },
-        row(select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(c => { c.activeScheme = id })),
-          button(t('create'), () => add(false)), button(t('copy'), () => add(true))),
+        row(select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(c => { c.activeScheme = id }), false, describe(t('helpScheme'))),
+          button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
         scheme.id !== 'default' && row(h('label', { className: 'grow' }, t('name'), h('input', {
-          value: scheme.name, onChange: e => edit((_, s) => { s.name = e.target.value }),
-        })), deleting && button(t('cancel'), () => setDeleting(false)),
+          ...describe(t('helpName')), value: scheme.name, onChange: e => edit((_, s) => { s.name = e.target.value }),
+        })), deleting && button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))),
         button(t(deleting ? 'confirm' : 'remove'), () => {
           if (!deleting) return setDeleting(true)
           edit(c => {
             c.schemes = c.schemes.filter(s => s.id !== scheme.id)
             c.activeScheme = 'default'
           })
-        }, { className: 'danger' })))
+        }, { className: 'danger', ...describe(t(deleting ? 'helpConfirm' : 'helpRemove')) })))
     }
 
-    function Prompt({ t, context, value, update, disabled }) {
+    function Prompt({ t, context, value, update, disabled, disabledHint }) {
       const text = typeof value === 'string' ? value : ''
       return h('label', null, h('span', { className: 'row' }, h('span', { className: 'grow' }, t('prompt')), h('small', null, `${text.length}/${maxPrompt}`)),
         h('textarea', {
-          className: 'prompt', 'aria-label': `${context} · ${t('prompt')}`, rows: 3, maxLength: maxPrompt,
+          ...describe(disabledHint || t('helpPrompt')), className: 'prompt', 'aria-label': `${context} · ${t('prompt')}`, rows: 3, maxLength: maxPrompt,
           value: text, disabled, spellCheck: false,
           onChange: disabled ? undefined : e => update(a => { a.prompt = e.target.value }),
         }), h('small', null, t('promptHint')))
     }
     const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
-    function Route({ t, catalog, a, index = -1, update, disabled = false, context = '', hideEffort = false }) {
+    function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '', hideEffort = false }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
       const effort = fallback ? route.effort : a.effort
@@ -514,8 +601,10 @@ window.__ModuleLoader__.load({
       const group = providerOf(catalog, route)
       const available = fixed ? levels(modelOf(catalog, route)) : catalog.levels
       const problem = !disabled && routeError(catalog, route, effort)
-      const field = (key, value, choices, change, blocked) => select(t(key), value, choices, change, disabled || blocked,
-        context ? { 'aria-label': `${context} · ${t(key)}` } : {})
+      const field = (key, value, choices, change, blocked) => select(t(key), value, choices, change, disabled || blocked, {
+        ...describe(disabledHint || (blocked ? t(key === 'model' ? 'helpPickProvider' : 'helpCatalog') : helpFor(t, key))),
+        ...context && { 'aria-label': `${context} · ${t(key)}` },
+      })
       function patch(change) {
         update(target => {
           if (fallback) Object.assign(target.fallbacks[index], change)
@@ -526,19 +615,19 @@ window.__ModuleLoader__.load({
         fallback && row(h('strong', { className: 'grow' }, t('fallback'), ` ${index + 1}`),
           index > 0 && button(t('up'), () => update(x => {
             x.fallbacks.splice(index - 1, 0, ...x.fallbacks.splice(index, 1))
-          })), button(t('remove'), () => update(x => x.fallbacks.splice(index, 1)))),
+          }), describe(t('helpUp'))), button(t('remove'), () => update(x => x.fallbacks.splice(index, 1)), describe(t('helpDeleteFallback')))),
         h('div', { className: 'grid' },
-          !fallback && field('route', fixed ? 'fixed' : 'follow', [['follow', t('follow')], ['fixed', t('fixed')]],
+          !fallback && field('route', fixed ? 'fixed' : 'follow', [['follow', t('follow'), t('helpParent')], ['fixed', t('fixed'), t('helpFixed')]],
             mode => update(x => { x.model = mode === 'fixed' ? { provider: '', model: '' } : 'inherit' })),
           fixed && field('provider', route?.provider || '', options(t, catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
           fixed && field('model', route?.model || '', options(t, group?.models), model => patch({ model }), !group),
-          !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id)]),
-            ...effortChoices(t, available),
+          !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id), helpFor(t, id)]),
+            ...settingLevels(t, available),
           ], value => update(x => { (fallback ? x.fallbacks[index] : x).effort = value }))),
         problem && h('p', { className: 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
-        !fallback && h(Prompt, { t, context, value: a.prompt, update, disabled }))
+        !fallback && h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint }))
     }
 
     function Role({ t, catalog, role, assignment: a, edit, expanded, expand }) {
@@ -549,19 +638,19 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'role' },
         row(button(h(React.Fragment, null, h('span', { className: 'badge', 'aria-hidden': true }, role.slice(0, 2).toUpperCase()),
           h('span', null, h('strong', null, t(role)), ' ', h('span', { className: 'meta' }, role),
-            h('small', { title: summary }, summary, !!a.fallbacks.length && ` +${a.fallbacks.length}`))),
-        expand, { className: 'grow quiet reveal', 'aria-expanded': expanded }),
-        toggle(`${t(role)} · ${role}`, a.enabled, () => update(x => { x.enabled = !x.enabled }))),
+            h('small', null, summary, !!a.fallbacks.length && ` +${a.fallbacks.length}`))),
+        expand, { className: 'grow quiet reveal', 'aria-expanded': expanded, ...describe(helpFor(t, role)) }),
+        toggle(`${t(role)} · ${role}`, a.enabled, () => update(x => { x.enabled = !x.enabled }), false, t('helpRole'))),
         expanded && h('div', { className: 'stack body' },
           role === 'librarian' && note(t('librarianHelp')),
           h(Route, { t, catalog, a, context: role, update }),
           a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
           button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(x => {
             if (x.fallbacks.length < cap) x.fallbacks.push({ provider: '', model: '', effort: 'default' })
-          }), { disabled: a.fallbacks.length >= cap }),
-          select(t('tools'), all ? 'all' : 'selected', [['all', t('all')], ['selected', t('selected')]],
-            mode => update(x => { x.externalTools = mode === 'all' ? 'all' : [] })),
-          !all && ids(t, a.externalTools, value => update(x => { x.externalTools = value }))))
+          }), { disabled: a.fallbacks.length >= cap, ...describe(t(a.fallbacks.length >= cap ? 'helpAtLimit' : 'helpAdd')) }),
+          select(t('tools'), all ? 'all' : 'selected', [['all', t('all'), t('helpAll')], ['selected', t('selected'), t('helpSelected')]],
+            mode => update(x => { x.externalTools = mode === 'all' ? 'all' : [] }), false, describe(t('helpTools'))),
+          !all && ids(t, a.externalTools, value => update(x => { x.externalTools = value }), t('helpIds'))))
     }
 
     function EffortSettings({ t, catalog, config, edit, load }) {
@@ -571,37 +660,51 @@ window.__ModuleLoader__.load({
       const problem = auto.mode === 'model' && fixed && routeError(catalog, judge, 'default')
       const group = fixed && providerOf(catalog, judge)
       const set = changes => edit(c => Object.assign(c.auto, changes))
+      const cardHint = t(auto.mode === 'model' ? 'helpTaskCard' : 'helpLocalCard')
       return h('div', { className: 'panel stack' },
         select(t('mainEffort'), mainEffort, [
-          ['follow', t('unchanged')], ['default', t('default')], ['dynamic', t('dynamic')], ...effortChoices(t, catalog.levels),
-        ], value => edit(c => { c.mainEffort = value }), false, { onFocus: load }),
+          ['follow', t('unchanged'), t('helpHost')], ['default', t('default'), t('helpDefault')],
+          ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
+        ], value => edit(c => { c.mainEffort = value }), false, { onFocus: load, ...describe(t('helpMainEffort')) }),
         note(t('manualHint')),
         catalog.status === 'ready' && !catalog.levels.length && note(t('noManual')),
-        h('details', { className: 'subsection' }, h('summary', null, t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge')),
+        h('details', { className: 'subsection' }, h('summary', describe(t('helpAutomation')), t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge')),
           h('div', { className: 'stack' }, note(t('autoHint')),
-            select(t('source'), auto.mode, [['local', t('local')], ['model', t('judge')]], mode => set({ mode })),
+            select(t('source'), auto.mode, [['local', t('local'), t('helpLocal')], ['model', t('judge'), t('helpAutomation')]],
+              mode => set({ mode }), false, describe(t('helpSource'))),
             auto.mode === 'model' && h(React.Fragment, null,
               h('div', { className: 'grid' },
-                select(t('judge'), fixed ? 'fixed' : 'model', [['model', t('taskModel')], ['fixed', t('fixed')]],
-                  value => set({ judgeModel: value === 'model' ? 'model' : { provider: '', model: '' } })),
-                fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set({ judgeModel: { provider, model: '' } }), !catalog.groups.length),
-                fixed && select(t('model'), judge.model, options(t, group?.models), model => set({ judgeModel: { ...judge, model } }), !group)),
+                select(t('judge'), fixed ? 'fixed' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
+                  value => set({ judgeModel: value === 'model' ? 'model' : { provider: '', model: '' } }), false, describe(t('helpJudge'))),
+                fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set({ judgeModel: { provider, model: '' } }),
+                  !catalog.groups.length, describe(t('helpJudgeProvider'))),
+                fixed && select(t('model'), judge.model, options(t, group?.models), model => set({ judgeModel: { ...judge, model } }),
+                  !group, describe(t('helpJudgeModel')))),
               h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
                 `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`)),
             h('div', { className: 'grid' },
               h('label', null, t('timeout'), h('input', { type: 'number', min: 100, max: 60000, step: 1,
+                ...describe(t(auto.mode === 'model' ? 'helpTimeout' : 'helpLocalTimeout')),
                 disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set({ timeoutMs: e.target.value === '' ? '' : Number(e.target.value) }) })),
-              select(t('failure'), auto.failure, [['local', t('local')], ['default', t('default')]], failure => set({ failure }), auto.mode !== 'model')))))
+              select(t('failure'), auto.failure, [['local', t('local'), t('helpLocal')], ['default', t('default'), t('helpDefault')]],
+                failure => set({ failure }), auto.mode !== 'model', describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')))),
+            h('div', null, h('label', { className: 'check' }, h('input', {
+              type: 'checkbox', 'aria-label': t('taskCard'), ...describe(cardHint), title: cardHint,
+              checked: auto.taskCard === true, disabled: auto.mode !== 'model',
+              onChange: auto.mode === 'model' ? e => set({ taskCard: e.target.checked }) : undefined,
+            }), t('taskCard')), note(t('taskCardNote'))))))
     }
 
     function Council({ t, catalog, council, edit, load }) {
       const { enabled, useMain, synthesizer } = council
       const active = enabledSeats(council)
       const changeSeat = id => change => edit(c => change(c.council.seats[id]))
+      const disabledHint = !enabled && t('helpCouncilOff')
+      const synthHint = disabledHint || (useMain && t('helpMainUsed'))
       return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
-        h('summary', null, t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`),
+        h('summary', describe(t('helpCouncil')), t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`),
         h('div', { className: 'stack' },
-          toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true),
+          toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true, t('helpCouncilEnable')),
           note(t('meeting')),
           h('fieldset', { className: 'stack', disabled: !enabled },
             h('p', { className: active.length < 2 ? 'error' : 'note' }, t('seatCount')),
@@ -609,25 +712,26 @@ window.__ModuleLoader__.load({
               const seat = council.seats[id]
               const label = `${t('seat')} · ${id}`
               return h('div', { key: id, className: 'stack subsection' },
-                toggle(label, seat.enabled, () => changeSeat(id)(target => { target.enabled = !target.enabled }), true),
-                seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled }))
+                toggle(label, seat.enabled, () => changeSeat(id)(target => { target.enabled = !target.enabled }), true, disabledHint || t('helpSeat')),
+                seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }))
             }),
             h('label', { className: 'check subsection' }, h('input', {
-              type: 'checkbox', checked: useMain, 'aria-label': t('useMain'),
+              type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || t('helpUseMain')),
               onChange: e => edit(c => { c.council.useMain = e.target.checked }),
             }), t('useMain')),
             useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')),
               select(t('synthesisEffort'), council.mainEffort, [
-                ['inherit', t('useCurrent')], ['default', t('default')], ['dynamic', t('dynamic')], ...effortChoices(t, catalog.levels),
-              ], value => edit(c => { c.council.mainEffort = value }), !enabled, { onFocus: load }),
+                ['inherit', t('useCurrent'), t('helpInherit')], ['default', t('default'), t('helpDefault')],
+                ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
+              ], value => edit(c => { c.council.mainEffort = value }), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
               note(t('followHint')), note(t('verify'))),
             h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
-              h('h3', { className: useMain ? 'muted' : undefined }, t('synthesizer')),
-              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, hideEffort: useMain,
+              h('h3', { className: useMain ? 'muted' : undefined, ...describe(synthHint || t('helpSynthesizer')) }, t('synthesizer')),
+              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, disabledHint: synthHint, hideEffort: useMain,
                 update: change => edit(c => { if (!c.council.useMain) change(c.council.synthesizer) }) })))))
     }
 
-    function Delegation({ t, page, actions }) {
+    function Delegation({ t, page, actions, hint }) {
       const [open, setOpen] = React.useState(null)
       React.useEffect(actions.mount, [actions])
       const { config, writable, catalog, issues, dirty, conflict, notice, saving } = page
@@ -647,18 +751,20 @@ window.__ModuleLoader__.load({
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
         [issue.scheme && title(issue.scheme, t), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
       const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? 'dirty' : notice
+      const saveHint = saving ? 'saving' : !writable ? 'readonly' : conflict ? 'conflict' : issue ? 'helpSaveInvalid' : dirty ? 'helpSave' : 'helpSaveClean'
       return h(React.Fragment, null,
         h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
           h('div', { className: 'panel stack lead' },
             row(h('div', { className: 'grow' }, h('h2', null, t('nav')), h('span', { className: 'meta' }, `AUTO SLIM  /  r${page.revision}`)),
-              toggle(t('enabled'), config.enabled, () => edit(c => { c.enabled = !c.enabled }))),
+              toggle(t('enabled'), config.enabled, () => edit(c => { c.enabled = !c.enabled }), false, t('helpEnabled'))),
             note(t('timing')),
-            h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(c => { c.specialistsFirst = !c.specialistsFirst }), true),
-              select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k)]), value => edit(c => { c.delegationStrategy = value })))),
+            h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(c => { c.specialistsFirst = !c.specialistsFirst }), true, t('helpFirst')),
+              select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k), helpFor(t, k)]),
+                value => edit(c => { c.delegationStrategy = value }), false, describe(t('helpStrategy'))))),
           h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
           h(Schemes, { key: scheme.id, t, scheme, config, edit })),
         row(h('h3', { className: 'grow' }, t('roles'), ` · ${roles.filter(id => scheme.specialists[id].enabled).length}/${roles.length}`),
-          button(t('refresh'), actions.load, { className: 'quiet' })),
+          button(t('refresh'), actions.load, { className: 'quiet', ...describe(t('helpRefresh')) })),
         catalog.status === 'loading' && note(t('catalogLoading')),
         catalog.status === 'error' && h('p', { role: 'alert', className: 'error' }, t('catalogError')),
         catalog.status === 'ready' && !catalog.groups.length && note(t('empty')),
@@ -667,20 +773,48 @@ window.__ModuleLoader__.load({
           roles.map(role => h(Role, { key: role, t, catalog, role, assignment: scheme.specialists[role], edit,
             expanded: open === role, expand: () => setOpen(open === role ? null : role) }))),
         h('fieldset', { disabled: !writable || saving || conflict }, h(Council, { t, catalog, council, edit, load: actions.ensureCatalog })),
-        h('details', { className: 'panel' }, h('summary', null, t('policy')),
+        h('details', { className: 'panel' }, h('summary', describe(t('helpPolicy')), t('policy')),
           h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
-            ids(t, config.externalToolPolicies, value => edit(c => { c.externalToolPolicies = value })))),
+            ids(t, config.externalToolPolicies, value => edit(c => { c.externalToolPolicies = value }), t('helpTrusted')))),
         h(Preview, { t }),
-        h('footer', { className: 'row' },
-          h('div', { className: 'grow', role: error ? 'alert' : 'status' }, error ? h('p', { className: 'error' }, error) : status && note(t(status))),
-          dirty && button(t('discard'), actions.discard, { disabled: saving }),
-          button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue })))
+        h('footer', { className: 'stack' },
+          h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, 'aria-hidden': true }, hint || t('helpIdle')),
+          row(h('div', { className: 'grow', role: error ? 'alert' : 'status' }, error ? h('p', { className: 'error' }, error) : status && note(t(status))),
+            dirty && button(t('discard'), actions.discard, { disabled: saving, ...describe(t(saving ? 'saving' : 'helpDiscard')) }),
+            button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue, ...describe(t(saveHint)) }))))
     }
 
+    // Use one reserved line block outside every disclosure, never a floating layer over a control.
+    function helpTarget(target) {
+      const field = target?.closest?.('[aria-description],label,option[title]')
+      return field?.tagName === 'LABEL' ? field.control : field
+    }
     function Section({ usePage, actions, t }) {
       const page = usePage(state => state)
-      return h('section', { className: 'das stack', 'aria-label': t('nav') },
-        page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions }) : h('p', { role: 'status' }, t(page.status)))
+      const [hint, show] = React.useState('')
+      const hasHint = page.status === 'ready' && !!hint
+      const clear = () => show('')
+      function describeTarget(target) {
+        const field = helpTarget(target)
+        show(field?.getAttribute(field.tagName === 'OPTION' ? 'title' : 'aria-description') || '')
+      }
+      React.useEffect(() => {
+        if (!hasHint) return
+        function dismiss(event) {
+          if (event.key !== 'Escape' || event.isComposing) return
+          event.stopPropagation()
+          event.preventDefault()
+          clear()
+        }
+        window.addEventListener?.('keydown', dismiss, true)
+        return () => window.removeEventListener?.('keydown', dismiss, true)
+      }, [hasHint])
+      React.useEffect(clear, [page.epoch, page.status, t('helpIdle')])
+      return h('section', { className: 'das settings stack', 'aria-label': t('nav'),
+        onPointerOver: event => { if (helpTarget(event.target) !== helpTarget(event.relatedTarget)) describeTarget(event.target) },
+        onPointerOut: event => { if (helpTarget(event.target) !== helpTarget(event.relatedTarget)) clear() },
+        onFocus: event => { if (event.target.matches(':focus-visible')) describeTarget(event.target) }, onBlur: clear,
+      }, page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions, hint }) : h('p', { role: 'status' }, t(page.status)))
     }
 
     // Root menu and detail pane are separate mounts. Share only the session's

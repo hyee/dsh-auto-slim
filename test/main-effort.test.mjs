@@ -2370,3 +2370,487 @@ test('main task ids are tracked even when automatic selection is off', () => {
   assert.equal(resolver.calls.length, 0)
   dispose()
 })
+
+test('dynamic Auto passes the previous effort and sanitized task summary into the next judgement', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Fix the login retry bug and add regression tests.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the first dynamic turn was not delivered')
+  assert.equal(resolver.calls[0].autoContext, undefined, 'the first turn has no previous context')
+
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => fixture.delivered.length === 2, 'the continuation turn was not delivered')
+  assert.deepEqual(resolver.calls[1].autoContext, {
+    previousEffort: 'high',
+    previousSummary: task,
+  }, 'the continuation receives the committed effort and the previous task summary')
+
+  fixture.agent.followup(userMessage('Also add the migration notes.'))
+  await until(() => fixture.delivered.length === 3, 'the third turn was not delivered')
+  assert.deepEqual(resolver.calls[2].autoContext, {
+    previousEffort: 'high',
+    previousSummary: task,
+  }, 'a continuation must not overwrite the remembered task summary')
+  dispose()
+})
+
+test('a standalone small question preserves the remembered Auto context', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000, mode: 'local' } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(
+    options,
+    options.task === '顺便问几点了' ? 'low' : 'high',
+  ))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Refactor the session store and keep the public API stable.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the first turn was not delivered')
+
+  fixture.agent.followup(userMessage('顺便问几点了'))
+  await until(() => fixture.delivered.length === 2, 'the small question was not delivered')
+
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => fixture.delivered.length === 3, 'the continuation was not delivered')
+  assert.equal(resolver.calls[2].autoContext?.previousEffort, 'high', 'a small question must not replace the remembered effort')
+  assert.equal(resolver.calls[2].autoContext?.previousSummary, task, 'a small question must not replace the remembered task summary')
+  dispose()
+})
+
+test('a standalone small question preserves the remembered task card', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(
+    options,
+    options.task === '顺便问几点了' ? 'low' : 'high',
+  ))
+  const cards = []
+  const updateTaskCard = async (options) => {
+    cards.push(options)
+    if (options.task === '顺便问几点了' || options.task === '继续') return options.previousCard
+    return 'card-v1'
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Refactor the session store and keep the public API stable.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the first turn was not delivered')
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'the first task card did not start')
+  await sleep(20)
+
+  fixture.agent.followup(userMessage('顺便问几点了'))
+  await until(() => fixture.delivered.length === 2, 'the small question was not delivered')
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await sleep(20)
+
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => fixture.delivered.length === 3, 'the continuation was not delivered')
+  assert.deepEqual(resolver.calls[2].autoContext, {
+    previousEffort: 'high',
+    previousSummary: task,
+    taskCard: 'card-v1',
+  }, 'a small question must not replace the remembered card')
+  dispose()
+})
+
+test('task-card updates run once at a completed turn end only with model mode and taskCard enabled', async () => {
+  const host = createHost()
+  const llm = createLlm()
+  host.ctx.llm = llm
+  const store = createStore({
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true, judgeModel: 'judge-provider/judge-model' },
+  })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const onJudge = () => {}
+  const recordEvent = () => {}
+  const cards = []
+  const updateTaskCard = async (options) => {
+    cards.push(options)
+    return 'card-v1'
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard, onJudge, recordEvent })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Fix the login retry bug and add regression tests.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the turn was not delivered')
+  assert.equal(cards.length, 0, 'no task card is generated before the turn ends')
+
+  host.emit('session/event', fixture.agent.session, {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: 'I fixed the retry path.' }] } },
+  })
+  host.emit('session/event', fixture.agent.session, {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: 'One more detail.' }] } },
+  })
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'the task-card update was not started')
+  const call = cards[0]
+  assert.equal(call.llm, llm)
+  // Pass the task target route; updateTaskCard itself resolves config.auto.judgeModel.
+  assert.deepEqual(call.route, { provider: 'provider-a', model: 'model-a' })
+  assert.equal(call.config, store.get())
+  assert.equal(call.previousCard, undefined)
+  assert.equal(call.task, task)
+  assert.equal(call.assistant, 'I fixed the retry path.\nOne more detail.')
+  assert.equal(call.sessionId, 'session-main')
+  assert.ok(call.signal instanceof AbortSignal)
+  assert.equal(call.onJudge, onJudge)
+  assert.equal(call.recordEvent, recordEvent)
+  assert.equal(call.revision, store.revision())
+  assert.ok(typeof call.taskId === 'string' && call.taskId.length > 0)
+  await sleep(20)
+
+  host.emit('session/event', fixture.agent.session, {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: 'partial' }] } },
+  })
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await sleep(20)
+  assert.equal(cards.length, 1, 'an aborted turn must not start a task-card update')
+
+  fixture.agent.followup(userMessage('Continue with the tests.'))
+  await until(() => fixture.delivered.length === 2, 'the second turn was not delivered')
+  host.emit('session/event', fixture.agent.session, {
+    type: 'assistant/message',
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Tests added.' }] } },
+  })
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 2, 'the second task-card update was not started')
+  assert.equal(cards[1].previousCard, 'card-v1', 'a later task card starts from the remembered card')
+  dispose()
+})
+
+test('task-card updates stay off by default, in local Auto and outside dynamic Auto', async () => {
+  const cases = [
+    ['dynamic', { timeoutMs: 1000, mode: 'model' }],
+    ['dynamic', { timeoutMs: 1000, mode: 'local', taskCard: true }],
+    ['max', { timeoutMs: 1000, mode: 'model', taskCard: true }],
+  ]
+  for (const [mainEffort, auto] of cases) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createStore({ mainEffort, auto })
+    const fixture = createAgent(host)
+    const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+    const cards = []
+    const updateTaskCard = async (options) => {
+      cards.push(options)
+      return 'card'
+    }
+    const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+    fixture.agent.followup(userMessage('Fix the login retry bug.'))
+    await until(() => fixture.delivered.length === 1, `the turn was not delivered for ${JSON.stringify([mainEffort, auto])}`)
+    host.emit('session/event', fixture.agent.session, {
+      type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } },
+    })
+    host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    await sleep(20)
+    assert.equal(cards.length, 0, `unexpected task-card update for ${JSON.stringify([mainEffort, auto])}`)
+    dispose()
+  }
+})
+
+test('a failed or empty task-card update keeps the previous card and never delays later turns', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const outcomes = ['card-v1', 'reject', 'empty']
+  const cards = []
+  const updateTaskCard = (options) => {
+    cards.push(options)
+    const outcome = outcomes[cards.length - 1]
+    if (outcome === 'reject') return Promise.reject(new Error('card failed'))
+    return outcome === 'empty' ? undefined : outcome
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  for (const [index, task] of ['First task.', 'Second task.', 'Third task.'].entries()) {
+    fixture.agent.followup(userMessage(task))
+    await until(() => fixture.delivered.length === index + 1, `turn ${index + 1} was not delivered`)
+    host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    await waitFor(() => cards.length === index + 1, `task-card update ${index + 1} did not start`)
+    await sleep(20)
+  }
+  assert.equal(cards[0].previousCard, undefined)
+  assert.equal(cards[1].previousCard, 'card-v1')
+  assert.equal(cards[2].previousCard, 'card-v1', 'a failed card update keeps the previous card')
+
+  fixture.agent.followup(userMessage('Fourth task.'))
+  await until(() => resolver.calls.length === 4, 'the fourth turn was not judged')
+  assert.equal(resolver.calls[3].autoContext?.taskCard, 'card-v1', 'a failed or empty card update keeps the remembered card')
+  dispose()
+})
+
+test('a manual takeover aborts the in-flight task card and keeps its late result out of Auto context', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({
+    enabled: true,
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const gate = deferred()
+  const cards = []
+  const updateTaskCard = (options) => {
+    cards.push(options)
+    return gate.promise
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Fix the login retry bug and add regression tests.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the turn was not delivered')
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'the task-card update did not start')
+  const signal = cards[0].signal
+
+  fixture.agent.model.select({ provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' })
+  assert.equal(signal.aborted, true, 'a manual takeover aborts the in-flight task card')
+
+  gate.resolve('late-card')
+  await sleep(20)
+  store.write('session-a', { enabled: false })
+  store.write('session-a', { enabled: true })
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => resolver.calls.length === 2, 'the resumed judgement did not start')
+  const context = resolver.calls[1].autoContext
+  assert.equal(context?.previousEffort, undefined, 'manual takeover cleared the stale automatic effort')
+  assert.equal(context?.taskCard, undefined, 'a late card must not overwrite the cleared state')
+  assert.equal(context?.previousSummary, task)
+  dispose()
+})
+
+test('disabling the session aborts an in-flight task card and rejects its late result', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({
+    enabled: true,
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const fixture = createAgent(host, { sessionId: 'session-a' })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const gate = deferred()
+  const cards = []
+  const updateTaskCard = (options) => {
+    cards.push(options)
+    return gate.promise
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Fix the login retry bug and add regression tests.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the turn was not delivered')
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'the task-card update did not start')
+
+  store.write('session-a', { enabled: false })
+  assert.equal(cards[0].signal.aborted, true, 'disabling the session aborts the in-flight task card')
+  gate.resolve('late-card')
+  await sleep(20)
+  store.write('session-a', { enabled: true })
+  fixture.agent.followup(userMessage('Restart the task.'))
+  await until(() => resolver.calls.length === 2, 'the re-enabled judgement did not start')
+  const context = resolver.calls[1].autoContext
+  assert.equal(context?.previousEffort, undefined, 'disabling cleared the stale automatic effort')
+  assert.equal(context?.taskCard, undefined, 'a late card must not overwrite the cleared state')
+  assert.equal(context?.previousSummary, task)
+  dispose()
+})
+
+test('an aborted turn end aborts the in-flight task card and clears the remembered automatic effort', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const gate = deferred()
+  const cards = []
+  const updateTaskCard = (options) => {
+    cards.push(options)
+    return gate.promise
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const task = 'Fix the login retry bug and add regression tests.'
+  fixture.agent.followup(userMessage(task))
+  await until(() => fixture.delivered.length === 1, 'the turn was not delivered')
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'the task-card update did not start')
+
+  host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  assert.equal(cards[0].signal.aborted, true, 'an aborted turn aborts the in-flight task card')
+  gate.resolve('late-card')
+  await sleep(20)
+
+  fixture.agent.followup(userMessage('Next real task.'))
+  await until(() => resolver.calls.length === 2, 'the next judgement did not start')
+  const context = resolver.calls[1].autoContext
+  assert.equal(context?.previousEffort, undefined, 'an aborted turn clears the remembered automatic effort')
+  assert.equal(context?.taskCard, undefined, 'a late card must not overwrite the cleared state')
+  assert.equal(context?.previousSummary, task)
+  dispose()
+})
+
+test('agent disposal and plugin close abort an in-flight task card', async () => {
+  for (const variant of ['lifetime-aborted', 'disposed']) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const lifetime = new AbortController()
+    const store = createStore({
+      mainEffort: 'dynamic',
+      auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+    })
+    const fixture = createAgent(host, { lifetime })
+    const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+    const gate = deferred()
+    const cards = []
+    const updateTaskCard = (options) => {
+      cards.push(options)
+      return gate.promise
+    }
+    const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+    fixture.agent.followup(userMessage('Fix the login retry bug.'))
+    await until(() => fixture.delivered.length === 1, `${variant}: the turn was not delivered`)
+    host.emit('session/event', fixture.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    await waitFor(() => cards.length === 1, `${variant}: the task-card update did not start`)
+
+    if (variant === 'lifetime-aborted') lifetime.abort()
+    else dispose()
+    assert.equal(cards[0].signal.aborted, true, `${variant}: the in-flight task card must be aborted`)
+    gate.resolve('late-card')
+    await sleep(20)
+  }
+})
+
+test('Auto context and task cards are isolated per session', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createSessionStore({
+    enabled: true,
+    mainEffort: 'dynamic',
+    auto: { timeoutMs: 1000, mode: 'model', taskCard: true },
+  })
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const resolver = createResolver(options => selectionFromRoute(
+    options,
+    options.task.startsWith('Alpha') ? 'high' : 'low',
+  ))
+  let cardSequence = 0
+  const cards = []
+  const updateTaskCard = async (options) => {
+    cards.push(options)
+    cardSequence += 1
+    return `card-${cardSequence}`
+  }
+  const dispose = mount(host, store, { resolveEffort: resolver, updateTaskCard })
+  host.emit('agent/created', { agent: a.agent, source: 'startup' })
+  host.emit('agent/created', { agent: b.agent, source: 'startup' })
+
+  const alphaTask = 'Alpha task: rebuild the login flow.'
+  const betaTask = 'Beta task: tidy the billing page.'
+  a.agent.followup(userMessage(alphaTask))
+  await until(() => a.delivered.length === 1, 'A was not delivered')
+  b.agent.followup(userMessage(betaTask))
+  await until(() => b.delivered.length === 1, 'B was not delivered')
+  const aCall = resolver.calls.find(call => call.task === alphaTask)
+  const bCall = resolver.calls.find(call => call.task === betaTask)
+  assert.equal(aCall.autoContext, undefined)
+  assert.equal(bCall.autoContext, undefined, 'B must not see A context')
+
+  host.emit('session/event', a.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 1, 'A task-card update did not start')
+  await sleep(20)
+  host.emit('session/event', b.agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await waitFor(() => cards.length === 2, 'B task-card update did not start')
+  assert.equal(cards[1].previousCard, undefined, 'B must not inherit A task card')
+  await sleep(20)
+
+  a.agent.followup(userMessage('继续'))
+  await until(() => resolver.calls.length === 3, 'A continuation was not judged')
+  assert.deepEqual(resolver.calls[2].autoContext, {
+    previousEffort: 'high',
+    previousSummary: alphaTask,
+    taskCard: 'card-1',
+  })
+
+  b.agent.followup(userMessage('Also tidy the invoices page.'))
+  await until(() => resolver.calls.length === 4, 'B follow-up was not judged')
+  assert.deepEqual(resolver.calls[3].autoContext, {
+    previousEffort: 'low',
+    previousSummary: betaTask,
+    taskCard: 'card-2',
+  })
+  dispose()
+})
+
+test('sanitized task summaries and Auto context never carry raw secrets', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000, mode: 'local' } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const secretToken = 'sk-abcdefghijklmnop123456'
+  const secretPassword = 'hunter2-very-secret'
+  fixture.agent.followup(userMessage(
+    `Use token=${secretPassword} and api_key=${secretToken} to fix the login retry bug.`,
+  ))
+  await until(() => fixture.delivered.length === 1, 'the secret-bearing turn was not delivered')
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => fixture.delivered.length === 2, 'the continuation was not delivered')
+
+  const context = resolver.calls[1].autoContext
+  assert.ok(context !== undefined, 'the continuation must receive a sanitized summary')
+  const serialized = JSON.stringify(context)
+  assert.ok(!serialized.includes(secretToken), 'the token must not reach Auto context')
+  assert.ok(!serialized.includes(secretPassword), 'the password must not reach Auto context')
+  assert.ok(
+    typeof context.previousSummary === 'string' && context.previousSummary.includes('fix the login retry bug'),
+    'the safe part of the task remains available',
+  )
+  dispose()
+})

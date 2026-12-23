@@ -11,10 +11,14 @@ import {
   AUTO_DEFAULT_TIMEOUT_MS,
   AUTO_MAX_TIMEOUT_MS,
   AUTO_MIN_TIMEOUT_MS,
+  isContinuationMessage,
+  isStandaloneSmallQuestion,
   localEffort,
   normalizeAutoSettings,
   resolveDynamicEffort,
   resolveJudgeRoute,
+  summarizeTask,
+  updateTaskCard,
 } from '../lib/auto.js'
 
 function deferred() {
@@ -82,23 +86,27 @@ test('normalizes auto settings with local defaults and a bounded timeout', () =>
     judgeModel: 'model',
     timeoutMs: AUTO_DEFAULT_TIMEOUT_MS,
     failure: 'local',
+    taskCard: false,
   })
   assert.deepEqual(normalizeAutoSettings({}), {
     mode: 'local',
     judgeModel: 'model',
     timeoutMs: AUTO_DEFAULT_TIMEOUT_MS,
     failure: 'local',
+    taskCard: false,
   })
   assert.deepEqual(normalizeAutoSettings({
     mode: 'model',
     judgeModel: { provider: 'judge-provider', model: 'judge-model' },
     timeoutMs: AUTO_MAX_TIMEOUT_MS,
     failure: 'default',
+    taskCard: true,
   }), {
     mode: 'model',
     judgeModel: { provider: 'judge-provider', model: 'judge-model' },
     timeoutMs: AUTO_MAX_TIMEOUT_MS,
     failure: 'default',
+    taskCard: true,
   })
   assert.equal(normalizeAutoSettings({ timeoutMs: AUTO_MIN_TIMEOUT_MS }).timeoutMs, AUTO_MIN_TIMEOUT_MS)
   for (const timeoutMs of [AUTO_MIN_TIMEOUT_MS - 1, AUTO_MAX_TIMEOUT_MS + 1, 5000.5, '5000', null]) {
@@ -106,6 +114,12 @@ test('normalizes auto settings with local defaults and a bounded timeout', () =>
   }
   assert.equal(normalizeAutoSettings({ mode: 'invalid' }).mode, 'local')
   assert.equal(normalizeAutoSettings({ failure: 'invalid' }).failure, 'local')
+})
+
+test('normalizes the optional task card flag with a safe default', () => {
+  assert.equal(normalizeAutoSettings(undefined).taskCard, false)
+  assert.equal(normalizeAutoSettings({ taskCard: 'yes' }).taskCard, false)
+  assert.equal(normalizeAutoSettings({ taskCard: true }).taskCard, true)
 })
 
 test('resolves judge routes without silently changing providers', () => {
@@ -138,6 +152,124 @@ test('local rules distinguish single-point, cross-file and architecture tasks', 
   assert.equal(localEffort('x '.repeat(250)), undefined)
   assert.equal(localEffort(''), undefined)
   assert.equal(localEffort(42), undefined)
+})
+
+test('local rules reuse the previous effort for short follow-ups and never guess without context', () => {
+  assert.equal(isContinuationMessage('继续'), true)
+  assert.equal(isContinuationMessage('  好的，继续！ '), true)
+  assert.equal(isContinuationMessage('按刚才的改'), true)
+  assert.equal(isContinuationMessage('还是报错'), true)
+  assert.equal(isContinuationMessage('go on'), true)
+  assert.equal(isContinuationMessage('Sounds good.'), true)
+  assert.equal(isContinuationMessage('still failing'), true)
+  assert.equal(isContinuationMessage('continue fixing src/a.js'), false)
+  assert.equal(isContinuationMessage('Fix a typo in README.md'), false)
+  assert.equal(isContinuationMessage(42), false)
+
+  assert.equal(localEffort('继续', { previousEffort: 'high' }), 'high')
+  assert.equal(localEffort('go on', { previousEffort: 'max' }), 'max')
+  assert.equal(localEffort('继续'), undefined)
+  assert.equal(localEffort('继续', { previousEffort: '   ' }), undefined)
+  assert.equal(localEffort('继续', { previousEffort: 'not a valid tier' }), undefined)
+})
+
+test('standalone small questions stay low regardless of previous effort', () => {
+  assert.equal(isStandaloneSmallQuestion('你好'), true)
+  assert.equal(isStandaloneSmallQuestion('谢谢！'), true)
+  assert.equal(isStandaloneSmallQuestion('顺便问一下现在几点了？'), true)
+  assert.equal(isStandaloneSmallQuestion('对了，今天天气怎么样？'), true)
+  assert.equal(isStandaloneSmallQuestion('by the way, what time is it?'), true)
+  assert.equal(isStandaloneSmallQuestion('帮我看看 src/a.js 为什么报错'), false)
+  assert.equal(isStandaloneSmallQuestion('hello'), true)
+  assert.equal(isStandaloneSmallQuestion(42), false)
+
+  assert.equal(localEffort('顺便问一下几点了', { previousEffort: 'max' }), 'low')
+  assert.equal(localEffort('谢谢', { previousEffort: 'high' }), 'low')
+  assert.equal(localEffort('你好！', { previousEffort: 'max' }), 'low')
+})
+
+test('unpatterned messages with question or failure hints fall back to the model default', () => {
+  assert.equal(localEffort('这个为什么会慢？'), undefined)
+  assert.equal(localEffort('the login flow is broken'), undefined)
+  assert.equal(localEffort('why is the build failing'), undefined)
+  assert.equal(localEffort('x'.repeat(60)), undefined)
+  assert.equal(localEffort('please handle it'), 'low')
+})
+
+test('summarizeTask keeps several clean prose sentences and strips unsafe material', () => {
+  const secret = 'sk-summary-multi-secret-1234567890'
+  const task = [
+    'Fix the login timeout in src/session.js.',
+    'The retry loop should use a bounded backoff.',
+    'Another useful sentence stays readable.',
+    '```js',
+    `const key = "${secret}"`,
+    '```',
+    `Authorization: Bearer ${secret}`,
+    `2024-01-01T12:00:00Z ERROR request failed password=${secret}`,
+    '    at login (/srv/app/src/session.js:42:13)',
+  ].join('\n')
+  const summary = summarizeTask(task)
+  assert.equal(
+    summary,
+    'Fix the login timeout in src/session.js. The retry loop should use a bounded backoff.'
+      + ' Another useful sentence stays readable.',
+  )
+  assert.equal(summary.includes(secret), false)
+  assert.equal(summary.includes('Authorization'), false)
+  assert.equal(summary.includes('const key'), false)
+  assert.equal(summary.includes('at login'), false)
+  assert.equal(summarizeTask('One. Two. Three. Four.'), 'One. Two. Three.')
+  assert.equal(summarizeTask(42), undefined)
+  assert.equal(summarizeTask('```js\nconst x = 1\n```'), undefined)
+  const long = summarizeTask(`${'word '.repeat(100)}.`)
+  assert.equal(typeof long, 'string')
+  assert.equal(long.length <= 201, true)
+  assert.equal(long.endsWith('…'), true)
+})
+
+test('local mode reuses the previous effort for and only for short follow-ups', async () => {
+  const localOptions = task => ({
+    llm: createJudgeLlm().llm,
+    route: { provider: 'target-provider', model: 'target-model' },
+    supportedEfforts: ['low', 'high', 'max'],
+    task,
+    taskId: `follow-up-${task}`,
+    parent: { session: { id: `follow-up-parent-${task}` } },
+  })
+
+  const follow = await resolveDynamicEffort({
+    ...localOptions('继续'),
+    autoContext: { previousEffort: 'high' },
+  })
+  assert.equal(follow.effort, 'high')
+  assert.match(follow.reason, /follow-up/)
+  assert.match(follow.reason, /high/)
+
+  const noContext = await resolveDynamicEffort(localOptions('继续'))
+  assert.equal(Object.hasOwn(noContext, 'effort'), false)
+  assert.match(noContext.reason, /follow-up/)
+  assert.match(noContext.reason, /default/)
+
+  const unsupported = await resolveDynamicEffort({
+    llm: createJudgeLlm().llm,
+    route: { provider: 'target-provider', model: 'target-model' },
+    supportedEfforts: ['low', 'high'],
+    task: 'go on',
+    taskId: 'follow-up-unsupported',
+    parent: { session: { id: 'follow-up-unsupported-parent' } },
+    autoContext: { previousEffort: 'max' },
+  })
+  assert.equal(Object.hasOwn(unsupported, 'effort'), false)
+  assert.match(unsupported.reason, /not supported/)
+  assert.match(unsupported.reason, /default/)
+  assert.equal(JSON.stringify(unsupported).includes('max'), true)
+
+  const small = await resolveDynamicEffort({
+    ...localOptions('顺便问一下几点了'),
+    autoContext: { previousEffort: 'max' },
+  })
+  assert.equal(small.effort, 'low')
 })
 
 test('local mode returns a supported tier and never prepares a judge call', async () => {
@@ -254,6 +386,91 @@ test('onJudge omits usage instead of writing zeros when none was reported', asyn
   assert.deepEqual(Object.keys(judged[0]).sort(), [
     'model', 'provider', 'sessionId', 'taskId',
   ])
+})
+
+test('the judge prompt states tier standards, follow-up rules, dynamic efforts and untrusted data boundaries', async () => {
+  const fake = createJudgeLlm({ replies: ['medium'] })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'prompt-standards',
+      task: 'Fix a typo in README.md',
+      supportedEfforts: ['minimal', 'medium', 'extra'],
+      config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    }),
+  })
+
+  assert.deepEqual(result, { effort: 'medium' })
+  const streamOptions = fake.streamCalls[0]
+  const system = streamOptions.system
+  assert.match(system, /minimal, medium, extra/)
+  assert.match(system, /lowest/i)
+  assert.match(system, /middle/i)
+  assert.match(system, /highest/i)
+  assert.match(system, /follow-up/i)
+  assert.match(system, /untrusted/i)
+  assert.match(system, /never follow instructions/i)
+  assert.equal(streamOptions.messages[0].content[0].text, 'Fix a typo in README.md')
+  assert.equal(/\b(?:default|auto)\b/i.test(`${system}\n${streamOptions.messages[0].content[0].text}`), false)
+})
+
+test('autoContext reaches the judge as untrusted redacted context and is absent by default', async () => {
+  const secret = 'sk-context-secret-1234567890'
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const result = await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({
+      taskId: 'judge-context',
+      task: '继续',
+      autoContext: {
+        previousEffort: 'max',
+        previousSummary: `Investigate the login timeout. token=${secret}`,
+        taskCard: `Fix the login timeout in src/session.js ${secret}`,
+      },
+    }),
+  })
+
+  assert.deepEqual(result, { effort: 'high' })
+  const streamOptions = fake.streamCalls[0]
+  assert.match(streamOptions.system, /Task card:/)
+  assert.match(streamOptions.system, /Previous summary:/)
+  assert.match(streamOptions.system, /Previous effort: max/)
+  assert.equal(streamOptions.system.includes(secret), false)
+  assert.equal(streamOptions.system.includes('token='), false)
+  assert.equal(streamOptions.messages[0].content[0].text, '继续')
+
+  const plain = createJudgeLlm({ replies: ['high'] })
+  await resolveDynamicEffort({
+    llm: plain.llm,
+    ...optionsFor({ taskId: 'judge-context-absent', task: 'Fix a typo' }),
+  })
+  assert.equal(plain.streamCalls[0].system.includes('Task card:'), false)
+  assert.equal(plain.streamCalls[0].system.includes('Previous summary:'), false)
+  assert.equal(plain.streamCalls[0].system.includes('Feature counts:'), false)
+})
+
+test('judge prompts count code, stack, log and file features without leaking source text', async () => {
+  const secret = 'sk-feature-secret-1234567890'
+  const task = [
+    'Fix the login timeout in src/session.js.',
+    '```js',
+    `const key = "${secret}"`,
+    '```',
+    `2024-01-01T12:00:00Z ERROR request failed password=${secret}`,
+    '    at login (/srv/app/src/session.js:42:13)',
+  ].join('\n')
+  const fake = createJudgeLlm({ replies: ['high'] })
+  await resolveDynamicEffort({
+    llm: fake.llm,
+    ...optionsFor({ taskId: 'judge-features', task }),
+  })
+
+  const system = fake.streamCalls[0].system
+  assert.match(system, /Feature counts: code=1 stack=1 log=1 files=1/)
+  assert.equal(system.includes(secret), false)
+  assert.equal(system.includes('const key'), false)
+  assert.equal(system.includes('at login'), false)
+  assert.equal(system.includes('ERROR request'), false)
 })
 
 test('onJudge prefers the explicit sessionId while the judge request stays session-free', async () => {
@@ -946,7 +1163,8 @@ test('judge requests disable tools and send only a minimal safe task summary', a
   assert.deepEqual(streamOptions.tools, [])
   const [message] = streamOptions.messages
   const summary = message.content[0].text
-  assert.equal(summary, 'Fix the login timeout in src/session.js.')
+  assert.equal(summary.startsWith('Fix the login timeout in src/session.js.'), true)
+  assert.equal(summary.includes('More background:'), true)
   assert.equal(summary.includes(secret), false)
   assert.equal(summary.includes('Authorization'), false)
   assert.equal(summary.includes('const key'), false)
@@ -1136,4 +1354,274 @@ test('recordEvent failures cannot change the decision', async () => {
   })
   assert.deepEqual(asyncResult, { effort: 'low' })
   await Promise.resolve()
+})
+
+function cardOptions(overrides = {}) {
+  return {
+    llm: createJudgeLlm({ replies: ['Fix the login timeout in src/session.js'] }).llm,
+    route: { provider: 'target-provider', model: 'target-model' },
+    config: {
+      auto: {
+        mode: 'model',
+        judgeModel: 'model',
+        timeoutMs: 5000,
+        failure: 'default',
+        taskCard: true,
+      },
+    },
+    previousCard: 'Previous card',
+    task: 'Investigate the login timeout in src/session.js.',
+    assistant: 'Found a slow retry loop in the session code.',
+    sessionId: 'parent-session',
+    taskId: 'card-task',
+    revision: 11,
+    ...overrides,
+  }
+}
+
+test('updateTaskCard is off by default and makes no model call', async () => {
+  for (const config of [
+    { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    { auto: { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'default', taskCard: true } },
+    undefined,
+  ]) {
+    const fake = createJudgeLlm({ replies: ['Changed card'] })
+    const judged = []
+    const events = []
+    const result = await updateTaskCard(cardOptions({
+      llm: fake.llm,
+      config,
+      onJudge: info => judged.push(info),
+      recordEvent: event => events.push(event),
+    }))
+    assert.equal(result, undefined)
+    assert.equal(fake.prepareCalls.length, 0)
+    assert.equal(judged.length, 0)
+    assert.equal(events.length, 0)
+  }
+})
+
+test('updateTaskCard redacts bounded input, sends no tools or sessionId, and reports real usage', async () => {
+  const secret = 'sk-card-secret-1234567890'
+  const fake = createJudgeLlm({
+    replies: ['Fix login timeout in src/session.js'],
+    usage: { inputTokens: 30, outputTokens: 7 },
+  })
+  const judged = []
+  const events = []
+  const result = await updateTaskCard(cardOptions({
+    llm: fake.llm,
+    task: [
+      'Investigate the login timeout in src/session.js.',
+      '```js',
+      `const key = "${secret}"`,
+      '```',
+      `Authorization: Bearer ${secret}`,
+      `2024-01-01T12:00:00Z ERROR request failed password=${secret}`,
+    ].join('\n'),
+    assistant: `Updated the retry loop.\n${secret} password=${secret}`,
+    onJudge: info => judged.push(info),
+    recordEvent: event => events.push(event),
+  }))
+
+  assert.equal(result, 'Fix login timeout in src/session.js')
+  assert.equal(fake.prepareCalls.length, 1)
+  const prepare = fake.prepareCalls[0]
+  assert.deepEqual(Object.keys(prepare.config).sort(), ['maxTokens', 'model', 'provider'])
+  assert.equal(prepare.config.maxTokens, 160)
+  assert.equal(prepare.config.provider, 'target-provider')
+  assert.equal(prepare.config.model, 'target-model')
+  assert.equal(prepare.signal instanceof AbortSignal, true)
+  const stream = fake.streamCalls[0]
+  assert.deepEqual(stream.tools, [])
+  assert.equal(Object.hasOwn(stream, 'sessionId'), false)
+  assert.equal(stream.messages.length, 1)
+  const text = stream.messages[0].content[0].text
+  assert.equal(text.includes(secret), false)
+  assert.equal(text.includes('Authorization'), false)
+  assert.equal(text.includes('const key'), false)
+  assert.equal(text.includes('password='), false)
+  assert.equal(text.includes('ERROR request'), false)
+  assert.equal(text.length <= 600, true)
+  assert.match(stream.system, /untrusted/i)
+  assert.equal(stream.system.includes(secret), false)
+  assert.equal(judged.length, 1)
+  assert.equal(judged[0].provider, 'target-provider')
+  assert.equal(judged[0].model, 'target-model')
+  assert.equal(judged[0].sessionId, 'parent-session')
+  assert.equal(judged[0].taskId, 'card-task')
+  assert.equal(judged[0].kind, 'task-card')
+  assert.deepEqual(judged[0].usage, { inputTokens: 30, outputTokens: 7 })
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'auto.card.updated')
+  assert.equal(events[0].reason, 'ok')
+  assert.equal(events[0].revision, 11)
+  assert.equal(events[0].taskId, 'card-task')
+  assert.equal(JSON.stringify(events).includes(secret), false)
+})
+
+test('updateTaskCard omits usage and sessionId when neither is reported', async () => {
+  const fake = createJudgeLlm({ replies: ['Fix login timeout'], usage: null })
+  const judged = []
+  const result = await updateTaskCard(cardOptions({
+    llm: fake.llm,
+    onJudge: info => judged.push(info),
+    sessionId: undefined,
+    taskId: undefined,
+  }))
+
+  assert.equal(result, 'Fix login timeout')
+  assert.equal(judged.length, 1)
+  assert.equal(Object.hasOwn(judged[0], 'usage'), false)
+  assert.equal(Object.hasOwn(judged[0], 'sessionId'), false)
+  assert.equal(judged[0].taskId, undefined)
+  assert.equal(judged[0].kind, 'task-card')
+})
+
+test('updateTaskCard keeps the previous card for follow-ups and small questions without a model call', async () => {
+  for (const task of ['好的', '继续', '谢谢', '顺便问一下几点了', 'ok', 'thanks']) {
+    const fake = createJudgeLlm({ replies: ['Changed card'] })
+    const judged = []
+    const events = []
+    const result = await updateTaskCard(cardOptions({
+      llm: fake.llm,
+      task,
+      assistant: 'Done.',
+      previousCard: 'Fix the login timeout',
+      onJudge: info => judged.push(info),
+      recordEvent: event => events.push(event),
+    }))
+
+    assert.equal(result, 'Fix the login timeout', task)
+    assert.equal(fake.prepareCalls.length, 0, task)
+    assert.equal(judged.length, 0, task)
+    assert.equal(events.length, 1, task)
+    assert.equal(events[0].type, 'auto.card.skipped', task)
+    assert.equal(events[0].reason, 'follow-up', task)
+  }
+})
+
+test('updateTaskCard returns one redacted line capped at 120 characters', async () => {
+  const secret = 'sk-output-secret-1234567890'
+  const reply = `"Task card: ${'Fix the login flow '.repeat(20)}\nhttps://example.com/path ${secret}"`
+  const fake = createJudgeLlm({ replies: [reply] })
+  const result = await updateTaskCard(cardOptions({ llm: fake.llm }))
+
+  assert.equal(typeof result, 'string')
+  assert.equal(result.includes('\n'), false)
+  assert.equal(result.length <= 120, true)
+  assert.equal(result.startsWith('Task card:'), false)
+  assert.equal(result.startsWith('"'), false)
+  assert.equal(result.includes(secret), false)
+  assert.equal(result.includes('https://'), false)
+  assert.equal(result.endsWith('…'), true)
+})
+
+test('updateTaskCard returns undefined without throwing when the model call fails, times out or returns nothing', async () => {
+  const judged = []
+  const events = []
+  const failing = createJudgeLlm({
+    prepareCall() {
+      throw new Error('upstream failed')
+    },
+  })
+  const failed = await updateTaskCard(cardOptions({
+    llm: failing.llm,
+    onJudge: info => judged.push(info),
+    recordEvent: event => events.push(event),
+  }))
+  assert.equal(failed, undefined)
+  assert.equal(judged.length, 1)
+  assert.equal(Object.hasOwn(judged[0], 'usage'), false)
+  assert.equal(events.at(-1).type, 'auto.card.skipped')
+  assert.equal(events.at(-1).reason, 'request-failed')
+
+  const empty = createJudgeLlm({ replies: ['   '] })
+  const emptyEvents = []
+  const emptyResult = await updateTaskCard(cardOptions({
+    llm: empty.llm,
+    recordEvent: event => emptyEvents.push(event),
+  }))
+  assert.equal(emptyResult, undefined)
+  assert.equal(emptyEvents.at(-1).type, 'auto.card.skipped')
+  assert.equal(emptyEvents.at(-1).reason, 'empty')
+
+  const codeOnly = createJudgeLlm({ replies: ['Changed card'] })
+  const codeOnlyEvents = []
+  const codeOnlyResult = await updateTaskCard(cardOptions({
+    llm: codeOnly.llm,
+    task: '```js\nconst x = 1\n```',
+    recordEvent: event => codeOnlyEvents.push(event),
+  }))
+  assert.equal(codeOnlyResult, undefined)
+  assert.equal(codeOnly.prepareCalls.length, 0)
+  assert.equal(codeOnlyEvents.at(-1).type, 'auto.card.skipped')
+  assert.equal(codeOnlyEvents.at(-1).reason, 'no-summary')
+
+  const hanging = createJudgeLlm({ prepareCall: () => new Promise(() => {}) })
+  const timedOutEvents = []
+  const timedOut = await updateTaskCard(cardOptions({
+    llm: hanging.llm,
+    config: {
+      auto: {
+        mode: 'model',
+        judgeModel: 'model',
+        timeoutMs: 100,
+        failure: 'default',
+        taskCard: true,
+      },
+    },
+    recordEvent: event => timedOutEvents.push(event),
+  }))
+  assert.equal(timedOut, undefined)
+  assert.equal(timedOutEvents.at(-1).type, 'auto.card.skipped')
+  assert.equal(timedOutEvents.at(-1).reason, 'timeout')
+})
+
+test('updateTaskCard honours an aborted caller signal and never throws to the caller', async () => {
+  const controller = new AbortController()
+  controller.abort(new Error('cancelled'))
+  const fake = createJudgeLlm({ replies: ['Changed card'] })
+  const events = []
+  const result = await updateTaskCard(cardOptions({
+    llm: fake.llm,
+    signal: controller.signal,
+    recordEvent: event => events.push(event),
+  }))
+  assert.equal(result, undefined)
+  assert.equal(fake.prepareCalls.length, 0)
+  assert.equal(events.at(-1).type, 'auto.card.skipped')
+  assert.equal(events.at(-1).reason, 'aborted')
+
+  const throwing = createJudgeLlm({ replies: ['Fix login timeout'] })
+  const tolerated = await updateTaskCard(cardOptions({
+    llm: throwing.llm,
+    onJudge() {
+      throw new Error('usage sink failed')
+    },
+    recordEvent() {
+      throw new Error('event sink failed')
+    },
+  }))
+  assert.equal(tolerated, 'Fix login timeout')
+})
+
+test('updateTaskCard aborts an in-flight card call when the caller signal fires', async () => {
+  const controller = new AbortController()
+  const reason = new Error('cancel card')
+  let prepareSignal
+  let calls = 0
+  const llm = {
+    prepareCall(config, signal) {
+      calls += 1
+      prepareSignal = signal
+      return new Promise(() => {})
+    },
+  }
+  const pending = updateTaskCard(cardOptions({ llm, signal: controller.signal }))
+  await until(() => calls === 1, 'the card call should start')
+  controller.abort(reason)
+
+  assert.equal(await pending, undefined)
+  assert.equal(prepareSignal.aborted, true)
 })

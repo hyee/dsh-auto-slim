@@ -632,6 +632,7 @@ test('host entry exports Config, required inject services and the index runtime 
     judgeModel: 'model',
     timeoutMs: 5000,
     failure: 'local',
+    taskCard: false,
   })
   assert.equal(fields.auto.payload.mode.kind, 'union')
   assert.deepEqual(fields.auto.payload.mode.payload.map(node => node.payload), ['local', 'model'])
@@ -648,6 +649,8 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(fields.auto.payload.timeoutMs.defaultValue, 5000)
   assert.equal(fields.auto.payload.failure.defaultValue, 'local')
   assert.deepEqual(fields.auto.payload.failure.payload.map(node => node.payload), ['local', 'default'])
+  assert.equal(fields.auto.payload.taskCard.kind, 'boolean')
+  assert.equal(fields.auto.payload.taskCard.defaultValue, false)
 
   const expectedCouncil = {
     enabled: true,
