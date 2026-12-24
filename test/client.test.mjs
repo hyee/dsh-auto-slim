@@ -1699,6 +1699,104 @@ test('progress never publishes contradictory or unidentified tasks as running', 
   assert.equal(progress(), null)
 })
 
+test('progress dock shows quiet receipt counts, correlated details and semantics without new reads or turns', async t => {
+  const { clock, timers } = progressClock()
+  const host = fixture(t, undefined, clock)
+  const view = language => host.progress('A', {}, language)
+  view()
+  const itemId = 'a'.repeat(64)
+  const at = Date.UTC(2024, 0, 1, 12, 0, 0)
+  host.requests[0].reply({ sessionId: 'A', items: [{ id: itemId, role: 'fixer', stage: 'completed' }], messages: [
+    { messageId: 'msg-queued', itemId, childId: 'child-1', state: 'queued', at,
+      text: 'SECRET_TEXT', path: 'C:/secret', rolePrompt: 'SECRET_PROMPT' },
+    { messageId: 'msg-delivered', itemId, childId: 'child-1', state: 'delivered', at: at + 1000 },
+    { messageId: 'msg-not-delivered', itemId, childId: 'child-1', state: 'not_delivered', at: at + 2000 },
+    { messageId: 'msg-unconfirmed', itemId, childId: 'child-1', state: 'unconfirmed', at: at + 3000 },
+    { messageId: 'bad-state', state: 'read', at: at + 1, text: 'SECRET_BAD_STATE' },
+    { messageId: 'bad-time', state: 'queued', at: 'yesterday', text: 'SECRET_BAD_TIME' },
+    { messageId: 'bad-negative', state: 'queued', at: -1 },
+    { messageId: '', state: 'queued', at },
+    { messageId: 'bad-extra', extra: 'SECRET_EXTRA' },
+    null,
+  ] })
+  await setImmediate()
+  assert.equal(timers.size, 0, 'quiet receipts never schedule polling')
+  assert.equal(host.requests.length, 1)
+  const zh = view('zh')
+  const zhText = textOf(zh)
+  for (const secret of ['SECRET_TEXT', 'C:/secret', 'SECRET_PROMPT', 'SECRET_BAD_STATE', 'SECRET_BAD_TIME', 'SECRET_EXTRA']) {
+    assert.equal(zhText.includes(secret), false, secret)
+  }
+  assert.match(zhText, /消息回执/)
+  assert.match(zhText, /消息回执 · 已排队 1 · 已送达 1 · 确认未送达 1 · 无法确认 1/)
+  assert.match(textOf(host.find('summary')), /消息回执 4/)
+  const zhRows = host.find('ul', '消息回执').children.map(textOf)
+  assert.equal(zhRows.length, 4)
+  assert.match(zhRows[0], /^消息 msg-queued · 已排队 · 实现 · \d{1,2}:\d{2}:\d{2}/)
+  assert.match(zhRows[0], /已请求排队，尚未确认进入子代理输入/)
+  assert.match(zhRows[1], /已送达 · 实现/)
+  assert.match(zhRows[1], /已记录进入子代理输入，不代表已读、已处理或任务完成/)
+  assert.match(zhRows[2], /确认未送达 · 实现/)
+  assert.match(zhRows[2], /确认未进入输入（入队前被撤回或替换）/)
+  assert.match(zhRows[3], /无法确认 · 实现/)
+  assert.match(zhRows[3], /无法确认送达或撤回，不要当作成功、失败或自动重发/)
+
+  const enText = textOf(view('en'))
+  assert.match(enText, /Message receipts · Queued 1 · Delivered 1 · Not delivered 1 · Unconfirmed 1/)
+  assert.match(enText, /Message msg-delivered · Delivered · Fixer · \d{1,2}:\d{2}:\d{2}/)
+  assert.match(enText, /Queued only; not yet confirmed in the child/)
+  assert.match(enText, /Entered the child.*input; not proof.*read.*processed.*completed/)
+  assert.match(enText, /Confirmed not admitted \(withdrawn or replaced before admission\)/)
+  assert.match(enText, /Delivery or withdrawal unconfirmed; not success, failure or automatic resend/)
+  assert.equal(host.requests.length, 1, 'rendering receipts reuses the single existing progress read')
+  assert.equal(host.writes.length, 0, 'receipts never change model turns or save settings')
+  host.closeDock()
+})
+
+test('quiet receipts alone can render in the existing dock without polling and contradictory replies stay hidden', async t => {
+  const { clock, timers } = progressClock()
+  const host = fixture(t, undefined, clock)
+  const view = () => host.progress('A', { running: false })
+  assert.equal(view(), null)
+  host.requests[0].reply({ sessionId: 'A', items: [], messages: [
+    { messageId: 'only-message', state: 'queued', at: 1700000000000 },
+  ] })
+  await setImmediate()
+  assert.equal(timers.size, 0)
+  assert.equal(host.requests.length, 1)
+  const root = view()
+  assert.ok(root, 'receipt-only snapshots remain visible in the existing dock')
+  assert.equal(root['aria-label'], 'Delegation progress')
+  const text = textOf(root)
+  assert.match(text, /Message receipts · Queued 1 · Delivered 0 · Not delivered 0 · Unconfirmed 0/)
+  assert.match(text, /Message only-message · Queued ·/)
+  assert.match(text, /Queued only; not yet confirmed in the child/)
+  assert.equal(host.requests.length, 1, 'receipt-only state starts no polling')
+  assert.equal(host.writes.length, 0)
+  host.closeDock()
+
+  const duplicate = progressClock()
+  const duplicateHost = fixture(t, undefined, duplicate.clock)
+  const duplicateView = () => duplicateHost.progress('A', {})
+  duplicateView()
+  duplicateHost.requests[0].reply({ sessionId: 'A', items: [{ id: 't1', role: 'fixer', stage: 'completed' }], messages: [
+    { messageId: 'dup', state: 'queued', at: 1 }, { messageId: 'dup', state: 'delivered', at: 2 },
+  ] })
+  await setImmediate()
+  assert.equal(duplicateView(), null)
+  duplicateHost.closeDock()
+
+  const malformed = progressClock()
+  const malformedHost = fixture(t, undefined, malformed.clock)
+  const malformedView = () => malformedHost.progress('A', {})
+  malformedView()
+  malformedHost.requests[0].reply({ sessionId: 'A', items: [{ id: 't1', role: 'fixer', stage: 'completed' }], messages: { text: 'SECRET_CONTAINER' } })
+  await setImmediate()
+  assert.equal(malformedView(), null)
+  malformedHost.closeDock()
+})
+
+
 function usageReport(label = 'Model A') {
   const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5,
     cacheReadReportedCalls: 5, cacheWriteReportedCalls: 5, cacheHitRate: 0.5 }

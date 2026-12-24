@@ -245,3 +245,144 @@ test('shared self-work names cover write/shell aliases without blocking read-onl
   assert.equal(MAIN_SELF_WORK_TOOL_NAMES.includes('run_code'), true)
   assert.equal(PTC_TRANSPORT_TOOL_NAMES.includes('run_code'), true)
 })
+
+test('ownership wording keeps every original aggressive denial but only verified native/PTC entries get call guidance', () => {
+  const session = { id: 'session-owned' }
+  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  let proof
+  const observed = []
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    ownershipOf: (targetSession, exec) => {
+      observed.push([targetSession, exec])
+      if (proof === 'throw') throw new Error('ownership read failed')
+      return proof
+    },
+  })
+  const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
+  gate.observeUserMessage(session, '实现这个改动')
+
+  // No ownership channel result: legacy wording is unchanged and still denies.
+  proof = undefined
+  assert.match(gate.check(exec('bash')), /First call orchestrator for the clear subtask/)
+  assert.match(gate.check(exec('subagent')), /orchestrator tool is available\. Do not use subagent/)
+
+  // Verified native ownership keeps the exact original guidance.
+  proof = { route: 'native', state: 'own', stale: false }
+  const nativeBash = gate.check(exec('bash', { callId: 'c1' }))
+  assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active and the user turn has no completed orchestrator delegation yet\./)
+  assert.match(nativeBash, /First call orchestrator for the clear subtask/)
+  assert.match(nativeBash, /Do not run bash yourself/)
+  const nativeObserved = observed.at(-1)
+  assert.equal(nativeObserved[0], session)
+  assert.equal(nativeObserved[1].callId, 'c1')
+  assert.match(gate.check(exec('subagent')), /call orchestrator with role and a complete prompt/)
+
+  // Verified PTC ownership directs to the SDK binding inside run_code only.
+  proof = { route: 'ptc', state: 'own', stale: false }
+  const ptcBash = gate.check(exec('bash'))
+  assert.match(ptcBash, /aggressive delegation is active/)
+  assert.match(ptcBash, /Do not run bash yourself/)
+  assert.match(ptcBash, /Inside run_code, first call tools\.orchestrator/)
+  assert.doesNotMatch(ptcBash, /First call orchestrator/)
+  assert.doesNotMatch(ptcBash, /Do not call an outer orchestrator/)
+  const ptcNative = gate.check(exec('subagent_fork'))
+  assert.match(ptcNative, /Do not use subagent_fork/)
+  assert.match(ptcNative, /inside run_code, call tools\.orchestrator with role/)
+  assert.match(ptcNative, /Do not call an outer orchestrator tool directly/)
+
+  // A stale held entry keeps the denial but never points at a call target.
+  for (const stale of [
+    { route: 'native', state: 'own', stale: true },
+    { route: 'ptc', state: 'own', stale: true },
+    { route: 'native', state: 'conflict', stale: true },
+  ]) {
+    proof = stale
+    for (const name of ['bash', 'subagent']) {
+      const denied = gate.check(exec(name))
+      assert.equal(typeof denied, 'string', name)
+      assert.match(denied, /stale because the effective tool surface changed during this model step/)
+      assert.match(denied, new RegExp(`Do not use ${name};`))
+      assert.match(denied, /do not replay this call/)
+      assert.doesNotMatch(denied, /First call orchestrator|call orchestrator with role|tools\.orchestrator|orchestrator tool is available/)
+    }
+  }
+
+  // Missing, same-name conflict and unverified surfaces remain denied with
+  // distinct reasons, no unavailable-entry instruction and no substitution.
+  for (const [sample, reason] of [
+    [{ route: 'native', state: 'conflict' }, /same-name conflict or is shadowed by a definition this plugin does not own/],
+    [{ route: 'ptc', state: 'conflict' }, /same-name conflict or is shadowed by a definition this plugin does not own/],
+    [{ route: 'native', state: 'missing' }, /missing from the current tool surface/],
+    [{ route: 'ptc', state: 'missing' }, /missing from the current tool surface/],
+    [{ route: 'ptc', state: 'unknown' }, /could not be verified/],
+    [{ route: 'unknown', state: 'unknown' }, /could not be verified/],
+  ]) {
+    proof = sample
+    for (const name of ['bash', 'edit', 'subagent', 'workflow']) {
+      const denied = gate.check(exec(name))
+      assert.equal(typeof denied, 'string', `${sample.route}/${sample.state} ${name}`)
+      assert.match(denied, reason)
+      assert.match(denied, /no delegation entry is currently confirmed available/)
+      assert.match(denied, /do not substitute built-in subagent or workflow tools/)
+      assert.match(denied, /Wait for the next model step to re-resolve the current tool surface/)
+      assert.doesNotMatch(denied, /First call orchestrator|call orchestrator with role|tools\.orchestrator|orchestrator tool is available|Inside run_code/)
+    }
+  }
+
+  // A throwing ownership probe falls back to legacy wording but still denies.
+  proof = 'throw'
+  assert.match(gate.check(exec('bash')), /First call orchestrator for the clear subtask/)
+  assert.match(gate.check(exec('subagent')), /orchestrator tool is available/)
+
+  // Ownership is consulted only for denied self-work/native-delegation tools.
+  const before = observed.length
+  assert.equal(gate.check(exec('read')), undefined)
+  assert.equal(gate.check(exec('glob')), undefined)
+  assert.equal(gate.check(exec('orchestrator')), undefined)
+  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.equal(observed.length, before)
+  // An accepted/completed delegation unlocks without consulting ownership.
+  gate.noteDelegationResult(session, { status: 'accepted' })
+  assert.equal(gate.check(exec('bash')), undefined)
+  assert.equal(observed.length, before)
+})
+
+test('PTC outer transport and council-first policy stay exactly as before with ownership wired', () => {
+  const session = { id: 'session-guard' }
+  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  let ownershipCalls = 0
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    ownershipOf: () => {
+      ownershipCalls += 1
+      return { route: 'ptc', state: 'unknown' }
+    },
+  })
+  gate.observeUserMessage(session, '修复缺陷')
+  const ptc = makePtcExec(session)
+  assert.equal(gate.check(ptc), undefined, 'confirmed PTC outer transport is still reachable')
+  assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined, 'orchestrator name exemption unchanged')
+  assert.equal(ownershipCalls, 0)
+  // Inner self-work still denied with the unverified PTC wording, no guidance.
+  const inner = gate.check({ ...ptc, name: 'bash' })
+  assert.match(inner, /could not be verified/)
+  assert.doesNotMatch(inner, /tools\.orchestrator|First call orchestrator/)
+  assert.equal(ownershipCalls, 1)
+
+  // Opaque wrapper: outer transport still confirmed through the existing raw
+  // registrations fallback, even though ownership is unverified.
+  const wrapper = makePtcExec(session, { useRegistrations: true })
+  assert.equal(gate.check(wrapper), undefined)
+  // Council-first lock stays identical and short-circuits before ownership.
+  gate.observeUserMessage(session, '/council 评审')
+  const beforeCouncil = ownershipCalls
+  assert.match(gate.check({ ...ptc, name: 'read' }), /^dsh-auto-slim: the user explicitly requested a council review\./)
+  assert.equal(ownershipCalls, beforeCouncil)
+  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
+  assert.equal(gate.check(wrapper), undefined)
+})

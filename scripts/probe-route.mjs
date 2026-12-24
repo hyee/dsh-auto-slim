@@ -62,6 +62,11 @@ const DISPOSE_TIMEOUT_MS = 5_000
 const MAX_BLOCKED_SAMPLES = 5
 const GUARD_CHECK_PROVIDER = 'probe-guard-check'
 const GUARD_CHECK_MODEL = 'probe-guard-check-model'
+// The shared auto-slim/evidence channel also carries entry.* diagnostics (for
+// example an unbound entry.surface while a request header is assembled). The
+// probe asserts only these route facts, so keep just those records in
+// emission order; their count and timing are what the route checks inspect.
+const ROUTE_EVIDENCE_EVENTS = new Set(['model/selection', 'request/header', 'llm/stream'])
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -331,7 +336,8 @@ export async function probeRoute(ctx, hostRequire) {
 
     sessionId = `probe-route-${randomUUID()}`
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
-      if (record !== null && typeof record === 'object' && record.sessionId === sessionId) {
+      if (record !== null && typeof record === 'object' && record.sessionId === sessionId
+        && ROUTE_EVIDENCE_EVENTS.has(record.event)) {
         evidence.push({ ...record })
       }
     })

@@ -556,3 +556,98 @@ test('roleRoutes rejects disabled, missing, and invalid route configurations', (
     /active scheme/i,
   )
 })
+
+
+test('role and routing prompts advertise selective report_to_parent feedback without acknowledgement semantics', () => {
+  for (const role of ROLE_IDS) {
+    const prompt = rolePrompt(role, 'Task')
+    assert.match(prompt, /`report_to_parent`/)
+    assert.match(prompt, /selectively/)
+    assert.match(prompt, /`blocker`/)
+    assert.match(prompt, /`decision_needed`/)
+    assert.match(prompt, /`evidence`/)
+    assert.match(prompt, /no target argument/)
+    assert.match(prompt, /only `kind` and a concise `message`/)
+    assert.match(prompt, /not read, acknowledged, or answered/)
+    assert.match(prompt, /not a completion result/)
+    assert.match(prompt, /grants no permission/)
+    assert.match(prompt, /Do not use generic session messaging or `send_message` tools for parent feedback/)
+    assert.match(prompt, /`blocker` and `decision_needed` are urgent and may wake the parent/)
+    assert.match(prompt, /`evidence` is quiet \(no wake\)/)
+    assert.match(prompt, /host low-level send for the parent's next step if it is running or next turn otherwise/)
+    assert.match(prompt, /fails honestly without accepting evidence \(no steer\/followup fallback\)/)
+    assert.match(prompt, /Routine progress and delivery receipts are routed to session progress instead, with no parent turn/)
+    assert.match(prompt, /evidence may wait until the parent is next active/)
+  }
+
+  const routing = routingPrompt(defaultConfig())
+  assert.match(routing, /report_to_parent/)
+  assert.match(routing, /selectively send a mid-run/)
+  assert.match(routing, /blocker.*decision_needed.*evidence/)
+  assert.match(routing, /never read acceptance as proof the report was read, acknowledged, or resolved/)
+  assert.match(routing, /delivered steer receipt or notice only records admission to the child input/)
+  assert.match(routing, /never proves the child read, acknowledged, or executed the update/)
+  assert.match(routing, /`blocker` and `decision_needed` reports are urgent and may wake you/)
+  assert.match(routing, /`evidence` reports are quiet \(no wake\)/)
+  assert.match(routing, /host low-level send for your next step if you are running or next turn otherwise/)
+  assert.match(routing, /refused if that quiet send is unavailable/)
+  assert.match(routing, /Routine progress and delivery receipts are routed to session progress instead, with no parent turn/)
+})
+
+test('role and routing prompts state runtime file-conflict coordination boundaries', () => {
+  for (const role of ['designer', 'fixer']) {
+    const prompt = rolePrompt(role, 'Task')
+    assert.match(prompt, /File-conflict coordination/)
+    assert.match(prompt, /runtime file-conflict guard covers only exact `edit`\/`write` tool calls, not Shell\/terminal or other indirect commands/)
+    assert.match(prompt, /automatically notifies your verified parent with bounded metadata only/)
+    assert.match(prompt, /single writer for each path or serialize writers/)
+    assert.match(prompt, /wait for owner\/parent coordination and reread the latest file before any new explicit edit\/write tool call/)
+    assert.match(prompt, /Other non-conflicting paths can continue/)
+    assert.match(prompt, /Do not auto-overwrite, revert, merge, or treat the notice as permission or wider scope/)
+    assert.match(prompt, /If actual writes already exist or indirect commands were used, use `report_to_parent` for coordination/)
+  }
+  for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
+    assert.equal(rolePrompt(role, 'Task').includes('File-conflict coordination'), false, role)
+  }
+
+  const routing = routingPrompt(defaultConfig())
+  assert.match(routing, /File-conflict coordination/)
+  assert.match(routing, /runtime file-conflict guard covers only exact `edit`\/`write` tool calls by delegated write-capable children, not Shell\/terminal or other indirect commands/)
+  assert.match(routing, /automatically sends this verified parent a bounded metadata-only agent-message/)
+  assert.match(routing, /source\.reportKind: file_conflict/)
+  assert.match(routing, /single writer for each path or serialize writers/)
+  assert.match(routing, /wait for owner\/parent coordination and reread the latest file before any new explicit edit\/write tool call/)
+  assert.match(routing, /Other non-conflicting paths can continue/)
+  assert.match(routing, /Do not auto-overwrite, revert, merge, or give wider scope from a conflict notice/)
+  assert.match(routing, /grants no permission and is not a completion result/)
+  assert.match(routing, /If actual writes already exist or indirect commands were used, use `report_to_parent` for coordination/)
+  assert.match(routing, /automatic guard covers only exact edit\/write denials/)
+  assert.equal(routingPrompt(configFor('explorer')).includes('File-conflict coordination'), false)
+})
+
+test('routingPrompt states explicit delegation intents and mismatch correction without implicit fallback', () => {
+  const prompt = routingPrompt(defaultConfig())
+  assert.match(prompt, /Delegation intent: the optional `intent` argument is `spawn`, `append`, or `continue`/)
+  assert.match(prompt, /Omit it to preserve the legacy automatic behavior, including pipelines/)
+  assert.match(prompt, /`spawn` is one new ordinary delegation and accepts no `childId`, `replaceMessageId`, or `pipeline`/)
+  assert.match(prompt, /`append` queues `prompt` for the same active verified child named by `childId`; `replaceMessageId` is allowed there, but `pipeline` is not/)
+  assert.match(prompt, /`continue` starts a new execution for an established idle child named by `childId`; it accepts no `replaceMessageId` or `pipeline`/)
+  assert.match(prompt, /append\/continue state mismatch is refused with `CHILD_RUN_STATE_CHANGED` and never implicitly switches intent/)
+  assert.match(prompt, /use the result's `field` and `nextAction` instead of guessing another intent/)
+  assert.match(routingPrompt(configFor('explorer')), /Delegation intent:/)
+})
+
+test('routingPrompt states waitMode background semantics, the preflight boundary, and evidence-based retry guidance', () => {
+  const prompt = routingPrompt(defaultConfig())
+  assert.match(prompt, /Wait mode: `waitMode: "background"` is optional only for a direct ordinary spawn/)
+  assert.match(prompt, /with no `childId` and no `pipeline`/)
+  assert.match(prompt, /accepted background receipt as soon as the child is verified running/)
+  assert.match(prompt, /without the default post-confirmation wait/)
+  assert.match(prompt, /Omit `waitMode` to keep the default behavior/)
+  assert.match(prompt, /after verified running, wait up to 10000 ms/)
+  assert.match(prompt, /Preflight and startup occur before the post-confirmation wait/)
+  assert.match(prompt, /no accepted receipt is returned before start is confirmed/)
+  assert.match(prompt, /refused with INVALID_ARGUMENT, field waitMode, and nextAction, with no dispatch/)
+  assert.match(prompt, /If capacity is known full or start\/completion state is unknown, do not duplicate the request by retrying/)
+  assert.match(prompt, /retry only on real evidence that capacity or the child state changed/)
+})

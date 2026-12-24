@@ -213,6 +213,13 @@ window.__ModuleLoader__.load({
       inspect: ['预览并清空输入', 'Preview and clear input'], invalid: ['无法识别配置。请检查 JSON（最多 128 KiB）。', 'Unrecognized configuration. Check the JSON (128 KiB max).'],
       count: ['方案数', 'Presets'], fixedCount: ['固定模型角色数', 'Fixed routes'], fallbackCount: ['备选数', 'Fallbacks'],
       progress: ['委派进度', 'Delegation progress'], seatName: ['席位', 'Seat'], synthesis: ['议会合成', 'Council synthesis'],
+      receipts: ['消息回执', 'Message receipts'], receiptMessage: ['消息', 'Message'],
+      receiptQueued: ['已排队', 'Queued'], receiptDelivered: ['已送达', 'Delivered'],
+      receiptNotDelivered: ['确认未送达', 'Not delivered'], receiptUnconfirmed: ['无法确认', 'Unconfirmed'],
+      receiptQueuedNote: ['已请求排队，尚未确认进入子代理输入', 'Queued only; not yet confirmed in the child’s input'],
+      receiptDeliveredNote: ['已记录进入子代理输入，不代表已读、已处理或任务完成', 'Entered the child’s input; not proof it was read, processed or completed'],
+      receiptNotDeliveredNote: ['确认未进入输入（入队前被撤回或替换）', 'Confirmed not admitted (withdrawn or replaced before admission)'],
+      receiptUnconfirmedNote: ['无法确认送达或撤回，不要当作成功、失败或自动重发', 'Delivery or withdrawal unconfirmed; not success, failure or automatic resend'],
       waiting: ['等待中', 'Waiting'], judging: ['判断中', 'Judging'], starting: ['启动中', 'Starting'], running: ['执行中', 'Running'],
       retrying: ['重试中', 'Retrying'], switching: ['切换备选', 'Switching models'], completed: ['已完成', 'Completed'],
       taskFailed: ['失败', 'Failed'], cancelled: ['已取消', 'Cancelled'], unreconciled: ['未对账', 'Unreconciled'],
@@ -323,6 +330,8 @@ window.__ModuleLoader__.load({
 .das.progress details>summary{display:flex;align-items:center;gap:9px;list-style:none;margin:0;padding:8px 12px;border-radius:inherit}.das.progress summary::-webkit-details-marker{display:none}.das.progress summary:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 2px 4px 0;flex:none}.das.progress details[open]>summary:after{transform:rotate(225deg);margin-bottom:-4px}
 .das.progress strong{font-weight:550}.das.progress summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.das.progress summary:hover{color:var(--accent)}.das.progress ul{list-style:none;margin:0 12px;padding:3px 0 6px;border-top:1px solid var(--line);max-height:min(160px,24dvh);overflow-y:auto;overscroll-behavior:contain}.das.progress li{padding:4px 0}.das.progress [data-stage=running]{color:var(--accent)}
 .das.progress [data-stage=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-stage=unreconciled]{color:var(--dsw-alias-state-warning-primary,#99620c)}.das.progress [data-stage=completed]{color:var(--muted)}
+.das.progress .receipts{padding-top:2px}.das.progress .receipt-summary{display:block;margin:4px 12px 0;color:var(--muted)}.das.progress .receipts li small{display:block;color:var(--muted);line-height:1.4}
+.das.progress [data-receipt-state=delivered]{color:var(--dsw-alias-state-success-primary,#258778)}.das.progress [data-receipt-state=not_delivered]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-receipt-state=unconfirmed]{color:var(--dsw-alias-state-warning-primary,#99620c)}
 @container (max-width:430px){.das.progress summary strong{display:none}.das.progress details>summary{gap:6px;padding-inline:9px}}
 .das.usage{box-sizing:border-box;width:100%;max-width:1200px;margin-inline:auto;padding:18px clamp(12px,3%,32px) 32px;gap:16px;font-variant-numeric:tabular-nums;align-content:start}
 .das.usage .panel{padding:18px}
@@ -1262,6 +1271,18 @@ window.__ModuleLoader__.load({
     const liveStages = ['waiting', 'judging', 'starting', 'running', 'retrying', 'fallback']
     const stages = [...liveStages, 'completed', 'failed', 'cancelled', 'unreconciled']
     const councilRoles = ['council', ...seats.map(id => `councillor-${id}`)]
+    // Quiet delivery receipts are display-only progress details; they never start polling or turns.
+    const receiptStates = ['queued', 'delivered', 'not_delivered', 'unconfirmed']
+    const receiptLabels = new Map(receiptStates.map(state => [state, `receipt${state.split('_').map(part => part[0].toUpperCase() + part.slice(1)).join('')}`]))
+    const receiptNotes = new Map(receiptStates.map(state => [state, `${receiptLabels.get(state)}Note`]))
+    const shortReceiptId = id => id.length <= 16 ? id : `${id.slice(0, 8)}…${id.slice(-4)}`
+    function receiptTime(at, t) {
+      try {
+        const date = new Date(at)
+        if (!Number.isFinite(date.getTime())) return ''
+        return date.toLocaleTimeString(t('localeTag'), { hour12: false })
+      } catch { return '' }
+    }
     // Closed groups, not a pattern: even an apparently well-formed unknown error can carry private text.
     const reasons = new Map(Object.entries({
       whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY',
@@ -1372,10 +1393,23 @@ window.__ModuleLoader__.load({
             const items = data.items.filter(item => typeof item?.id === 'string' && item.id.trim() &&
               stages.includes(item.stage) && (roles.includes(item.role) || councilRoles.includes(item.role)))
             if (new Set(items.map(item => item.id)).size !== items.length) throw new Error()
+            if (data.messages !== undefined && !Array.isArray(data.messages)) throw new Error()
+            const messages = []
+            const seenMessages = new Set()
+            for (const message of data.messages ?? []) {
+              if (typeof message?.messageId !== 'string' || !message.messageId || message.messageId.length > 512 ||
+                !receiptStates.includes(message.state) || !Number.isSafeInteger(message.at) || message.at < 0) continue
+              if (seenMessages.has(message.messageId)) throw new Error()
+              seenMessages.add(message.messageId)
+              const receipt = { messageId: message.messageId, state: message.state, at: message.at }
+              if (typeof message.itemId === 'string' && message.itemId.length > 0 && message.itemId.length <= 512) receipt.itemId = message.itemId
+              if (typeof message.childId === 'string' && message.childId.length > 0 && message.childId.length <= 512) receipt.childId = message.childId
+              messages.push(receipt)
+            }
             clearTimeout(timer)
             pending = null
             failures = 0
-            setSnapshot({ sessionId, epoch, items })
+            setSnapshot({ sessionId, epoch, items, messages })
             quiet = !items.some(live)
             if (!quiet) {
               checks = 0
@@ -1404,19 +1438,39 @@ window.__ModuleLoader__.load({
           stop()
         }
       }, [sessionId, epoch, eligible, running])
-      if (!eligible || snapshot.sessionId !== sessionId || snapshot.epoch !== epoch || !snapshot.items?.length) return null
-      const items = snapshot.items
+      if (!eligible || snapshot.sessionId !== sessionId || snapshot.epoch !== epoch) return null
+      const items = snapshot.items ?? []
+      const messages = snapshot.messages ?? []
+      if (!items.length && !messages.length) return null
       const title = item => `${roleTitle(item.role, t)} · ${t(item.stage === 'failed' ? 'taskFailed' : item.stage === 'fallback' ? 'switching' : item.stage)}`
       const problem = items.find(item => item.stage === 'failed' || item.stage === 'unreconciled')
       const first = items.find(live) ?? problem ?? items[0]
       const second = problem && problem !== first ? problem : items.find(item => item !== first)
-      const headline = [first, second].filter(Boolean).map(title).join(' / ')
+      const headline = items.length > 0
+        ? [first, second].filter(Boolean).map(title).join(' / ')
+        : `${t('receipts')} · ${messages.length}`
+      const receiptCounts = receiptStates.map(state =>
+        `${t(receiptLabels.get(state))} ${messages.filter(message => message.state === state).length}`).join(' · ')
+      const itemsById = new Map(items.map(item => [item.id, item]))
+      const receiptRow = (message, index) => {
+        const item = itemsById.get(message.itemId)
+        const parts = [`${t('receiptMessage')} ${shortReceiptId(message.messageId)}`, t(receiptLabels.get(message.state))]
+        if (item !== undefined) parts.push(roleTitle(item.role, t))
+        const time = receiptTime(message.at, t)
+        if (time) parts.push(time)
+        return h('li', { key: `${message.messageId}:${index}`, 'data-receipt-state': message.state },
+          parts.join(' · '), h('small', null, ` · ${t(receiptNotes.get(message.state))}`))
+      }
       return h('section', { className: 'das progress', 'aria-label': t('progress'), 'data-auto-slim-progress': '' },
         h('details', null, h('summary', null, h('strong', null, t('progress')),
-          h('span', { role: 'status' }, headline), items.length > 2 && h('small', null, `+${items.length - 2}`)),
-        h('ul', { tabIndex: 0 }, items.map((item, index) => h('li', {
+          h('span', { role: 'status' }, headline), items.length > 2 && h('small', null, `+${items.length - 2}`),
+          messages.length > 0 && h('small', { 'data-receipt-count': '' }, `${t('receipts')} ${messages.length}`)),
+        items.length > 0 && h('ul', { key: 'items', tabIndex: 0, 'data-progress-items': '' }, items.map((item, index) => h('li', {
           key: `${item.role}:${index}`, 'data-role': item.role, 'data-stage': item.stage,
-        }, title(item), progressDetails(item, t))))))
+        }, title(item), progressDetails(item, t)))),
+        messages.length > 0 && h('div', { key: 'receipts', className: 'receipts', 'data-progress-receipts': '' },
+          h('small', { className: 'receipt-summary' }, `${t('receipts')} · ${receiptCounts}`),
+          h('ul', { tabIndex: 0, 'aria-label': t('receipts') }, messages.map(receiptRow)))))
     }
 
     // conversation.view mounts only the selected tab. Usage is read once when

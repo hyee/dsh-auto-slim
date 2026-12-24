@@ -12,11 +12,13 @@
  * The local package is linked into a temp profile with @deepseek-ai/dsh-base
  * and mounted by the real host runProfile()/Loader. The child checks the
  * auto-slim entry, dispatches simulated subagent lifecycle events to
- * auto-slim/evidence (no real subagent is started), updates the temporary
- * entry config through the Loader, runs the real spawn-isolation, main
- * Auto-effort, council, and route probes, then verifies the mounted task
- * ledger's real storageDomain persistence last (probeLedger closes the
- * plugin-owned singleton, so it runs after the other probes).
+ * auto-slim/evidence, updates the temporary entry config through the Loader,
+ * runs the real spawn-isolation, main Auto-effort, council, PTC child-surface,
+ * real parent/child feedback-plus-steer collaboration, real two-child runtime
+ * file-coordination, and route probes, then verifies the mounted task ledger's
+ * real storageDomain persistence last
+ * (probeLedger closes the plugin-owned singleton, so it runs after the other
+ * probes).
  */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -34,7 +36,7 @@ const BASE_BUNDLE = '@deepseek-ai/dsh-base'
 const ENTRY_ID = 'auto-slim'
 const PROFILE = 'smoke'
 const TEMP_PREFIX = 'dsh-auto-slim-smoke-'
-const CHILD_TIMEOUT_MS = 60_000
+const CHILD_TIMEOUT_MS = 240_000
 const FIBER_STATES = ['PENDING', 'LOADING', 'ACTIVE', 'FAILED', 'DISPOSED', 'UNLOADING']
 const ACTIVE = 2
 const DEFAULT_HOST = process.env.DSH_HOST_ROOT?.trim() || 'F:/dsh'
@@ -256,10 +258,10 @@ async function runParent(options) {
   }
   process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
   if (!pass) {
-    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, route, or task ledger probe did not pass\n')
+    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, collaboration, delegation entry, file coordination, route, or task ledger probe did not pass\n')
     process.exitCode = 1
   } else {
-    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, route, and task ledger probe matched\n')
+    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, collaboration, delegation entry, file coordination, route, and task ledger probe matched\n')
   }
 }
 
@@ -390,6 +392,9 @@ function failedResult(error) {
     autoProbe: { pass: false },
     councilProbe: { pass: false },
     ptcProbe: { pass: false },
+    collaborationProbe: { pass: false },
+    delegationEntryProbe: { pass: false },
+    fileConflictProbe: { pass: false },
     routeProbe: null,
     ledgerProbe: { pass: false },
     pass: false,
@@ -428,6 +433,12 @@ async function runChild(hostRoot) {
     const councilProbe = await probeCouncil(booted.ctx, hostRequire)
     const { probePtc } = await import('./probe-ptc.mjs')
     const ptcProbe = await probePtc(booted.ctx, hostRequire)
+    const { probeCollaboration } = await import('./probe-collaboration.mjs')
+    const collaborationProbe = await probeCollaboration(booted.ctx, hostRequire)
+    const { probeDelegationEntry } = await import('./probe-delegation-entry.mjs')
+    const delegationEntryProbe = await probeDelegationEntry(booted.ctx, hostRequire)
+    const { probeFileConflict } = await import('./probe-file-conflict.mjs')
+    const fileConflictProbe = await probeFileConflict(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
     const { probeLedger } = await import('./probe-ledger.mjs')
@@ -440,11 +451,14 @@ async function runChild(hostRoot) {
       autoProbe,
       councilProbe,
       ptcProbe,
+      collaborationProbe,
+      delegationEntryProbe,
+      fileConflictProbe,
       routeProbe,
       ledgerProbe,
       pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass
-        && autoProbe.pass && councilProbe.pass && ptcProbe.pass
-        && routeProbe?.pass === true && ledgerProbe.pass,
+        && autoProbe.pass && councilProbe.pass && ptcProbe.pass && collaborationProbe.pass
+        && delegationEntryProbe.pass && fileConflictProbe.pass && routeProbe?.pass === true && ledgerProbe.pass,
     }
   } catch (error) {
     result = failedResult(error)

@@ -163,3 +163,72 @@ test('sanitizes a failing or malformed tracker without leaking its error', async
     assert.equal(text.includes(secret), false, next)
   }
 })
+
+test('projects additive quiet receipt messages and never forwards message text, paths or extra fields', async () => {
+  const itemId = 'a'.repeat(64)
+  const tracker = makeTracker(sessionId => ({
+    sessionId,
+    items: [{ id: itemId, role: 'fixer', stage: 'running' }],
+    messages: [
+      {
+        messageId: 'm1', itemId, childId: 'child-1', state: 'queued', at: 1700000000000,
+        text: 'SECRET_MESSAGE', path: 'C:/secret', rolePrompt: 'SECRET_PROMPT', message: 'SECRET_ALT',
+      },
+      { messageId: 'm1', state: 'delivered', at: 1 },
+      { messageId: 'm2', itemId: 'bad-item', childId: 'child-2', state: 'unconfirmed', at: 0, extra: 'SECRET_EXTRA' },
+      { messageId: 'm3', itemId, childId: '', state: 'not_delivered', at: 7 },
+      { messageId: 'm4', state: 'read', at: 1 },
+      { messageId: '', state: 'queued', at: 1 },
+      { messageId: 'x'.repeat(513), state: 'queued', at: 1 },
+      { messageId: 'm5', state: 'delivered', at: -1 },
+      { messageId: 'm6', state: 'delivered', at: 1.5 },
+      { messageId: 'm7', state: 'delivered', at: '1700000000000' },
+      { messageId: 'm8', state: 'delivered', at: Number.MAX_SAFE_INTEGER + 1 },
+      null, [], 'SECRET_STRING',
+    ],
+  }))
+  const handle = createProgressHandler(tracker)
+  const response = await handle(request('/api/dsh-auto-slim/progress?sessionId=session-1'))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  const text = await response.text()
+  for (const secret of ['SECRET_MESSAGE', 'C:/secret', 'SECRET_PROMPT', 'SECRET_ALT', 'SECRET_EXTRA', 'SECRET_STRING']) {
+    assert.equal(text.includes(secret), false, secret)
+  }
+  assert.deepEqual(JSON.parse(text), {
+    sessionId: 'session-1',
+    items: [{ id: itemId, role: 'fixer', stage: 'running' }],
+    messages: [
+      { messageId: 'm1', itemId, childId: 'child-1', state: 'queued', at: 1700000000000 },
+      { messageId: 'm2', childId: 'child-2', state: 'unconfirmed', at: 0 },
+      { messageId: 'm3', itemId, state: 'not_delivered', at: 7 },
+    ],
+  })
+})
+
+test('omits empty messages for compatibility and rejects malformed message containers', async () => {
+  const empty = createProgressHandler(makeTracker(sessionId => ({ sessionId, items: [], messages: [] })))
+  const emptyResponse = await empty(request('/api/dsh-auto-slim/progress?sessionId=session-1'))
+  assert.equal(emptyResponse.status, 200)
+  const emptyBody = await emptyResponse.json()
+  assert.deepEqual(emptyBody, { sessionId: 'session-1', items: [] })
+  assert.equal(Object.hasOwn(emptyBody, 'messages'), false)
+
+  const onlyMessages = createProgressHandler(makeTracker(sessionId => ({
+    sessionId, items: [], messages: [{ messageId: 'm-only', state: 'queued', at: 5 }],
+  })))
+  const messagesResponse = await onlyMessages(request('/api/dsh-auto-slim/progress?sessionId=session-1'))
+  assert.equal(messagesResponse.status, 200)
+  assert.deepEqual(await messagesResponse.json(), {
+    sessionId: 'session-1', items: [], messages: [{ messageId: 'm-only', state: 'queued', at: 5 }],
+  })
+
+  const malformed = createProgressHandler(makeTracker(sessionId => ({
+    sessionId, items: [], messages: { text: 'SECRET_MALFORMED' },
+  })))
+  const malformedResponse = await malformed(request('/api/dsh-auto-slim/progress?sessionId=session-1'))
+  assert.equal(malformedResponse.status, 500)
+  const text = await malformedResponse.text()
+  assert.deepEqual(JSON.parse(text), { error: 'progress_unavailable' })
+  assert.equal(text.includes('SECRET_MALFORMED'), false)
+})

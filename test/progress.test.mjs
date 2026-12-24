@@ -1037,3 +1037,147 @@ test('unnumbered early failures never replace a confirmed outcome while a number
     tracker.dispose()
   }
 })
+
+test('quiet delivery receipts are session-scoped, metadata-only, idempotent and independent from task stages', () => {
+  const tracker = createProgressTracker(createHostContext().ctx)
+  const rawTaskId = 'task/secret?raw'
+  const base = {
+    parentId: 's1', taskId: rawTaskId, childId: 'child-1', messageId: 'm1',
+    state: 'queued', at: 1700000000000,
+    text: 'SECRET_MESSAGE', path: 'C:/secret', rolePrompt: 'SECRET_PROMPT', content: 'SECRET_CONTENT',
+  }
+  tracker.onProgress({ parentId: 's1', taskId: rawTaskId, role: 'fixer', stage: 'waiting' })
+  const before = tracker.snapshot('s1')
+  assert.equal(Object.hasOwn(before, 'messages'), false, 'empty receipts are omitted')
+  assert.equal('messages' in tracker.snapshot('s2'), false)
+
+  tracker.onMessageProgress(base)
+  let snapshot = tracker.snapshot('s1')
+  const item = snapshot.items[0]
+  assert.match(item.id, /^[0-9a-f]{64}$/)
+  assert.deepEqual(snapshot.items, before.items, 'a receipt never changes task stage or identity')
+  assert.deepEqual(snapshot.messages, [{
+    messageId: 'm1', itemId: item.id, childId: 'child-1', state: 'queued', at: 1700000000000,
+  }])
+  const serialized = JSON.stringify(snapshot)
+  for (const secret of ['task/secret', 'SECRET_MESSAGE', 'C:/secret', 'SECRET_PROMPT', 'SECRET_CONTENT']) {
+    assert.equal(serialized.includes(secret), false, secret)
+  }
+
+  // Task transitions never rewrite receipts, and receipts do not create tasks.
+  tracker.onProgress({ parentId: 's1', taskId: rawTaskId, role: 'fixer', stage: 'starting' })
+  snapshot = tracker.snapshot('s1')
+  assert.equal(snapshot.items[0].stage, 'starting')
+  assert.deepEqual(snapshot.messages, [{
+    messageId: 'm1', itemId: item.id, childId: 'child-1', state: 'queued', at: 1700000000000,
+  }])
+  tracker.onMessageProgress({
+    parentId: 's0', taskId: digest('unrelated'), childId: 'child-0', messageId: 'solo',
+    state: 'queued', at: 5,
+  })
+  assert.deepEqual(tracker.snapshot('s0').items, [])
+  assert.deepEqual(tracker.snapshot('s0').messages.map(message => message.messageId), ['solo'])
+
+  // Terminal delivery is immutable: duplicate, late, regressive and conflicting signals are ignored.
+  tracker.onMessageProgress({ ...base, state: 'delivered', at: 1700000001000 })
+  const delivered = tracker.snapshot('s1').messages[0]
+  assert.deepEqual(delivered, {
+    messageId: 'm1', itemId: item.id, childId: 'child-1', state: 'delivered', at: 1700000001000,
+  })
+  tracker.onMessageProgress({ ...base, state: 'delivered', at: 1700000009999 })
+  for (const [state, at] of [['queued', 1700000010000], ['unconfirmed', 1700000011000], ['not_delivered', 1700000012000]]) {
+    tracker.onMessageProgress({ ...base, state, at })
+    assert.deepEqual(tracker.snapshot('s1').messages[0], delivered, String(state))
+  }
+  assert.equal(tracker.snapshot('s1').items[0].stage, 'starting')
+
+  // Non-terminal ambiguity may resolve to delivered or not_delivered, never back to queued.
+  const second = { ...base, messageId: 'm2', childId: 'child-2', state: 'queued', at: 10 }
+  tracker.onMessageProgress(second)
+  tracker.onMessageProgress({ ...second, state: 'unconfirmed', at: 11 })
+  tracker.onMessageProgress({ ...second, state: 'queued', at: 12 })
+  assert.deepEqual(tracker.snapshot('s1').messages[1], {
+    messageId: 'm2', itemId: item.id, childId: 'child-2', state: 'unconfirmed', at: 11,
+  })
+  tracker.onMessageProgress({ ...second, state: 'unconfirmed', at: 13 })
+  assert.equal(tracker.snapshot('s1').messages[1].at, 11, 'same-state duplicates keep the first timestamp')
+  tracker.onMessageProgress({ ...second, state: 'delivered', at: 14 })
+  assert.equal(tracker.snapshot('s1').messages[1].state, 'delivered')
+
+  const third = { ...base, messageId: 'm3', childId: 'child-3', state: 'queued', at: 20 }
+  tracker.onMessageProgress(third)
+  tracker.onMessageProgress({ ...third, state: 'not_delivered', at: 21 })
+  for (const state of ['queued', 'unconfirmed', 'delivered']) {
+    tracker.onMessageProgress({ ...third, state, at: 22 })
+    assert.deepEqual(tracker.snapshot('s1').messages[2], {
+      messageId: 'm3', itemId: item.id, childId: 'child-3', state: 'not_delivered', at: 21,
+    }, state)
+  }
+
+  // Cross-owner reuse of a message id is rejected in every session and for every mismatched field.
+  tracker.onMessageProgress({ ...base, parentId: 's2', state: 'delivered', at: 30 })
+  assert.deepEqual(tracker.snapshot('s2'), { sessionId: 's2', items: [] })
+  tracker.onMessageProgress({ ...base, taskId: digest('other-task'), state: 'delivered', at: 30 })
+  tracker.onMessageProgress({ ...base, childId: 'other-child', state: 'delivered', at: 30 })
+  tracker.onMessageProgress({ ...base, parentId: 's1', taskId: rawTaskId, childId: 'child-1', state: 'queued', at: 30 })
+  assert.deepEqual(tracker.snapshot('s1').messages.map(message => [message.messageId, message.state]), [
+    ['m1', 'delivered'], ['m2', 'delivered'], ['m3', 'not_delivered'],
+  ])
+  assert.equal(tracker.snapshot('s1').messages.every(message => message.itemId === item.id), true)
+
+  // Malformed and hostile input never creates or changes a receipt.
+  const stable = tracker.snapshot('s1')
+  const malformed = [
+    null, undefined, [], 'm4',
+    { ...base, messageId: '' }, { ...base, messageId: 'x'.repeat(513) },
+    { ...base, parentId: '' }, { ...base, parentId: 'p'.repeat(513) },
+    { ...base, taskId: '' }, { ...base, taskId: 't'.repeat(513) },
+    { ...base, childId: '' }, { ...base, childId: 'c'.repeat(513) },
+    { ...base, messageId: 'bad-state', state: 'read' }, { ...base, messageId: 'bad-state', state: 'DELIVERED' },
+    { ...base, messageId: 'bad-at', at: undefined }, { ...base, messageId: 'bad-at', at: '1' },
+    { ...base, messageId: 'bad-at', at: Number.NaN }, { ...base, messageId: 'bad-at', at: Infinity },
+    { ...base, messageId: 'bad-at', at: -1 }, { ...base, messageId: 'bad-at', at: 1.5 },
+    { ...base, messageId: 'bad-at', at: Number.MAX_SAFE_INTEGER + 1 },
+  ]
+  for (const event of malformed) assert.doesNotThrow(() => tracker.onMessageProgress(event))
+  const hostile = {}
+  Object.defineProperty(hostile, 'state', { get() { throw new Error('SECRET_GETTER') } })
+  assert.doesNotThrow(() => tracker.onMessageProgress(hostile))
+  assert.deepEqual(tracker.snapshot('s1'), stable)
+  tracker.dispose()
+  assert.deepEqual(tracker.snapshot('s1'), { sessionId: 's1', items: [] })
+})
+
+test('quiet receipts stay bounded per session and across sessions and clear on dispose', () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx, { maxMessages: 2, maxSessions: 2 })
+  const taskId = digest('bounded-receipts')
+  const signal = (parentId, messageId, state = 'queued', at = 1) => ({
+    parentId, taskId, childId: 'child-bounded', messageId, state, at,
+  })
+  tracker.onMessageProgress(signal('s1', 'm1'))
+  tracker.onMessageProgress(signal('s1', 'm2'))
+  tracker.onMessageProgress(signal('s1', 'm3'))
+  assert.deepEqual(tracker.snapshot('s1').messages.map(message => [message.messageId, message.state]), [
+    ['m2', 'queued'], ['m3', 'queued'],
+  ])
+  tracker.onMessageProgress(signal('s1', 'm3', 'delivered', 2))
+  assert.deepEqual(tracker.snapshot('s1').messages.map(message => [message.messageId, message.state, message.at]), [
+    ['m2', 'queued', 1], ['m3', 'delivered', 2],
+  ])
+
+  tracker.onMessageProgress(signal('s2', 'm4'))
+  assert.equal(tracker.snapshot('s2').messages.length, 1)
+  tracker.onMessageProgress(signal('s3', 'm5'))
+  assert.deepEqual(tracker.snapshot('s1'), { sessionId: 's1', items: [] })
+  assert.deepEqual(tracker.snapshot('s2').messages.map(message => message.messageId), ['m4'])
+  assert.deepEqual(tracker.snapshot('s3').messages.map(message => message.messageId), ['m5'])
+  // Receipts alone never manufacture task items.
+  for (const sessionId of ['s1', 's2', 's3']) assert.deepEqual(tracker.snapshot(sessionId).items, [])
+
+  tracker.dispose()
+  for (const sessionId of ['s1', 's2', 's3']) {
+    assert.deepEqual(tracker.snapshot(sessionId), { sessionId, items: [] })
+  }
+  assert.equal(getProgressTracker(host.ctx), undefined)
+})

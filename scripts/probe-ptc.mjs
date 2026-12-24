@@ -6,9 +6,10 @@
  * listener runs. Without the compatibility fix, the plugin sees only the
  * reserved run_code entry and refuses the child before its first step. With
  * the fix, the read-only explorer starts with its policy-approved native tools
- * (read/glob/grep), executes one real read through that per-child root, and
- * returns the completion text to the orchestrator tool. All model calls use a
- * local mock adapter; no external provider or network is used.
+ * (read/glob/grep) plus the model-visible `report_to_parent` feedback tool,
+ * executes one real read through that per-child root, and returns the
+ * completion text to the orchestrator tool. All model calls use a local mock
+ * adapter; no external provider or network is used.
  */
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
@@ -19,6 +20,11 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
 const READ_TOOLS = ['glob', 'grep', 'read']
+// Ordinary specialist children also expose the plugin-provided, model-visible
+// feedback tool. It is not a host read tool and must not appear on roots,
+// council seats, or a synthesizer.
+const FEEDBACK_TOOL = 'report_to_parent'
+const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL].sort()
 const CHILD_TEXT = 'PTC_PROBE_CHILD_COMPLETED'
 const CREATE_TIMEOUT_MS = 15_000
 const RUN_TIMEOUT_MS = 20_000
@@ -260,9 +266,11 @@ export async function probePtc(ctx, hostRequire) {
     expect(serialized.includes(CHILD_TEXT), 'child completion text did not reach the orchestrator result')
     expect(state.mounted && state.ptcBefore.length === 1 && state.ptcBefore[0] === 'run_code',
       `PTC root was not visible before the plugin listener: ${JSON.stringify(state.ptcBefore)}`)
-    expect(state.firstTools.length === READ_TOOLS.length
-      && [...state.firstTools].sort().join(',') === READ_TOOLS.join(','),
-    `child model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(READ_TOOLS)}`)
+    expect(state.firstTools.length === ORDINARY_READONLY_TOOLS.length
+      && [...state.firstTools].sort().join(',') === ORDINARY_READONLY_TOOLS.join(','),
+    `child model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(ORDINARY_READONLY_TOOLS)}`)
+    expect(state.firstTools.includes(FEEDBACK_TOOL),
+      `child model tools ${JSON.stringify(state.firstTools)} did not expose the ordinary-role feedback tool ${FEEDBACK_TOOL}`)
     expect(!state.firstTools.includes('run_code'), 'child model still saw the raw run_code transport')
     expect(state.toolCallIssued, 'child model never issued the read tool call')
     expect(state.secondRequestSeesTarget, 'the real read tool result did not reach the child model')
@@ -359,6 +367,7 @@ export async function probePtc(ctx, hostRequire) {
     child: state.childId ?? null,
     hostPtcEntryVisibleBeforePlugin: state.ptcBefore,
     childModelTools: state.firstTools,
+    reportToParentVisible: state.firstTools.includes(FEEDBACK_TOOL),
     toolCallIssued: state.toolCallIssued,
     councilGuard,
     secondRequestSawReadResult: state.secondRequestSeesTarget,

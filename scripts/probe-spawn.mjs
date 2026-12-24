@@ -4,8 +4,9 @@
  * model="inherit" oracle/designer roles with manual effort and prompt markers,
  * plus librarian's allowed model-visible tools, then starts real `spawn` and
  * `orchestrator` children from one parent session. It verifies per-role
- * routing, tool policy and prompt isolation, checks cancellation with a
- * paused mock stream, and verifies the loaded plugin's public progress
+ * routing, tool policy (including the model-visible `report_to_parent`
+ * feedback tool on ordinary specialist children) and prompt isolation, checks
+ * cancellation with a paused mock stream, and verifies the loaded plugin's public progress
  * snapshot for a real in-flight then completed child in an isolated parent
  * session. All model calls are local.
  */
@@ -40,8 +41,13 @@ const PROGRESS_STAGES = new Set([
 ])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
 const READONLY_TOOLS = ['read', 'glob', 'grep']
+// Ordinary specialist children also expose the plugin-provided, model-visible
+// feedback tool. It is not a host-read or writable capability and must never
+// appear on roots, council seats, or a synthesizer.
+const FEEDBACK_TOOL = 'report_to_parent'
+const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council']
-const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch']
+const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
 const ROLE_PROMPT_KEYS = {
   oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },
   designer: { own: ['designerGuide', 'designerTask'], foreign: ['oracleGuide', 'oracleTask'] },
@@ -341,7 +347,8 @@ export async function probeSpawn(ctx, hostRequire) {
       const start = eventOf(childId, 'subagent/start')
       const leaked = eventsText.includes(parentPrivateText) || childCalls.some(call => call.leakedForbidden === true)
       const tools = childCall?.tools ?? []
-      const forbiddenTools = tools.filter(name => !READONLY_TOOLS.includes(name))
+      const forbiddenTools = tools.filter(name => !ORDINARY_READONLY_TOOLS.includes(name))
+      const feedbackVisible = tools.includes(FEEDBACK_TOOL)
       const recursiveDelegationTools = tools.filter(name => DELEGATION_TOOLS.includes(name))
       const toolsOutsideAllowed = allowedTools === undefined ? undefined : tools.filter(name => !allowedTools.includes(name))
       const promptVisible = promptText === undefined ? null : eventsText.includes(promptText)
@@ -358,14 +365,21 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(!leaked, `${label}: child carries the parent private message`)
       if (readOnly) expect(tools.length > 0 && forbiddenTools.length === 0, `${label}: read-only tools ${JSON.stringify(tools)}`)
       if (forbidDelegation) {
-        expect(tools.length > 0 && tools.some(name => !READONLY_TOOLS.includes(name)), `${label}: writable role tools ${JSON.stringify(tools)}`)
+        expect(tools.length > 0 && tools.some(name => name !== FEEDBACK_TOOL && !READONLY_TOOLS.includes(name)),
+          `${label}: writable role tools ${JSON.stringify(tools)}`)
         expect(recursiveDelegationTools.length === 0, `${label}: recursive delegation tools ${JSON.stringify(recursiveDelegationTools)}`)
+      }
+      if (readOnly || forbidDelegation || allowedTools !== undefined) {
+        expect(feedbackVisible,
+          `${label}: ordinary specialist model tools ${JSON.stringify(tools)} are missing the feedback tool ${FEEDBACK_TOOL}`)
       }
       if (allowedTools !== undefined) {
         expect(tools.length > 0 && toolsOutsideAllowed.length === 0,
           `${label}: model-visible tools outside allowed list ${JSON.stringify(toolsOutsideAllowed)} (all=${JSON.stringify(tools)})`)
         if (hostTools !== undefined) {
-          const fabricatedTools = tools.filter(name => !hostTools.has(name))
+          // report_to_parent is plugin-provided for ordinary children; it is not
+          // inherited from the parent root's host-visible tool set.
+          const fabricatedTools = tools.filter(name => name !== FEEDBACK_TOOL && !hostTools.has(name))
           const missingAllowed = allowedTools.filter(name => hostTools.has(name) && !tools.includes(name))
           expect(fabricatedTools.length === 0, `${label}: tools are not host-visible ${JSON.stringify(fabricatedTools)}`)
           expect(missingAllowed.length === 0, `${label}: host-available allowed tools are missing ${JSON.stringify(missingAllowed)}`)
@@ -384,7 +398,7 @@ export async function probeSpawn(ctx, hostRequire) {
       }
       return {
         childId, parentSessionId: header?.parentSession ?? null, selection, effective, adapterCalls: childCalls.length,
-        ...(readOnly || forbidDelegation || allowedTools !== undefined ? { tools } : {}),
+        ...(readOnly || forbidDelegation || allowedTools !== undefined ? { tools, feedbackVisible } : {}),
         ...(readOnly ? { forbiddenTools } : {}),
         ...(forbidDelegation ? { recursiveDelegationTools } : {}),
         ...(allowedTools !== undefined ? { toolsOutsideAllowed } : {}),
@@ -418,6 +432,10 @@ export async function probeSpawn(ctx, hostRequire) {
 
     const parentTools = parent.ctx.tools
     const hostTools = visibleToolNames(parentTools, parent) ?? visibleToolNames(parentTools)
+    if (hostTools !== undefined) {
+      expect(!hostTools.has(FEEDBACK_TOOL),
+        `parent root unexpectedly exposes the child-only feedback tool ${FEEDBACK_TOOL}`)
+    }
     let orchestratorTool
     try {
       orchestratorTool = parentTools?.get('orchestrator', parent) ?? parentTools?.get('orchestrator')
@@ -720,6 +738,8 @@ export async function probeSpawn(ctx, hostRequire) {
       const child = agents.get(childId)
       const childCalls = calls.filter(call => call.sessionId === childId)
       const childCall = childCalls.at(-1)
+      expect(childCall?.tools?.includes(FEEDBACK_TOOL) === true,
+        `${label}: ordinary specialist child model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${FEEDBACK_TOOL}`)
       if (options.expectedChildId !== undefined) {
         expect(childId === options.expectedChildId,
           `${label}: continuation changed childId from ${JSON.stringify(options.expectedChildId)} to ${JSON.stringify(childId)}`)
@@ -1506,7 +1526,7 @@ export async function probeSpawn(ctx, hostRequire) {
     progress,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
-      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools, designer keeps non-read tools without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch (no write, command or delegation tools).',
+      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible report_to_parent feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch and feedback (no write, command or delegation tools). The root does not expose report_to_parent.',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
       'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
       'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',

@@ -313,10 +313,12 @@ function createLiveChildAgent(childId, {
   header,
   sessionId = childId,
   sendError,
+  withReplace = false,
 } = {}) {
   const sent = []
   const removeCalls = []
   const removed = []
+  const replaceCalls = []
   let currentStatus = status
   const inbox = {
     nextStep: [],
@@ -334,6 +336,21 @@ function createLiveChildAgent(childId, {
       removed.push(messageId)
       return true
     },
+    ...(withReplace
+      ? {
+        replace(messageId, newMessage) {
+          replaceCalls.push({ messageId, newMessage })
+          for (const queue of [this.nextStep, this.nextTurn]) {
+            const index = queue.findIndex(message => message !== null && typeof message === 'object' && message.id === messageId)
+            if (index >= 0) {
+              queue.splice(index, 1, newMessage)
+              return true
+            }
+          }
+          return false
+        },
+      }
+      : {}),
   }
   const child = {
     id: sessionId,
@@ -361,6 +378,7 @@ function createLiveChildAgent(childId, {
     sent,
     removeCalls,
     removed,
+    replaceCalls,
     setStatus(next) {
       currentStatus = next
     },
@@ -386,6 +404,53 @@ function createAgentsService() {
       live.delete(childId)
     },
   }
+}
+
+/**
+ * Assert the exact metadata-only shape of one onMessageProgress event and its
+ * correlation ids. The event has only these six own fields (no prompt, reason,
+ * error text, role, or child output).
+ */
+function assertMessageProgress(event, expected) {
+  assert.deepEqual(Object.keys(event).sort(), ['at', 'childId', 'messageId', 'parentId', 'state', 'taskId'])
+  assert.equal(event.parentId, expected.parentId ?? 'parent-1')
+  assert.equal(event.taskId, expected.taskId)
+  assert.equal(event.childId, expected.childId)
+  assert.equal(event.messageId, expected.messageId)
+  assert.equal(event.state, expected.state)
+  assert.equal(Number.isSafeInteger(event.at), true)
+  assert.equal(event.at > 0, true)
+  return event
+}
+
+/** The exact relay message the fake live Agent enqueued for one accepted steer id. */
+function steerMessageOf(live, messageId) {
+  const sent = live.sent.find(item => item?.message?.id === messageId)
+  if (sent !== undefined) return sent.message
+  for (const queue of [live.inbox.nextStep, live.inbox.nextTurn]) {
+    const queued = queue.find(message => message?.id === messageId)
+    if (queued !== undefined) return queued
+  }
+  return live.replaceCalls.find(item => item?.newMessage?.id === messageId)?.newMessage
+}
+
+/**
+ * Emit the host session's admitted user/message event for a queued steer. The
+ * test passes the exact session object and relay message so evidence is
+ * correlated like the real host post-commit event; overrides build fake ones.
+ */
+function emitAdmittedUserMessage(env, session, message) {
+  env.events.emit('session/event', session, {
+    type: 'user/message',
+    seq: 900,
+    time: 900,
+    data: {
+      id: message.id,
+      role: message.role,
+      content: message.content.map(block => ({ ...block })),
+      source: { ...message.source },
+    },
+  })
 }
 
 function gatedActivationHost(gate) {
@@ -418,6 +483,7 @@ function environment({
   recordEvent,
   mainTasks,
   onProgress,
+  onMessageProgress,
   dispatcherOptions,
 } = {}) {
   const parentAgent = parent ?? createParent()
@@ -450,6 +516,7 @@ function environment({
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
     ...(onProgress === undefined ? {} : { onProgress }),
+    ...(onMessageProgress === undefined ? {} : { onMessageProgress }),
     ...(dispatcherOptions === undefined ? {} : dispatcherOptions),
   })
   return {
@@ -526,6 +593,29 @@ const EXEC_INFO = Object.freeze({
 /** Internal-only background first-dispatch execution info for these tests. */
 function backgroundExec(callId, backgroundWaitMs) {
   return { ...EXEC_INFO.spawn(callId), background: true, backgroundWaitMs }
+}
+
+/** Internal-only opt-in: wait for the real host start proof before accepted. */
+function confirmedBackgroundExec(callId, backgroundWaitMs = 0) {
+  return { ...backgroundExec(callId, backgroundWaitMs), requireConfirmedStart: true }
+}
+
+/** Metadata-only dispatch.phase events from one recordEvent capture. */
+function dispatchPhaseEvents(recorded) {
+  return recorded.filter(event => event.type === 'dispatch.phase')
+}
+
+function assertDispatchPhaseMetadata(event) {
+  const allowed = ['type', 'taskId', 'attemptId', 'childId', 'sessionId', 'callId', 'rootCallId', 'stage', 'state', 'at', 'reason']
+  for (const [key, value] of Object.entries(event)) {
+    assert.ok(allowed.includes(key), 'unexpected dispatch.phase field: ' + key)
+    assert.ok(typeof value === 'string' || (key === 'at' && typeof value === 'number'))
+  }
+  assert.equal(event.type, 'dispatch.phase')
+  assert.equal(typeof event.taskId, 'string')
+  assert.equal(typeof event.stage, 'string')
+  assert.equal(typeof event.state, 'string')
+  assert.equal(Number.isSafeInteger(event.at), true)
 }
 
 /** Model-facing text of one plugin-delivered subagent-settled notice. */
@@ -3798,9 +3888,12 @@ test('ledger: continuation preflights capacity before acquiring or sending to th
   assert.equal(ledger.observes.length, 4)
   assert.ok(env.registry.inner.lookup(childId))
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
-  assert.equal(recorded.at(-1).type, 'dispatch.gated')
-  assert.equal(recorded.at(-1).reason, 'no-capacity')
-  assert.equal(recorded.at(-1).taskId, first.taskId)
+  const blockedGate = recorded.filter(event => event.type === 'dispatch.gated').at(-1)
+  assert.equal(blockedGate.reason, 'no-capacity')
+  assert.equal(blockedGate.taskId, first.taskId)
+  assert.equal(recorded.at(-1).type, 'dispatch.phase')
+  assert.equal(recorded.at(-1).state, 'returned')
+  assert.equal(recorded.at(-1).reason, 'NO_CAPACITY')
 })
 
 test('ledger: cancellation after start records a cancelled attempt with the real child and no fallback', async (t) => {
@@ -4613,6 +4706,9 @@ test('ledger: dispatch.requested is emitted only immediately before each real st
     type: 'dispatch.requested',
     taskId: first.taskId,
     attemptId: 'a2',
+    sessionId: 'parent-1',
+    callId: 'call-requested-spawn',
+    rootCallId: 'root-call-1',
     revision: 0,
     stage: 'spawn',
     at: requested[0].at,
@@ -4660,6 +4756,9 @@ test('ledger: dispatch.requested is emitted only immediately before each real st
     type: 'dispatch.requested',
     taskId: pipeline.taskId,
     attemptId: 'a2',
+    sessionId: 'parent-1',
+    callId: 'call-requested-continue',
+    rootCallId: 'root-call-1',
     revision: 0,
     stage: 'continue',
     at: requested[3].at,
@@ -6931,8 +7030,8 @@ test('a childId request while the child task is active and its live Agent is run
   assert.equal(env.registry.inner.lookup(childId).taskId, lockId)
   assert.equal(
     env.events.total(),
-    before.events + 1,
-    'only the agent/status withdrawal listener was added',
+    before.events + 2,
+    'only the agent/status withdrawal and session/event delivery listeners were added',
   )
 
   // The original background job is still the one active attempt and settles once.
@@ -6950,11 +7049,13 @@ test('consecutive running-child steers are accepted in order and all still-pendi
   const ledger = createRecordingLedger(t)
   const gate = deferred()
   const agents = createAgentsService()
+  const progress = []
   const env = environment({
     config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
     ledger,
     agents,
     host: gatedActivationHost(gate),
+    onMessageProgress: event => progress.push(event),
   })
   const initial = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -6985,6 +7086,9 @@ test('consecutive running-child steers are accepted in order and all still-pendi
   assert.notEqual(first.messageId, second.messageId)
   assert.equal(first.taskId, initial.taskId)
   assert.equal(second.taskId, initial.taskId)
+  assert.equal(progress.length, 2, 'each accepted steer produces its own queued event')
+  assertMessageProgress(progress[0], { taskId: initial.taskId, childId, messageId: first.messageId, state: 'queued' })
+  assertMessageProgress(progress[1], { taskId: initial.taskId, childId, messageId: second.messageId, state: 'queued' })
 
   assert.equal(live.sent.length, 2)
   assert.deepEqual(live.sent.map(entry => [entry.target, entry.wakeup]), [['next-step', false], ['next-step', false]])
@@ -6996,7 +7100,7 @@ test('consecutive running-child steers are accepted in order and all still-pendi
   assert.equal(env.registry.calls.resume.length, 0)
   assert.equal(env.registry.calls.finish.length, 0)
   assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
-  assert.equal(env.events.total(), eventsBefore + 1, 'two steers share one withdrawal listener')
+  assert.equal(env.events.total(), eventsBefore + 2, 'two steers share one withdrawal listener and one delivery listener')
 
   // A running transition changes nothing; turning idle withdraws both queued
   // messages in order and removes the withdrawal listener.
@@ -7007,11 +7111,16 @@ test('consecutive running-child steers are accepted in order and all still-pendi
   assert.deepEqual(live.removed, [first.messageId, second.messageId])
   assert.deepEqual(live.inbox.nextStep, [])
   assert.equal(env.events.total(), eventsBefore)
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[2], { taskId: initial.taskId, childId, messageId: first.messageId, state: 'not_delivered' })
+  assertMessageProgress(progress[3], { taskId: initial.taskId, childId, messageId: second.messageId, state: 'not_delivered' })
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'queued', 'not_delivered', 'not_delivered'])
 
   // No duplicate withdrawal or stale record when idle is observed again.
   env.events.emit('agent/status', { agent: live.child, status: 'idle' })
   assert.deepEqual(live.removeCalls, [first.messageId, second.messageId])
   assert.equal(env.events.total(), eventsBefore)
+  assert.equal(progress.length, 4, 'repeated idle never duplicates message progress')
 
   gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
   await waitFor(() => env.registry.calls.finish.length === 1, 'multi-steer background completion')
@@ -7019,7 +7128,7 @@ test('consecutive running-child steers are accepted in order and all still-pendi
   await env.dispatcher.dispose()
 })
 
-test('idle calls inbox.remove for every pending steer; a consumed message returns false and only clears its record', async (t) => {
+test('idle calls inbox.remove for every pending steer; true withdraws while false stays unconfirmed and pending for retry', async (t) => {
   const gate = deferred()
   const agents = createAgentsService()
   const env = environment({
@@ -7061,15 +7170,17 @@ test('idle calls inbox.remove for every pending steer; a consumed message return
     [consumed.messageId, pending.messageId],
     'idle attempts inbox.remove for every tracked record, including consumed ones',
   )
-  assert.deepEqual(live.removed, [pending.messageId], 'a consumed message returns false and is not removed')
+  assert.deepEqual(live.removed, [pending.messageId], 'a consumed-looking false result is not treated as confirmed removal')
   assert.deepEqual(live.inbox.nextStep, [])
-  assert.equal(env.events.total(), eventsBefore)
+  assert.equal(env.events.total(), eventsBefore + 2, 'the unresolved false result keeps the record and watch for retry/admission evidence')
   env.events.emit('agent/status', { agent: live.child, status: 'idle' })
-  assert.deepEqual(live.removeCalls, [consumed.messageId, pending.messageId])
+  assert.deepEqual(live.removeCalls, [consumed.messageId, pending.messageId, consumed.messageId])
+  assert.equal(env.events.total(), eventsBefore + 2)
 
   gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
   await waitFor(() => env.registry.calls.finish.length === 1, 'consumed steer background completion')
   await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0)
 })
 
 test('idle withdraws a pending steer that an interrupted-step claim returned to nextTurn', async (t) => {
@@ -7147,7 +7258,7 @@ test('a throwing inbox.remove on idle keeps the pending steer and its listener f
     prompt: 'This steer survives a failing first withdrawal attempt.',
   })
   assert.equal(steer.status, 'accepted')
-  assert.equal(env.events.total(), eventsBefore + 1)
+  assert.equal(env.events.total(), eventsBefore + 2)
 
   let attempts = 0
   let failNext = true
@@ -7169,7 +7280,7 @@ test('a throwing inbox.remove on idle keeps the pending steer and its listener f
   assert.equal(attempts, 1)
   assert.deepEqual(live.removeCalls, [steer.messageId])
   assert.deepEqual(live.inbox.nextStep.map(message => message.id), [steer.messageId], 'failed removal leaves the message queued')
-  assert.equal(env.events.total(), eventsBefore + 1, 'failed removal keeps both the record and the listener')
+  assert.equal(env.events.total(), eventsBefore + 2, 'failed removal keeps both the record and the listeners')
 
   // The next idle transition retries the same message id and succeeds.
   env.events.emit('agent/status', { agent: live.child, status: 'idle' })
@@ -7529,4 +7640,2415 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
   await env.dispatcher.dispose()
   assert.equal(env.events.total(), 0)
+})
+
+async function setupSteerable(t, {
+  callId, liveOptions = {}, parent, onMessageProgress, collectProgress = true,
+} = {}) {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const notices = []
+  const progress = []
+  const parentAgent = parent ?? createParent({ steer: message => notices.push(message) })
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    parent: parentAgent,
+    host: gatedActivationHost(gate),
+    ...(collectProgress
+      ? { onMessageProgress: onMessageProgress ?? (event => progress.push(event)) }
+      : {}),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task for ' + callId + '.',
+  }, undefined, backgroundExec(callId, 10))
+  assert.equal(initial.status, 'accepted')
+  const live = createLiveChildAgent(initial.childId, liveOptions)
+  agents.add(live.child)
+  return { gate, agents, notices, progress, ledger, env, initial, live, childId: initial.childId }
+}
+
+async function finishSteerable(context) {
+  context.gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => context.env.registry.calls.finish.length === 1, 'background completion after steer test')
+  await context.env.dispatcher.dispose()
+}
+
+test('an accepted steer publishes queued progress and becomes delivered only from the exact admitted host user/message event', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-observed-delivery' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const prompt = 'SECRET_STEER_OBSERVED_PROMPT_DO_NOT_ECHO'
+  const eventsBeforeSteer = env.events.total()
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt,
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.delivery, 'steer')
+  assert.equal(accepted.deliveryState, 'queued')
+  assert.equal(typeof accepted.messageId, 'string')
+  assert.equal(Object.hasOwn(accepted, 'replacedMessageId'), false)
+  assert.equal(JSON.stringify(accepted).includes(prompt), false, 'the accepted receipt must not echo the prompt')
+  assert.equal(notices.length, 0, 'acceptance never wakes the parent')
+  assert.equal(progress.length, 1, 'acceptance publishes exactly one queued event')
+  assertMessageProgress(progress[0], { taskId, childId, messageId: accepted.messageId, state: 'queued' })
+  assert.equal(JSON.stringify(progress[0]).includes(prompt), false, 'progress is metadata-only')
+  assert.equal(env.events.total(), eventsBeforeSteer + 2, 'status withdrawal and session admission listeners share one watch')
+  const relay = steerMessageOf(live, accepted.messageId)
+  assert.ok(relay)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [accepted.messageId])
+
+  // Queue-shaped activity is not admission evidence.
+  env.events.emit('agent/inbox/inserted', { agent: live.child, message: relay })
+  env.events.emit('agent/inbox/claimed', { agent: live.child, message: relay, turn: 1 })
+  env.events.emit('agent/inbox/discarded', { agent: live.child, message: relay })
+  env.events.emit('agent/status', { agent: live.child, status: 'running' })
+  assert.equal(progress.length, 1)
+
+  // A fake session object carrying the same id is not the verified child session.
+  emitAdmittedUserMessage(env, { id: childId, header: live.child.session.header }, relay)
+  assert.equal(progress.length, 1)
+  // The real session with a different message source is not this steer.
+  emitAdmittedUserMessage(env, live.child.session, {
+    ...relay,
+    source: { kind: 'user', form: 'notice', senderSessionId: 'parent-1' },
+  })
+  assert.equal(progress.length, 1)
+  emitAdmittedUserMessage(env, live.child.session, {
+    ...relay,
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other-parent' },
+  })
+  assert.equal(progress.length, 1)
+  // Same id/session/source but content not generated by this dispatcher.
+  emitAdmittedUserMessage(env, live.child.session, {
+    ...relay,
+    content: [{ type: 'text', text: 'not the dispatcher relay header' }],
+  })
+  assert.equal(progress.length, 1)
+  // Different message id from the right session/source is ignored too.
+  emitAdmittedUserMessage(env, live.child.session, { ...relay, id: 'other-message-id' })
+  assert.equal(progress.length, 1)
+
+  // Model the host claim followed by the committed model-visible user/message.
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== accepted.messageId)
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: accepted.messageId, state: 'delivered' })
+  assert.equal(JSON.stringify(progress[1]).includes(prompt), false, 'delivery progress is metadata-only')
+  assert.equal(notices.length, 0, 'delivery state is never relayed or woken to the parent')
+  assert.equal(env.events.total(), eventsBeforeSteer, 'delivery observation stops its listeners once nothing is pending')
+
+  // Duplicate admission evidence never produces a duplicate event.
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 2)
+  const removalsBeforeIdle = live.removeCalls.length
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(live.removeCalls.length, removalsBeforeIdle, 'a delivered record is not withdrawn or reported again')
+  assert.equal(progress.length, 2)
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('observer throws and rejections are contained: message progress never wakes the parent or falls back to steer/followup', async (t) => {
+  const notices = []
+  const parent = createParent({
+    steer(message) { notices.push(message) },
+    followup(message) { notices.push(message) },
+  })
+  const progress = []
+  let mode = 'throw'
+  const context = await setupSteerable(t, {
+    callId: 'call-steer-observer-failure',
+    parent,
+    onMessageProgress(event) {
+      progress.push(event)
+      if (mode === 'throw') throw new Error('observer failed: ' + event.state)
+      if (mode === 'reject') return Promise.reject(new Error('observer rejected: ' + event.state))
+      return undefined
+    },
+  })
+  const { env, live, childId } = context
+  const taskId = context.initial.taskId
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_OBSERVER_FAILURE_ONE',
+  })
+  assert.equal(first.status, 'accepted')
+  assert.equal(first.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: first.messageId, state: 'queued' })
+
+  let relay = steerMessageOf(live, first.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== first.messageId)
+  mode = 'reject'
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: first.messageId, state: 'delivered' })
+
+  // The queued event of the next accepted steer also rejects.
+  mode = 'reject'
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_OBSERVER_FAILURE_TWO',
+  })
+  assert.equal(second.status, 'accepted')
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: second.messageId, state: 'queued' })
+  mode = 'throw'
+  relay = steerMessageOf(live, second.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== second.messageId)
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[3], { taskId, childId, messageId: second.messageId, state: 'delivered' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(notices.length, 0, 'observer failures never fall back to parent steer or followup')
+  assert.equal(JSON.stringify(progress).includes('SECRET_OBSERVER_FAILURE'), false)
+
+  // With no observer configured, the same accepted/then-admitted evidence
+  // still updates internal state but neither notifies nor wakes the parent.
+  notices.length = 0
+  const absent = await setupSteerable(t, {
+    callId: 'call-steer-no-observer',
+    parent,
+    collectProgress: false,
+  })
+  const beforeAbsentSteer = absent.env.events.total()
+  const absentAccepted = await absent.env.dispatcher.execute(absent.env.parent, {
+    role: 'explorer',
+    childId: absent.childId,
+    prompt: 'SECRET_OBSERVER_ABSENT_PROMPT',
+  })
+  assert.equal(absentAccepted.status, 'accepted')
+  assert.equal(absentAccepted.deliveryState, 'queued')
+  assert.equal(absent.progress.length, 0)
+  assert.equal(absent.env.events.total(), beforeAbsentSteer + 2)
+  const absentRelay = steerMessageOf(absent.live, absentAccepted.messageId)
+  absent.live.inbox.nextStep = []
+  emitAdmittedUserMessage(absent.env, absent.live.child.session, absentRelay)
+  assert.equal(absent.env.events.total(), beforeAbsentSteer, 'admission still resolves the record without an observer')
+  assert.equal(absent.progress.length, 0)
+  assert.equal(notices.length, 0, 'no observer means no state wake and no fallback')
+
+  // The existing terminal settlement wake is unchanged: this is the only
+  // steering-adjacent parent message and it is not a delivery receipt.
+  await finishSteerable(absent)
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.kind, 'subagent-settled')
+  await finishSteerable(context)
+})
+
+test('a throwing withdrawal reports unconfirmed once, keeps the pending steer for retry, and later admission resolves it delivered', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-unconfirmed-retry' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const eventsBeforeSteer = env.events.total()
+  const prompt = 'SECRET_UNCONFIRMED_PROMPT_DO_NOT_ECHO'
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt,
+  })
+  assert.equal(accepted.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: accepted.messageId, state: 'queued' })
+  const relay = steerMessageOf(live, accepted.messageId)
+
+  // A lookalike Agent with the same session object but a different object
+  // identity must not withdraw or produce progress.
+  let fakeRemoves = 0
+  env.events.emit('agent/status', {
+    status: 'idle',
+    agent: {
+      id: childId,
+      session: live.child.session,
+      status: 'idle',
+      inbox: {
+        remove() {
+          fakeRemoves += 1
+          return true
+        },
+      },
+    },
+  })
+  assert.equal(fakeRemoves, 0)
+  assert.deepEqual(live.removeCalls, [])
+  assert.equal(progress.length, 1)
+
+  let mode = 'throw'
+  live.inbox.remove = function remove(messageId) {
+    live.removeCalls.push(messageId)
+    if (mode === 'throw') throw new Error('inbox busy ' + prompt)
+    return false
+  }
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [accepted.messageId])
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: accepted.messageId, state: 'unconfirmed' })
+  assert.equal(JSON.stringify(progress[1]).includes(prompt), false)
+  assert.equal(JSON.stringify(progress[1]).includes('inbox busy'), false, 'raw removal errors are never echoed')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [accepted.messageId])
+  assert.equal(env.events.total(), eventsBeforeSteer + 2, 'record and both listeners stay for a later retry')
+
+  // A repeated idle failure retries removal but never duplicates the event.
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [accepted.messageId, accepted.messageId])
+  assert.equal(progress.length, 2)
+
+  // Definitive admission evidence later resolves the same record as delivered.
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: accepted.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0, 'no state transition woke the parent')
+  assert.equal(env.events.total(), eventsBeforeSteer, 'final evidence removes the watch')
+
+  const removalsBeforeIdle = live.removeCalls.length
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(live.removeCalls.length, removalsBeforeIdle, 'resolved records never act on idle again')
+  assert.equal(progress.length, 3)
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('confirmed withdrawal reports not_delivered once; idle false absence is explicitly unconfirmed and never delivered', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-not-delivered-idle' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const promptOne = 'SECRET_WITHDRAWN_PROMPT_DO_NOT_ECHO'
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: promptOne,
+  })
+  assert.equal(first.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: first.messageId, state: 'queued' })
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: first.messageId, state: 'not_delivered' })
+  assert.equal(JSON.stringify(progress[1]).includes(promptOne), false)
+  assert.deepEqual(live.removed, [first.messageId])
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(progress.length, 2)
+
+  // A second steer is gone from the inbox before idle without any admitted
+  // user/message event. remove() returning false is not positive removal
+  // evidence, so this must be unconfirmed rather than a definite failure.
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECOND_SECRET_UNCONFIRMED_PROMPT',
+  })
+  assert.equal(second.deliveryState, 'queued')
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: second.messageId, state: 'queued' })
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== second.messageId)
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[3], { taskId, childId, messageId: second.messageId, state: 'unconfirmed' })
+  assert.equal(JSON.stringify(progress[3]).includes('SECOND_SECRET_UNCONFIRMED_PROMPT'), false)
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'not_delivered', 'queued', 'unconfirmed'])
+  assert.equal(progress.some(event => event.state === 'delivered'), false)
+  // The unconfirmed record remains tracked for a later admission event and
+  // repeated idle observations neither duplicate its event nor mark failure.
+  const removalsBeforeRepeat = live.removeCalls.length
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(live.removeCalls.length, removalsBeforeRepeat + 1)
+  assert.equal(progress.length, 4)
+  assert.equal(notices.length, 0, 'no state transition woke the parent')
+  await finishSteerable(context)
+  assert.equal(progress.length, 4)
+})
+
+test('replaceMessageId rejects invalid, unknown, cross-parent, non-running, and no-longer-pending targets without mutating the queue', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-conflicts', liveOptions: { withReplace: true } })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_OLD_REPLACE_CONFLICT_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: oldPrompt,
+  })
+  assert.equal(old.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const notReplaceable = 'SECRET_NEW_REPLACE_CONFLICT_PROMPT'
+  const baseline = {
+    sent: live.sent.length,
+    replaceCalls: live.replaceCalls.length,
+    removeCalls: live.removeCalls.length,
+    progress: progress.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    events: env.events.total(),
+    lockId: env.registry.inner.activeTaskIdOf(childId),
+  }
+
+  for (const bad of ['', 7, null]) {
+    const invalid = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      childId,
+      prompt: notReplaceable,
+      replaceMessageId: bad,
+    })
+    assert.equal(invalid.status, 'failed')
+    assert.equal(invalid.code, 'INVALID_ARGUMENT')
+  }
+  const missingChild = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: notReplaceable,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(missingChild.status, 'failed')
+  assert.equal(missingChild.code, 'INVALID_ARGUMENT')
+
+  const unknown = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: notReplaceable,
+    replaceMessageId: 'unknown-steer-message',
+  })
+  assert.equal(unknown.status, 'failed')
+  assert.equal(unknown.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(unknown.reason, 'replace-target-unknown')
+  assert.equal(unknown.replaceMessageId, 'unknown-steer-message')
+
+  const otherParent = createParent({ id: 'other-parent' })
+  const crossParent = await env.dispatcher.execute(otherParent, {
+    role: 'explorer',
+    childId,
+    prompt: notReplaceable,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(crossParent.status, 'failed')
+  assert.equal(crossParent.code, 'CHILD_PARENT_MISMATCH')
+
+  // Not running with an active task is a steer refusal, never a continuation.
+  live.setStatus('idle')
+  const notRunning = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: notReplaceable,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(notRunning.status, 'failed')
+  assert.equal(notRunning.code, 'CHILD_TASK_ACTIVE')
+  assert.equal(notRunning.reason, 'agent-not-running')
+  live.setStatus('running')
+
+  // Tracked but no longer pending across either inbox queue.
+  const held = live.inbox.nextStep.splice(0)
+  const absent = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: notReplaceable,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(absent.status, 'failed')
+  assert.equal(absent.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(absent.reason, 'replace-target-not-pending')
+  live.inbox.nextStep.push(...held)
+
+  assert.equal(live.sent.length, baseline.sent, 'no conflict queued a new steer message')
+  assert.equal(live.replaceCalls.length, baseline.replaceCalls, 'no conflict invoked inbox.replace')
+  assert.equal(live.removeCalls.length, baseline.removeCalls, 'no conflict removed or rolled back anything')
+  assert.equal(progress.length, baseline.progress, 'no conflict produced a progress event')
+  assert.equal(notices.length, 0, 'no conflict woke the parent')
+  assert.equal(env.registry.calls.resume.length, baseline.resumes)
+  assert.equal(env.registry.calls.finish.length, baseline.finishes)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), baseline.lockId)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId])
+
+  // Once real admission evidence resolves the target, replacement conflicts.
+  const relay = steerMessageOf(live, old.messageId)
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  const resolved = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: notReplaceable,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(resolved.status, 'failed')
+  assert.equal(resolved.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(resolved.reason, 'replace-target-unknown', 'resolved terminal records are deleted without retaining live references')
+  assert.equal(live.sent.length, baseline.sent)
+  assert.equal(live.replaceCalls.length, baseline.replaceCalls)
+  assert.equal(progress.length, 2)
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('replaceMessageId is never reinterpreted as a continuation after the active task ends and cannot cross a new execution lock', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-inactive' })
+  const { env, live, childId, notices, progress, gate } = context
+  const taskId = context.initial.taskId
+  const old = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Pending steer before the active task finishes.',
+  })
+  assert.equal(old.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'initial task finish before replace attempt')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  const beforeInactive = {
+    sends: env.host.sends.length,
+    resumes: env.registry.calls.resume.length,
+    claims: env.registry.calls.claim.length,
+    begins: context.ledger.begins.length,
+    sent: live.sent.length,
+    progress: progress.length,
+  }
+  const inactive = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Try to replace after the task ended.',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(inactive.status, 'failed')
+  assert.equal(inactive.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(inactive.reason, 'replace-target-not-active')
+  assert.equal(inactive.replaceMessageId, old.messageId)
+  assert.equal(env.host.sends.length, beforeInactive.sends, 'no continuation sendMessage was attempted')
+  assert.equal(env.registry.calls.resume.length, beforeInactive.resumes, 'no continuation lock was registered')
+  assert.equal(env.registry.calls.claim.length, beforeInactive.claims)
+  assert.equal(context.ledger.begins.length, beforeInactive.begins)
+  assert.equal(live.sent.length, beforeInactive.sent)
+  assert.equal(progress.length, beforeInactive.progress)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId])
+
+  // An ordinary continuation later gets a new execution lock under the same
+  // logical task; the old steer still belongs to the finished lock.
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Ordinary continuation increment.',
+  })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(env.registry.calls.resume.length, beforeInactive.resumes + 1)
+  assert.equal(env.host.sends.length, beforeInactive.sends + 1)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  const beforeMismatch = {
+    sends: env.host.sends.length,
+    resumes: env.registry.calls.resume.length,
+    sent: live.sent.length,
+    progress: progress.length,
+  }
+  const mismatch = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Try to replace a steer owned by the previous lock.',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(mismatch.status, 'failed')
+  assert.equal(mismatch.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(mismatch.reason, 'replace-target-mismatch')
+  assert.equal(env.host.sends.length, beforeMismatch.sends)
+  assert.equal(env.registry.calls.resume.length, beforeMismatch.resumes)
+  assert.equal(live.sent.length, beforeMismatch.sent)
+  assert.equal(progress.length, beforeMismatch.progress)
+  assert.equal(progress.length, 1)
+  assert.equal(notices.filter(message => message?.source?.kind === 'subagent-steer').length, 0)
+  await env.dispatcher.dispose()
+})
+
+test('replaceMessageId with a host inbox replace() swaps atomically in place, reports the old steer not_delivered, and queues the new message', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-atomic', liveOptions: { withReplace: true } })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_ATOMIC_OLD_PROMPT'
+  const keepPrompt = 'SECRET_ATOMIC_KEEP_PROMPT'
+  const newPrompt = 'SECRET_ATOMIC_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  const keep = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: keepPrompt })
+  assert.equal(old.deliveryState, 'queued')
+  assert.equal(keep.deliveryState, 'queued')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId, keep.messageId])
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  assertMessageProgress(progress[1], { taskId, childId, messageId: keep.messageId, state: 'queued' })
+  const baseline = {
+    sent: live.sent.length,
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: context.ledger.begins.length,
+    lockId: env.registry.inner.activeTaskIdOf(childId),
+  }
+
+  const replaced = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(replaced.status, 'accepted')
+  assert.equal(replaced.delivery, 'steer')
+  assert.equal(replaced.deliveryState, 'queued')
+  assert.equal(typeof replaced.messageId, 'string')
+  assert.notEqual(replaced.messageId, old.messageId)
+  assert.notEqual(replaced.messageId, keep.messageId)
+  assert.equal(replaced.replacedMessageId, old.messageId)
+  assert.equal(replaced.replacedDeliveryState, 'not_delivered')
+  assert.equal(replaced.role, 'explorer')
+  assert.equal(replaced.childId, childId)
+  assert.equal(replaced.taskId, context.initial.taskId)
+  assert.equal(Object.hasOwn(replaced, 'attemptId'), false)
+  const receiptJson = JSON.stringify(replaced)
+  for (const secret of [oldPrompt, keepPrompt, newPrompt]) assert.equal(receiptJson.includes(secret), false)
+
+  assert.equal(live.replaceCalls.length, 1)
+  assert.equal(live.replaceCalls[0].messageId, old.messageId)
+  assert.equal(live.replaceCalls[0].newMessage.id, replaced.messageId)
+  assert.equal(live.sent.length, baseline.sent, 'atomic replace did not append through send()')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [replaced.messageId, keep.messageId], 'new update keeps the old update position')
+  assert.equal(live.inbox.nextStep[0].content[0].text.includes(newPrompt), true)
+  assert.equal(live.removeCalls.length, 0)
+
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'not_delivered' })
+  assertMessageProgress(progress[3], { taskId, childId, messageId: replaced.messageId, state: 'queued' })
+  const replacementProgressJson = JSON.stringify(progress.slice(2))
+  for (const secret of [oldPrompt, keepPrompt, newPrompt]) assert.equal(replacementProgressJson.includes(secret), false)
+  assert.equal(notices.length, 0, 'replacement progress did not wake the parent')
+
+  assert.equal(env.host.starts.length, baseline.starts)
+  assert.equal(env.host.sends.length, baseline.sends)
+  assert.equal(env.registry.calls.resume.length, baseline.resumes)
+  assert.equal(env.registry.calls.finish.length, baseline.finishes)
+  assert.equal(context.ledger.begins.length, baseline.begins)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), baseline.lockId)
+
+  // The replaced id is resolved and cannot be replaced again; the new id is
+  // independently tracked and later admission reports delivered for it.
+  const stale = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Try replacing the already replaced update.',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(stale.status, 'failed')
+  assert.equal(stale.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(stale.reason, 'replace-target-unknown', 'the replaced terminal record was deleted without retaining live references')
+  assert.equal(live.replaceCalls.length, 1)
+
+  const newRelay = steerMessageOf(live, replaced.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== replaced.messageId)
+  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  assert.equal(progress.length, 5)
+  assertMessageProgress(progress[4], { taskId, childId, messageId: replaced.messageId, state: 'delivered' })
+  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  assert.equal(progress.length, 5, 'duplicate new admission progress is ignored')
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('replaceMessageId fallback without inbox.replace() sends the new update first, removes the returned-claim old id from nextTurn, and reports the old not_delivered', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-fallback-success' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_FALLBACK_OLD_PROMPT'
+  const keepPrompt = 'SECRET_FALLBACK_KEEP_PROMPT'
+  const newPrompt = 'SECRET_FALLBACK_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  const keep = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: keepPrompt })
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  assertMessageProgress(progress[1], { taskId, childId, messageId: keep.messageId, state: 'queued' })
+  // Simulate the interrupted-step returnClaims path moving the old steer to nextTurn.
+  const moved = live.inbox.nextStep.find(message => message.id === old.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== old.messageId)
+  live.inbox.nextTurn.push(moved)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [keep.messageId])
+  assert.deepEqual(live.inbox.nextTurn.map(message => message.id), [old.messageId])
+
+  const replaced = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(replaced.status, 'accepted')
+  assert.equal(replaced.deliveryState, 'queued')
+  assert.equal(replaced.replacedMessageId, old.messageId)
+  assert.equal(replaced.replacedDeliveryState, 'not_delivered')
+  assert.equal(live.sent.length, 3, 'two queued steers plus the replacement append')
+  assert.equal(live.sent[2].target, 'next-step')
+  assert.equal(live.sent[2].wakeup, false)
+  assert.equal(live.sent[2].message.id, replaced.messageId)
+  assert.deepEqual(live.removeCalls, [old.messageId])
+  assert.deepEqual(live.inbox.nextTurn, [])
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [keep.messageId, replaced.messageId])
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'not_delivered' })
+  assertMessageProgress(progress[3], { taskId, childId, messageId: replaced.messageId, state: 'queued' })
+  const receiptJson = JSON.stringify(replaced)
+  for (const secret of [oldPrompt, keepPrompt, newPrompt]) {
+    assert.equal(receiptJson.includes(secret), false)
+    assert.equal(JSON.stringify(progress.slice(2)).includes(secret), false)
+  }
+  assert.equal(notices.length, 0, 'replacement progress did not wake the parent')
+
+  const newRelay = steerMessageOf(live, replaced.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== replaced.messageId)
+  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  assert.equal(progress.length, 5)
+  assertMessageProgress(progress[4], { taskId, childId, messageId: replaced.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('a replacement send failure leaves the old pending steer intact and tracked, never silently losing it', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-send-fail-race' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_RACE_SEND_FAIL_OLD_PROMPT'
+  const newPrompt = 'SECRET_RACE_SEND_FAIL_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  assert.equal(old.deliveryState, 'queued')
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  const originalSend = live.child.send
+  live.child.send = function send(message, target, wakeup) {
+    if (message.id !== old.messageId) {
+      live.sent.push({ message, target, wakeup })
+      throw new Error('replacement send refused')
+    }
+    return originalSend.call(this, message, target, wakeup)
+  }
+  const failed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.code, 'CHILD_STEER_FAILED')
+  assert.equal(failed.reason, 'steer-replace-send-failed')
+  assert.equal(failed.replaceMessageId, old.messageId)
+  assert.equal(Object.hasOwn(failed, 'partial'), false)
+  const failedJson = JSON.stringify(failed)
+  assert.equal(failedJson.includes(oldPrompt), false)
+  assert.equal(failedJson.includes(newPrompt), false)
+  assert.equal(failedJson.includes('replacement send refused'), false, 'raw host error text is not echoed in the receipt')
+  assert.equal(live.sent.length, 2, 'the replacement send was attempted and rejected before appending')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId])
+  assert.equal(live.removeCalls.length, 0, 'the old instruction was never removed after a failed send')
+  assert.equal(progress.length, 1, 'the failed replacement publishes no queued event for the refused message')
+  assert.equal(notices.length, 0, 'the still-pending old update gets no wake')
+
+  // The preserved old id is still tracked and real admission resolves it.
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('a replacement removal failure rolls the new append back, keeps the old steer pending, and reports failure without partial', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-remove-fail-race' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const old = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_REMOVE_RACE_OLD_PROMPT',
+  })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  const originalRemove = live.inbox.remove
+  live.inbox.remove = function remove(messageId) {
+    if (messageId === old.messageId) {
+      live.removeCalls.push(messageId)
+      throw new Error('old steer removal refused')
+    }
+    return originalRemove.call(this, messageId)
+  }
+  const failed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_REMOVE_RACE_NEW_PROMPT',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.code, 'CHILD_STEER_FAILED')
+  assert.equal(failed.reason, 'steer-replace-remove-failed')
+  assert.equal(Object.hasOwn(failed, 'partial'), false)
+  const newId = live.sent[1].message.id
+  assert.deepEqual(live.removeCalls, [old.messageId, newId], 'the new append was rolled back by id')
+  assert.deepEqual(live.removed, [newId])
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId])
+  assert.equal(progress.length, 1, 'the rolled-back new message gets no queued event')
+  assert.equal(notices.length, 0)
+  assert.equal(JSON.stringify(failed).includes('SECRET_REMOVE_RACE_OLD_PROMPT'), false)
+  assert.equal(JSON.stringify(failed).includes('SECRET_REMOVE_RACE_NEW_PROMPT'), false)
+  assert.equal(JSON.stringify(failed).includes('old steer removal refused'), false, 'raw host error text is not echoed in the receipt')
+
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('when both old removal and new rollback fail, the replacement reports explicit partial and tracks both queued ids', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-partial-both' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_PARTIAL_OLD_PROMPT'
+  const newPrompt = 'SECRET_PARTIAL_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  live.inbox.remove = function remove(messageId) {
+    live.removeCalls.push(messageId)
+    throw new Error('inbox removal unavailable')
+  }
+  const partial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(partial.status, 'failed')
+  assert.equal(partial.code, 'CHILD_STEER_REPLACE_PARTIAL')
+  assert.equal(partial.reason, 'steer-replace-partial')
+  assert.equal(partial.partial, true)
+  assert.equal(partial.replaceMessageId, old.messageId)
+  assert.equal(typeof partial.queuedMessageId, 'string')
+  const newId = partial.queuedMessageId
+  assert.notEqual(newId, old.messageId)
+  assert.equal(partial.oldState, 'still_pending')
+  assert.equal(partial.newState, 'queued')
+  const partialJson = JSON.stringify(partial)
+  assert.equal(partialJson.includes(oldPrompt), false)
+  assert.equal(partialJson.includes(newPrompt), false)
+  assert.deepEqual(live.removeCalls, [old.messageId, newId])
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId, newId], 'both instructions remain queued and are tracked')
+  assert.equal(progress.length, 2, 'the retained new queued message publishes its queued event')
+  assertMessageProgress(progress[1], { taskId, childId, messageId: newId, state: 'queued' })
+  assert.equal(notices.length, 0, 'a queued event never wakes the parent')
+  const newRelay = steerMessageOf(live, newId)
+
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: newId, state: 'delivered' })
+  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[3], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'queued', 'delivered', 'delivered'])
+  assert.equal(JSON.stringify(progress).includes(oldPrompt), false)
+  assert.equal(JSON.stringify(progress).includes(newPrompt), false)
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('if the old steer is admitted reentrantly during a replacement send, the new append is rolled back and the old is reported delivered', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-delivery-race' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_DELIVERY_RACE_OLD_PROMPT'
+  const newPrompt = 'SECRET_DELIVERY_RACE_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  const originalSend = live.child.send
+  let raced = false
+  live.child.send = function send(message, target, wakeup) {
+    if (message.id !== old.messageId && !raced) {
+      raced = true
+      live.inbox.nextStep = live.inbox.nextStep.filter(entry => entry.id !== old.messageId)
+      emitAdmittedUserMessage(env, live.child.session, oldRelay)
+    }
+    return originalSend.call(this, message, target, wakeup)
+  }
+  const conflict = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(conflict.status, 'failed')
+  assert.equal(conflict.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(conflict.reason, 'replace-target-not-pending')
+  assert.equal(conflict.oldState, 'delivered')
+  assert.equal(Object.hasOwn(conflict, 'queuedMessageId'), false)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  assert.equal(live.sent.length, 2, 'the replacement was appended before the race was noticed')
+  const newId = live.sent[1].message.id
+  assert.equal(progress.some(event => event.messageId === newId), false, 'the withdrawn new append never reports queued')
+  assert.deepEqual(live.removeCalls, [newId], 'the raced new append was withdrawn')
+  assert.deepEqual(live.inbox.nextStep, [], 'only the delivered old update remains authoritative; no duplicate new update stays queued')
+  assert.equal(JSON.stringify(conflict).includes(oldPrompt), false)
+  assert.equal(JSON.stringify(conflict).includes(newPrompt), false)
+  await finishSteerable(context)
+})
+
+test('an atomic inbox.replace throwing before mutation leaves the old steer pending and nothing new queued', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-atomic-refused', liveOptions: { withReplace: true } })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const old = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_ATOMIC_REFUSED_OLD_PROMPT',
+  })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  live.inbox.replace = function replace() {
+    throw new Error('replace unavailable')
+  }
+  const failed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_ATOMIC_REFUSED_NEW_PROMPT',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.code, 'CHILD_STEER_FAILED')
+  assert.equal(failed.reason, 'steer-replace-failed')
+  assert.equal(failed.replaceMessageId, old.messageId)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [old.messageId])
+  assert.equal(live.sent.length, 1, 'atomic replace failure never falls back to the send path')
+  assert.equal(live.removeCalls.length, 0)
+  assert.equal(progress.length, 1, 'no queued event for a replacement refused before mutation')
+  assert.equal(notices.length, 0)
+  assert.equal(JSON.stringify(failed).includes('SECRET_ATOMIC_REFUSED_NEW_PROMPT'), false)
+
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('an atomic inbox.replace interrupted after removing the old message reports explicit partial and keeps the old delivery unconfirmed', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-replace-atomic-partial', liveOptions: { withReplace: true } })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const oldPrompt = 'SECRET_ATOMIC_PARTIAL_OLD_PROMPT'
+  const newPrompt = 'SECRET_ATOMIC_PARTIAL_NEW_PROMPT'
+  const old = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: oldPrompt })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  live.inbox.replace = function replace(messageId) {
+    const index = this.nextStep.findIndex(message => message.id === messageId)
+    if (index >= 0) {
+      this.nextStep.splice(index, 1)
+      throw new Error('replace interrupted after removal')
+    }
+    return false
+  }
+  const partial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: newPrompt,
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(partial.status, 'failed')
+  assert.equal(partial.code, 'CHILD_STEER_REPLACE_PARTIAL')
+  assert.equal(partial.reason, 'steer-replace-partial')
+  assert.equal(partial.partial, true)
+  assert.equal(partial.replaceMessageId, old.messageId)
+  assert.equal(partial.oldState, 'unconfirmed')
+  assert.equal(partial.newState, 'not_queued')
+  assert.equal(Object.hasOwn(partial, 'queuedMessageId'), false)
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(live.sent.length, 1, 'the new update was never queued')
+  assert.equal(progress.length, 2)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'unconfirmed' })
+  assert.equal(notices.length, 0, 'ambiguous delivery evidence did not wake the parent')
+  const partialJson = JSON.stringify(partial)
+  assert.equal(partialJson.includes(oldPrompt), false)
+  assert.equal(partialJson.includes(newPrompt), false)
+  assert.equal(JSON.stringify(progress[1]).includes(oldPrompt), false)
+
+  // The old record was not discarded: later admission of the claimed message
+  // still resolves it as delivered, with a distinct delivered event.
+  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(notices.length, 0)
+  await finishSteerable(context)
+})
+
+test('a synchronous admission during Agent.send is buffered behind queued so progress is never stale or duplicated', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-sync-admission' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const eventsBeforeSteer = env.events.total()
+  const originalSend = live.child.send
+  live.child.send = function send(message, target, wakeup) {
+    assert.equal(progress.length, 0, 'queued is not published before the host send returns positively')
+    const result = originalSend.call(this, message, target, wakeup)
+    if (target === 'next-step' && wakeup === false) {
+      this.inbox.nextStep = this.inbox.nextStep.filter(entry => entry.id !== message.id)
+      emitAdmittedUserMessage(env, this.session, message)
+      assert.equal(progress.length, 0, 'synchronous admission evidence is buffered during submission')
+    }
+    return result
+  }
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_SYNC_ADMISSION_PROMPT',
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.deliveryState, 'queued')
+  assert.equal(progress.length, 2, 'the registered record produced both transitions exactly once')
+  assertMessageProgress(progress[0], { taskId, childId, messageId: accepted.messageId, state: 'queued' })
+  assertMessageProgress(progress[1], { taskId, childId, messageId: accepted.messageId, state: 'delivered' })
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'delivered'])
+  assert.equal(notices.length, 0, 'synchronous admission never wakes the parent')
+  assert.equal(JSON.stringify(progress).includes('SECRET_SYNC_ADMISSION_PROMPT'), false)
+  assert.equal(env.events.total(), eventsBeforeSteer, 'terminal delivery removes the watch')
+  assert.deepEqual(live.inbox.nextStep, [])
+  await finishSteerable(context)
+})
+
+test('a synchronous idle withdrawal during an accepted send buffers behind queued and emits not_delivered once', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-steer-sync-idle-withdraw' })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const eventsBeforeSteer = env.events.total()
+  const originalSend = live.child.send
+  live.child.send = function send(message, target, wakeup) {
+    const result = originalSend.call(this, message, target, wakeup)
+    if (target === 'next-step' && wakeup === false) {
+      assert.equal(progress.length, 0, 'queued is not published before the host send returns')
+      env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+      assert.equal(progress.length, 0, 'withdrawal evidence during submission is buffered behind queued')
+    }
+    return result
+  }
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_SYNC_IDLE_WITHDRAW_PROMPT',
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.deliveryState, 'queued')
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'not_delivered'])
+  assertMessageProgress(progress[0], { taskId, childId, messageId: accepted.messageId, state: 'queued' })
+  assertMessageProgress(progress[1], { taskId, childId, messageId: accepted.messageId, state: 'not_delivered' })
+  assert.deepEqual(live.removed, [accepted.messageId])
+  assert.equal(live.removeCalls.length, 1)
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), eventsBeforeSteer, 'confirmed withdrawal removes the shared watch')
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(live.removeCalls.length, 1, 'resolved record is not withdrawn again')
+  assert.equal(progress.length, 2, 'no duplicate or stale event after resolution')
+  await finishSteerable(context)
+})
+
+test('a reentrant old admission during atomic inbox.replace withdraws the new entry instead of claiming not_delivered', async (t) => {
+  const context = await setupSteerable(t, {
+    callId: 'call-steer-replace-atomic-admission-race',
+    liveOptions: { withReplace: true },
+  })
+  const { env, live, childId, notices, progress } = context
+  const taskId = context.initial.taskId
+  const old = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_ATOMIC_ADMISSION_RACE_OLD_PROMPT',
+  })
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: old.messageId, state: 'queued' })
+  const oldRelay = steerMessageOf(live, old.messageId)
+  const originalReplace = live.inbox.replace
+  let raced = false
+  live.inbox.replace = function replace(messageId, newMessage) {
+    const result = originalReplace.call(this, messageId, newMessage)
+    if (messageId === old.messageId && !raced) {
+      raced = true
+      emitAdmittedUserMessage(env, live.child.session, oldRelay)
+    }
+    return result
+  }
+  const conflict = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'SECRET_ATOMIC_ADMISSION_RACE_NEW_PROMPT',
+    replaceMessageId: old.messageId,
+  })
+  assert.equal(raced, true)
+  assert.equal(conflict.status, 'failed')
+  assert.equal(conflict.code, 'CHILD_STEER_REPLACE_CONFLICT')
+  assert.equal(conflict.reason, 'replace-target-not-pending')
+  assert.equal(conflict.oldState, 'delivered')
+  assert.equal(Object.hasOwn(conflict, 'queuedMessageId'), false)
+  const newId = live.replaceCalls[0].newMessage.id
+  assert.notEqual(newId, old.messageId)
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'delivered'])
+  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.equal(progress.some(event => event.messageId === newId), false, 'the withdrawn replacement never reports queued')
+  assert.deepEqual(live.removeCalls, [newId], 'the replacement appended by replace() was withdrawn')
+  assert.deepEqual(live.removed, [newId])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(notices.length, 0)
+  assert.equal(JSON.stringify(conflict).includes('SECRET_ATOMIC_ADMISSION_RACE'), false)
+  await finishSteerable(context)
+})
+
+
+
+test('explicit append queues only to the same active verified run, accepts replaceMessageId, and creates no new attempt, lock, continuation or model work', async (t) => {
+  const context = await setupSteerable(t, {
+    callId: 'call-intent-append',
+    liveOptions: { withReplace: true },
+  })
+  const { env, live, childId, progress, notices } = context
+  const taskId = context.initial.taskId
+  const lockId = env.registry.inner.activeTaskIdOf(childId)
+  assert.equal(typeof lockId, 'string')
+  const snapshot = () => ({
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    selects: env.host.selects.length,
+    reserves: env.registry.calls.reserve.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: context.ledger.begins.length,
+    observes: context.ledger.observes.length,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    reads: env.store.reads,
+  })
+  const baseline = snapshot()
+  const eventsBaseline = env.events.total()
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Explicit append one.',
+    intent: 'append',
+  })
+  assert.equal(first.status, 'accepted')
+  assert.equal(first.delivery, 'steer')
+  assert.equal(first.deliveryState, 'queued')
+  assert.equal(first.messageId.length > 0, true)
+  assert.equal(Object.hasOwn(first, 'attemptId'), false)
+  assert.equal(progress.length, 1)
+  assertMessageProgress(progress[0], { taskId, childId, messageId: first.messageId, state: 'queued' })
+  assert.equal(live.sent.length, 1)
+  assert.equal(live.sent[0].target, 'next-step')
+  assert.equal(live.sent[0].wakeup, false)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [first.messageId])
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
+  assert.deepEqual(snapshot(), baseline, 'append created no child, attempt, lock, continuation, judge or config read')
+  assert.equal(env.events.total(), eventsBaseline + 2, 'only the shared steer observation listeners were installed')
+
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Explicit append two replacing one.',
+    intent: 'append',
+    replaceMessageId: first.messageId,
+  })
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.delivery, 'steer')
+  assert.equal(second.deliveryState, 'queued')
+  assert.equal(second.replacedMessageId, first.messageId)
+  assert.equal(second.replacedDeliveryState, 'not_delivered')
+  assert.equal(live.replaceCalls.length, 1)
+  assert.equal(live.replaceCalls[0].messageId, first.messageId)
+  assert.equal(live.replaceCalls[0].newMessage.id, second.messageId)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [second.messageId])
+  assert.equal(live.sent.length, 1, 'atomic replacement reused the inbox replace path, not another append send')
+  assert.equal(progress.length, 3)
+  assertMessageProgress(progress[1], { taskId, childId, messageId: first.messageId, state: 'not_delivered' })
+  assertMessageProgress(progress[2], { taskId, childId, messageId: second.messageId, state: 'queued' })
+  assert.equal(notices.length, 0)
+  assert.deepEqual(snapshot(), baseline)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
+
+  const relay = steerMessageOf(live, second.messageId)
+  live.inbox.nextStep = []
+  emitAdmittedUserMessage(env, live.child.session, relay)
+  assert.equal(progress.length, 4)
+  assertMessageProgress(progress[3], { taskId, childId, messageId: second.messageId, state: 'delivered' })
+  assert.equal(env.events.total(), eventsBaseline, 'terminal delivery removed the shared watch')
+  await finishSteerable(context)
+})
+
+
+
+test('explicit append with an inactive child returns CHILD_RUN_STATE_CHANGED without side effects and guides continue only conditionally', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  seedEndedChild(env.registry, {
+    childId: 'child-ended',
+    role: 'explorer',
+    selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+  })
+  const snapshot = () => ({
+    reserves: env.registry.calls.reserve.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  })
+  const baseline = snapshot()
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-ended',
+    prompt: 'Append to a completed run.',
+    intent: 'append',
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'not-active')
+  assert.equal(result.field, 'childId')
+  assert.equal(typeof result.nextAction, 'string')
+  assert.match(result.nextAction, /if the child completed and is verified idle/i)
+  assert.match(result.nextAction, /continue/i)
+  assert.match(result.message, /no active execution run/i)
+  assert.deepEqual(snapshot(), baseline, 'inactive append was refused before any attempt, lock, send, config or judge work')
+})
+
+test('explicit append with an unverifiable active lock reports uncertainty instead of claiming the run ended', async () => {
+  for (const mode of ['throw', 'missing']) {
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      }),
+    })
+    seedEndedChild(env.registry, {
+      childId: 'child-lock-unknown',
+      role: 'explorer',
+      selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+    })
+    if (mode === 'throw') {
+      env.registry.activeTaskIdOf = () => {
+        throw new Error('lock store unavailable')
+      }
+    } else {
+      env.registry.activeTaskIdOf = undefined
+    }
+    const before = {
+      claims: env.registry.calls.claim.length,
+      resumes: env.registry.calls.resume.length,
+      starts: env.host.starts.length,
+      sends: env.host.sends.length,
+      reads: env.store.reads,
+      begins: 0,
+      events: env.events.total(),
+    }
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      childId: 'child-lock-unknown',
+      prompt: 'Append without a verifiable lock.',
+      intent: 'append',
+    })
+    assert.equal(result.status, 'failed', mode)
+    assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED', mode)
+    assert.equal(result.reason, 'run-state-unverified', mode)
+    assert.equal(result.field, 'childId', mode)
+    assert.equal(typeof result.nextAction, 'string', mode)
+    assert.doesNotMatch(result.nextAction, /continue/i, mode)
+    assert.doesNotMatch(result.message, /run ended|completed/i, mode)
+    assert.equal(env.registry.calls.claim.length, before.claims, mode)
+    assert.equal(env.registry.calls.resume.length, before.resumes, mode)
+    assert.equal(env.host.starts.length, before.starts, mode)
+    assert.equal(env.host.sends.length, before.sends, mode)
+    assert.equal(env.store.reads, before.reads, mode)
+    assert.equal(env.events.total(), before.events, mode)
+  }
+})
+
+test('explicit append when the active child is not running fails at the initial state check with no queue side effects', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-intent-append-idle' })
+  const { env, live, childId, progress, notices } = context
+  live.setStatus('idle')
+  const before = {
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: context.ledger.begins.length,
+    events: env.events.total(),
+  }
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Append to a paused child.',
+    intent: 'append',
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'child-not-running')
+  assert.equal(result.field, 'childId')
+  assert.match(result.nextAction, /continue/i)
+  assert.equal(live.sent.length, 0)
+  assert.equal(progress.length, 0)
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), before.events, 'no steer watch was installed')
+  assert.equal(env.host.starts.length, before.starts)
+  assert.equal(env.host.sends.length, before.sends)
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(env.registry.calls.finish.length, before.finishes)
+  assert.equal(context.ledger.begins.length, before.begins)
+  await finishSteerable(context)
+})
+
+
+
+test('explicit append rechecks the exact active lock after provisional registration and queues nothing when the run changed', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-intent-append-lock-race' })
+  const { env, live, childId, progress, notices } = context
+  const before = {
+    events: env.events.total(),
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    begins: context.ledger.begins.length,
+    reads: env.store.reads,
+    lockId: env.registry.inner.activeTaskIdOf(childId),
+  }
+  const original = env.registry.activeTaskIdOf.bind(env.registry)
+  let calls = 0
+  let eventsDuringRecheck = -1
+  env.registry.activeTaskIdOf = id => {
+    calls += 1
+    if (calls === 1) return original(id)
+    eventsDuringRecheck = env.events.total()
+    return 'another-active-lock'
+  }
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Append after the lock changed.',
+    intent: 'append',
+  })
+  assert.equal(calls, 2, 'active lock was re-read once for the final synchronous recheck')
+  assert.equal(eventsDuringRecheck, before.events + 2, 'the recheck ran after the provisional record installed the observation watch')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'lock-changed')
+  assert.equal(result.field, 'childId')
+  assert.equal(typeof result.nextAction, 'string')
+  assert.equal(live.sent.length, 0)
+  assert.equal(progress.length, 0)
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), before.events, 'the provisional record and watch were discarded')
+  assert.equal(env.host.starts.length, before.starts)
+  assert.equal(env.host.sends.length, before.sends)
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(context.ledger.begins.length, before.begins)
+  assert.equal(env.store.reads, before.reads)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), before.lockId, 'the actual registry lock was never released or replaced')
+  await finishSteerable(context)
+})
+
+test('explicit append with a pending replace target leaves that target untouched when the final lock recheck fails', async (t) => {
+  const context = await setupSteerable(t, {
+    callId: 'call-intent-append-replace-lock-race',
+    liveOptions: { withReplace: true },
+  })
+  const { env, live, childId, progress, notices } = context
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Pending append that stays queued.',
+    intent: 'append',
+  })
+  assert.equal(first.status, 'accepted')
+  assert.equal(progress.length, 1)
+  const before = {
+    events: env.events.total(),
+    sent: live.sent.length,
+    replaces: live.replaceCalls.length,
+    removes: live.removeCalls.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    begins: context.ledger.begins.length,
+  }
+  const original = env.registry.activeTaskIdOf.bind(env.registry)
+  let calls = 0
+  env.registry.activeTaskIdOf = id => {
+    calls += 1
+    if (calls === 1) return original(id)
+    return undefined
+  }
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Replacement after the run disappeared.',
+    intent: 'append',
+    replaceMessageId: first.messageId,
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'lock-changed')
+  assert.equal(result.replaceMessageId, first.messageId)
+  assert.equal(result.field, 'childId')
+  assert.equal(live.sent.length, before.sent, 'no replacement append was sent')
+  assert.equal(live.replaceCalls.length, before.replaces, 'atomic replace was not attempted')
+  assert.equal(live.removeCalls.length, before.removes, 'the target or provisional record was not removed')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [first.messageId])
+  assert.deepEqual(progress.map(event => event.state), ['queued'])
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), before.events, 'the still-pending old record keeps its own watch')
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(context.ledger.begins.length, before.begins)
+  await finishSteerable(context)
+})
+
+test('explicit append rechecks child.status after provisional registration and emits no queued event when the child stopped', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-intent-append-status-race' })
+  const { env, live, childId, progress, notices } = context
+  const beforeEvents = env.events.total()
+  const beforeSent = live.sent.length
+  let reads = 0
+  Object.defineProperty(live.child, 'status', {
+    configurable: true,
+    get() {
+      reads += 1
+      return reads === 1 ? 'running' : 'idle'
+    },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Append as the child becomes idle.',
+    intent: 'append',
+  })
+  assert.equal(reads, 2, 'status was read at the initial gate and again for the final synchronous recheck')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'child-not-running')
+  assert.equal(result.field, 'childId')
+  assert.match(result.nextAction, /continue/i)
+  assert.equal(live.sent.length, beforeSent)
+  assert.equal(progress.length, 0, 'no queued event for the rejected append')
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), beforeEvents, 'the provisional record and both listeners were discarded')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(context.ledger.begins.length, 1)
+  await finishSteerable(context)
+})
+
+
+
+test('explicit continue on an active child returns CHILD_RUN_STATE_CHANGED and never steers or preflights a continuation', async (t) => {
+  const context = await setupSteerable(t, { callId: 'call-intent-continue-active' })
+  const { env, live, childId, progress, notices } = context
+  const before = {
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    selects: env.host.selects.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: context.ledger.begins.length,
+    observes: context.ledger.observes.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+    lockId: env.registry.inner.activeTaskIdOf(childId),
+  }
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Explicit continue while the child is active.',
+    intent: 'continue',
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(result.reason, 'child-active')
+  assert.equal(result.field, 'childId')
+  assert.equal(typeof result.nextAction, 'string')
+  assert.match(result.nextAction, /append/i)
+  assert.equal(live.sent.length, 0, 'explicit continue never invokes the running-child steer path')
+  assert.equal(progress.length, 0)
+  assert.equal(notices.length, 0)
+  assert.equal(env.events.total(), before.events)
+  assert.equal(env.host.starts.length, before.starts)
+  assert.equal(env.host.sends.length, before.sends)
+  assert.equal(env.host.selects.length, before.selects)
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(env.registry.calls.finish.length, before.finishes)
+  assert.equal(context.ledger.begins.length, before.begins)
+  assert.equal(context.ledger.observes.length, before.observes)
+  assert.equal(env.store.reads, before.reads, 'no config read happened before the state refusal')
+  assert.equal(env.llm.catalogCalls.length, before.catalog)
+  assert.equal(env.llm.configCalls.length, before.configCalls)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), before.lockId)
+  await finishSteerable(context)
+})
+
+test('explicit continue requires a verified live idle child and only then uses the existing continuation path', async (t) => {
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  const env = environment({ config, agents, ledger })
+  const snapshot = () => ({
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: ledger.begins.length,
+    observes: ledger.observes.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  })
+
+  const missing = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-not-registered',
+    prompt: 'Continue an unknown child.',
+    intent: 'continue',
+  })
+  assert.equal(missing.status, 'failed')
+  assert.equal(missing.code, 'CHILD_NOT_FOUND')
+  assert.equal(missing.field, 'childId')
+  assert.equal(typeof missing.nextAction, 'string')
+  const baseline = snapshot()
+
+  seedEndedChild(env.registry, { childId: 'child-idle', role: 'explorer', selection })
+
+  const noLive = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-idle',
+    prompt: 'Continue without a live Agent.',
+    intent: 'continue',
+  })
+  assert.equal(noLive.status, 'failed')
+  assert.equal(noLive.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(noLive.reason, 'live-unavailable')
+  assert.equal(noLive.field, 'childId')
+  assert.equal(typeof noLive.nextAction, 'string')
+  assert.deepEqual(snapshot(), baseline, 'no continuation preflight or side effect ran without a verified live idle child')
+
+  const live = createLiveChildAgent('child-idle', { status: 'running' })
+  agents.add(live.child)
+  const notIdle = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-idle',
+    prompt: 'Continue while the live child is not idle.',
+    intent: 'continue',
+  })
+  assert.equal(notIdle.status, 'failed')
+  assert.equal(notIdle.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(notIdle.reason, 'child-not-idle')
+  assert.equal(notIdle.field, 'childId')
+  assert.deepEqual(snapshot(), baseline, 'non-idle continue refused before config, route, judge, capacity or lock work')
+
+  live.setStatus('idle')
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: 'child-idle',
+    prompt: 'Explicit continue after the child is verified idle.',
+    intent: 'continue',
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.childId, 'child-idle')
+  assert.equal(accepted.messageId, 'message-1')
+  assert.equal(env.host.sends.length, baseline.sends + 1)
+  assert.equal(env.host.sends[0].childId, 'child-idle')
+  assert.equal(env.host.starts.length, baseline.starts, 'continued existing child without spawning')
+  assert.equal(env.registry.calls.resume.length, baseline.resumes + 1)
+  assert.equal(env.registry.calls.claim.length, baseline.claims)
+  assert.equal(ledger.begins.length, baseline.begins + 1)
+  assert.equal(live.sent.length, 0, 'continue used the host continuation sendMessage, not a steer send')
+})
+
+test('explicit continue keeps ownership checks and rejects cross-parent, wrong-role and unverified live identities before side effects', async () => {
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const agents = createAgentsService()
+  const env = environment({ config, agents })
+  seedEndedChild(env.registry, {
+    childId: 'child-other-parent',
+    parentId: 'other-parent',
+    role: 'explorer',
+    selection,
+  })
+  seedEndedChild(env.registry, {
+    childId: 'child-other-role',
+    role: 'fixer',
+    selection,
+  })
+  seedEndedChild(env.registry, {
+    childId: 'child-mismatch-session',
+    role: 'explorer',
+    selection,
+  })
+  seedEndedChild(env.registry, {
+    childId: 'child-mismatch-parent',
+    role: 'explorer',
+    selection,
+  })
+  const foreignSession = createLiveChildAgent('other-session-id', { status: 'idle', parentId: 'parent-1' })
+  agents.live.set('child-mismatch-session', foreignSession.child)
+  const foreignParent = createLiveChildAgent('child-mismatch-parent', { status: 'idle', parentId: 'other-parent' })
+  agents.add(foreignParent.child)
+
+  const before = {
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  }
+  const cases = [
+    [{ role: 'explorer', childId: 'child-other-parent', prompt: 'continue' }, 'CHILD_PARENT_MISMATCH'],
+    [{ role: 'explorer', childId: 'child-other-role', prompt: 'continue' }, 'CHILD_ROLE_MISMATCH'],
+    [{ role: 'explorer', childId: 'child-mismatch-session', prompt: 'continue' }, 'CHILD_ID_MISMATCH'],
+    [{ role: 'explorer', childId: 'child-mismatch-parent', prompt: 'continue' }, 'CHILD_PARENT_MISMATCH'],
+  ]
+  for (const [args, code] of cases) {
+    const result = await env.dispatcher.execute(env.parent, { ...args, intent: 'continue' })
+    assert.equal(result.status, 'failed', code)
+    assert.equal(result.code, code)
+    assert.equal(result.field, code === 'CHILD_ROLE_MISMATCH' ? 'role' : 'childId')
+    assert.equal(typeof result.nextAction, 'string')
+    assert.ok(result.nextAction.length > 0)
+  }
+  assert.deepEqual({
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  }, before, 'ownership refusals ran no preflight, send, lock or continuation work')
+})
+
+
+
+test('capacity failures preserve their existing codes and preflight behavior while adding capacity field and nextAction guidance', async (t) => {
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const full = environment({
+    config,
+    host: { capacity: () => ({ running: 2, limit: 2 }) },
+  })
+  const before = {
+    starts: full.host.starts.length,
+    claims: full.registry.calls.claim.length,
+    events: full.events.total(),
+  }
+  const result = await full.dispatcher.execute(full.parent, {
+    role: 'explorer',
+    prompt: 'Capacity full task.',
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(result.reason, 'no-capacity')
+  assert.equal(result.field, 'capacity')
+  assert.equal(typeof result.nextAction, 'string')
+  assert.match(result.nextAction, /wait for an active subagent to finish/i)
+  assert.equal(full.host.starts.length, before.starts)
+  assert.equal(full.registry.calls.claim.length, before.claims)
+  assert.equal(full.events.total(), before.events)
+  assert.equal(full.registry.calls.reserve.length, 1, 'the existing preflight attempt reservation count is unchanged')
+
+  const explicit = await full.dispatcher.execute(full.parent, {
+    role: 'explorer',
+    prompt: 'Explicit spawn with full capacity.',
+    intent: 'spawn',
+  })
+  assert.equal(explicit.code, 'NO_CAPACITY')
+  assert.equal(explicit.field, 'capacity')
+  assert.equal(typeof explicit.nextAction, 'string')
+  assert.equal(full.host.starts.length, before.starts)
+
+  const unknown = environment({
+    config,
+    host: { capacity: () => ({ running: 'unknown', limit: 2 }) },
+  })
+  const unavailable = await unknown.dispatcher.execute(unknown.parent, {
+    role: 'explorer',
+    prompt: 'Capacity unavailable task.',
+  })
+  assert.equal(unavailable.status, 'failed')
+  assert.equal(unavailable.code, 'CAPACITY_UNAVAILABLE')
+  assert.equal(unavailable.reason, 'capacity-unavailable')
+  assert.equal(unavailable.field, 'capacity')
+  assert.equal(typeof unavailable.nextAction, 'string')
+  assert.match(unavailable.nextAction, /capacity/i)
+  assert.equal(unknown.host.starts.length, 0)
+
+  const agents = createAgentsService()
+  const continuationEnv = environment({
+    config,
+    agents,
+    host: { capacity: () => ({ running: 1, limit: 1 }) },
+  })
+  seedEndedChild(continuationEnv.registry, {
+    childId: 'child-capacity-continue',
+    role: 'explorer',
+    selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+  })
+  const live = createLiveChildAgent('child-capacity-continue', { status: 'idle' })
+  agents.add(live.child)
+  const blockedContinue = await continuationEnv.dispatcher.execute(continuationEnv.parent, {
+    role: 'explorer',
+    childId: 'child-capacity-continue',
+    prompt: 'Continue with full capacity.',
+    intent: 'continue',
+  })
+  assert.equal(blockedContinue.status, 'failed')
+  assert.equal(blockedContinue.code, 'NO_CAPACITY')
+  assert.equal(blockedContinue.field, 'capacity')
+  assert.match(blockedContinue.nextAction, /wait/i)
+  assert.equal(continuationEnv.host.sends.length, 0)
+  assert.equal(continuationEnv.host.starts.length, 0)
+  assert.equal(continuationEnv.registry.calls.resume.length, 0)
+})
+
+test('explicit append keeps ownership checks before refusing an inactive run state', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  seedEndedChild(env.registry, { childId: 'append-other-parent', parentId: 'other-parent', selection })
+  seedEndedChild(env.registry, { childId: 'append-other-role', role: 'fixer', selection })
+  const baseline = {
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  }
+  const cases = [
+    [{ childId: 'append-unknown' }, 'CHILD_NOT_FOUND', 'childId'],
+    [{ childId: 'append-other-parent' }, 'CHILD_PARENT_MISMATCH', 'childId'],
+    [{ childId: 'append-other-role' }, 'CHILD_ROLE_MISMATCH', 'role'],
+  ]
+  for (const [fields, code, field] of cases) {
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Ownership-protected append.',
+      intent: 'append',
+      ...fields,
+    })
+    assert.equal(result.status, 'failed', code)
+    assert.equal(result.code, code)
+    assert.equal(result.field, field)
+    assert.equal(typeof result.nextAction, 'string')
+    assert.ok(result.nextAction.length > 0)
+  }
+  assert.deepEqual({
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    events: env.events.total(),
+  }, baseline)
+})
+
+test('createDispatcher rejects a non-function onMessageProgress option', () => {
+  const events = createEventBus()
+  const ctx = { on: (name, listener) => events.on(name, listener) }
+  const store = { current: () => makeConfig() }
+  const registry = createRegistrySpy()
+  for (const invalid of [null, false, 1, 'observer', {}]) {
+    assert.throws(
+      () => createDispatcher(ctx, store, registry, { onMessageProgress: invalid }),
+      /options\.onMessageProgress must be a function when supplied/,
+    )
+  }
+})
+
+test('explicit intent rejects invalid and incompatible inputs with stable field plus nextAction and no side effects', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const snapshot = () => ({
+    reserve: env.registry.calls.reserve.length,
+    lookup: env.registry.calls.lookup.length,
+    claim: env.registry.calls.claim.length,
+    resume: env.registry.calls.resume.length,
+    finish: env.registry.calls.finish.length,
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    reads: env.store.reads,
+    catalog: env.llm.catalogCalls.length,
+    config: env.llm.configCalls.length,
+    events: env.events.total(),
+  })
+  const baseline = snapshot()
+  const invalid = [
+    [{ role: 'explorer', prompt: 'task', intent: 'steer' }, 'intent', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: null }, 'intent', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'spawn', childId: 'child-1' }, 'childId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'spawn', replaceMessageId: 'message-1' }, 'replaceMessageId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'spawn', pipeline: [{ role: 'explorer', prompt: 'p' }] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'append' }, 'childId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'append', childId: 'child-1', pipeline: [{ role: 'explorer', prompt: 'p' }] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'continue' }, 'childId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'continue', childId: 'child-1', replaceMessageId: 'message-1' }, 'replaceMessageId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', intent: 'continue', childId: 'child-1', pipeline: [{ role: 'explorer', prompt: 'p' }] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', childId: '' }, 'childId', 'INVALID_ARGUMENT'],
+    [{ pipeline: [] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', childId: 'c', pipeline: [{ role: 'explorer', prompt: 'p' }] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', replaceMessageId: 'message-1' }, 'replaceMessageId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', scope: [1] }, 'scope', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', description: 1 }, 'description', 'INVALID_ARGUMENT'],
+    [{ pipeline: [{ role: 'explorer' }] }, 'pipeline', 'INVALID_ARGUMENT'],
+    [{ prompt: 'task' }, 'role', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer' }, 'prompt', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', childId: 'c', replaceMessageId: '' }, 'replaceMessageId', 'INVALID_ARGUMENT'],
+    [{ role: 'explorer', prompt: 'task', inheritContext: true }, 'inheritContext', 'INHERIT_CONTEXT_UNSUPPORTED'],
+  ]
+  for (const [args, field, code] of invalid) {
+    const result = await env.dispatcher.execute(env.parent, args)
+    const label = JSON.stringify(args)
+    assert.equal(result.status, 'failed', label)
+    assert.equal(result.code, code, label)
+    assert.equal(result.field, field, label)
+    assert.equal(typeof result.nextAction, 'string', label)
+    assert.ok(result.nextAction.trim().length > 0, label)
+  }
+  const invalidIntent = await env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'task', intent: 'steer',
+  })
+  assert.match(invalidIntent.nextAction, /spawn.*append.*continue/i)
+  const spawnChild = await env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'task', intent: 'spawn', childId: 'child-1',
+  })
+  assert.match(spawnChild.nextAction, /omit childId/i)
+  const continueReplace = await env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'task', intent: 'continue', childId: 'child-1', replaceMessageId: 'message-1',
+  })
+  assert.match(continueReplace.nextAction, /omit replaceMessageId/i)
+  assert.deepEqual(snapshot(), baseline, 'invalid intent combinations touched no registry, host, config or event state')
+})
+
+test('explicit spawn uses the ordinary first-dispatch path and omitted intent preserves legacy spawn and pipeline routing', async () => {
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const host = {
+    start(spec) {
+      return settledActivation(spec.childId, 'done')
+    },
+  }
+  const explicit = environment({ config, host })
+  const spawned = await explicit.dispatcher.execute(explicit.parent, {
+    role: 'explorer',
+    prompt: 'Explicit spawn task.',
+    intent: 'spawn',
+  })
+  assert.equal(spawned.status, 'completed')
+  assert.equal(spawned.text, 'done')
+  assert.equal(explicit.host.starts.length, 1)
+  assert.equal(explicit.registry.calls.reserve.length, 1)
+  assert.equal(explicit.registry.calls.claim.length, 1)
+  assert.equal(explicit.host.sends.length, 0)
+
+  const legacy = environment({ config, host })
+  const legacySpawn = await legacy.dispatcher.execute(legacy.parent, {
+    role: 'explorer',
+    prompt: 'Legacy spawn task.',
+  })
+  assert.equal(legacySpawn.status, 'completed')
+  assert.equal(legacySpawn.text, 'done')
+  assert.equal(Object.hasOwn(legacySpawn, 'intent'), false)
+  const pipeline = await legacy.dispatcher.execute(legacy.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'pipeline one' },
+      { role: 'explorer', prompt: 'pipeline two' },
+    ],
+  })
+  assert.equal(pipeline.status, 'completed')
+  assert.equal(pipeline.stages.length, 2)
+  assert.equal(legacy.host.starts.length, 3)
+  assert.equal(legacy.host.sends.length, 0)
+})
+
+test('dispatch phases copy actual host call ids and parent session across the spawn lifecycle', async () => {
+  const recorded = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'link the lifecycle to the real host call',
+  }, undefined, { callId: 'host-call-link', rootCallId: 'host-root-link' })
+  assert.equal(result.status, 'completed')
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => event.state), ['preflight', 'start-confirmed', 'returned'])
+  const requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 1)
+  for (const event of [...phases, ...requested]) {
+    assert.equal(event.callId, 'host-call-link')
+    assert.equal(event.rootCallId, 'host-root-link')
+    assert.equal(event.sessionId, 'parent-1')
+    assert.equal(event.taskId, result.taskId)
+    assert.equal(Object.hasOwn(event, 'prompt'), false)
+  }
+  assert.ok(recorded.indexOf(phases[0]) < recorded.indexOf(requested[0]))
+  assert.ok(recorded.indexOf(requested[0]) < recorded.indexOf(phases[1]), 'start-confirmed is linked after the request')
+  assert.ok(recorded.indexOf(phases[1]) < recorded.indexOf(phases[2]))
+  assert.equal(JSON.stringify(recorded).includes('link the lifecycle to the real host call'), false)
+})
+
+test('pipeline stages and continuation phases keep the actual host call ids of their own invocation', async () => {
+  const recorded = []
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    recordEvent: event => recorded.push(event),
+  })
+  const pipeline = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'first pipe stage' },
+      { role: 'fixer', prompt: 'second pipe stage' },
+    ],
+    description: 'pipe',
+  }, undefined, { callId: 'pipe-host-call', rootCallId: 'pipe-host-root' })
+  assert.equal(pipeline.status, 'completed')
+  const pipeRequested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.deepEqual(pipeRequested.map(event => [event.stage, event.callId, event.rootCallId, event.sessionId]), [
+    ['0', 'pipe-host-call', 'pipe-host-root', 'parent-1'],
+    ['1', 'pipe-host-call', 'pipe-host-root', 'parent-1'],
+  ])
+  const pipePhases = recorded.filter(event => event.type === 'dispatch.phase')
+  assert.deepEqual(pipePhases.map(event => [event.stage, event.state]), [
+    ['0', 'preflight'],
+    ['0', 'start-confirmed'],
+    ['1', 'preflight'],
+    ['1', 'start-confirmed'],
+    ['pipeline', 'returned'],
+  ])
+  for (const event of pipePhases) {
+    assert.equal(event.callId, 'pipe-host-call')
+    assert.equal(event.rootCallId, 'pipe-host-root')
+    assert.equal(event.sessionId, 'parent-1')
+  }
+
+  const childId = pipeline.childId
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'increment after the pipeline',
+  }, undefined, { callId: 'continue-host-call', rootCallId: 'continue-host-root' })
+  assert.equal(continued.status, 'accepted')
+  const continueRequested = recorded.filter(event => event.type === 'dispatch.requested' && event.stage === 'continue')
+  assert.equal(continueRequested.length, 1)
+  assert.equal(continueRequested[0].callId, 'continue-host-call')
+  assert.equal(continueRequested[0].rootCallId, 'continue-host-root')
+  assert.equal(continueRequested[0].sessionId, 'parent-1')
+  const continueBeforeStart = recorded.filter(event => event.type === 'dispatch.phase' && event.stage === 'continue')
+  assert.deepEqual(continueBeforeStart.map(event => event.state), ['preflight', 'returned'])
+  for (const event of continueBeforeStart) {
+    assert.equal(event.callId, 'continue-host-call')
+    assert.equal(event.rootCallId, 'continue-host-root')
+    assert.equal(event.sessionId, 'parent-1')
+  }
+  emitRun(env, 'subagent/start', { runId: 'link-run', childId })
+  await settle()
+  const confirmed = recorded.find(event => event.type === 'dispatch.phase' && event.stage === 'continue'
+    && event.state === 'start-confirmed')
+  assert.notEqual(confirmed, undefined)
+  assert.equal(confirmed.callId, 'continue-host-call')
+  assert.equal(confirmed.rootCallId, 'continue-host-root')
+  assert.equal(confirmed.sessionId, 'parent-1')
+  assert.equal(confirmed.childId, childId)
+  emitRun(env, 'subagent/end', { runId: 'link-run', childId, stopReason: 'completed' })
+  await settle()
+})
+
+test('dispatch evidence never invents host call ids when the host supplied none', async () => {
+  const recorded = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    recordEvent: event => recorded.push(event),
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'no host call identity supplied',
+  })
+  assert.equal(result.status, 'completed')
+  assert.equal(typeof result.taskId, 'string')
+  let dispatchEvents = recorded.filter(event => event.type === 'dispatch.phase' || event.type === 'dispatch.requested')
+  assert.ok(dispatchEvents.length > 0)
+  for (const event of dispatchEvents) {
+    assert.equal(Object.hasOwn(event, 'callId'), false)
+    assert.equal(Object.hasOwn(event, 'rootCallId'), false)
+    assert.equal(Object.hasOwn(event, 'sessionId'), false)
+  }
+
+  recorded.length = 0
+  await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'malformed host call identity',
+  }, undefined, { callId: 'bad call id', rootCallId: 'bad call id' })
+  dispatchEvents = recorded.filter(event => event.type === 'dispatch.phase' || event.type === 'dispatch.requested')
+  assert.ok(dispatchEvents.length > 0)
+  for (const event of dispatchEvents) {
+    assert.equal(Object.hasOwn(event, 'callId'), false)
+    assert.equal(Object.hasOwn(event, 'sessionId'), false)
+  }
+
+  recorded.length = 0
+  await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'root call id without a call id',
+  }, undefined, { rootCallId: 'only-root-id' })
+  dispatchEvents = recorded.filter(event => event.type === 'dispatch.phase' || event.type === 'dispatch.requested')
+  assert.ok(dispatchEvents.length > 0)
+  for (const event of dispatchEvents) {
+    assert.equal(Object.hasOwn(event, 'callId'), false)
+    assert.equal(Object.hasOwn(event, 'rootCallId'), false)
+  }
+})
+
+test('P3: foreground fast completion records ordered preflight/start-confirmed/returned phase metadata with no prompt leakage', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    recordEvent: event => recorded.push(event),
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, 'fast direct done')
+      },
+    },
+  })
+  const prompt = 'SECRET_P3_PHASE_PROMPT_DO_NOT_ECHO'
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt,
+  })
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fast direct done')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 0)
+
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => event.state), ['preflight', 'start-confirmed', 'returned'])
+  for (const event of phases) assertDispatchPhaseMetadata(event)
+  const [preflight, confirmed, returned] = phases
+  assert.equal(preflight.taskId, result.taskId)
+  assert.equal(preflight.stage, 'spawn')
+  assert.equal(Object.hasOwn(preflight, 'attemptId'), false)
+  assert.equal(Object.hasOwn(preflight, 'childId'), false)
+  assert.equal(confirmed.taskId, result.taskId)
+  assert.equal(confirmed.attemptId, result.attemptId)
+  assert.equal(confirmed.childId, result.childId)
+  assert.equal(confirmed.stage, 'spawn')
+  assert.equal(returned.taskId, result.taskId)
+  assert.equal(returned.attemptId, result.attemptId)
+  assert.equal(returned.childId, result.childId)
+  assert.equal(returned.stage, 'spawn')
+  assert.equal(Object.hasOwn(returned, 'reason'), false)
+  assert.ok(preflight.at <= confirmed.at)
+  assert.ok(confirmed.at <= returned.at)
+
+  const requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 1)
+  assert.ok(recorded.indexOf(preflight) < recorded.indexOf(requested[0]))
+  assert.ok(recorded.indexOf(requested[0]) < recorded.indexOf(confirmed))
+  assert.ok(recorded.indexOf(confirmed) < recorded.indexOf(returned))
+  assert.equal(JSON.stringify(phases).includes(prompt), false, 'dispatch.phase is metadata-only')
+  assert.equal(JSON.stringify(phases).includes('fast direct done'), false, 'child output never enters phase evidence')
+  assert.equal(recorded.filter(event => event.type === 'dispatch.phase' && event.state === 'returned').length, 1)
+})
+
+test('P3: requireConfirmedStart with backgroundWaitMs 0 waits past the handle for the real subagent/start before accepting, then wakes exactly once', async () => {
+  const recorded = []
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const handleReady = deferred()
+  let toolsRef
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    recordEvent: event => recorded.push(event),
+    host: {
+      async start(spec, tools) {
+        tools.manual()
+        toolsRef = tools
+        handleReady.resolve()
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const pending = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'SECRET_P3_SLOW_START_PROMPT',
+  }, undefined, confirmedBackgroundExec('call-p3-confirmed-slow-start', 0))
+  let settled = false
+  void pending.then(() => { settled = true }, () => { settled = true })
+  await withTimeout(handleReady.promise, 'P3 slow start: host start called')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(settled, false, 'accepted must wait for actual host start proof even with zero wait budget')
+  assert.equal(env.host.starts.length, 1)
+  assert.deepEqual(dispatchPhaseEvents(recorded).map(event => event.state), ['preflight'])
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  toolsRef.startEvent()
+  const accepted = await withTimeout(pending, 'P3 confirmed background accept')
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.background, true)
+  assert.equal(accepted.childId, env.host.starts[0].childId)
+  assert.equal(typeof accepted.taskId, 'string')
+  assert.equal(Object.hasOwn(accepted, 'attemptId'), false, 'no ledger attemptId is fabricated')
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => event.state), ['preflight', 'start-confirmed', 'returned'])
+  for (const event of phases) assertDispatchPhaseMetadata(event)
+  const [preflight, confirmed, returned] = phases
+  assert.equal(confirmed.childId, accepted.childId)
+  assert.equal(confirmed.taskId, accepted.taskId)
+  assert.equal(confirmed.stage, 'spawn')
+  assert.equal(Object.hasOwn(confirmed, 'attemptId'), false)
+  assert.equal(returned.childId, accepted.childId)
+  assert.equal(returned.taskId, accepted.taskId)
+  assert.ok(preflight.at <= confirmed.at)
+  assert.ok(confirmed.at > recorded.find(event => event.type === 'dispatch.requested').at, 'controlled wait separates request from confirmation')
+  assert.ok(confirmed.at <= returned.at)
+  const requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 1)
+  assert.ok(recorded.indexOf(preflight) < recorded.indexOf(requested[0]))
+  assert.ok(recorded.indexOf(requested[0]) < recorded.indexOf(confirmed))
+  assert.ok(recorded.indexOf(confirmed) < recorded.indexOf(returned))
+  assert.equal(JSON.stringify(phases).includes('SECRET_P3_SLOW_START_PROMPT'), false)
+  assert.deepEqual(notices, [], 'no wake before the accepted background job settles')
+  assert.equal(env.host.sends.length, 0)
+
+  gate.resolve({ output: [{ type: 'text', text: 'slow start completed' }], stopReason: 'completed' })
+  toolsRef.endEvent('completed')
+  await waitFor(
+    () => env.registry.calls.finish.length === 1 && notices.length === 1,
+    'P3 slow start finish and one wake',
+  )
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.kind, 'subagent-settled')
+  assert.equal(notices[0].source.stopReason, 'completed')
+  assert.match(noticeText(notices[0]), /slow start completed/)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(notices.length, 1, 'exactly one terminal wake')
+  assert.equal(env.registry.calls.finish.length, 1)
+  assert.equal(env.host.sends.length, 0, 'no duplicate/legacy sendMessage call')
+  assert.equal(dispatchPhaseEvents(recorded).filter(event => event.state === 'returned').length, 1)
+})
+
+test('P3: requireConfirmedStart without a ledger still refuses acceptance when no lifecycle start proof exists', async () => {
+  const recorded = []
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    recordEvent: event => recorded.push(event),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: Promise.resolve({ output: [{ type: 'text', text: 'FORGED_OUTPUT' }], stopReason: 'completed' }),
+          async dispose() {},
+        }
+      },
+    },
+  })
+  const result = await withTimeout(
+    env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'P3 no start proof.',
+    }, undefined, confirmedBackgroundExec('call-p3-no-proof', 0)),
+    'P3 no proof result',
+  )
+  assert.equal(result.status, 'failed', 'absence of a lifecycle start cannot produce an accepted background receipt')
+  assert.notEqual(result.code, undefined)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 0)
+  const phases = dispatchPhaseEvents(recorded)
+  assert.equal(phases.some(event => event.state === 'start-confirmed'), false, 'no verified start may be claimed')
+  assert.equal(phases.at(-1).state, 'returned')
+  assert.equal(phases.at(-1).reason, result.code)
+  for (const event of phases) assertDispatchPhaseMetadata(event)
+  assert.equal(JSON.stringify(phases).includes('FORGED_OUTPUT'), false)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(notices, [], 'a refused background dispatch never emits a terminal wake')
+})
+
+test('P3: requireConfirmedStart with a ledger waits for the host start event after ledger running and keeps attemptId in phase evidence', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const handleReady = deferred()
+  let toolsRef
+  const env = environment({
+    parent,
+    ledger,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    recordEvent: event => recorded.push(event),
+    host: {
+      async start(spec, tools) {
+        tools.manual()
+        toolsRef = tools
+        handleReady.resolve()
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const pending = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'P3 ledger confirmed start slow.',
+  }, undefined, confirmedBackgroundExec('call-p3-ledger-slow-start', 0))
+  let settled = false
+  void pending.then(() => { settled = true }, () => { settled = true })
+  await withTimeout(handleReady.promise, 'P3 ledger slow start: host called')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(settled, false, 'ledger running alone is not start confirmation')
+  assert.deepEqual(dispatchPhaseEvents(recorded).map(event => event.state), ['preflight'])
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running'])
+
+  toolsRef.startEvent()
+  const accepted = await withTimeout(pending, 'P3 ledger confirmed accept')
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(typeof accepted.attemptId, 'string')
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => event.state), ['preflight', 'start-confirmed', 'returned'])
+  const confirmed = phases[1]
+  assert.equal(confirmed.attemptId, accepted.attemptId)
+  assert.equal(confirmed.childId, accepted.childId)
+  assert.equal(phases[0].attemptId, undefined)
+  assert.equal(phases[2].attemptId, accepted.attemptId)
+  assert.equal(phases[2].childId, accepted.childId)
+  for (const event of phases) assertDispatchPhaseMetadata(event)
+
+  gate.resolve({ output: [{ type: 'text', text: 'ledger slow start done' }], stopReason: 'completed' })
+  toolsRef.endEvent('completed')
+  await waitFor(() => notices.length === 1 && env.registry.calls.finish.length === 1, 'P3 ledger slow start finish')
+  assert.equal(notices[0].source.kind, 'subagent-settled')
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'succeeded'])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(notices.length, 1)
+})
+
+test('P3: absent, throwing, malformed and full capacity refuse spawn and explicit continue with no polling, retry or send', async (t) => {
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  const config = makeConfig({
+    explorer: assignment({
+      model: { provider: 'p', model: 'm1' },
+      effort: 'low',
+      fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+    }),
+  })
+  const variants = [
+    { kind: 'full', code: 'NO_CAPACITY', reason: 'no-capacity' },
+    { kind: 'absent', code: 'CAPACITY_UNAVAILABLE', reason: 'capacity-unavailable' },
+    { kind: 'throw', code: 'CAPACITY_UNAVAILABLE', reason: 'capacity-unavailable' },
+    { kind: 'malformed', code: 'CAPACITY_UNAVAILABLE', reason: 'capacity-unavailable' },
+  ]
+  for (const variant of variants) {
+    const capacity = () => {
+      capacity.calls += 1
+      if (variant.kind === 'throw') throw new Error('capacity probe exploded')
+      if (variant.kind === 'malformed') return { running: 'unknown', limit: 2 }
+      return { running: 2, limit: 2 }
+    }
+    capacity.calls = 0
+    const makeHost = () => variant.kind === 'absent' ? { capacity: null } : { capacity }
+    const recorded = []
+    const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+    const env = environment({ config, host: makeHost(), ledger, recordEvent: event => recorded.push(event) })
+    const spawned = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'P3 capacity ' + variant.kind + ' spawn.',
+    })
+    assert.equal(spawned.status, 'failed', variant.kind)
+    assert.equal(spawned.code, variant.code, variant.kind)
+    assert.equal(spawned.reason, variant.reason, variant.kind)
+    assert.equal(spawned.field, 'capacity', variant.kind)
+    assert.equal(typeof spawned.nextAction, 'string', variant.kind)
+    assert.equal(env.host.starts.length, 0, variant.kind)
+    assert.equal(env.host.sends.length, 0, variant.kind)
+    assert.equal(env.registry.calls.claim.length, 0, variant.kind)
+    assert.equal(ledger.begins.length, 0, variant.kind)
+    assert.ok(recorded.some(event => event.type === 'dispatch.gated' && event.reason === variant.reason), variant.kind)
+    const callsAfterSpawn = capacity.calls
+    await new Promise(resolve => setTimeout(resolve, 12))
+    assert.equal(capacity.calls, callsAfterSpawn, variant.kind + ': no capacity polling after refusal')
+    assert.equal(env.host.starts.length, 0, variant.kind + ': no automatic retry or fallback')
+
+    capacity.calls = 0
+    const agents = createAgentsService()
+    const continueEnv = environment({ config, host: makeHost(), agents })
+    const childId = 'child-p3-capacity-' + variant.kind
+    seedEndedChild(continueEnv.registry, { childId, role: 'explorer', selection })
+    const live = createLiveChildAgent(childId, { status: 'idle' })
+    agents.add(live.child)
+    const continued = await continueEnv.dispatcher.execute(continueEnv.parent, {
+      role: 'explorer',
+      childId,
+      prompt: 'P3 capacity ' + variant.kind + ' continue.',
+      intent: 'continue',
+    })
+    assert.equal(continued.status, 'failed', variant.kind + ' continue')
+    assert.equal(continued.code, variant.code, variant.kind + ' continue')
+    assert.equal(continued.reason, variant.reason, variant.kind + ' continue')
+    assert.equal(continued.field, 'capacity', variant.kind + ' continue')
+    assert.equal(typeof continued.nextAction, 'string', variant.kind + ' continue')
+    assert.equal(continueEnv.host.sends.length, 0, variant.kind + ' continue')
+    assert.equal(continueEnv.host.starts.length, 0, variant.kind + ' continue')
+    assert.equal(continueEnv.registry.calls.resume.length, 0, variant.kind + ' continue')
+    const callsAfterContinue = capacity.calls
+    await new Promise(resolve => setTimeout(resolve, 12))
+    assert.equal(capacity.calls, callsAfterContinue, variant.kind + ': no capacity polling after continue refusal')
+    assert.equal(continueEnv.host.sends.length, 0, variant.kind + ' continue: no retry send')
+  }
+})
+
+test('P3: continuation records preflight, requested and returned order and emits start-confirmed only after its ledger running write', async (t) => {
+  const recorded = []
+  const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    recordEvent: event => recorded.push(event),
+  })
+  const selection = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  const childId = 'child-p3-continue-phases'
+  seedEndedChild(env.registry, { childId, role: 'explorer', selection })
+  const live = createLiveChildAgent(childId, { status: 'idle' })
+  agents.add(live.child)
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'P3 continuation prompt stays out of evidence.',
+    intent: 'continue',
+  })
+  assert.equal(accepted.status, 'accepted')
+  const beforeStart = dispatchPhaseEvents(recorded)
+  assert.deepEqual(beforeStart.map(event => event.state), ['preflight', 'returned'])
+  for (const event of beforeStart) assertDispatchPhaseMetadata(event)
+  const preflight = beforeStart[0]
+  const returned = beforeStart[1]
+  assert.equal(preflight.stage, 'continue')
+  assert.equal(preflight.taskId, accepted.taskId)
+  assert.equal(returned.attemptId, accepted.attemptId)
+  assert.equal(returned.childId, childId)
+  const requested = recorded.filter(event => event.type === 'dispatch.requested')
+  assert.equal(requested.length, 1)
+  assert.equal(requested[0].stage, 'continue')
+  assert.ok(recorded.indexOf(preflight) < recorded.indexOf(requested[0]))
+  assert.ok(recorded.indexOf(requested[0]) < recorded.indexOf(returned))
+
+  emitRun(env, 'subagent/start', { runId: 'p3-continue-run', childId })
+  await waitFor(
+    () => dispatchPhaseEvents(recorded).some(event => event.state === 'start-confirmed'),
+    'P3 continuation start-confirmed phase',
+  )
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => event.state), ['preflight', 'returned', 'start-confirmed'])
+  const confirmed = phases[2]
+  assertDispatchPhaseMetadata(confirmed)
+  assert.equal(confirmed.taskId, accepted.taskId)
+  assert.equal(confirmed.attemptId, accepted.attemptId)
+  assert.equal(confirmed.childId, childId)
+  assert.equal(confirmed.stage, 'continue')
+  assert.ok(preflight.at <= requested[0].at)
+  assert.ok(requested[0].at <= returned.at)
+  assert.ok(returned.at <= confirmed.at)
+  assert.equal(JSON.stringify(phases).includes('P3 continuation prompt stays out of evidence.'), false)
+
+  emitRun(env, 'subagent/end', { runId: 'p3-continue-run', childId, stopReason: 'completed' })
+  await waitFor(
+    () => ledger.observes.some(entry => entry.state === 'succeeded'),
+    'P3 continuation terminal ledger write',
+  )
+  await env.dispatcher.dispose()
 })

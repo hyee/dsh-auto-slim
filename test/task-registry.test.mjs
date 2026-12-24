@@ -20,7 +20,7 @@ import {
   makeCwd,
   resolvePhysicalPath,
 } from '../lib/path-identity.js'
-import { createTaskRegistry, inspectScopeCalls, MAX_ENDED_TASKS, MAX_RESOLVED_CACHE_ENTRIES } from '../lib/task-registry.js'
+import { createTaskRegistry, inspectScopeCalls, MAX_CONFLICT_NOTICES, MAX_ENDED_TASKS, MAX_RESOLVED_CACHE_ENTRIES } from '../lib/task-registry.js'
 import { PATH_WRITE_TOOL_NAMES, SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 
 const SELECTION = { provider: 'mock-provider', model: 'mock-model', reasoningEffort: 'high' }
@@ -2696,4 +2696,669 @@ test('scope audit classifies every shared write and shell tool name', () => {
       name,
     )
   }
+})
+
+function runtimeWrite(registry, childId, file, { tool = 'write', cwd = '/repo', parentSession = 'parent-1', header = {}, onConflict } = {}) {
+  const args = tool === 'edit'
+    ? { file_path: file, old_string: 'old', new_string: 'new' }
+    : { file_path: file }
+  return registry.guard(execFor(tool, args, childId, cwd, { parentSession, ...header }), onConflict)
+}
+
+test('runtime write coordination denies declared conflicts while preserving same-owner and unrelated writes', () => {
+  const registry = createTaskRegistry()
+  const owner = reserveFor(registry, { prompt: 'Owner source edits.', scope: ['/repo/src'] })
+  claimFor(registry, owner, 'owner-child')
+  const other = reserveFor(registry, { prompt: 'Other docs edits.', scope: ['/repo/docs'] })
+  claimFor(registry, other, 'other-child')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const write = (childId, file, tool = 'write', onConflict = notify) => runtimeWrite(registry, childId, file, { tool, onConflict })
+
+  // Same-owner repeats and overlapping own targets are allowed and never notify.
+  assert.equal(write('owner-child', '/repo/src/a.js'), undefined)
+  assert.equal(write('owner-child', '/repo/src/a.js'), undefined)
+  assert.equal(write('owner-child', '/repo/src/sub/b.js'), undefined)
+  assert.equal(notices.length, 0)
+
+  // An unrelated task may write its own or disjoint discovered targets.
+  assert.equal(write('other-child', '/repo/docs/a.js'), undefined)
+  assert.equal(write('other-child', '/repo/elsewhere/discovered.js'), undefined)
+  assert.equal(notices.length, 0)
+
+  // Overlap with another active reservation is denied even before it writes.
+  const denyWrite = write('other-child', '/repo/src/a.js')
+  assert.equal(typeof denyWrite, 'string')
+  assert.match(denyWrite, /do not retry/i)
+  assert.match(denyWrite, /main orchestrator coordinates/i)
+  assert.match(denyWrite, /re-read the latest/i)
+  assert.match(denyWrite, /manual write/i)
+  assert.match(denyWrite, /no replay or owner transfer/i)
+  assert.equal(denyWrite.includes('owner-child'), true)
+  assert.equal(denyWrite.includes(owner.id), true)
+  assert.deepEqual(notices, [{
+    parentId: 'parent-1',
+    childId: 'other-child',
+    role: 'fixer',
+    taskId: other.id,
+    ownerTaskId: owner.id,
+    ownerChildId: 'owner-child',
+    path: '/repo/src/a.js',
+    tool: 'write',
+  }])
+
+  // Native edit uses the same structured conflict notice path.
+  const denyEdit = write('other-child', '/repo/src/b.js', 'edit')
+  assert.match(denyEdit, /blocked edit write to \/repo\/src\/b\.js/)
+  assert.equal(notices.length, 2)
+  assert.deepEqual(notices[1], {
+    parentId: 'parent-1',
+    childId: 'other-child',
+    role: 'fixer',
+    taskId: other.id,
+    ownerTaskId: owner.id,
+    ownerChildId: 'owner-child',
+    path: '/repo/src/b.js',
+    tool: 'edit',
+  })
+
+  // Parent and unclaimed/unrelated agents are unchanged and never notified.
+  assert.equal(write('parent-1', '/repo/src/a.js'), undefined)
+  assert.equal(write('stranger', '/repo/src/a.js'), undefined)
+  assert.equal(notices.length, 2)
+
+  // Explicit finish releases the declaration and lease; the target is allowed again.
+  assert.equal(owner.finish('completed'), true)
+  assert.equal(write('other-child', '/repo/src/a.js'), undefined)
+  assert.equal(notices.length, 2)
+  assert.equal(other.finish('completed'), true)
+})
+
+test('unscoped runtime leases block reserve/resume and release on finish and rollback', () => {
+  const registry = createTaskRegistry()
+  const a = reserveFor(registry, { prompt: 'Unscoped writer A.', scope: [] })
+  claimFor(registry, a, 'child-a')
+  const b = reserveFor(registry, { prompt: 'Unscoped writer B.', scope: [] })
+  claimFor(registry, b, 'child-b')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const write = (childId, file, onConflict = notify) => runtimeWrite(registry, childId, file, { onConflict })
+
+  const shared = '/repo/shared/discovered.js'
+  assert.equal(write('child-a', shared), undefined)
+  const denied = write('child-b', shared)
+  assert.match(denied, /blocked write write to \/repo\/shared\/discovered\.js/)
+  assert.deepEqual(notices, [{
+    parentId: 'parent-1',
+    childId: 'child-b',
+    role: 'fixer',
+    taskId: b.id,
+    ownerTaskId: a.id,
+    ownerChildId: 'child-a',
+    path: shared,
+    tool: 'write',
+  }])
+
+  // Same attempt/file/blocking owner is deduplicated across repeats, aliases, and no-callback calls.
+  assert.equal(typeof write('child-b', shared), 'string')
+  assert.equal(typeof write('child-b', '/repo/shared/../shared/discovered.js'), 'string')
+  assert.equal(typeof runtimeWrite(registry, 'child-b', shared), 'string')
+  assert.equal(notices.length, 1)
+  assert.equal(write('child-a', shared), undefined)
+  assert.equal(notices.length, 1)
+
+  // Write-capable reserve sees the lease; read-only reservations keep scope-only semantics.
+  for (const scope of [['/repo/shared'], [shared]]) {
+    assert.throws(
+      () => reserveFor(registry, { prompt: `Conflicting scoped fixer ${scope[0]}.`, scope }),
+      error => error.code === 'SCOPE_CONFLICT' && /overlap/i.test(error.message) && /lease/i.test(error.message),
+    )
+  }
+  const oracle = registry.reserve({
+    parentId: 'parent-1',
+    role: 'oracle',
+    prompt: 'Read-only reservation near a lease.',
+    scope: ['/repo/shared'],
+    cwd: '/repo',
+  })
+  assert.equal(oracle.finish('completed'), true)
+
+  // An ended unscoped child cannot resume into a leased target, but may inherit its empty scope.
+  const seed = reserveFor(registry, { prompt: 'Resumable unscoped.', scope: [] })
+  claimFor(registry, seed, 'child-r')
+  assert.equal(seed.finish('completed'), true)
+  const before = registry.lookup('child-r')
+  for (const scope of [['/repo/shared'], [shared]]) {
+    assert.throws(
+      () => registry.resume('child-r', {
+        parentId: 'parent-1',
+        role: 'fixer',
+        prompt: 'Resume into a leased target.',
+        scope,
+        selection: SELECTION_LOW,
+      }),
+      error => error.code === 'SCOPE_CONFLICT' && /lease/i.test(error.message),
+    )
+  }
+  assert.deepEqual(registry.lookup('child-r'), before)
+  assert.equal(registry.activeTaskIdOf('child-r'), undefined)
+  const resumed = registry.resume('child-r', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Resume with inherited empty scope.',
+    scope: [],
+    selection: SELECTION_LOW,
+  })
+  assert.equal(registry.activeTaskIdOf('child-r'), resumed.id)
+  assert.equal(typeof write('child-r', shared), 'string')
+  assert.equal(notices.length, 2)
+  assert.deepEqual(notices[1], {
+    parentId: 'parent-1',
+    childId: 'child-r',
+    role: 'fixer',
+    taskId: resumed.id,
+    ownerTaskId: a.id,
+    ownerChildId: 'child-a',
+    path: shared,
+    tool: 'write',
+  })
+
+  // Rollback releases leases taken by the continuation attempt.
+  assert.equal(write('child-r', '/repo/rollback/one.js'), undefined)
+  assert.throws(
+    () => reserveFor(registry, { prompt: 'Rollback lease witness.', scope: ['/repo/rollback'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.equal(resumed.rollback(), true)
+  assert.deepEqual(registry.lookup('child-r'), before)
+  assert.equal(registry.activeTaskIdOf('child-r'), undefined)
+  const afterRollback = reserveFor(registry, { prompt: 'After rollback lease release.', scope: ['/repo/rollback'] })
+  assert.equal(afterRollback.finish('completed'), true)
+
+  // Finish releases the original lease; the next writer can take it.
+  assert.equal(a.finish('completed'), true)
+  assert.equal(write('child-b', shared), undefined)
+  assert.equal(notices.length, 2)
+  assert.throws(
+    () => reserveFor(registry, { prompt: 'B lease witness.', scope: [shared] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.equal(b.finish('completed'), true)
+  const afterFinish = reserveFor(registry, { prompt: 'After finish lease release.', scope: [shared] })
+  assert.equal(afterFinish.finish('completed'), true)
+})
+
+test('forget and dispose release runtime target leases and stop notices', () => {
+  const registry = createTaskRegistry()
+  const seed = reserveFor(registry, { prompt: 'Ended for forget.', scope: [] })
+  claimFor(registry, seed, 'child-f')
+  assert.equal(seed.finish('completed'), true)
+  const resumed = registry.resume('child-f', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Forget continuation.',
+    selection: SELECTION_LOW,
+  })
+  assert.equal(runtimeWrite(registry, 'child-f', '/repo/forget/x.js'), undefined)
+  assert.throws(
+    () => reserveFor(registry, { prompt: 'Forget witness.', scope: ['/repo/forget'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.equal(registry.forget('child-f'), true)
+  assert.equal(registry.lookup('child-f'), undefined)
+  assert.equal(resumed.finish('aborted'), false)
+  const next = reserveFor(registry, { prompt: 'After forget release.', scope: ['/repo/forget'] })
+  assert.equal(next.finish('completed'), true)
+
+  // Dispose clears leases/notices and turns the guard into a no-op.
+  const disposable = createTaskRegistry()
+  const holder = reserveFor(disposable, { prompt: 'Disposable holder.', scope: ['/repo/src'] })
+  claimFor(disposable, holder, 'child-holder')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  assert.equal(runtimeWrite(disposable, 'child-holder', '/repo/disposable/one.js', { onConflict: notify }), undefined)
+  const other = reserveFor(disposable, { prompt: 'Disposable other.', scope: ['/repo/docs'] })
+  claimFor(disposable, other, 'child-disposable')
+  assert.equal(typeof runtimeWrite(disposable, 'child-disposable', '/repo/disposable/one.js', { onConflict: notify }), 'string')
+  assert.equal(notices.length, 1)
+  disposable.dispose()
+  assert.equal(runtimeWrite(disposable, 'child-disposable', '/repo/disposable/one.js', { onConflict: notify }), undefined)
+  assert.equal(notices.length, 1)
+  assert.throws(() => reserveFor(disposable, { prompt: 'After dispose.', scope: ['/repo/disposable'] }), /disposed/)
+})
+
+test('runtime target leases follow physical aliases, Windows case, and fresh junction retargeting', (t) => {
+  const root = makeWorkspace(t)
+  const real = join(root, 'real')
+  const realShared = join(real, 'shared')
+  const docs = join(real, 'docs')
+  mkdirSync(realShared, { recursive: true })
+  mkdirSync(docs, { recursive: true })
+  const alias = join(root, 'alias')
+  if (!linkDirectory(real, alias)) {
+    t.skip('directory links are unavailable')
+    return
+  }
+  const registry = createTaskRegistry()
+  const a = registry.reserve({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Physical shared write.',
+    scope: [docs],
+    cwd: root,
+  })
+  registry.claim('child-a', { parentId: 'parent-1', role: 'fixer', selection: SELECTION, taskId: a.id })
+  const b = registry.reserve({
+    parentId: 'parent-2',
+    role: 'designer',
+    prompt: 'Alias shared write.',
+    scope: [join(root, 'b-scope')],
+    cwd: root,
+  })
+  registry.claim('child-b', { parentId: 'parent-2', role: 'designer', selection: SELECTION, taskId: b.id })
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const realFile = join(realShared, 'discovered.txt')
+  const aliasFile = join(alias, 'shared', 'discovered.txt')
+  const expected = displayPath(resolvePhysicalPath(realFile, makeCwd(root)).key)
+  assert.equal(runtimeWrite(registry, 'child-a', realFile, { cwd: root, onConflict: notify }), undefined)
+  assert.equal(existsSync(realFile), false)
+  assert.equal(notices.length, 0)
+
+  const crossParent = runtimeWrite(registry, 'child-b', aliasFile, {
+    tool: 'edit',
+    cwd: root,
+    parentSession: 'parent-2',
+    onConflict: notify,
+  })
+  assert.equal(typeof crossParent, 'string')
+  assert.match(crossParent, /do not retry/i)
+  assert.match(crossParent, /main orchestrator coordinates/i)
+  assert.match(crossParent, /no replay or owner transfer/i)
+  assert.equal(crossParent.includes('child-a'), false)
+  assert.equal(crossParent.includes(a.id), false)
+  assert.equal(crossParent.includes('parent-1'), false)
+  assert.deepEqual(notices, [{
+    parentId: 'parent-2',
+    childId: 'child-b',
+    role: 'designer',
+    taskId: b.id,
+    path: expected,
+    tool: 'edit',
+  }])
+  assert.deepEqual(Object.keys(notices[0]).sort(), ['childId', 'parentId', 'path', 'role', 'taskId', 'tool'])
+
+  if (process.platform === 'win32') {
+    const cased = join(root, 'REAL', 'SHARED', 'DISCOVERED.TXT')
+    const casedDenial = runtimeWrite(registry, 'child-b', cased, {
+      tool: 'write',
+      cwd: root,
+      parentSession: 'parent-2',
+      onConflict: notify,
+    })
+    assert.equal(typeof casedDenial, 'string')
+    assert.equal(notices.length, 1)
+  }
+
+  // Retarget the junction: each call resolves fresh and the old lease stays conservative.
+  const second = join(root, 'second')
+  const secondShared = join(second, 'shared')
+  mkdirSync(secondShared, { recursive: true })
+  unlinkSync(alias)
+  if (!linkDirectory(second, alias)) {
+    t.skip('directory link could not be recreated')
+    return
+  }
+  const secondFile = join(secondShared, 'discovered.txt')
+  const secondDisplay = displayPath(resolvePhysicalPath(secondFile, makeCwd(root)).key)
+  assert.equal(runtimeWrite(registry, 'child-b', aliasFile, { cwd: root, parentSession: 'parent-2', onConflict: notify }), undefined)
+  assert.equal(notices.length, 1)
+  const reverse = runtimeWrite(registry, 'child-a', aliasFile, { cwd: root, parentSession: 'parent-1', onConflict: notify })
+  assert.equal(typeof reverse, 'string')
+  assert.equal(reverse.includes('child-b'), false)
+  assert.equal(reverse.includes('parent-2'), false)
+  assert.equal(notices.length, 2)
+  assert.deepEqual(notices[1], {
+    parentId: 'parent-1',
+    childId: 'child-a',
+    role: 'fixer',
+    taskId: a.id,
+    path: secondDisplay,
+    tool: 'write',
+  })
+  assert.throws(
+    () => registry.reserve({
+      parentId: 'parent-3',
+      role: 'fixer',
+      prompt: 'Retargeted lease witness.',
+      scope: [secondShared],
+      cwd: root,
+    }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.equal(a.finish('completed'), true)
+  assert.equal(b.finish('completed'), true)
+  const released = registry.reserve({
+    parentId: 'parent-3',
+    role: 'fixer',
+    prompt: 'Released retargeted scope.',
+    scope: [secondShared],
+    cwd: root,
+  })
+  assert.equal(released.finish('completed'), true)
+  assert.equal(existsSync(realFile), false)
+  assert.equal(existsSync(secondFile), false)
+})
+
+test('runtime conflict notices are deduplicated per attempt/file/owner and bounded', () => {
+  const registry = createTaskRegistry()
+  const owner = reserveFor(registry, { prompt: 'Notice owner.', scope: ['/repo/src'] })
+  claimFor(registry, owner, 'owner-child')
+  const caller = reserveFor(registry, { prompt: 'Notice caller.', scope: ['/repo/docs'] })
+  claimFor(registry, caller, 'caller-child')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const deny = (file, tool = 'write') => runtimeWrite(registry, 'caller-child', file, { tool, onConflict: notify })
+
+  assert.match(deny('/repo/src/a.js'), /blocked/)
+  assert.match(deny('/repo/src/a.js'), /blocked/)
+  assert.match(deny('/repo/src/../src/a.js', 'edit'), /blocked/)
+  assert.equal(notices.length, 1)
+  const expectedKeys = ['childId', 'ownerChildId', 'ownerTaskId', 'parentId', 'path', 'role', 'taskId', 'tool']
+  assert.deepEqual(Object.keys(notices[0]).sort(), expectedKeys)
+  assert.deepEqual(notices[0], {
+    parentId: 'parent-1',
+    childId: 'caller-child',
+    role: 'fixer',
+    taskId: caller.id,
+    ownerTaskId: owner.id,
+    ownerChildId: 'owner-child',
+    path: '/repo/src/a.js',
+    tool: 'write',
+  })
+  assert.match(deny('/repo/src/b.js'), /blocked/)
+  assert.equal(notices.length, 2)
+  for (let index = 0; index < MAX_CONFLICT_NOTICES + 5; index += 1) {
+    assert.match(deny(`/repo/src/generated-${index}.js`), /blocked/)
+  }
+  assert.equal(notices.length, 2 + MAX_CONFLICT_NOTICES + 5)
+  for (const notice of notices) {
+    assert.deepEqual(Object.keys(notice).sort(), expectedKeys)
+    assert.equal(notice.parentId, 'parent-1')
+    assert.equal(notice.childId, 'caller-child')
+    assert.equal(notice.role, 'fixer')
+    assert.equal(notice.taskId, caller.id)
+    assert.equal(notice.ownerTaskId, owner.id)
+    assert.equal(notice.ownerChildId, 'owner-child')
+    assert.equal(notice.tool, 'write')
+    assert.match(notice.path, /^\/repo\/src\//)
+  }
+  // The oldest dedup entry was evicted by the bound, so it notifies once more.
+  assert.match(deny('/repo/src/a.js'), /blocked/)
+  assert.equal(notices.length, 2 + MAX_CONFLICT_NOTICES + 6)
+  // An immediately remembered entry stays deduplicated, including another tool name.
+  assert.match(deny('/repo/src/a.js'), /blocked/)
+  assert.match(deny('/repo/src/a.js', 'edit'), /blocked/)
+  assert.equal(notices.length, 2 + MAX_CONFLICT_NOTICES + 6)
+  // A throwing observer cannot turn a conflict denial into an exception or generic text.
+  const thrown = runtimeWrite(registry, 'caller-child', '/repo/src/observer-throws.js', {
+    onConflict: () => { throw new Error('observer failed') },
+  })
+  assert.match(thrown, /blocked write write to \/repo\/src\/observer-throws\.js/)
+  assert.match(thrown, /main orchestrator coordinates/i)
+  assert.match(runtimeWrite(registry, 'caller-child', '/repo/src/nonfunction.js', { onConflict: null }), /blocked/)
+  assert.equal(owner.finish('completed'), true)
+  assert.equal(caller.finish('completed'), true)
+})
+
+test('runtime coordination leaves shell, apply_patch, non-native aliases, read-only, ended, and malformed targets unchanged', () => {
+  const registry = createTaskRegistry()
+  const owner = reserveFor(registry, { prompt: 'Lease owner for exclusions.', scope: ['/repo/src'] })
+  claimFor(registry, owner, 'owner-child')
+  const worker = reserveFor(registry, { prompt: 'Competing worker.', scope: ['/repo/docs'] })
+  claimFor(registry, worker, 'child-b')
+  const oracleTask = registry.reserve({
+    parentId: 'parent-1',
+    role: 'oracle',
+    prompt: 'Read-only near lease.',
+    scope: ['/repo/other'],
+    cwd: '/repo',
+  })
+  claimFor(registry, oracleTask, 'child-o', { role: 'oracle' })
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const locked = '/repo/shared/locked.js'
+  assert.equal(runtimeWrite(registry, 'owner-child', locked, { onConflict: notify }), undefined)
+  assert.equal(notices.length, 0)
+
+  // Read-only and non-active/unclaimed callers stay unchanged.
+  assert.equal(runtimeWrite(registry, 'child-o', locked, { onConflict: notify }), undefined)
+  assert.equal(runtimeWrite(registry, 'parent-1', locked, { onConflict: notify }), undefined)
+  assert.equal(runtimeWrite(registry, 'ghost-agent', locked, { onConflict: notify }), undefined)
+
+  // Shell, apply_patch, broader aliases, non-file_path args, padded whitespace, and invalid targets stay unchanged.
+  assert.equal(registry.guard(execFor('bash', { command: 'echo x > /repo/shared/locked.js' }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
+  assert.equal(registry.guard(execFor('apply_patch', { input: '*** Begin Patch\n*** Update File: /repo/shared/locked.js\n-x\n+y\n*** End Patch' }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
+  for (const name of ['write_file', 'edit_file', 'create_file', 'replace_in_file', 'multi_edit', 'notebook_edit']) {
+    assert.equal(runtimeWrite(registry, 'child-b', locked, { tool: name, onConflict: notify }), undefined, name)
+  }
+  assert.equal(registry.guard(execFor('write', { filePath: locked }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
+  assert.equal(registry.guard(execFor('write', { path: locked }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
+  assert.equal(registry.guard(execFor('edit', { path: locked, old_string: 'a', new_string: 'b' }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
+  assert.equal(runtimeWrite(registry, 'child-b', ` ${locked}`, { onConflict: notify }), undefined)
+  assert.equal(runtimeWrite(registry, 'child-b', `${locked} `, { onConflict: notify }), undefined)
+  assert.equal(runtimeWrite(registry, 'child-b', '/repo/shared/bad\u0000.js', { onConflict: notify }), undefined)
+  // An invalid live header cwd is not replaced by a guessed fixed cwd for relative targets.
+  assert.equal(registry.guard({
+    name: 'write',
+    arguments: { file_path: 'shared/locked.js' },
+    agent: { id: 'child-b', session: { header: { cwd: 'relative/cwd', parentSession: 'parent-1' } } },
+  }, notify), undefined)
+  assert.equal(notices.length, 0)
+
+  // A contradictory parentSession keeps the existing identity denial with no notice or lease.
+  const mismatch = registry.guard(execFor('write', { file_path: locked }, 'child-b', '/repo', { parentSession: 'wrong-parent' }), notify)
+  assert.match(mismatch, /parentSession|identity claim/i)
+  assert.equal(notices.length, 0)
+
+  // With no cwd exposed by the header, relative targets use the documented fixed delegation cwd.
+  const fallback = registry.guard({
+    name: 'write',
+    arguments: { file_path: 'shared/locked.js' },
+    agent: { id: 'child-b', session: { header: { parentSession: 'parent-1' } } },
+  }, notify)
+  assert.equal(typeof fallback, 'string')
+  assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0], {
+    parentId: 'parent-1',
+    childId: 'child-b',
+    role: 'fixer',
+    taskId: worker.id,
+    ownerTaskId: owner.id,
+    ownerChildId: 'owner-child',
+    path: locked,
+    tool: 'write',
+  })
+
+  // None of the excluded calls took a lease: after the owner releases, a scoped reservation fits.
+  assert.equal(owner.finish('completed'), true)
+  const witness = registry.reserve({
+    parentId: 'parent-3',
+    role: 'fixer',
+    prompt: 'Witness excluded calls left no lease.',
+    scope: [locked],
+    cwd: '/repo',
+  })
+  registry.claim('child-c', { parentId: 'parent-3', role: 'fixer', selection: SELECTION, taskId: witness.id })
+  // Ended owner identity is inert even against another active reservation.
+  assert.equal(runtimeWrite(registry, 'owner-child', locked, { onConflict: notify }), undefined)
+  assert.equal(notices.length, 1)
+  assert.equal(runtimeWrite(registry, 'child-b', '/repo/shared/elsewhere.js', { onConflict: notify }), undefined)
+  assert.equal(notices.length, 1)
+  assert.equal(witness.finish('completed'), true)
+  assert.equal(worker.finish('completed'), true)
+  assert.equal(oracleTask.finish('completed'), true)
+})
+
+test('runtime write coordination excludes remote execution hosts without leasing or notifying', () => {
+  const registry = createTaskRegistry()
+  const a = reserveFor(registry, { prompt: 'Local lease owner.', scope: ['/repo/src'] })
+  claimFor(registry, a, 'child-a')
+  const b = reserveFor(registry, { prompt: 'Remote writer.', scope: ['/repo/docs'] })
+  claimFor(registry, b, 'child-b')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const local = '/repo/shared/remote.js'
+  assert.equal(runtimeWrite(registry, 'child-a', local, { onConflict: notify }), undefined)
+  const remoteExec = (file, header = { parentSession: 'parent-1' }) => ({
+    ...execFor('write', { file_path: file }, 'child-b', '/repo', header),
+    host: { id: 'remote-host-1' },
+  })
+  // A remote target overlapping a local lease is outside local coordination.
+  assert.equal(registry.guard(remoteExec(local), notify), undefined)
+  assert.equal(notices.length, 0)
+  // Remote calls take no local lease: a local reservation of the remote-only path still succeeds.
+  assert.equal(registry.guard(remoteExec('/repo/remote-only/artifact.js'), notify), undefined)
+  const scoped = registry.reserve({
+    parentId: 'parent-3',
+    role: 'fixer',
+    prompt: 'Local reservation of remote-only path.',
+    scope: ['/repo/remote-only'],
+    cwd: '/repo',
+  })
+  assert.equal(scoped.finish('completed'), true)
+  // Existing identity verification still applies to remote calls.
+  const mismatch = registry.guard(remoteExec(local, { parentSession: 'wrong-parent' }), notify)
+  assert.match(mismatch, /parentSession|identity claim/i)
+  assert.equal(notices.length, 0)
+  // A remote unconfirmable/local-only path is likewise untouched without probes or guesses.
+  assert.equal(registry.guard(remoteExec('Q:/unconfirmable/remote.js'), notify), undefined)
+  assert.equal(notices.length, 0)
+  assert.equal(a.finish('completed'), true)
+  assert.equal(b.finish('completed'), true)
+})
+
+test('runtime coordination prefers the live projected working directory and never guesses on read errors', () => {
+  const registry = createTaskRegistry()
+  const owner = reserveFor(registry, { prompt: 'Live cwd owner.', scope: ['/repo/src'] })
+  claimFor(registry, owner, 'owner-child')
+  const worker = reserveFor(registry, { prompt: 'Live cwd worker.', scope: ['/repo/docs'] })
+  claimFor(registry, worker, 'child-b')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  let observedSession
+  const agentWithService = service => ({
+    id: 'child-b',
+    session: { header: { cwd: '/repo', parentSession: 'parent-1' } },
+    ctx: service === undefined ? undefined : { workingDirectory: service },
+  })
+  const exec = (agent, file) => ({ name: 'write', arguments: { file_path: file }, agent })
+
+  // Live cwd is /repo/src while header cwd is /repo: relative a.js targets the owner's reservation.
+  const liveAgent = agentWithService({
+    get(session) {
+      observedSession = session
+      return '/repo/src'
+    },
+  })
+  const denial = registry.guard(exec(liveAgent, 'a.js'), notify)
+  assert.equal(typeof denial, 'string')
+  assert.equal(observedSession, liveAgent.session)
+  assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0], {
+    parentId: 'parent-1',
+    childId: 'child-b',
+    role: 'fixer',
+    taskId: worker.id,
+    ownerTaskId: owner.id,
+    ownerChildId: 'owner-child',
+    path: '/repo/src/a.js',
+    tool: 'write',
+  })
+
+  // A throwing live getter is authoritative: no fallback to header (/repo) or fixed cwd.
+  const throwingAgent = agentWithService({
+    get() { throw new Error('working directory unavailable') },
+  })
+  assert.equal(registry.guard(exec(throwingAgent, 'a.js'), notify), undefined)
+  assert.equal(notices.length, 1)
+
+  // An invalid relative live cwd and a malformed service are likewise not replaced by a guess.
+  const invalidAgent = agentWithService({ get() { return 'relative/live-cwd' } })
+  assert.equal(registry.guard(exec(invalidAgent, 'a.js'), notify), undefined)
+  const malformedAgent = agentWithService({})
+  assert.equal(registry.guard(exec(malformedAgent, 'a.js'), notify), undefined)
+  assert.equal(notices.length, 1)
+  // None of those failed reads recorded a lease under the header/fixed guessed path.
+  const noGuessLease = reserveFor(registry, { prompt: 'No guessed lease.', scope: ['/repo/a.js'] })
+  assert.equal(noGuessLease.finish('completed'), true)
+
+  // Compatibility without a live service: validated header cwd resolves relative targets.
+  const headerOnlyAgent = {
+    id: 'child-b',
+    session: { header: { cwd: '/repo/src', parentSession: 'parent-1' } },
+  }
+  const headerDenial = registry.guard(exec(headerOnlyAgent, 'header-relative.js'), notify)
+  assert.equal(typeof headerDenial, 'string')
+  assert.equal(notices.length, 2)
+  assert.equal(notices[1].path, '/repo/src/header-relative.js')
+
+  // With neither live service nor header cwd, the documented fixed delegation cwd applies.
+  const fixedOnlyAgent = {
+    id: 'child-b',
+    session: { header: { parentSession: 'parent-1' } },
+  }
+  const fixedDenial = registry.guard(exec(fixedOnlyAgent, 'src/fixed-relative.js'), notify)
+  assert.equal(typeof fixedDenial, 'string')
+  assert.equal(notices.length, 3)
+  assert.equal(notices[2].path, '/repo/src/fixed-relative.js')
+
+  assert.equal(owner.finish('completed'), true)
+  assert.equal(worker.finish('completed'), true)
+})
+
+test('runtime notices omit an unclaimed owner child and re-notify when the blocking owner changes', () => {
+  const registry = createTaskRegistry()
+  const unclaimed = reserveFor(registry, { prompt: 'Unclaimed blocker.', scope: ['/repo/src'] })
+  const caller = reserveFor(registry, { prompt: 'Caller against unclaimed.', scope: ['/repo/docs'] })
+  claimFor(registry, caller, 'caller-child')
+  const notices = []
+  const notify = notice => notices.push(notice)
+  const target = '/repo/src/a.js'
+
+  assert.match(runtimeWrite(registry, 'caller-child', target, { onConflict: notify }), /blocked/)
+  assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0], {
+    parentId: 'parent-1',
+    childId: 'caller-child',
+    role: 'fixer',
+    taskId: caller.id,
+    ownerTaskId: unclaimed.id,
+    path: target,
+    tool: 'write',
+  })
+  assert.equal('ownerChildId' in notices[0], false)
+
+  // A new blocking owner for the same attempt/file is a distinct notice.
+  assert.equal(unclaimed.finish('completed'), true)
+  const claimed = reserveFor(registry, { prompt: 'Claimed replacement blocker.', scope: ['/repo/src'] })
+  claimFor(registry, claimed, 'owner-child-2')
+  assert.match(runtimeWrite(registry, 'caller-child', target, { onConflict: notify }), /blocked/)
+  assert.equal(notices.length, 2)
+  assert.deepEqual(notices[1], {
+    parentId: 'parent-1',
+    childId: 'caller-child',
+    role: 'fixer',
+    taskId: caller.id,
+    ownerTaskId: claimed.id,
+    ownerChildId: 'owner-child-2',
+    path: target,
+    tool: 'write',
+  })
+  assert.match(runtimeWrite(registry, 'caller-child', target, { onConflict: notify }), /blocked/)
+  assert.equal(notices.length, 2)
+  assert.equal(claimed.finish('completed'), true)
+  assert.equal(runtimeWrite(registry, 'caller-child', target, { onConflict: notify }), undefined)
+  assert.equal(notices.length, 2)
+  assert.equal(caller.finish('completed'), true)
 })

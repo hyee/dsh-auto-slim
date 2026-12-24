@@ -1,0 +1,1538 @@
+/**
+ * Stage 2 isolated real rc.4 delegation-entry acceptance.
+ *
+ * Runs inside scripts/smoke-host.mjs' isolated child. It uses the real host
+ * native root and the official PTC registry root, with a local in-memory model
+ * adapter. It never calls a provider, the current GUI, or the deployment
+ * profile. Fixture-only changes are confined to dedicated agents/scopes and
+ * are restored before the probe returns.
+ *
+ * Coverage:
+ *   - native + official-PTC normal explicit spawn: one request, one real
+ *     subagent/start, exact host call-id correlation (inner id for PTC);
+ *   - native + PTC P2 invalid input (same field/nextAction, no dispatch) then
+ *     one valid spawn; the PTC program also has multiple inner calls and a
+ *     caught host guard rejection while its outer run_code still succeeds;
+ *   - PTC effective binding missing/conflict fixtures (only the official
+ *     registry's binding resolution for one fixture agent is overridden);
+ *   - a held declared ToolStep while per-session config removes the entry:
+ *     old call rejected as UNKNOWN_TOOL, no replay, existing background task
+ *     and progress snapshot unchanged;
+ *   - a one-call gated wrapper around real subagents.startActivation shows
+ *     P3 dispatch.requested/preflight before the real start and
+ *     start-confirmed after it; no duplicate request/start.
+ *
+ * Every assertion uses host ids/events; PTC ids are compared by equality, not
+ * parsed. Fixture overrides are reported in the result so coverage is not
+ * overstated.
+ */
+import { randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
+
+const HOST_VERSION = '0.3.0-rc.4'
+const MOCK_PROVIDER = 'delegation-entry-probe'
+const MODEL = 'delegation-entry-model'
+const CREATE_TIMEOUT_MS = 15_000
+const FLOW_TIMEOUT_MS = 45_000
+const DELAYED_FLOW_TIMEOUT_MS = 30_000
+const DISPOSE_TIMEOUT_MS = 8_000
+const SETTLE_TIMEOUT_MS = 12_000
+const GUARD_MESSAGE = 'delegation-entry probe: intentional host guard denied this fixture call'
+
+function errorMessage(error) {
+  return error !== null && typeof error === 'object' && typeof error.message === 'string'
+    ? error.message
+    : String(error)
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function withTimeout(promise, milliseconds, label) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label + ' timed out after ' + milliseconds + ' ms')), milliseconds)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function waitFor(predicate, milliseconds, label) {
+  const deadline = Date.now() + milliseconds
+  for (;;) {
+    let value
+    try { value = await predicate() } catch { value = false }
+    if (value) return true
+    if (Date.now() >= deadline) throw new Error(label + ' timed out after ' + milliseconds + ' ms')
+    await delay(10)
+  }
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function contentText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(block => block !== null && typeof block === 'object' && typeof block.text === 'string' ? block.text : '').join('\n')
+}
+
+function sessionEventText(event) {
+  if (event === null || typeof event !== 'object') return ''
+  const data = event.data ?? {}
+  if (typeof data === 'string') return data
+  if (data.message !== undefined) {
+    const fromMessage = contentText(data.message?.content)
+    if (fromMessage !== '') return fromMessage
+  }
+  if (data.content !== undefined) return contentText(data.content)
+  return ''
+}
+
+function eventMessageId(event) {
+  const data = event?.data ?? {}
+  return data?.message?.toolCallId ?? data?.callId ?? null
+}
+
+function toolNamesOf(value) {
+  return Array.isArray(value)
+    ? value.map(tool => tool !== null && typeof tool === 'object' && typeof tool.name === 'string' ? tool.name : '').filter(Boolean)
+    : []
+}
+
+function* emitText(text) {
+  yield { type: 'block-start', index: 0, blockType: 'text' }
+  yield { type: 'text-delta', index: 0, text }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+  yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 2 } }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+function* emitToolCall(callId, name, args) {
+  const serialized = JSON.stringify(args)
+  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+  yield { type: 'tool-call-delta', index: 0, id: callId, name, argumentsDelta: serialized }
+  yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name, arguments: serialized } }
+  yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 2 } }
+  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+}
+
+function quote(text) {
+  return JSON.stringify(text)
+}
+
+export async function probeDelegationEntry(ctx, hostRequire) {
+  if (ctx === null || typeof ctx !== 'object' || typeof ctx.on !== 'function') {
+    throw new TypeError('probeDelegationEntry: ctx must be a Cordis context exposing on()')
+  }
+  if (typeof hostRequire !== 'function' || typeof hostRequire.resolve !== 'function') {
+    throw new TypeError('probeDelegationEntry: hostRequire must be a Node require() bound to the host')
+  }
+
+  const failures = []
+  const scenarioResults = {}
+  const expect = (condition, message) => {
+    if (!condition) failures.push(message)
+    return condition === true
+  }
+
+  const id = randomUUID()
+  const observed = {
+    events: [],
+    evidence: [],
+    starts: [],
+    ends: [],
+    results: [],
+    changes: [],
+    created: [],
+  }
+  const handlers = new Map()
+  const childPrompts = new Map()
+  const forbiddenChildMarkers = []
+  const unexpectedChildCalls = []
+  const mockCalls = []
+  const handles = []
+
+  const teardown = []
+  let disposed = false
+  let shutdown
+
+  function addTeardown(fn) {
+    if (typeof fn === 'function') teardown.push(fn)
+    return fn
+  }
+
+  function addHandler(sessionId, fn) {
+    const handler = { calls: 0, records: [], fn }
+    handlers.set(sessionId, handler)
+    return handler
+  }
+
+  function addChildPrompt(marker, reply, gate) {
+    childPrompts.set(marker, { reply: reply ?? ('DE_CHILD_DONE ' + marker), gate })
+  }
+
+  function sinceEvidence(index) {
+    return observed.evidence.slice(index)
+  }
+
+  function evidenceFor(sessionId, callId, sinceIndex = 0) {
+    const all = observed.evidence.slice(sinceIndex)
+    return all.filter(record => {
+      const sessionMatch = record.sessionId === undefined || record.sessionId === sessionId
+      if (!sessionMatch) return false
+      if (callId === undefined) return true
+      return record.callId === callId || record.rootCallId === callId
+    })
+  }
+
+  function evidenceOfType(records, type, extra = {}) {
+    return records.filter(record => record.type === type
+      && (extra.state === undefined || record.state === extra.state)
+      && (extra.layer === undefined || record.layer === extra.layer)
+      && (extra.callId === undefined || record.callId === extra.callId)
+      && (extra.rootCallId === undefined || record.rootCallId === extra.rootCallId))
+  }
+
+  function hostResultOf(sessionId, callId) {
+    return observed.results.find(record => record.sessionId === sessionId && record.callId === callId)
+  }
+
+  function hostResultsOf(sessionId, sinceIndex = 0) {
+    return observed.results.slice(sinceIndex).filter(record => record.sessionId === sessionId)
+  }
+
+  function sessionEventsSince(sessionId, sinceIndex = 0, type) {
+    return observed.events.slice(sinceIndex).filter(event => event.sessionId === sessionId
+      && (type === undefined || event.type === type))
+  }
+
+  function startsForParent(sessionId, sinceIndex = 0) {
+    return observed.starts.slice(sinceIndex).filter(info => info.parentSessionId === sessionId)
+  }
+
+  function endsForParent(sessionId, sinceIndex = 0) {
+    return observed.ends.slice(sinceIndex).filter(info => info.parentSessionId === sessionId)
+  }
+
+  function getTools(agent) {
+    try {
+      return (typeof ctx.get === 'function' ? ctx.get('tools') : undefined) ?? ctx.tools
+    } catch {
+      return undefined
+    }
+  }
+
+  function getAgentTools(agent) {
+    try { return agent?.ctx?.tools } catch { return undefined }
+  }
+
+  function toolNamesFor(agent) {
+    try { return toolNamesOf(getAgentTools(agent)?.getAll(agent)) } catch { return [] }
+  }
+
+  function getTool(agent, name) {
+    try { return getAgentTools(agent)?.get(name, agent) } catch { return undefined }
+  }
+
+  async function createAgent(sessionId, label) {
+    const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
+    if (agents === undefined || typeof agents.create !== 'function') throw new Error('host agents service is unavailable')
+    const handle = await withTimeout(agents.create({
+      sessionId,
+      agentOptions: { provider: MOCK_PROVIDER, model: MODEL },
+      meta: { cwd: process.cwd() },
+    }), CREATE_TIMEOUT_MS, label + ' agent creation')
+    handles.push({ handle, label, disposed: false })
+    return handle
+  }
+
+  async function disposeHandle(entry) {
+    if (entry === null || entry === undefined || entry.disposed) return
+    entry.disposed = true
+    try {
+      await withTimeout(entry.handle.dispose(), DISPOSE_TIMEOUT_MS, entry.label + ' dispose')
+    } catch (error) {
+      failures.push(entry.label + ' dispose: ' + errorMessage(error))
+    }
+  }
+
+  function followup(parent, text) {
+    const createUserMessage = api.createUserMessage
+    parent.followup(createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    }))
+  }
+
+  async function idle(parent, milliseconds = FLOW_TIMEOUT_MS) {
+    await withTimeout(parent.whenIdle(), milliseconds, 'parent whenIdle')
+  }
+
+  function evidenceSummary(record) {
+    return JSON.stringify({
+      type: record.type,
+      sessionId: record.sessionId,
+      callId: record.callId,
+      rootCallId: record.rootCallId,
+      layer: record.layer,
+      state: record.state,
+      reason: record.reason,
+      taskId: record.taskId,
+      attemptId: record.attemptId,
+      childId: record.childId,
+      stage: record.stage,
+    })
+  }
+
+  function expectCount(records, count, label) {
+    if (!expect(records.length === count, label + ': expected ' + count + ', got ' + records.length + ' ' + records.map(evidenceSummary).join(' | '))) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Common host/evidence checks for one real entered delegation call.
+   * layer is 'native' or 'ptc-inner'; resultState is 'returned' normally.
+   */
+  function checkEnteredCall(sessionId, callId, rootCallId, layer, evSince, startSince, options = {}) {
+    const records = evidenceFor(sessionId, callId, evSince)
+    const observedEvents = evidenceOfType(records, 'entry.observed', { callId })
+    const results = evidenceOfType(records, 'entry.result', { callId })
+    if (!expectCount(observedEvents, 1, 'entry.observed for ' + callId)) return
+    expect(observedEvents[0].state === 'entered' && observedEvents[0].layer === layer,
+      'entry.observed fields for ' + callId + ': ' + evidenceSummary(observedEvents[0]))
+    expect(observedEvents[0].rootCallId === rootCallId,
+      'entry.observed rootCallId ' + String(observedEvents[0].rootCallId) + ' !== host ' + rootCallId)
+    if (observedEvents[0].sessionId !== undefined) {
+      expect(observedEvents[0].sessionId === sessionId, 'entry.observed sessionId mismatch for ' + callId)
+    }
+    if (!expectCount(results, 1, 'entry.result for ' + callId)) return
+    expect(results[0].state === (options.resultState ?? 'returned') && results[0].layer === layer,
+      'entry.result fields for ' + callId + ': ' + evidenceSummary(results[0]))
+    expect(results[0].rootCallId === rootCallId,
+      'entry.result rootCallId ' + String(results[0].rootCallId) + ' !== host ' + rootCallId)
+    if (options.requireNotDispatched !== true) {
+      const requested = evidenceOfType(records, 'dispatch.requested', { callId })
+      if (!expectCount(requested, 1, 'dispatch.requested for ' + callId)) return
+      expect(requested[0].rootCallId === rootCallId, 'dispatch.requested rootCallId mismatch for ' + callId)
+      expect(requested[0].sessionId === sessionId, 'dispatch.requested sessionId mismatch for ' + callId)
+      const phases = evidenceOfType(records, 'dispatch.phase', { callId })
+      const states = phases.map(record => record.state)
+      for (const state of ['preflight', 'start-confirmed', 'returned']) {
+        expect(states.filter(value => value === state).length === 1,
+          'dispatch.phase ' + state + ' count for ' + callId + ': ' + JSON.stringify(states))
+      }
+      for (const phase of phases) {
+        expect(phase.sessionId === sessionId, 'dispatch.phase sessionId mismatch for ' + callId)
+        expect(phase.rootCallId === rootCallId, 'dispatch.phase rootCallId mismatch for ' + callId)
+      }
+      const starts = startsForParent(sessionId, startSince)
+      if (!expectCount(starts, 1, 'subagent/start for ' + sessionId + ' around ' + callId)) return
+      const hostResult = hostResultOf(sessionId, callId)
+      expect(hostResult !== undefined, 'host tools/result record missing for ' + callId)
+      const value = hostResult?.value
+      expect(value?.status === (options.resultStatus ?? 'completed'), 'orchestrator result status for ' + callId + ': ' + String(value?.status))
+      const confirmed = phases.find(record => record.state === 'start-confirmed')
+      const returned = phases.find(record => record.state === 'returned')
+      if (confirmed !== undefined) {
+        expect(confirmed.childId === starts[0].id, 'start-confirmed childId does not equal host subagent/start id for ' + callId)
+        expect(confirmed.childId === value?.childId, 'start-confirmed childId does not equal result childId for ' + callId)
+        const preflight = phases.find(record => record.state === 'preflight')
+        const order = [preflight, confirmed, returned].map(record => record === undefined ? -1 : phases.indexOf(record))
+        expect(order[0] >= 0 && order[0] < order[1] && order[1] < order[2],
+          'dispatch.phase order for ' + callId + ': ' + JSON.stringify(states))
+      }
+    } else {
+      expect(evidenceOfType(records, 'dispatch.requested', { callId }).length === 0, 'unexpected dispatch.requested for ' + callId)
+      expect(evidenceOfType(records, 'dispatch.phase', { callId }).length === 0, 'unexpected dispatch.phase for ' + callId)
+    }
+  }
+
+  let api
+  let adapterHandle
+  let offGuard
+  let offAdapterGuard
+  let offEvidence
+  let offStarts
+  let offEnds
+  let offSessionEvents
+  let offToolResults
+  let offToolsChange
+  let offAgentCreated
+  let offPtcBind
+  let ptcScope
+  let ptcRegistry
+  let ptcRootLift
+  let ptcKey
+  let pluginEntry
+  let pluginCtx
+  let settings
+  let progressTracker
+  let ToolStep
+  let defineTool
+  let createScope
+  let bindScopeParent
+  let serializeToolResult
+  const plannedPtc = new Set()
+
+  async function scenario(name, body) {
+    const before = failures.length
+    const details = {}
+    try {
+      await body(details)
+    } catch (error) {
+      failures.push(name + ': ' + errorMessage(error))
+    }
+    scenarioResults[name] = { pass: failures.length === before, ...details }
+  }
+
+  try {
+    const hostVersion = hostRequire('@deepseek-ai/dsh/package.json').version
+    expect(hostVersion === HOST_VERSION, 'host version ' + JSON.stringify(hostVersion) + ' !== ' + HOST_VERSION)
+
+    const llmModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
+    const toolsModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href)
+    const pipelineModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools/pipeline')).href)
+    const scopeModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-scope')).href)
+    const ptcModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href)
+    api = llmModule
+    defineTool = toolsModule.defineTool
+    ToolStep = pipelineModule.ToolStep
+    createScope = scopeModule.createScope
+    bindScopeParent = scopeModule.bindScopeParent
+    const PtcToolRegistry = ptcModule.PtcToolRegistry
+    expect(typeof api.LlmAdapter === 'function' && typeof api.createUserMessage === 'function'
+      && typeof api.isAgentLoopRequest === 'function', 'host LLM helpers are unavailable')
+    expect(typeof defineTool === 'function' && typeof ToolStep?.capture === 'function', 'host defineTool/ToolStep are unavailable')
+    expect(typeof createScope === 'function' && typeof bindScopeParent === 'function', 'host scope helpers are unavailable')
+    expect(typeof PtcToolRegistry === 'function', 'official PtcToolRegistry is unavailable')
+
+    try {
+      const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
+      expect(agents !== undefined && typeof agents.list === 'function', 'host agents service is unavailable')
+    } catch { expect(false, 'host agents service could not be read') }
+
+    pluginEntry = [...ctx.loader.entries()].find(entry => entry.options?.id === 'auto-slim')
+    pluginCtx = pluginEntry?.fiber?.ctx
+    const pluginNamespace = pluginEntry?.moduleNamespace
+    expect(pluginEntry !== undefined && pluginCtx !== undefined, 'loaded auto-slim entry context is unavailable')
+    expect(typeof pluginNamespace?.getSessionSettings === 'function' && typeof pluginNamespace?.getProgressTracker === 'function',
+      'loaded auto-slim probe accessors are unavailable')
+    if (typeof pluginNamespace?.getSessionSettings === 'function') {
+      settings = pluginNamespace.getSessionSettings(pluginCtx) ?? pluginNamespace.getSessionSettings(ctx)
+    }
+    if (typeof pluginNamespace?.getProgressTracker === 'function') {
+      progressTracker = pluginNamespace.getProgressTracker(pluginCtx) ?? pluginNamespace.getProgressTracker(ctx)
+    }
+    expect(settings !== null && settings !== undefined && typeof settings.setSession === 'function',
+      'real session settings (for config-change fixtures) are unavailable')
+    expect(progressTracker !== null && progressTracker !== undefined && typeof progressTracker.snapshot === 'function',
+      'real progress tracker snapshot is unavailable')
+
+    const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
+    const subagents = (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined) ?? ctx.subagents
+    expect(llm !== undefined && typeof llm.registerAdapter === 'function', 'ctx.llm.registerAdapter is unavailable')
+    expect(subagents !== undefined && typeof subagents.startActivation === 'function', 'ctx.subagents.startActivation is unavailable')
+    expect(typeof ctx.tools?.guard === 'function', 'ctx.tools.guard is unavailable')
+
+    // Observers subscribed before any fixture agent is created.
+    offSessionEvents = addTeardown(ctx.on('session/event', (session, event) => {
+      observed.events.push({
+        sessionId: session?.id ?? null,
+        type: event?.type ?? null,
+        seq: event?.seq ?? null,
+        data: event?.data,
+        event,
+      })
+    }, { global: true }))
+    offStarts = addTeardown(ctx.on('subagent/start', info => {
+      observed.starts.push({
+        id: info?.id ?? null,
+        parentSessionId: info?.parentSessionId ?? null,
+        provider: info?.provider ?? null,
+        local: info?.local ?? null,
+        runId: info?.runId ?? null,
+      })
+    }))
+    offEnds = addTeardown(ctx.on('subagent/end', info => {
+      observed.ends.push({
+        id: info?.id ?? null,
+        parentSessionId: info?.parentSessionId ?? null,
+        provider: info?.provider ?? null,
+        stopReason: info?.stopReason ?? null,
+      })
+    }))
+    offEvidence = addTeardown(ctx.on('auto-slim/evidence', record => {
+      if (record !== null && typeof record === 'object' && !Array.isArray(record)) observed.evidence.push({ ...record })
+    }))
+    offToolsChange = addTeardown(ctx.on('tools/change', () => {
+      observed.changes.push(Date.now())
+    }))
+    offAgentCreated = addTeardown(ctx.on('agent/created', (payload) => {
+      const agent = payload?.agent
+      observed.created.push({
+        sessionId: agent?.session?.id ?? null,
+        parentSession: agent?.session?.header?.parentSession ?? null,
+      })
+    }))
+    offToolResults = addTeardown(ctx.on('tools/result', (exec, result) => {
+      const record = serializeToolResult(exec, result)
+      observed.results.push(record)
+    }))
+
+    // One-call delayed-start wrapper around the real host subagent start.
+    let delayedWrapper = null
+
+    // Official PTC root on one shared child scope. Only planned parent agents
+    // are bound to it (before the plugin's agent/created listener); native
+    // agents and delegated children keep their own host root behavior.
+    ptcKey = { probe: 'delegation-entry-ptc-root', id }
+    offPtcBind = addTeardown(ctx.on('agent/created', (payload) => {
+      const agent = payload?.agent
+      const sessionId = agent?.session?.id
+      if (typeof sessionId === 'string' && plannedPtc.has(sessionId)) {
+        bindScopeParent(agent, ptcKey)
+      }
+    }, { prepend: true }))
+    await ctx.plugin({
+      name: 'delegation-entry-probe-ptc-root',
+      inject: ['tools', 'systemPrompt', 'ptcRuntime'],
+      apply(scopedBase) {
+        ptcScope = createScope(scopedBase, ptcKey)
+        ptcRegistry = new PtcToolRegistry(ptcScope.ctx, { name: 'run_code', host: 'bound' })
+        ptcRootLift = ptcRegistry.mountRoot()
+      },
+    })
+    expect(ptcRegistry !== undefined && ptcScope !== undefined, 'official PTC root scope was not created')
+
+    serializeToolResult = (exec, result) => {
+      let sessionId = null
+      let argsDescription
+      try { sessionId = exec?.agent?.session?.id ?? null } catch { sessionId = null }
+      try { argsDescription = exec?.arguments?.description } catch { argsDescription = undefined }
+      return {
+        sessionId,
+        callId: exec?.callId ?? null,
+        rootCallId: exec?.rootCallId ?? null,
+        name: exec?.name ?? null,
+        nested: exec?.parent !== undefined && exec?.parent !== null,
+        hasToolStep: exec?.toolStep !== undefined,
+        definitionName: exec?.definition?.name ?? null,
+        isError: result?.isError === true,
+        errorCode: result?.error?.info?.code ?? null,
+        errorName: result?.error?.info?.name ?? null,
+        errorMessage: typeof result?.error?.message === 'string' ? result.error.message : null,
+        value: result?.isError === false ? result.value : undefined,
+        contentText: contentText(result?.content),
+        argsDescription: typeof argsDescription === 'string' ? argsDescription : undefined,
+      }
+    }
+
+    // Local in-memory adapter. No provider credential/network is needed.
+    const ProbeAdapter = class DelegationEntryProbeAdapter extends api.LlmAdapter {
+      async listModels(provider) {
+        return [{ provider, id: MODEL, name: MODEL, description: 'delegation-entry isolated local mock' }]
+      }
+      async resolveModel(provider, model) {
+        if (model !== MODEL) throw new Error('delegation-entry probe has no model ' + JSON.stringify(model))
+        return {
+          provider, id: model, name: model, context: { contextWindow: 131072 },
+          reasoning: { efforts: [{ id: 'low', name: 'low' }], defaultEffort: 'low' },
+        }
+      }
+      async *stream(options) {
+        if (options?.provider !== MOCK_PROVIDER) throw new Error('delegation-entry probe received non-local provider ' + JSON.stringify(options?.provider))
+        const sessionId = typeof options?.sessionId === 'string' ? options.sessionId : null
+        const tools = toolNamesOf(options?.tools)
+        const system = typeof options?.system === 'string' ? options.system : ''
+        const messages = JSON.stringify(options?.messages ?? [])
+        const call = {
+          index: mockCalls.length,
+          sessionId,
+          tools,
+          hasSystem: system.length > 0,
+          prompt: system + '\n' + messages,
+          messages,
+          isParentHandler: sessionId !== null && handlers.has(sessionId),
+        }
+        mockCalls.push(call)
+        const handler = sessionId === null ? undefined : handlers.get(sessionId)
+        if (handler !== undefined) {
+          const n = handler.calls
+          handler.calls += 1
+          handler.records.push(call)
+          yield* handler.fn({ options, call, n, sessionId })
+          return
+        }
+        // Delegated child turn: deterministic final text keyed by a marker in
+        // its task prompt. A gate can deliberately hold one child running.
+        for (const forbidden of forbiddenChildMarkers) {
+          if (call.prompt.includes(forbidden)) unexpectedChildCalls.push({ sessionId, forbidden })
+        }
+        let matched
+        for (const [marker, spec] of childPrompts) {
+          if (call.prompt.includes(marker)) { matched = { marker, ...spec }; break }
+        }
+        if (matched === undefined) {
+          unexpectedChildCalls.push({ sessionId, marker: null })
+          yield* emitText('DE_UNEXPECTED_CHILD ' + String(sessionId))
+          return
+        }
+        if (matched.gate !== undefined) await withTimeout(matched.gate.promise, 60_000, 'held child gate')
+        yield* emitText(matched.reply)
+      }
+    }
+
+    offAdapterGuard = addTeardown(ctx.on('llm/stream', (options, next) => {
+      const provider = typeof options?.provider === 'string' ? options.provider : ''
+      const hasPurpose = typeof options?.purpose === 'string' && options.purpose.length > 0
+      if (provider === MOCK_PROVIDER && !hasPurpose && api.isAgentLoopRequest(options)) return next()
+      return (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'DELEGATION_ENTRY_PROBE_BLOCKED', message: 'delegation-entry probe blocked a non-local or auxiliary request' } } }
+      })()
+    }, { global: true, prepend: true }))
+
+    adapterHandle = llm.registerAdapter([MOCK_PROVIDER], new ProbeAdapter())
+    offGuard = typeof adapterHandle === 'function'
+      ? addTeardown(adapterHandle)
+      : (typeof adapterHandle?.dispose === 'function' ? addTeardown(() => adapterHandle.dispose()) : undefined)
+
+    // ── 1. Native normal explicit spawn ────────────────────────────────
+    await scenario('native-normal', async (details) => {
+      const sessionId = 'de-entry-native-normal-' + id
+      const handle = await createAgent(sessionId, 'native-normal')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_NATIVE_NORMAL_' + id
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_NATIVE_NORMAL_' + id)
+      const state = { toolCallId: null }
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          expect(call.tools.includes('orchestrator'), 'native normal: parent first step lacks orchestrator')
+          state.toolCallId = 'de-native-normal-call-' + randomUUID()
+          yield* emitToolCall(state.toolCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_NATIVE_NORMAL_' + id,
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_NATIVE_NORMAL_' + id)
+      })
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native normal orchestrator registration')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const resultIndex = observed.results.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_NATIVE_NORMAL_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'native normal: parent final model call')
+        await idle(parent)
+        const callId = state.toolCallId
+        expect(typeof callId === 'string' && callId.length > 0, 'native normal: no host call id recorded')
+        const callEvents = sessionEventsSince(sessionId, eventIndex, 'tool/call').filter(event => event.data?.callId === callId && event.data?.name === 'orchestrator')
+        expectCount(callEvents, 1, 'native normal host tool/call')
+        checkEnteredCall(sessionId, callId, callId, 'native', evIndex, startIndex)
+        const resultEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === callId)
+        expect(resultEvent !== undefined && sessionEventText(resultEvent).includes('DE_CHILD_DONE_NATIVE_NORMAL_' + id),
+          'native normal: child completion text not in parent tool result')
+        const records = evidenceFor(sessionId, callId, evIndex)
+        expect(evidenceOfType(records, 'dispatch.requested', { callId }).length === 1, 'native normal: expected one dispatch.requested')
+        expect(observed.evidence.slice(evIndex).filter(record => record.type === 'entry.surface' && record.layer === 'native' && record.state === 'own').length > 0,
+          'native normal: no native own entry.surface proof observed')
+        details.checks = {
+          oneEntryObserved: true,
+          oneRequested: true,
+          oneStart: startsForParent(sessionId, startIndex).length,
+          oneHostToolCall: callEvents.length,
+          resultHasChildCompletion: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'native normal unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+        if (h.records.length < 2) failures.push('native normal: parent model did not continue after child completion')
+      } finally {
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 2. Official PTC normal explicit spawn ──────────────────────────
+    await scenario('ptc-normal', async (details) => {
+      const sessionId = 'de-entry-ptc-normal-' + id
+      plannedPtc.add(sessionId)
+      const handle = await createAgent(sessionId, 'ptc-normal')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_PTC_NORMAL_' + id
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_PTC_NORMAL_' + id)
+      const state = { outerCallId: null, innerId: null, hostDispatch: null, startEvent: null, outerEvent: null }
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          expect(call.tools.includes('run_code') && !call.tools.includes('orchestrator'),
+            'ptc normal: first step tools = ' + JSON.stringify(call.tools))
+          state.outerCallId = 'de-ptc-normal-outer-' + randomUUID()
+          const args = { role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_PTC_NORMAL_' + id }
+          const code = ['const r = await tools.orchestrator(' + JSON.stringify(args) + ')', 'inspect(r)'].join('\n')
+          yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry probe PTC normal' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_PTC_NORMAL_' + id)
+      })
+      try {
+        const names = toolNamesFor(parent)
+        expect(names.length === 1 && names[0] === 'run_code', 'ptc normal: visible root tools = ' + JSON.stringify(names))
+        try {
+          const bindings = ptcRegistry.bindings(parent).map(tool => tool.name)
+          expect(bindings.includes('orchestrator'), 'ptc normal: official root has no orchestrator binding: ' + JSON.stringify(bindings))
+        } catch (error) { failures.push('ptc normal bindings read: ' + errorMessage(error)) }
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const resultIndex = observed.results.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_PTC_NORMAL_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'ptc normal: parent final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const outerToolCall = sessionEventsSince(sessionId, eventIndex, 'tool/call')
+          .find(event => event.data?.name === 'run_code' && event.data?.callId === outerCallId)
+        expect(outerToolCall !== undefined, 'ptc normal: host run_code tool/call missing')
+        const dispatchStarts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        const dispatches = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        expect(dispatchStarts.length === 1, 'ptc normal: expected one PTC dispatch-start, got ' + dispatchStarts.length)
+        expect(dispatches.length === 1, 'ptc normal: expected one PTC dispatch, got ' + dispatches.length)
+        const innerId = dispatchStarts[0]?.data?.subCallId
+        expect(typeof innerId === 'string' && innerId.length > 0 && innerId !== outerCallId, 'ptc normal: missing distinct inner subCallId')
+        expect(dispatchStarts[0]?.data?.parentCallId === outerCallId && dispatchStarts[0]?.data?.rootCallId === outerCallId,
+          'ptc normal: PTC start parent/root ids do not equal the host outer call id')
+        expect(dispatches[0]?.data?.subCallId === innerId, 'ptc normal: PTC settle subCallId differs from its start')
+        expect(dispatches[0]?.data?.isError === false, 'ptc normal: inner orchestrator dispatch was an error')
+        const outerResultEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResultEvent !== undefined && outerResultEvent.data?.message?.isError !== true,
+          'ptc normal: outer run_code did not settle successfully')
+        checkEnteredCall(sessionId, innerId, outerCallId, 'ptc-inner', evIndex, startIndex)
+        const records = evidenceFor(sessionId, innerId, evIndex)
+        const sessionEvidence = observed.evidence.slice(evIndex).filter(record => record.sessionId === sessionId || record.sessionId === undefined)
+        const observation = evidenceOfType(sessionEvidence, 'entry.observation', { rootCallId: outerCallId })
+        expectCount(observation, 1, 'ptc normal entry.observation')
+        if (observation[0] !== undefined) {
+          expect(observation[0].state === 'called' && observation[0].layer === 'ptc-outer',
+            'ptc normal entry.observation fields: ' + evidenceSummary(observation[0]))
+          expect(observation[0].sessionId === sessionId, 'ptc normal entry.observation sessionId mismatch')
+        }
+        expect(evidenceOfType(records, 'entry.observed', { callId: outerCallId }).length === 0,
+          'ptc normal: outer run_code was incorrectly recorded as an entered orchestrator call')
+        expect(evidenceOfType(records, 'dispatch.requested', { callId: outerCallId }).length === 0,
+          'ptc normal: outer run_code was incorrectly treated as a dispatch request')
+        const innerHostResult = hostResultOf(sessionId, innerId)
+        expect(innerHostResult !== undefined && innerHostResult.nested === true, 'ptc normal: no nested tools/result record for the inner call')
+        expect(innerHostResult?.value?.status === 'completed', 'ptc normal: inner orchestrator did not return completed')
+        details.outerCallId = outerCallId
+        details.innerCallId = innerId
+        details.hostSubCallId = dispatchStarts[0]?.data?.subCallId
+        details.checks = {
+          oneRequested: evidenceOfType(records, 'dispatch.requested', { callId: innerId }).length,
+          oneStart: startsForParent(sessionId, startIndex).length,
+          oneInnerDispatchStart: dispatchStarts.length,
+          outerSuccessIsNotStart: true,
+          outerResultIsError: outerResultEvent?.data?.message?.isError === true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'ptc normal unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+        if (h.records.length < 2) failures.push('ptc normal: parent model did not continue after outer result')
+      } finally {
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 3. Native P2 invalid then valid ────────────────────────────────
+    await scenario('native-p2', async (details) => {
+      const sessionId = 'de-entry-native-p2-' + id
+      const handle = await createAgent(sessionId, 'native-p2')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_NATIVE_P2_' + id
+      const invalidPrompt = 'DE_INVALID_PROMPT_MUST_NOT_START_' + id
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_NATIVE_P2_' + id)
+      forbiddenChildMarkers.push(invalidPrompt)
+      const state = { invalidCallId: null, validCallId: null }
+      const h = addHandler(sessionId, async function* ({ n }) {
+        if (n === 0) {
+          state.invalidCallId = 'de-native-p2-invalid-' + randomUUID()
+          yield* emitToolCall(state.invalidCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: invalidPrompt,
+            childId: 'de-not-a-real-child-' + id, description: 'DE_NATIVE_P2_INVALID_' + id,
+          })
+          return
+        }
+        if (n === 1) {
+          state.validCallId = 'de-native-p2-valid-' + randomUUID()
+          yield* emitToolCall(state.validCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_NATIVE_P2_VALID_' + id,
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_NATIVE_P2_' + id)
+      })
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native p2 orchestrator registration')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_NATIVE_P2_' + id)
+        await waitFor(() => h.calls >= 3, FLOW_TIMEOUT_MS, 'native p2: parent final model call')
+        await idle(parent)
+        const invalidId = state.invalidCallId
+        const validId = state.validCallId
+        const invalidHost = hostResultOf(sessionId, invalidId)
+        expect(invalidHost !== undefined && invalidHost.isError === false, 'native p2: invalid call host result missing/errored')
+        const invalidValue = invalidHost?.value
+        expect(invalidValue?.status === 'failed' && invalidValue?.code === 'INVALID_ARGUMENT'
+          && invalidValue?.field === 'childId' && typeof invalidValue?.nextAction === 'string' && invalidValue.nextAction.length > 0,
+        'native p2: invalid result contract mismatch: ' + JSON.stringify(invalidValue))
+        const invalidText = sessionEventText(sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === invalidId))
+        expect(invalidText.includes('Delegation failed (INVALID_ARGUMENT)') && invalidText.includes('Field: childId')
+          && invalidText.includes('Next action: ' + String(invalidValue?.nextAction)),
+        'native p2: invalid rendered result lacks code/field/nextAction')
+        const invalidRecords = evidenceFor(sessionId, invalidId, evIndex)
+        checkEnteredCall(sessionId, invalidId, invalidId, 'native', evIndex, startIndex, { requireNotDispatched: true })
+        expect(evidenceOfType(invalidRecords, 'dispatch.requested', { callId: invalidId }).length === 0,
+          'native p2: invalid call produced a dispatch request')
+        checkEnteredCall(sessionId, validId, validId, 'native', evIndex, startIndex)
+        expect(startsForParent(sessionId, startIndex).length === 1, 'native p2: expected exactly one start after correction')
+        expect(evidenceOfType(evidenceFor(sessionId, validId, evIndex), 'dispatch.requested', { callId: validId }).length === 1,
+          'native p2: valid call did not produce exactly one request')
+        expect(observed.ends.filter(info => info.parentSessionId === sessionId).length <= 1,
+          'native p2: unexpected extra child end count')
+        details.invalid = { code: invalidValue?.code, field: invalidValue?.field, nextAction: typeof invalidValue?.nextAction === 'string' }
+        details.checks = { invalidStarts: 0, starts: startsForParent(sessionId, startIndex).length, modelCallCount: h.calls }
+        expect(unexpectedChildCalls.length === 0, 'native p2 unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+      } finally {
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 4. PTC P2 + multiple inner ids + caught host guard rejection ───
+    await scenario('ptc-p2-multi-caught-guard', async (details) => {
+      const sessionId = 'de-entry-ptc-p2-' + id
+      plannedPtc.add(sessionId)
+      const handle = await createAgent(sessionId, 'ptc-p2')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_PTC_P2_' + id
+      const invalidPrompt = 'DE_INVALID_PTC_PROMPT_MUST_NOT_START_' + id
+      const guardPrompt = 'DE_GUARD_PROMPT_MUST_NOT_START_' + id
+      const guardDescription = 'DE_GUARD_DESCRIPTION_' + id
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_PTC_P2_' + id)
+      forbiddenChildMarkers.push(invalidPrompt, guardPrompt)
+      const state = { outerCallId: null, innerIds: [], programCode: '' }
+      let guardOff
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc p2: tools not PTC-only: ' + JSON.stringify(call.tools))
+          state.outerCallId = 'de-ptc-p2-outer-' + randomUUID()
+          const guardArgs = { role: 'explorer', intent: 'spawn', prompt: guardPrompt, description: guardDescription }
+          const invalidArgs = {
+            role: 'explorer', intent: 'spawn', prompt: invalidPrompt,
+            childId: 'de-not-a-real-child-' + id, description: 'DE_PTC_P2_INVALID_' + id,
+          }
+          const validArgs = { role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_PTC_P2_VALID_' + id }
+          const lines = [
+            "let guardState = 'not-caught'",
+            'try {',
+            '  await tools.orchestrator(' + JSON.stringify(guardArgs) + ')',
+            '} catch (error) {',
+            "  guardState = 'caught'",
+            '}',
+            'inspect({ guardState })',
+            'const invalid = await tools.orchestrator(' + JSON.stringify(invalidArgs) + ')',
+            'inspect(invalid)',
+            'const valid = await tools.orchestrator(' + JSON.stringify(validArgs) + ')',
+            'inspect(valid)',
+          ]
+          state.programCode = lines.join('\n')
+          yield* emitToolCall(state.outerCallId, 'run_code', { code: state.programCode, description: 'delegation-entry PTC P2 multi/caught' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_PTC_P2_' + id)
+      })
+      try {
+        guardOff = ctx.tools.guard((exec) => {
+          try {
+            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.agent?.session?.id !== sessionId) return undefined
+            if (exec?.arguments?.description !== guardDescription) return undefined
+            return GUARD_MESSAGE
+          } catch {
+            return undefined
+          }
+        })
+        expect(typeof guardOff === 'function', 'ptc p2: host guard disposer unavailable')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_PTC_P2_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'ptc p2: parent final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const outerResultEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResultEvent !== undefined, 'ptc p2: outer run_code tool/result missing')
+        expect(outerResultEvent?.data?.message?.isError !== true, 'ptc p2: outer run_code failed even though program catches the rejection')
+        const starts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        expect(starts.length === 3, 'ptc p2: expected 3 inner dispatch starts, got ' + starts.length)
+        expect(settles.length === 3, 'ptc p2: expected 3 inner dispatch settles, got ' + settles.length)
+        const innerIds = starts.map(event => event.data?.subCallId)
+        expect(new Set(innerIds).size === 3 && innerIds.every(value => typeof value === 'string' && value.length > 0 && value !== outerCallId),
+          'ptc p2: inner ids are missing/distinctness violated: ' + JSON.stringify(innerIds))
+        state.innerIds = innerIds
+        const [guardId, invalidId, validId] = innerIds
+        if (guardId !== undefined) {
+          const guardHost = hostResultOf(sessionId, guardId)
+          expect(guardHost !== undefined && guardHost.isError === true, 'ptc p2: guarded host result missing or not an error')
+          expect(guardHost?.errorMessage === GUARD_MESSAGE, 'ptc p2: guard host error message was not the probe guard reason')
+          expect(guardHost?.errorCode === null || guardHost?.errorCode === undefined
+            || (typeof guardHost.errorCode === 'string' && guardHost.errorCode !== 'APPROVAL_REJECTED'),
+          'ptc p2: guard should not fabricate a structured approval code: ' + String(guardHost?.errorCode))
+          const guardRecords = evidenceFor(sessionId, guardId, evIndex)
+          expect(evidenceOfType(guardRecords, 'entry.observed', { callId: guardId }).length === 0,
+            'ptc p2: guarded call incorrectly entered the orchestrator body')
+          const guardResult = evidenceOfType(guardRecords, 'entry.result', { callId: guardId })
+          expectCount(guardResult, 1, 'ptc p2 guarded entry.result')
+          if (guardResult[0] !== undefined) {
+            // The plugin's closed structured-code whitelist cannot label an
+            // unstructured guard denial as blocked; the host proof stays in the
+            // session/tool result, never invented by the evidence channel.
+            expect(guardResult[0].layer === 'ptc-inner' && guardResult[0].rootCallId === outerCallId,
+              'ptc p2: guarded entry.result layer/root mismatch: ' + evidenceSummary(guardResult[0]))
+            expect(guardResult[0].state === 'unknown',
+              'ptc p2: unclassified guard denial must remain unknown, not returned/failed/blocked: ' + evidenceSummary(guardResult[0]))
+          }
+          expect(evidenceOfType(guardRecords, 'dispatch.requested', { callId: guardId }).length === 0,
+            'ptc p2: guarded call produced a dispatch request')
+        }
+        if (invalidId !== undefined) {
+          const invalidHost = hostResultOf(sessionId, invalidId)
+          expect(invalidHost !== undefined && invalidHost.isError === false, 'ptc p2: invalid inner host result missing')
+          expect(invalidHost?.value?.status === 'failed' && invalidHost?.value?.code === 'INVALID_ARGUMENT'
+            && invalidHost?.value?.field === 'childId' && typeof invalidHost?.value?.nextAction === 'string',
+          'ptc p2: invalid inner result contract mismatch: ' + JSON.stringify(invalidHost?.value))
+          const invalidRecords = evidenceFor(sessionId, invalidId, evIndex)
+          checkEnteredCall(sessionId, invalidId, outerCallId, 'ptc-inner', evIndex, startIndex, { requireNotDispatched: true })
+          const invalidSettle = settles.find(event => event.data?.subCallId === invalidId)
+          const settleText = contentText(invalidSettle?.data?.content)
+          expect(settleText.includes('Delegation failed (INVALID_ARGUMENT)') && settleText.includes('Field: childId')
+            && settleText.includes('Next action: ' + String(invalidHost?.value?.nextAction)),
+          'ptc p2: inner dispatch content lacks code/field/nextAction')
+        }
+        if (validId !== undefined) {
+          checkEnteredCall(sessionId, validId, outerCallId, 'ptc-inner', evIndex, startIndex)
+          const validRecords = evidenceFor(sessionId, validId, evIndex)
+          expect(evidenceOfType(validRecords, 'dispatch.requested', { callId: validId }).length === 1,
+            'ptc p2: corrected call did not produce exactly one request')
+          expect(validRecords.filter(record => record.type === 'dispatch.requested').length === 1,
+            'ptc p2: more than one dispatch request exists in this PTC flow')
+        }
+        const records = observed.evidence.slice(evIndex)
+        const p2SessionEvidence = observed.evidence.slice(evIndex).filter(record => record.sessionId === sessionId || record.sessionId === undefined)
+        const outerObservation = evidenceOfType(p2SessionEvidence, 'entry.observation', { rootCallId: outerCallId })
+        expectCount(outerObservation, 1, 'ptc p2 entry.observation')
+        if (outerObservation[0] !== undefined) {
+          expect(outerObservation[0].state === 'called' && outerObservation[0].layer === 'ptc-outer',
+            'ptc p2 entry.observation fields: ' + evidenceSummary(outerObservation[0]))
+        }
+        expect(evidenceOfType(p2SessionEvidence, 'entry.observed', { callId: outerCallId }).length === 0,
+          'ptc p2: outer call id was recorded as entered')
+        expect(startsForParent(sessionId, startIndex).length === 1, 'ptc p2: expected one real start after invalid/guard')
+        details.innerCallIds = innerIds
+        details.checks = {
+          innerDispatchStarts: starts.length,
+          innerDistinctIds: new Set(innerIds).size,
+          outerSuccess: true,
+          starts: startsForParent(sessionId, startIndex).length,
+          oneDispatchRequestedInFlow: records.filter(record => record.type === 'dispatch.requested').length,
+          guardEvidenceState: guardId === undefined ? null : evidenceOfType(evidenceFor(sessionId, guardId, evIndex), 'entry.result')[0]?.state ?? null,
+          caughtRejection: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'ptc p2 unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+      } finally {
+        if (typeof guardOff === 'function') {
+          try { guardOff() } catch (error) { failures.push('ptc p2 guard dispose: ' + errorMessage(error)) }
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 5. PTC effective binding missing (safe fixture on the official root) ──
+    await scenario('ptc-missing-binding-fixture', async (details) => {
+      const sessionId = 'de-entry-ptc-missing-' + id
+      plannedPtc.add(sessionId)
+      const handle = await createAgent(sessionId, 'ptc-missing')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const marker = 'DE_MISSING_BINDING_ABSENT_' + id
+      const state = { outerCallId: null }
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc missing: tools not PTC-only')
+          state.outerCallId = 'de-ptc-missing-outer-' + randomUUID()
+          const lines = [
+            "let bindingState = 'present'",
+            'try {',
+            "  if (tools['orchestrator'] === undefined) bindingState = 'absent'",
+            '} catch (error) {',
+            "  bindingState = 'absent-threw'",
+            '}',
+            "inspect({ bindingState, marker: " + JSON.stringify(marker) + ' })',
+          ]
+          yield* emitToolCall(state.outerCallId, 'run_code', { code: lines.join('\n'), description: 'delegation-entry PTC missing binding fixture' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_PTC_MISSING_' + id)
+      })
+      const hadOwnBindings = Object.hasOwn(ptcRegistry, 'bindings')
+      const originalBindings = ptcRegistry.bindings
+      const hadOwnBindingMethod = Object.hasOwn(ptcRegistry, 'binding')
+      const originalBindingMethod = ptcRegistry.binding
+      try {
+        await waitFor(() => {
+          try { return ptcRegistry.bindings(parent).some(tool => tool.name === 'orchestrator') } catch { return false }
+        }, SETTLE_TIMEOUT_MS, 'ptc missing: initial orchestrator binding')
+        // The host has no public per-binding withdrawal API. Keep the real
+        // official registry/root and remove the effective binding only for
+        // this fixture Agent in its public bindings view and program lookup.
+        // This drives the real SDK, program bindings, and classifier from one
+        // place while leaving every other Agent's bindings untouched.
+        ptcRegistry.bindings = function (scope, toolStep) {
+          const list = originalBindings.call(this, scope, toolStep)
+          const scopeSession = scope?.session?.id
+          const stepSession = toolStep?.agent?.session?.id
+          if (scopeSession !== sessionId && stepSession !== sessionId) return list
+          return list.filter(tool => tool.name !== 'orchestrator')
+        }
+        ptcRegistry.binding = function (name, scope, toolStep) {
+          const scopeSession = scope?.session?.id
+          const stepSession = toolStep?.agent?.session?.id
+          if (name === 'orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return undefined
+          return originalBindingMethod.call(this, name, scope, toolStep)
+        }
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_PTC_MISSING_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'ptc missing: parent final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const outerResult = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResult !== undefined && outerResult.data?.message?.isError !== true,
+          'ptc missing: outer run_code did not succeed with the missing-binding probe')
+        const outerText = sessionEventText(outerResult)
+        expect(outerText.includes('absent') && outerText.includes(marker) && !outerText.includes('DE_UNEXPECTED_CHILD'),
+          'ptc missing: program output did not report the absent binding: ' + outerText.slice(0, 600))
+        expect(sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start').length === 0,
+          'ptc missing: an inner dispatch start exists despite the missing binding')
+        expect(sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch').length === 0,
+          'ptc missing: an inner dispatch settle exists despite the missing binding')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'ptc missing: a subagent start exists')
+        const records = evidenceFor(sessionId, outerCallId, evIndex)
+        const observations = evidenceOfType(records, 'entry.observation', { rootCallId: outerCallId })
+        expectCount(observations, 1, 'ptc missing entry.observation')
+        if (observations[0] !== undefined) {
+          expect(observations[0].state === 'no-call' && observations[0].layer === 'ptc-outer',
+            'ptc missing entry.observation fields: ' + evidenceSummary(observations[0]))
+          expect(observations[0].sessionId === sessionId, 'ptc missing entry.observation sessionId mismatch')
+        }
+        expect(observed.evidence.slice(evIndex).filter(record => record.type === 'entry.observed').length === 0,
+          'ptc missing: entry.observed emitted without an inner call')
+        const missingSurface = observed.evidence.slice(evIndex).filter(record => record.type === 'entry.surface'
+          && record.layer === 'ptc-inner' && record.state === 'missing')
+        expect(missingSurface.length >= 1, 'ptc missing: no entry.surface missing proof emitted')
+        expect(h.records[0]?.prompt.includes('effective bindings do not include this plugin') === true,
+          'ptc missing: prompt did not carry the missing-binding guidance')
+        expect(!/You can hand self-contained tasks to specialist subagents/.test(h.records[0]?.prompt ?? '')
+          && !/verified `orchestrator` binding/.test(h.records[0]?.prompt ?? '')
+          && /do not call an unverified binding/.test(h.records[0]?.prompt ?? ''),
+          'ptc missing: prompt guidance recommended an unavailable binding')
+        details.surface = missingSurface.slice(0, 2)
+        details.checks = {
+          promptHasMissingGuidance: true,
+          outerSucceeded: true,
+          noInnerDispatch: true,
+          observationState: observations[0]?.state ?? null,
+          starts: startsForParent(sessionId, startIndex).length,
+        }
+        expect(unexpectedChildCalls.length === 0, 'ptc missing unexpected child calls')
+      } finally {
+        if (hadOwnBindings) ptcRegistry.bindings = originalBindings
+        else delete ptcRegistry.bindings
+        if (hadOwnBindingMethod) ptcRegistry.binding = originalBindingMethod
+        else delete ptcRegistry.binding
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 6. PTC effective binding same-name conflict (safe fixture) ─────
+    await scenario('ptc-conflict-binding-fixture', async (details) => {
+      const sessionId = 'de-entry-ptc-conflict-' + id
+      plannedPtc.add(sessionId)
+      const handle = await createAgent(sessionId, 'ptc-conflict')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const state = { outerCallId: null, foreignHits: 0 }
+      const foreign = defineTool({
+        name: 'orchestrator',
+        description: 'DE delegation-entry probe foreign same-name orchestrator fixture; not dsh-auto-slim',
+        parameters: { marker: { type: 'string', description: 'probe marker' } },
+        output: {
+          schema: { type: 'json' },
+          render(_args, value) {
+            return [{ type: 'text', text: 'DE_FOREIGN_ORCHESTRATOR_RESULT ' + JSON.stringify(value) }]
+          },
+        },
+        async execute(args) {
+          state.foreignHits += 1
+          return { foreign: true, marker: typeof args?.marker === 'string' ? args.marker : null }
+        },
+      })
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc conflict: tools not PTC-only')
+          state.outerCallId = 'de-ptc-conflict-outer-' + randomUUID()
+          const args = { marker: 'DE_CONFLICT_MARKER_' + id }
+          const lines = [
+            'const r = await tools.orchestrator(' + JSON.stringify(args) + ')',
+            'inspect(r)',
+          ]
+          yield* emitToolCall(state.outerCallId, 'run_code', { code: lines.join('\n'), description: 'delegation-entry PTC conflict fixture' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_PTC_CONFLICT_' + id)
+      })
+      const hadOwnBindings = Object.hasOwn(ptcRegistry, 'bindings')
+      const originalBindings = ptcRegistry.bindings
+      const hadOwnBindingMethod = Object.hasOwn(ptcRegistry, 'binding')
+      const originalBindingMethod = ptcRegistry.binding
+      try {
+        await waitFor(() => {
+          try { return ptcRegistry.bindings(parent).some(tool => tool.name === 'orchestrator') } catch { return false }
+        }, SETTLE_TIMEOUT_MS, 'ptc conflict: initial orchestrator binding')
+        // Same safety boundary as the missing fixture: override only this
+        // fixture Agent's effective public binding view and program lookup in
+        // the real official PTC registry. The classifier's live and pinned
+        // views both resolve the foreign definition, as do the generated SDK
+        // and the actual PTC dispatch pipeline below.
+        ptcRegistry.bindings = function (scope, toolStep) {
+          const list = originalBindings.call(this, scope, toolStep)
+          const scopeSession = scope?.session?.id
+          const stepSession = toolStep?.agent?.session?.id
+          if (scopeSession !== sessionId && stepSession !== sessionId) return list
+          return list.map(tool => tool.name === 'orchestrator' ? foreign : tool)
+        }
+        ptcRegistry.binding = function (name, scope, toolStep) {
+          const scopeSession = scope?.session?.id
+          const stepSession = toolStep?.agent?.session?.id
+          if (name === 'orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return foreign
+          return originalBindingMethod.call(this, name, scope, toolStep)
+        }
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_PTC_CONFLICT_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'ptc conflict: parent final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const outerResult = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResult !== undefined && outerResult.data?.message?.isError !== true,
+          'ptc conflict: outer run_code failed')
+        const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        expect(settles.length === 1, 'ptc conflict: expected one inner dispatch settle, got ' + settles.length)
+        const innerId = settles[0]?.data?.subCallId
+        expect(typeof innerId === 'string' && innerId.length > 0 && innerId !== outerCallId, 'ptc conflict: inner subCallId missing')
+        expect(settles[0]?.data?.isError === false, 'ptc conflict: foreign binding did not succeed')
+        expect(state.foreignHits === 1, 'ptc conflict: foreign fixture body did not run exactly once, got ' + state.foreignHits)
+        expect(contentText(settles[0]?.data?.content).includes('DE_FOREIGN_ORCHESTRATOR_RESULT'),
+          'ptc conflict: foreign fixture result missing from inner dispatch content')
+        const records = evidenceFor(sessionId, innerId, evIndex)
+        expect(evidenceOfType(records, 'entry.observed', { callId: innerId }).length === 0,
+          'ptc conflict: foreign bound call incorrectly marked as entered plugin body')
+        const innerResult = evidenceOfType(records, 'entry.result', { callId: innerId })
+        if (innerResult.length > 0) {
+          expect(innerResult[0].state !== 'returned' && innerResult[0].state !== 'failed',
+            'ptc conflict: foreign result was misattributed to the plugin body: ' + evidenceSummary(innerResult[0]))
+        }
+        expect(evidenceOfType(records, 'dispatch.requested', { callId: innerId }).length === 0,
+          'ptc conflict: foreign inner call produced a dispatch request')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'ptc conflict: a subagent start occurred')
+        const conflicts = observed.evidence.slice(evIndex).filter(record => record.type === 'entry.surface'
+          && record.layer === 'ptc-inner' && record.state === 'conflict')
+        expect(conflicts.length >= 1, 'ptc conflict: no entry.surface conflict proof emitted')
+        expect(h.records[0]?.prompt.includes('same-name conflict') || h.records[0]?.prompt.includes('different definition'),
+          'ptc conflict: prompt did not carry the conflict guidance')
+        details.surface = conflicts.slice(0, 2)
+        details.checks = {
+          promptHasConflictGuidance: true,
+          foreignHits: state.foreignHits,
+          enteredPluginBody: false,
+          starts: startsForParent(sessionId, startIndex).length,
+          innerDispatchSettles: settles.length,
+        }
+        expect(unexpectedChildCalls.length === 0, 'ptc conflict unexpected child calls')
+      } finally {
+        if (hadOwnBindings) ptcRegistry.bindings = originalBindings
+        else delete ptcRegistry.bindings
+        if (hadOwnBindingMethod) ptcRegistry.binding = originalBindingMethod
+        else delete ptcRegistry.binding
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 7. Held declared tool snapshot + tools change + running task ──
+    await scenario('stale-snapshot-running-task', async (details) => {
+      const sessionId = 'de-entry-stale-' + id
+      const handle = await createAgent(sessionId, 'stale-snapshot')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_STALE_BACKGROUND_' + id
+      const childGate = deferred()
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_STALE_BACKGROUND_' + id, childGate)
+      forbiddenChildMarkers.push('DE_STALE_SHOULD_NOT_START_' + id)
+      const state = {
+        backgroundCallId: null,
+        staleCallId: null,
+        step2Entered: deferred(),
+        step2Release: deferred(),
+        step2SnapshotDeclarations: null,
+        childId: null,
+        taskId: null,
+        afterCalls: [],
+        reenabledCallObserved: false,
+      }
+      let ownedBefore = null
+      let progressBefore = null
+      let progressAfterDisable = null
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n === 0) {
+          state.backgroundCallId = 'de-stale-bg-' + randomUUID()
+          yield* emitToolCall(state.backgroundCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker,
+            description: 'DE_STALE_BACKGROUND_' + id, waitMode: 'background',
+          })
+          return
+        }
+        if (n === 1) {
+          // This model step started before config changes: capture the exact
+          // declared root entries the host's AgentLoop admitted for it.
+          const tools = getAgentTools(parent)
+          const step = ToolStep.capture(tools, parent)
+          state.step2SnapshotDeclarations = step.declarations.map(tool => tool.name)
+          state.step2Entered.resolve()
+          await state.step2Release.promise
+          state.staleCallId = 'de-stale-call-' + randomUUID()
+          yield* emitToolCall(state.staleCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: 'DE_STALE_SHOULD_NOT_START_' + id,
+            description: 'DE_STALE_STALE_CALL_' + id,
+          })
+          return
+        }
+        state.afterCalls.push({ index: n, tools: call.tools, prompt: call.prompt })
+        if (call.tools.includes('orchestrator')) state.reenabledCallObserved = true
+        yield* emitText('DE_PARENT_FINAL_STALE_' + id + '_' + n)
+      })
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: initial orchestrator registration')
+        ownedBefore = getTool(parent, 'orchestrator')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const resultIndex = observed.results.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_STALE_' + id)
+        await withTimeout(state.step2Entered.promise, FLOW_TIMEOUT_MS, 'stale: second model step entry')
+        expect(state.step2SnapshotDeclarations?.includes('orchestrator') === true,
+          'stale: held model step snapshot lacks orchestrator: ' + JSON.stringify(state.step2SnapshotDeclarations))
+        const backgroundResult = hostResultOf(sessionId, state.backgroundCallId)
+        const receipt = backgroundResult?.value
+        expect(receipt?.status === 'accepted', 'stale: initial background spawn receipt not accepted: ' + JSON.stringify(receipt))
+        state.childId = receipt?.childId ?? null
+        state.taskId = receipt?.taskId ?? null
+        expect(typeof state.childId === 'string' && state.childId.length > 0, 'stale: background receipt lacks childId')
+        expect(typeof state.taskId === 'string' && state.taskId.length > 0, 'stale: background receipt lacks taskId')
+        expect(startsForParent(sessionId, startIndex).length === 1, 'stale: initial background spawn did not start exactly once')
+        const preSnapshot = await progressTracker.snapshot(sessionId)
+        progressBefore = preSnapshot.items
+        expect(progressBefore.some(item => item.stage === 'running'), 'stale: background task is not visibly running before disable: ' + JSON.stringify(progressBefore))
+        const beforeChangeCount = observed.changes.length
+        settings.setSession(sessionId, { enabled: false })
+        await waitFor(() => getTool(parent, 'orchestrator') === undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator removed after session disable')
+        await delay(40)
+        const settledChangeCount = observed.changes.length
+        await delay(120)
+        expect(observed.changes.length === settledChangeCount, 'stale: tool change review did not settle after disable')
+        expect(state.step2SnapshotDeclarations?.includes('orchestrator') === true, 'stale: captured step snapshot mutated during disable')
+        progressAfterDisable = (await progressTracker.snapshot(sessionId)).items
+        expect(isDeepStrictEqual(progressAfterDisable, progressBefore),
+          'stale: existing task progress changed after tool surface change: ' + JSON.stringify({ before: progressBefore, after: progressAfterDisable }))
+        const runningAfterDisable = progressAfterDisable.find(item => item.stage === 'running')
+        expect(runningAfterDisable !== undefined, 'stale: running task disappeared after tool surface change')
+        const taskEvidenceBeforeStale = observed.evidence.slice(evIndex).filter(record => record.taskId === state.taskId)
+        // Release the held model step so it executes its stale orchestrator call.
+        state.step2Release.resolve()
+        await waitFor(() => h.calls >= 3, FLOW_TIMEOUT_MS, 'stale: following model step after stale result')
+        await idle(parent)
+        const staleId = state.staleCallId
+        const staleHost = hostResultOf(sessionId, staleId)
+        expect(staleHost !== undefined && staleHost.isError === true, 'stale: stale call did not produce a host error result')
+        expect(staleHost?.errorCode === 'UNKNOWN_TOOL', 'stale: stale host result code = ' + String(staleHost?.errorCode))
+        const staleRecords = evidenceFor(sessionId, staleId, evIndex)
+        expect(evidenceOfType(staleRecords, 'entry.observed', { callId: staleId }).length === 0,
+          'stale: stale call entered the orchestrator body')
+        const staleResults = evidenceOfType(staleRecords, 'entry.result', { callId: staleId })
+        if (staleResults.length > 0) {
+          expect(staleResults.length === 1 && staleResults[0].state === 'unavailable' && staleResults[0].reason === 'UNKNOWN_TOOL',
+            'stale: stale entry.result not unavailable/UNKNOWN_TOOL: ' + staleResults.map(evidenceSummary).join(' | '))
+          expect(staleResults[0].layer === 'native' && staleResults[0].rootCallId === staleId,
+            'stale: stale entry.result layer/root mismatch')
+        } else {
+          failures.push('stale: host stale tool result was not observed by entry evidence')
+        }
+        expect(evidenceOfType(staleRecords, 'dispatch.requested', { callId: staleId }).length === 0,
+          'stale: stale call produced a dispatch request')
+        expect(startsForParent(sessionId, startIndex).length === 1, 'stale: stale call created a new start')
+        const allRequested = observed.evidence.slice(evIndex).filter(record => record.type === 'dispatch.requested' && record.sessionId === sessionId)
+        expect(allRequested.length === 1 && allRequested[0].callId === state.backgroundCallId,
+          'stale: replayed/duplicate dispatch.requested observed: ' + allRequested.map(evidenceSummary).join(' | '))
+        const afterStaleProgress = (await progressTracker.snapshot(sessionId)).items
+        expect(isDeepStrictEqual(afterStaleProgress, progressBefore),
+          'stale: existing task progress changed after the stale call was rejected')
+        expect(state.afterCalls.some(entry => !entry.tools.includes('orchestrator')),
+          'stale: a following model step still saw the removed orchestrator entry')
+        const childAfterStale = await (async () => {
+          try {
+            const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
+            const child = await agents.get(state.childId)
+            return child?.status ?? child?.agent?.status ?? null
+          } catch { return null }
+        })()
+        expect(childAfterStale === null || childAfterStale === 'running',
+          'stale: existing child is no longer running after stale rejection: ' + String(childAfterStale))
+        expect(observed.ends.filter(info => info.parentSessionId === sessionId && info.id === state.childId).length === 0,
+          'stale: existing child ended during tool surface change/stale call')
+        details.heldStepDeclarations = state.step2SnapshotDeclarations
+        details.childStatusAfterStale = childAfterStale
+        details.progressStageAfterStale = afterStaleProgress.find(item => item.stage === 'running')?.stage ?? null
+        details.toolChangesAfterDisable = settledChangeCount - beforeChangeCount
+        // Release the held child, let its settlement arrive, then re-enable and
+        // verify a new model step resolves the restored entry without replay.
+        childGate.resolve()
+        await waitFor(() => observed.ends.some(info => info.parentSessionId === sessionId && info.id === state.childId),
+          SETTLE_TIMEOUT_MS, 'stale: held child end after release').catch(() => {})
+        await delay(30)
+        await idle(parent).catch(() => {})
+        const beforeReenable = observed.changes.length
+        settings.setSession(sessionId, { enabled: true })
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator restored after re-enable')
+        const restoredTool = getTool(parent, 'orchestrator')
+        expect(restoredTool === ownedBefore, 'stale: re-enabled orchestrator is not the same plugin-owned definition')
+        await delay(40)
+        const afterReenable = observed.changes.length
+        await delay(100)
+        expect(observed.changes.length === afterReenable, 'stale: tool change review did not settle after re-enable')
+        followup(parent, 'DE_PARENT_PROMPT_STALE_RECOVER_' + id)
+        await waitFor(() => state.afterCalls.some(entry => entry.tools.includes('orchestrator')), SETTLE_TIMEOUT_MS, 'stale: new step sees restored orchestrator')
+        await idle(parent)
+        expect(state.reenabledCallObserved, 'stale: new model step did not re-identify the restored orchestrator entry')
+        const newCall = [...h.records].reverse().find(entry => entry.tools.includes('orchestrator'))
+        expect(newCall?.prompt.includes('You can hand self-contained tasks to specialist subagents') === true,
+          'stale: restored step prompt lacks the verified delegation guidance')
+        details.reenabledToolChangeCount = afterReenable - beforeReenable
+        details.checks = {
+          staleCode: staleHost?.errorCode,
+          staleEntryState: staleResults[0]?.state ?? null,
+          startsThroughout: startsForParent(sessionId, startIndex).length,
+          requestsThroughout: allRequested.length,
+          progressUnchanged: true,
+          restoredStepSeesOrchestrator: state.reenabledCallObserved,
+          taskEvidenceCountBeforeStale: taskEvidenceBeforeStale.length,
+        }
+        expect(unexpectedChildCalls.length === 0, 'stale unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+      } finally {
+        childGate.resolve()
+        state.step2Release.resolve()
+        if (settings !== null && settings !== undefined && typeof settings.setSession === 'function') {
+          try { settings.setSession(sessionId, { enabled: true }) } catch { /* session may be leaving */ }
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 8. Delayed real start using existing P3 evidence ────────────────
+    await scenario('delayed-start', async (details) => {
+      const sessionId = 'de-entry-delay-' + id
+      const handle = await createAgent(sessionId, 'delayed-start')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_DELAY_' + id
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_DELAY_' + id)
+      const state = { callId: null, entered: deferred(), release: deferred(), targetWrapped: 0 }
+      const h = addHandler(sessionId, async function* ({ n }) {
+        if (n === 0) {
+          state.callId = 'de-delayed-call-' + randomUUID()
+          yield* emitToolCall(state.callId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker,
+            description: 'DE_DELAY_DESCRIPTION_' + id, waitMode: 'background',
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_DELAY_' + id + '_' + n)
+      })
+      const subagents = (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined) ?? ctx.subagents
+      const hadOwnStart = Object.hasOwn(subagents, 'startActivation')
+      const originalStart = subagents.startActivation
+      let patched = false
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'delay: orchestrator registration')
+        const wrapper = async function (spec) {
+          const promptText = JSON.stringify(spec?.prompt ?? '') + ' ' + String(spec?.label ?? '')
+          if (state.targetWrapped === 0 && promptText.includes(childMarker)) {
+            state.targetWrapped = 1
+            state.entered.resolve()
+            await withTimeout(state.release.promise, DELAYED_FLOW_TIMEOUT_MS, 'delay: wrapper release')
+          }
+          return originalStart.call(this, spec)
+        }
+        try {
+          subagents.startActivation = wrapper
+          patched = true
+        } catch (error) {
+          failures.push('delayed-start: could not install one-call host start wrapper: ' + errorMessage(error))
+          throw error
+        }
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const resultIndex = observed.results.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_DELAY_' + id)
+        await withTimeout(state.entered.promise, FLOW_TIMEOUT_MS, 'delay: host startActivation wrapper entry')
+        const callId = state.callId
+        const midRecords = evidenceFor(sessionId, callId, evIndex)
+        expect(evidenceOfType(midRecords, 'entry.observed', { callId }).length === 1,
+          'delayed-start: entry.observed missing while host start is delayed')
+        const midRequested = evidenceOfType(midRecords, 'dispatch.requested', { callId })
+        expectCount(midRequested, 1, 'delayed-start pre-start dispatch.requested')
+        const midPhases = evidenceOfType(midRecords, 'dispatch.phase', { callId }).map(record => record.state)
+        expect(midPhases.filter(value => value === 'start-confirmed').length === 0,
+          'delayed-start: start-confirmed appeared before the real start: ' + JSON.stringify(midPhases))
+        const midReturned = evidenceOfType(midRecords, 'entry.result', { callId })
+        expect(midReturned.length === 0, 'delayed-start: entry.result appeared before host start/return')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'delayed-start: subagent/start occurred before release')
+        expect(sessionEventsSince(sessionId, eventIndex, 'tool/result').filter(event => eventMessageId(event) === callId).length === 0,
+          'delayed-start: tool result settled before the host start was allowed')
+        expect(hostResultOf(sessionId, callId) === undefined, 'delayed-start: host tools/result present before release')
+        details.atDelay = {
+          requested: midRequested.length,
+          phases: midPhases,
+          entryObserved: evidenceOfType(midRecords, 'entry.observed', { callId }).length,
+          entryResult: midReturned.length,
+          starts: startsForParent(sessionId, startIndex).length,
+        }
+        state.release.resolve()
+        await waitFor(() => startsForParent(sessionId, startIndex).length === 1, SETTLE_TIMEOUT_MS, 'delayed-start: real subagent/start after release')
+        await idle(parent, DELAYED_FLOW_TIMEOUT_MS)
+        await waitFor(() => observed.ends.some(info => info.parentSessionId === sessionId && info.id === startsForParent(sessionId, startIndex)[0]?.id),
+          SETTLE_TIMEOUT_MS, 'delayed-start: child end').catch(() => {})
+        await delay(30)
+        await idle(parent, DELAYED_FLOW_TIMEOUT_MS).catch(() => {})
+        const records = evidenceFor(sessionId, callId, evIndex)
+        checkEnteredCall(sessionId, callId, callId, 'native', evIndex, startIndex, { resultStatus: 'accepted' })
+        const phases = evidenceOfType(records, 'dispatch.phase', { callId })
+        const phaseStates = phases.map(record => record.state)
+        const requested = evidenceOfType(records, 'dispatch.requested', { callId })
+        expectCount(requested, 1, 'delayed-start final dispatch.requested')
+        expect(startsForParent(sessionId, startIndex).length === 1, 'delayed-start: expected exactly one start')
+        const startEvent = startsForParent(sessionId, startIndex)[0]
+        expect(phaseStates.includes('start-confirmed') && phaseStates.includes('returned'), 'delayed-start: missing final P3 phases: ' + JSON.stringify(phaseStates))
+        const preflight = phases.find(record => record.state === 'preflight')
+        const confirmed = phases.find(record => record.state === 'start-confirmed')
+        const returned = phases.find(record => record.state === 'returned')
+        expect(preflight !== undefined && confirmed !== undefined && returned !== undefined,
+          'delayed-start: preflight/start-confirmed/returned phase set incomplete')
+        if (preflight !== undefined) {
+          const reqIndex = records.indexOf(requested[0])
+          const preIndex = records.indexOf(preflight)
+          const confIndex = records.indexOf(confirmed)
+          const retIndex = records.indexOf(returned)
+          expect(preIndex >= 0 && reqIndex > preIndex && confIndex > reqIndex && retIndex > confIndex,
+            'delayed-start: P3 evidence order not preflight < requested < start-confirmed < returned; order=' + JSON.stringify(records.map(r => r.type + ':' + (r.state ?? ''))))
+        }
+        expect(confirmed?.childId === startEvent?.id, 'delayed-start: start-confirmed childId != real start id')
+        details.afterRelease = {
+          requested: requested.length,
+          phases: phaseStates,
+          starts: startsForParent(sessionId, startIndex).length,
+          startId: startEvent?.id ?? null,
+          confirmedChildId: confirmed?.childId ?? null,
+          verifiedStart: confirmed?.childId === startEvent?.id,
+        }
+        details.checks = { oneRequest: true, oneStart: true, delayedUntilRealStart: true, noDuplicate: true }
+        expect(unexpectedChildCalls.length === 0, 'delayed-start unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+      } finally {
+        state.release.resolve()
+        if (patched) {
+          if (hadOwnStart) subagents.startActivation = originalStart
+          else delete subagents.startActivation
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    expect(unexpectedChildCalls.length === 0, 'unexpected child model calls: ' + JSON.stringify(unexpectedChildCalls))
+  } catch (error) {
+    failures.push('probe-delegation-entry setup: ' + errorMessage(error))
+  } finally {
+    disposed = true
+    for (const entry of handles) {
+      if (!entry.disposed) await disposeHandle(entry)
+    }
+    for (const fn of teardown.reverse()) {
+      try { fn() } catch (error) { failures.push('probe-delegation-entry cleanup: ' + errorMessage(error)) }
+    }
+    if (typeof ptcRootLift === 'function') {
+      try { ptcRootLift() } catch (error) { failures.push('probe-delegation-entry ptc root cleanup: ' + errorMessage(error)) }
+    }
+    if (ptcScope !== undefined) {
+      try { await withTimeout(ptcScope.dispose(), DISPOSE_TIMEOUT_MS, 'ptc probe scope dispose') } catch (error) { failures.push('probe-delegation-entry ptc scope dispose: ' + errorMessage(error)) }
+    }
+  }
+
+  return {
+    pass: failures.length === 0,
+    probe: 'delegation-entry',
+    hostVersion: HOST_VERSION,
+    scenarios: scenarioResults,
+    counts: {
+      evidence: observed.evidence.length,
+      subagentStarts: observed.starts.length,
+      subagentEnds: observed.ends.length,
+      toolsResults: observed.results.length,
+      toolsChanges: observed.changes.length,
+      sessionEvents: observed.events.length,
+      modelCalls: mockCalls.length,
+    },
+    unexpectedChildCalls,
+    failures,
+  }
+}

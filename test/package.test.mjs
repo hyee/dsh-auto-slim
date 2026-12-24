@@ -58,6 +58,7 @@ const stubState = {
   sessions: null,
   council: null,
   ledger: null,
+  entryEvidence: null,
   isInternalSelection: null,
   defineTool: function defineTool(...args) {
     return { name: 'stub-tool', args }
@@ -79,6 +80,7 @@ function resetStubState() {
   stubState.sessions = null
   stubState.council = null
   stubState.ledger = null
+  stubState.entryEvidence = null
   stubState.conflicts = []
 }
 
@@ -264,6 +266,13 @@ export function createProgressTracker(ctx, options) {
       if (state.progressRejects === true) return Promise.reject(new Error('progress.onLedgerEvent rejected'))
       return undefined
     },
+    onMessageProgress(event) {
+      state.events.push('progress.onMessageProgress')
+      state.calls.progressMessageEvent = event
+      if (state.failOn === 'progress.onMessageProgress') throw new Error('progress.onMessageProgress failed')
+      if (state.progressRejects === true) return Promise.reject(new Error('progress.onMessageProgress rejected'))
+      return undefined
+    },
     snapshot(sessionId) {
       state.calls.progressSnapshot = sessionId
       return { sessionId, items: [] }
@@ -354,6 +363,25 @@ export function mountSessionApi(connection, sessions) {
 }
 `
 
+const ENTRY_EVIDENCE_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+export function createEntryEvidence(ctx, options) {
+  state.calls.createEntryEvidence = { ctx, options }
+  if (state.failOn === 'createEntryEvidence') throw new Error('createEntryEvidence failed')
+  const observer = {
+    entered() { return false },
+    noteSurface() { return false },
+    snapshot() { return { active: true } },
+    dispose() {
+      state.calls.entryEvidenceDisposed = (state.calls.entryEvidenceDisposed ?? 0) + 1
+      if (state.failOn === 'entryEvidence.dispose') throw new Error('entryEvidence.dispose failed')
+    },
+  }
+  state.entryEvidence = observer
+  return observer
+}
+`
+
 const STUB_URLS = new Map(Object.entries({
   '@deepseek-ai/schemastery': SCHEMA_STUB,
   '@deepseek-ai/dsh-tools': TOOLS_STUB,
@@ -368,6 +396,7 @@ const STUB_URLS = new Map(Object.entries({
   './session-settings.js': SESSION_SETTINGS_STUB,
   './progress.js': PROGRESS_STUB,
   './progress-api.js': PROGRESS_API_STUB,
+  './entry-evidence.js': ENTRY_EVIDENCE_STUB,
 }).map(([specifier, source]) => [specifier, 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')]))
 
 let hostEntryPromise
@@ -924,6 +953,9 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   const onProgress = dispatcherCall.options.onProgress
   assert.equal(typeof onProgress, 'function')
   assert.notEqual(onProgress, ledgerCall.options.onProgress)
+  const onMessageProgress = dispatcherCall.options.onMessageProgress
+  assert.equal(typeof onMessageProgress, 'function')
+  assert.notEqual(onMessageProgress, onProgress)
   const councilCall = stubState.calls.createCouncil
   assert.equal(councilCall.ctx, host.ctx)
   assert.equal(councilCall.store, sessions)
@@ -934,22 +966,29 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(councilCall.options.recordEvent, ledgerCall.options.recordEvent)
   assert.equal(councilCall.options.mainTasks, mainTasks)
   assert.equal(councilCall.options.onProgress, onProgress)
+  assert.equal(councilCall.options.onMessageProgress, undefined)
   const mountCall = stubState.calls.mountOrchestrator
   assert.equal(mountCall.ctx, host.ctx)
   assert.equal(mountCall.store, sessions)
-  assert.deepEqual(Object.keys(mountCall.deps).sort(), ['council', 'defineTool', 'detectConflicts', 'dispatcher', 'registry'])
+  assert.deepEqual(Object.keys(mountCall.deps).sort(), ['council', 'defineTool', 'detectConflicts', 'dispatcher', 'entryEvidence', 'registry'])
   assert.equal(mountCall.deps.council, stubState.council)
   assert.equal(mountCall.deps.defineTool, stubState.defineTool)
   assert.equal(mountCall.deps.dispatcher, stubState.dispatcher)
   assert.equal(mountCall.deps.registry, stubState.registry)
   assert.equal(typeof stubState.detectConflicts, 'function')
   assert.equal(mountCall.deps.detectConflicts, stubState.detectConflicts)
+  const entryEvidenceCall = stubState.calls.createEntryEvidence
+  assert.equal(entryEvidenceCall.ctx, host.ctx)
+  assert.equal(entryEvidenceCall.options.recordEvent, ledgerCall.options.recordEvent)
+  assert.equal(mountCall.deps.entryEvidence, stubState.entryEvidence)
+  assert.equal(typeof stubState.entryEvidence.entered, 'function')
 
   const effects = host.installSettingsChild()
   assert.deepEqual(host.configureCalls, [{ options: { auto: false }, owner: host.fiber }])
   assert.equal(effects.length, 1)
 
   await dispose()
+  assert.equal(stubState.calls.entryEvidenceDisposed, 1)
   assert.deepEqual(stubState.events, [
     'createSessionSettings',
     'createUsageTracker',
@@ -1094,6 +1133,48 @@ test('host diagnostics publish whitelisted events and report only real config re
   assert.equal(host.evidence[5].record.type, 'config.committed')
   assert.equal(host.evidence[5].record.revision, 4)
 
+  // Entry evidence adds only host identifiers and a closed layer enum to the
+  // existing diagnostic whitelist; payload/error fields stay dropped.
+  recordEvent({
+    type: 'entry.result',
+    sessionId: 'sess-1',
+    callId: 'call-1:ptc:2',
+    rootCallId: 'call-1',
+    layer: 'ptc-inner',
+    state: 'blocked',
+    reason: 'APPROVAL_REJECTED',
+    text: secret,
+    arguments: { secret },
+    content: secret,
+    error: new Error(secret),
+  })
+  const entryRecord = host.evidence[6].record
+  assert.deepEqual(entryRecord, {
+    type: 'entry.result',
+    sessionId: 'sess-1',
+    callId: 'call-1:ptc:2',
+    rootCallId: 'call-1',
+    layer: 'ptc-inner',
+    state: 'blocked',
+    reason: 'APPROVAL_REJECTED',
+    at: entryRecord.at,
+  })
+  recordEvent({
+    type: 'entry.result',
+    callId: 'bad id',
+    rootCallId: 'bad id',
+    layer: 'native?',
+    state: 'unknown',
+    reason: 'Bad Reason!',
+    secret,
+  })
+  assert.deepEqual(Object.keys(host.evidence[7].record).sort(), ['at', 'state', 'type'])
+  assert.equal(JSON.stringify(host.evidence).includes(secret), false)
+  for (const layer of ['native', 'ptc-inner', 'ptc-outer']) {
+    recordEvent({ type: 'entry.surface', callId: 'call-2', rootCallId: 'call-2', layer, state: 'own' })
+    assert.equal(host.evidence.at(-1).record.layer, layer)
+  }
+
   await dispose()
   assert.equal(hostEntry.getTaskLedger(host.ctx), undefined)
 })
@@ -1198,6 +1279,7 @@ test('host entry contains throwing and rejecting progress observers', async () =
   const host = createEntryContext()
   const dispose = await hostEntry.apply(host.ctx, {})
   const onProgress = stubState.calls.createDispatcher.options.onProgress
+  const onMessageProgress = stubState.calls.createDispatcher.options.onMessageProgress
   const onLedgerProgress = stubState.calls.createTaskLedger.options.onProgress
   const unhandled = []
   const onUnhandled = reason => { unhandled.push(reason) }
@@ -1208,8 +1290,14 @@ test('host entry contains throwing and rejecting progress observers', async () =
     assert.doesNotThrow(() => onProgress(signal))
     assert.deepEqual(stubState.calls.progressProgressEvent, signal)
     stubState.failOn = undefined
+    const receipt = { parentId: 'p1', taskId: 't1', childId: 'c1', messageId: 'm1', state: 'queued', at: 1 }
+    stubState.failOn = 'progress.onMessageProgress'
+    assert.doesNotThrow(() => onMessageProgress(receipt))
+    assert.deepEqual(stubState.calls.progressMessageEvent, receipt)
+    stubState.failOn = undefined
     stubState.progressRejects = true
     assert.doesNotThrow(() => onProgress(signal))
+    assert.doesNotThrow(() => onMessageProgress(receipt))
     assert.doesNotThrow(() => onLedgerProgress({ type: 'attempt.judge', taskId: 't1' }))
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(unhandled, [])
