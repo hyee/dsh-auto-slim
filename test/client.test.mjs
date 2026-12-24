@@ -235,6 +235,44 @@ test('settings describe delegation choices in both languages without changing co
   assert.equal(host.writes.length, 0)
 })
 
+test('delegation guide follows the chosen strategy and explains which entry points the switches affect', t => {
+  const host = fixture(t)
+  const visible = language => readingView(host.render(language))
+  assert.match(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
+  assert.match(visible('zh'), /主会话.*隐藏.*原生.*不强制/)
+  assert.match(visible('zh'), /独立子任务.*并行/)
+  assert.match(host.find('button', '专家优先')['aria-description'], /subagent.*workflow/)
+  assert.match(visible('en'), /main session.*hide.*native.*does not force/i)
+  host.change('Strategy', 'conservative')
+  assert.match(visible('en'), /low-difficulty.*parent context/)
+  host.change('Strategy', 'aggressive')
+  assert.match(visible('en'), /delegate clear tasks in parallel/i)
+  host.click('Prefer specialists')
+  assert.match(visible('en'), /native.*alongside.*orchestrator/i)
+  assert.match(visible('zh'), /原生.*与.*orchestrator.*并存/)
+  assert.equal(host.writes.length, 0)
+})
+
+test('disabled delegation never promises an active specialist dispatcher; preview and trust limits stay visible', t => {
+  const host = fixture(t)
+  host.render()
+  host.click('Enable delegation')
+  const closed = readingView(host.render('zh'))
+  assert.match(closed, /总开关已关闭.*已开始/)
+  assert.match(closed, /可信只读服务.*MCP.*旧配置导入预览.*不写入/)
+  assert.doesNotMatch(closed, /主会话隐藏原生/)
+  host.render()
+  host.click('Enable delegation')
+  for (const role of specialists) {
+    host.render()
+    host.click(`${role[0].toUpperCase()}${role.slice(1)} · ${role}`)
+  }
+  const noRole = readingView(host.render())
+  assert.match(noRole, /No specialists.*council/i)
+  assert.doesNotMatch(noRole, /hide native delegation/)
+  assert.equal(host.writes.length, 0)
+})
+
 test('settings show one contextual hint on hover or keyboard focus and release Escape on dismissal', t => {
   const window = new EventTarget()
   const host = fixture(t, undefined, { window })
@@ -301,6 +339,27 @@ test('settings explain main effort, judge scope and failure choices; session con
   const menu = host.menu('S', true)
   assert.equal(menu['aria-description'], undefined)
   assert.ok(menu.children.every(option => option.title === undefined))
+})
+
+test('Auto helps users choose local rules or a judge and separates selection calls from card updates', t => {
+  const host = fixture(t)
+  const closed = readingView(host.render('zh'))
+  assert.match(closed, /手动.*重新.*Auto/)
+  assert.match(closed, /本地规则.*不.*判断模型/)
+  host.render()
+  host.change('Decision method', 'model')
+  for (const [lang, summary, timeout, skip] of [
+    ['zh', /脱敏.*200.*便签/, /5000.*超时.*跳过.*本地.*默认/, /短追问.*跳过.*便签.*选档/],
+    ['en', /redacted.*200.*card/i, /5000.*timeout.*skipped.*local.*default/i, /follow-ups.*skip.*card.*effort/i],
+  ]) {
+    host.render(lang)
+    const content = textOf(host.find('details'))
+    assert.match(content, summary)
+    assert.match(content, timeout)
+    assert.match(content, skip)
+  }
+  assert.equal(host.writes.length, 0)
+  assert.equal(host.requests.length, 0)
 })
 
 test('cross-turn task card defaults off, edits only in judge mode and preserves the saved value under local rules', async t => {
@@ -397,6 +456,62 @@ test('settings explain preset edits, trusted services, local preview, refresh an
 
 const descendants = tree => typeof tree === 'object' ? [tree, ...tree.children.flatMap(descendants)] : []
 
+// What is available without opening any disclosures or the native option picker?
+function readingView(node) {
+  if (typeof node !== 'object') return String(node)
+  if (node.tag === 'option' || node.hidden) return ''
+  const visible = node.tag === 'details' ? node.children.filter(child => child.tag === 'summary') : node.children
+  return visible.map(readingView).join(' ')
+}
+
+test('collapsed settings show when the main session can delegate to each specialist, with deeper role guidance', t => {
+  const host = fixture(t)
+  for (const [lang, lead, purposes, details] of [
+    ['zh', /启用.*不会自动.*主会话.*编排/, [/定位.*代码/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/, /截图.*图表.*PDF/, /官方.*版本.*引用/],
+      [/调用.*文件/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/]],
+    ['en', /Enabling.*does not.*main session.*orchestrator/i, [/locate.*code/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i],
+      [/calls.*files/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i]],
+  ]) {
+    const section = host.render(lang)
+    assert.match(readingView(section), lead)
+    const rows = descendants(section).filter(item => item['aria-expanded'] === false)
+    const roles = descendants(section).filter(item => item.className === 'role')
+    assert.equal(rows.length, 6)
+    for (const [i, row] of rows.entries()) {
+      assert.match(readingView(roles[i]), purposes[i])
+      assert.match(row['aria-description'], details[i])
+      const target = { closest: () => target, getAttribute: key => row[key] }
+      section.onPointerOver({ target })
+      host.render(lang)
+      assert.equal(textOf(host.find('aside')), row['aria-description'])
+    }
+  }
+  assert.equal(host.calls, 0)
+  assert.equal(host.writes.length, 0)
+})
+
+test('expanded roles separate model changes, safe retries, MCP permissions and prompt-only guidance', t => {
+  const host = fixture(t)
+  host.render()
+  host.expand(0)
+  const first = textOf(host.render('zh'))
+  assert.match(first, /续派.*供应商.*模型.*新建/)
+  assert.match(first, /最多 3.*供应商.*模型.*取消.*不.*重试/)
+  assert.match(first, /MCP.*可信只读服务.*网页检索/)
+  assert.match(first, /提示词.*权限/)
+  host.render()
+  host.click('Fixer · fixer') // disable, do not erase its configuration or hide the instructions
+  host.render()
+  host.expand(2)
+  const writing = textOf(host.render())
+  assert.match(writing, /write.*Shell.*MCP.*automatic retry/i)
+  assert.match(writing, /MCP.*does not restrict.*writ/i)
+  assert.match(writing, /instructions.*permissions/i)
+  host.expand(4)
+  assert.match(textOf(host.render()), /web search.*host/i)
+  assert.equal(host.writes.length, 0)
+})
+
 test('settings explain every specialist, role-level access, prompts and each fallback without mixing them up', async t => {
   const host = fixture(t)
   const rows = descendants(host.render()).filter(node => node['aria-expanded'] === false)
@@ -427,6 +542,46 @@ test('settings explain every specialist, role-level access, prompts and each fal
   assert.match(host.find('textarea', 'librarian · 附加提示词')['aria-description'], /8000.*权限/)
   assert.match(help('外部工具范围'), /全部.*列表/)
   assert.match(help('模型来源'), /跟随.*固定/)
+  assert.equal(host.writes.length, 0)
+})
+
+test('council explains the request before opening, then separates seating, outcomes and synthesis', t => {
+  const host = fixture(t)
+  for (const [lang, intro, request, seats, outcomes, synthesis] of [
+    ['zh', /明确.*请用议会评审/, /slim_council.*\/council.*不是.*命令/, /已启用.*2.*5.*同一.*独立.*只读/,
+      /一份.*不.*共识.*没有.*失败/, /独立合成器.*主模型/],
+    ['en', /explicit.*council review/i, /slim_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
+      /one.*not.*consensus.*no.*fail/i, /independent synthesizer.*main model/i],
+  ]) {
+    const root = host.render(lang)
+    const council = host.find('details', null, 1)
+    assert.match(readingView(root), intro)
+    assert.ok(!readingView(root).includes('slim_council'), 'implementation details stay in the disclosure')
+    assert.match(textOf(council), request)
+    assert.match(textOf(council), seats)
+    assert.match(textOf(council), outcomes)
+    assert.match(textOf(council), synthesis)
+  }
+  assert.equal(host.calls, 0)
+  assert.equal(host.writes.length, 0)
+})
+
+test('council clarifies independent permissions, startup failures and which settings are fixed per meeting', t => {
+  const host = fixture(t)
+  host.render()
+  const report = language => { host.render(language); return textOf(host.find('details', null, 1)) }
+  const zh = report('zh')
+  assert.match(zh, /总开关.*议会.*不依赖.*专家/)
+  assert.match(zh, /默认.*全部已启用.*MCP/)
+  assert.match(zh, /未启动.*无法核实.*不合成/)
+  assert.match(zh, /独立合成器.*不调用工具/)
+  const en = report('en')
+  assert.match(en, /both.*switch.*council.*specialist/i)
+  assert.match(en, /never starts.*unverified.*no synthesis/i)
+  assert.match(en, /independent synthesizer.*no tools/i)
+  host.useMain(true)
+  assert.match(report('zh'), /合成后.*恢复/)
+  assert.match(report('en'), /restored after synthesis/)
   assert.equal(host.writes.length, 0)
 })
 
