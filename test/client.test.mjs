@@ -222,8 +222,13 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(select.tag, 'select')
     assert.equal(select['aria-label'], undefined)
     assert.match(select['aria-description'], explanation)
+    const reserve = lang === 'zh' ? /主模型只.*重要.*高推理/ : /main model.*only.*important.*reasoning/i
+    assert.match(select['aria-description'], reserve)
     assert.deepEqual(select.children.map(option => option.children[0]), names)
-    select.children.forEach((option, i) => assert.match(option.title, variants[i]))
+    select.children.forEach((option, i) => {
+      assert.match(option.title, variants[i])
+      assert.match(option.title, reserve)
+    })
   }
   assert.equal(host.calls, 0)
   assert.equal(host.requests.length, 0)
@@ -435,8 +440,15 @@ test('settings describe read-only council seats and explain why independent cont
   }
   const checkbox = host.find('input', 'Synthesize with the main model')
   assert.match(checkbox['aria-description'], /main model.*independent.*keep/i)
+  assert.match(checkbox['aria-description'], /delegat.*check/i)
   checkbox.onChange({ target: { checked: true } })
-  host.render('zh')
+  const english = textOf(host.render())
+  assert.match(english, /available.*permission.*fixer.*oracle.*designer/i)
+  assert.match(english, /main model.*review.*evidence.*decid/i)
+  const chinese = textOf(host.render('zh'))
+  assert.match(chinese, /角色可用.*权限允许.*fixer.*oracle.*designer/)
+  assert.match(chinese, /主模型.*审查证据.*裁决/)
+  assert.match(host.find('input', '由主模型合成')['aria-description'], /委派.*验证.*独立合成器.*保留/)
   const main = host.find('label', '主模型合成强度').children[1]
   assert.match(main['aria-description'], /合成.*沿用.*默认.*动态.*原生/)
   const disabled = host.find('select', '独立合成模型 · 模型来源')

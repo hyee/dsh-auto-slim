@@ -228,6 +228,15 @@ function createSubagents(events, parentId, {
               data: { turn: 1, step: 1, callId, name, arguments: args },
             })
           },
+          toolCallEvent(data) {
+            callSequence += 1
+            events.emit('session/event', { id: childId }, {
+              type: 'tool/call',
+              seq: callSequence,
+              time: callSequence,
+              data,
+            })
+          },
           manual() {
             manualEvents = true
           },
@@ -2178,7 +2187,7 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
   assert.equal(env.events.total(), 0)
 })
 
-test('B01: a completed scoped write-capable run reports out-of-scope writes and shell calls as advisory scopeAudit', async () => {
+test('B01: a completed scoped write-capable run reports observed out-of-scope write calls and shell calls as advisory scopeAudit', async () => {
   const env = environment({
     config: makeConfig({
       fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
@@ -2215,7 +2224,7 @@ test('B01: a completed scoped write-capable run reports out-of-scope writes and 
   })
 })
 
-test('B01: in-scope scoped writes do not produce a scopeAudit notice', async () => {
+test('B01: in-scope observed write calls do not produce a scopeAudit notice', async () => {
   const env = environment({
     config: makeConfig({
       fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
@@ -2241,6 +2250,222 @@ test('B01: in-scope scoped writes do not produce a scopeAudit notice', async () 
 
   assert.equal(result.status, 'completed')
   assert.equal(Object.hasOwn(result, 'scopeAudit'), false)
+})
+
+test('B01: scopeAudit evaluates each observed tool call immediately and does not retain raw arguments', async () => {
+  let argumentReads = 0
+  const liveArgs = { file_path: 'src/inside.js' }
+  const env = environment({
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        tools.toolCallEvent({
+          turn: 1,
+          step: 1,
+          callId: 'call-immediate',
+          name: 'write',
+          get arguments() {
+            argumentReads += 1
+            return liveArgs
+          },
+        })
+        assert.equal(argumentReads, 1)
+        // A retained argument reference would turn the later audit out of scope.
+        liveArgs.file_path = 'other/outside.js'
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit src only.',
+    description: 'immediate audit',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(argumentReads, 1)
+  assert.equal(Object.hasOwn(result, 'scopeAudit'), false)
+})
+
+test('B01: unscoped and read-only delegations skip scopeAudit collection without reading arguments', async () => {
+  const config = makeConfig({
+    explorer: assignment(),
+    fixer: assignment(),
+  })
+  for (const variant of [
+    { label: 'unscoped fixer', role: 'fixer', scope: undefined },
+    { label: 'read-only explorer with scope', role: 'explorer', scope: ['src'] },
+  ]) {
+    let argumentReads = 0
+    const env = environment({
+      config,
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          tools.startEvent()
+          tools.toolCallEvent({
+            turn: 1,
+            step: 1,
+            callId: 'call-skip-audit',
+            name: 'write',
+            get arguments() {
+              argumentReads += 1
+              return JSON.stringify({ file_path: 'other/outside.js' })
+            },
+          })
+          tools.endEvent('completed')
+          return settledActivation(spec.childId, 'done')
+        },
+      },
+    })
+
+    const result = await env.dispatcher.execute(env.parent, {
+      role: variant.role,
+      prompt: 'Skip audit collection.',
+      description: 'skip audit',
+      ...(variant.scope === undefined ? {} : { scope: variant.scope }),
+    })
+
+    assert.equal(result.status, 'completed', variant.label)
+    assert.equal(argumentReads, 0, variant.label)
+    assert.equal(Object.hasOwn(result, 'scopeAudit'), false, variant.label)
+  }
+})
+
+test('B01: audit exceptions are contained, keep valid findings, and do not fail a completed dispatch', async () => {
+  const env = environment({
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        tools.toolCallEvent({
+          turn: 1,
+          step: 1,
+          callId: 'call-broken-getter',
+          name: 'write',
+          get arguments() {
+            throw new Error('audit argument read failed')
+          },
+        })
+        const hostileArgs = {}
+        Object.defineProperty(hostileArgs, 'file_path', {
+          enumerable: true,
+          get() {
+            throw new Error('audit path read failed')
+          },
+        })
+        tools.toolCall('edit', 'call-broken-path', hostileArgs)
+        tools.toolCall('write', 'call-outside', JSON.stringify({ file_path: 'other/outside.js' }))
+        tools.toolCall('bash', 'call-shell', JSON.stringify({ command: 'npm test' }))
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit src only.',
+    description: 'audit exceptions',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'done')
+  assert.deepEqual(result.scopeAudit, {
+    outOfScopePaths: ['/repo/other/outside.js'],
+    ambiguousWriteTools: [],
+    shellTools: ['bash'],
+  })
+})
+
+test('B01: audit exceptions do not turn retry-safe observed calls into fallback blockers', async () => {
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') {
+          tools.manual()
+          tools.startEvent()
+          tools.toolCallEvent({
+            turn: 1,
+            step: 1,
+            callId: 'call-read-audit-failure',
+            name: 'read',
+            get arguments() {
+              throw new Error('audit argument read failed')
+            },
+          })
+          tools.endEvent('error')
+          return settledActivation(spec.childId, 'failed', 'error')
+        }
+        return settledActivation(spec.childId, 'fallback ok')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit source.',
+    description: 'safe fallback',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fallback ok')
+  assert.equal(result.selection.model, 'm2')
+  assert.equal(env.host.starts.length, 2)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
+})
+
+test('B01: audit exceptions do not hide unsafe observed calls from retry safety', async () => {
+  const env = environment({
+    config: writeConfig(),
+    host: {
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') {
+          tools.manual()
+          tools.startEvent()
+          tools.toolCallEvent({
+            turn: 1,
+            step: 1,
+            callId: 'call-write-audit-failure',
+            name: 'write',
+            get arguments() {
+              throw new Error('audit argument read failed')
+            },
+          })
+          tools.endEvent('error')
+          return settledActivation(spec.childId, 'failed', 'error')
+        }
+        return settledActivation(spec.childId, 'should not run')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit source.',
+    description: 'unsafe fallback',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SIDE_EFFECTS_OBSERVED')
+  assert.match(result.message, /write/)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
 })
 
 test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or continuable child identity', async () => {
