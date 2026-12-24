@@ -265,7 +265,18 @@ window.__ModuleLoader__.load({
       roleSourceLabel: ['角色来源', 'Role source'], roleSourceFormat: ['{0}：{1}', '{0}: {1}'],
       roleRegistered: ['创建时登记', 'Registered at creation'], roleDerived: ['按角色名推断', 'Derived from role name'], roleSourceUnknown: ['来源未知', 'Source unknown'],
       filter: ['筛选分组', 'Filter groups'], filterPlaceholder: ['搜索标签或强度', 'Search labels or effort'],
-      usageHint: ['输入合计 = 未缓存输入 + 缓存读 + 缓存写；输出已含推理，推理只单列、不重复相加。命中率仅在缓存读写完整上报且有输入时显示。筛选只改变显示，总量不变。', 'Input total = uncached input + cache read + cache write. Output includes reasoning; reasoning is listed separately and never added again. Hit rate appears only when cache read and write are fully reported and input is present. Filters change what is shown, never the totals.'],
+      usageHint: ['输入合计 = 未缓存输入 + 缓存读 + 缓存写；输出已含推理，推理只单列、不重复相加。命中率在缓存读写完整上报且有输入时显示完整值；缓存读写未完整上报（覆盖率不完整）时，以 ≈ 与斜纹条显示已上报部分的近似值，未上报部分不计入。没有输入或没有可用上报时显示 —，不按 0 计。筛选只改变显示，总量不变。', 'Input total = uncached input + cache read + cache write. Output includes reasoning; reasoning is listed separately and never added again. Hit rate is a complete value when cache reads and writes are fully reported and input is present. When cache reads or writes are not fully reported (incomplete coverage), ≈ and a striped fill show an estimate of the reported part; unreported calls are not counted. No input or no usable report shows —, never 0. Filters change what is shown, never the totals.'],
+      cacheHitRateNote: ['完整值需要缓存读写均完整上报且有输入。缓存读写未完整上报（覆盖率不完整）时显示 ≈ 与斜纹近似值，未上报部分不计入。没有输入或没有可估算的上报时显示 —，不按 0 计。悬停可查看缓存读 / 写覆盖。', 'A complete value needs fully reported cache reads and writes with input present. When cache reads or writes are not fully reported (incomplete coverage), ≈ and stripes mark an estimate; unreported calls are not counted. No input or no usable report shows —, never 0. Hover for cache read / write coverage.'],
+      partialShort: ['*', '*'],
+      inputPartialTitle: ['部分覆盖：并非每次调用都上报了未缓存输入、缓存读和缓存写。', 'Partial coverage: not every call reported uncached input, cache read, and cache write.'],
+      cacheReadCoverageTitle: ['缓存读覆盖：{0} / {1} 次调用。', 'Cache read coverage: {0} / {1} calls.'],
+      cacheWriteCoverageTitle: ['缓存写覆盖：{0} / {1} 次调用。', 'Cache write coverage: {0} / {1} calls.'],
+      reasoningCoverageTitle: ['推理上报覆盖：{0} / {1} 次调用。', 'Reasoning reported coverage: {0} / {1} calls.'],
+      ratePartialHint: ['已上报部分值 · 读 {0} / {1} · 写 {2} / {3}', 'Reported partial value · Read {0} / {1} · Write {2} / {3}'],
+      rateValueFull: ['{0}，完整值；缓存读 {1} / {2}，缓存写 {3} / {4}。', '{0}, complete value; cache read {1} / {2}, cache write {3} / {4}.'],
+      rateValuePartial: ['约 {0}，已上报部分值；缓存读 {1} / {2}，缓存写 {3} / {4}；未上报部分未计入，仅供参考。', 'Approximately {0}, reported partial value; cache read {1} / {2}, cache write {3} / {4}; unreported calls are not counted, so treat it as an estimate.'],
+      rateValueMissing: ['暂无命中率，不按 0 计；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'Hit rate unavailable, not counted as zero; cache read {0} / {1}, cache write {2} / {3}.'],
+      rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
       unreported: ['未上报', 'Not reported'], usageWarnings: ['部分记录无法统计，请以已上报的用量为准。', 'Some records could not be included. Only reported usage is shown.'],
       coverage: ['统计范围与缺报', 'Coverage and gaps'], noRange: ['未提供统计范围。', 'Coverage unavailable.'],
@@ -313,9 +324,9 @@ window.__ModuleLoader__.load({
 .das.progress strong{font-weight:550}.das.progress summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.das.progress summary:hover{color:var(--accent)}.das.progress ul{list-style:none;margin:0 12px;padding:3px 0 6px;border-top:1px solid var(--line);max-height:min(160px,24dvh);overflow-y:auto;overscroll-behavior:contain}.das.progress li{padding:4px 0}.das.progress [data-stage=running]{color:var(--accent)}
 .das.progress [data-stage=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-stage=unreconciled]{color:var(--dsw-alias-state-warning-primary,#99620c)}.das.progress [data-stage=completed]{color:var(--muted)}
 @container (max-width:430px){.das.progress summary strong{display:none}.das.progress details>summary{gap:6px;padding-inline:9px}}
-.das.usage{box-sizing:border-box;width:100%;max-width:960px;margin-inline:auto;padding:18px clamp(12px,3%,32px) 32px;gap:16px;font-variant-numeric:tabular-nums;align-content:start}
+.das.usage{box-sizing:border-box;width:100%;max-width:1200px;margin-inline:auto;padding:18px clamp(12px,3%,32px) 32px;gap:16px;font-variant-numeric:tabular-nums;align-content:start}
 .das.usage .panel{padding:18px}
-.das.usage .usage-head{align-items:flex-start;gap:12px}.das.usage .usage-heading{flex:1 1 260px;min-width:0}.das.usage .usage-note{margin-top:4px;max-width:66ch;line-height:1.55}
+.das.usage .usage-head{align-items:flex-start;gap:12px}.das.usage .usage-heading{flex:1 1 260px;min-width:0}.das.usage .usage-note{margin-top:4px;max-width:100ch;line-height:1.55}
 .das.usage .usage-refresh{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:38px;padding-inline:16px;font-weight:600;border-radius:10px}.das.usage .usage-refresh::before{content:'↻';display:inline-block;font-size:15px;line-height:1}
 .das.usage .usage-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-top:8px;min-height:20px}.das.usage .usage-time{font-size:12px;line-height:1.45;color:var(--muted)}
 .das.usage .usage-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:1.45;color:var(--muted)}.das.usage .usage-state::before{content:'';flex:none;width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.75}.das.usage .usage-state[data-tone=ok]{color:var(--dsw-alias-state-success-primary,#258778)}
@@ -323,11 +334,21 @@ window.__ModuleLoader__.load({
 .das.usage .hero{display:grid;grid-template-columns:minmax(0,2.1fr) minmax(0,1fr) minmax(0,1fr);align-items:end;gap:14px}.das.usage .hero>div{min-width:0}.das.usage .hero small{display:block;font-size:12px;line-height:1.4;color:var(--muted)}
 .das.usage .hero strong{display:block;margin-top:3px;font-size:20px;font-weight:600;line-height:1.25;letter-spacing:-.01em;overflow-wrap:anywhere}.das.usage .hero>div:first-child strong{font-size:clamp(26px,5cqi,38px);line-height:1.15;letter-spacing:-.03em}.das.usage .hero strong.muted{font-size:13px;font-weight:500;letter-spacing:normal;color:var(--muted)}
 .das.usage .meter{display:flex;height:6px;gap:2px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 10%,transparent)}.das.usage .meter span{border-radius:999px;background:var(--accent);min-width:2px}.das.usage .meter span+span{background:var(--dsw-alias-state-success-primary,#258778)}
-.das.usage dl.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100px,100%),1fr));gap:8px;margin:0}.das.usage dl.stats>div{min-width:0;padding:9px 11px 10px;border-radius:11px;background:var(--dsw-alias-bg-module-platform,var(--soft))}
+.das.usage dl.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0}.das.usage dl.stats>div{min-width:0;padding:9px 11px 10px;border-radius:11px;background:var(--dsw-alias-bg-module-platform,var(--soft))}
 .das.usage dl.stats dt{font-size:11px;line-height:1.35;color:var(--muted);letter-spacing:.01em}.das.usage dl.stats dd{margin:3px 0 0;font-size:17px;font-weight:600;line-height:1.25;letter-spacing:-.01em;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .das.usage dl.stats dd small{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;letter-spacing:normal;color:var(--muted)}.das.usage .cell-muted{font-size:.86em;font-weight:500;color:var(--muted)}
 .das.usage .stats-empty{margin:0;padding:10px 12px;border-radius:11px;background:var(--dsw-alias-bg-module-platform,var(--soft));font-size:12.5px;line-height:1.5;color:var(--muted)}
 .das.usage .cell-hint{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;color:var(--muted);letter-spacing:normal;white-space:normal}
+.das.usage .rate-meter{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;vertical-align:middle}
+.das.usage .rate-track{display:block;flex:none;width:64px;height:8px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 8%,transparent)}
+.das.usage .rate-fill{display:block;height:100%;border-radius:inherit;background:var(--accent)}
+.das.usage .rate-meter[data-state=partial] .rate-fill{background:repeating-linear-gradient(135deg,var(--accent) 0 3px,transparent 3px 7px)}
+.das.usage .rate-value{font-weight:600;line-height:1.45;letter-spacing:-.01em;white-space:nowrap}
+.das.usage .rate-value.cell-muted{font-size:.86em;font-weight:500;letter-spacing:normal}
+.das.usage dl.stats .rate-meter{display:flex;justify-content:flex-start;width:100%;gap:7px}
+.das.usage dl.stats .rate-track{flex:1 1 76px;width:auto;min-width:56px;max-width:240px}
+.das.usage dl.stats .rate-value{font-size:17px;line-height:1.25;letter-spacing:-.01em}
+.das.usage dl.stats .rate-value.cell-muted{font-size:17px;font-weight:600}
 .das.usage details>summary{list-style:none}.das.usage summary::-webkit-details-marker{display:none}
 .das.usage .dim-more>summary{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:4px 2px;border-radius:6px;font-size:12px;font-weight:500;line-height:1.4;color:var(--muted);cursor:pointer}
 .das.usage .dim-more>summary::before{content:'';flex:none;width:6px;height:6px;margin-inline:4px 3px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
@@ -350,26 +371,28 @@ window.__ModuleLoader__.load({
 .das.usage .empty-note{padding:12px;border-radius:10px;background:var(--dsw-alias-bg-module-platform,var(--soft));font-size:13px;line-height:1.5;color:var(--muted)}
 .das.usage .table-scroll{overflow-x:auto;overscroll-behavior-x:contain;border:1px solid var(--line);border-radius:11px;background:var(--base);-webkit-overflow-scrolling:touch}
 .das.usage .dim-table{width:100%;min-width:780px;border-collapse:collapse;font-size:12.5px;line-height:1.45;font-variant-numeric:tabular-nums}
-.das.usage .dim-table thead th{padding:8px 10px;text-align:start;vertical-align:bottom;font-size:11px;font-weight:550;line-height:1.3;color:var(--muted);letter-spacing:.01em;white-space:nowrap;background:linear-gradient(var(--dsw-alias-bg-module-platform,var(--soft)),var(--dsw-alias-bg-module-platform,var(--soft))),var(--base)}
+.das.usage .dim-table thead th{padding:7px 5px;text-align:start;vertical-align:bottom;font-size:11px;font-weight:550;line-height:1.3;color:var(--muted);letter-spacing:.01em;white-space:nowrap;background:linear-gradient(var(--dsw-alias-bg-module-platform,var(--soft)),var(--dsw-alias-bg-module-platform,var(--soft))),var(--base)}
 .das.usage .dim-table thead th small{display:block;margin-top:2px;font-size:10px;font-weight:450;color:var(--muted);opacity:.9}
 .das.usage .dim-table thead .group-col{z-index:3;background:linear-gradient(var(--dsw-alias-bg-module-platform,var(--soft)),var(--dsw-alias-bg-module-platform,var(--soft))),var(--base)}
-.das.usage .dim-table th,.das.usage .dim-table td{padding:8px 10px;vertical-align:top;text-align:start}
+.das.usage .dim-table th,.das.usage .dim-table td{padding:7px 5px;vertical-align:middle;text-align:start}
 .das.usage .dim-table tbody tr+tr>*{border-top:1px solid var(--line)}.das.usage .dim-table tbody+tbody tr:first-child>*{border-top:1px solid var(--line)}
-.das.usage .dim-table .group-col{position:sticky;inset-inline-start:0;z-index:1;min-width:168px;max-width:260px;background:var(--base)}
+.das.usage .dim-table .group-col{position:sticky;inset-inline-start:0;z-index:1;min-width:200px;max-width:260px;background:var(--base)}
 .das.usage .dim-table .num{text-align:end;white-space:nowrap}.das.usage .dim-table td.num{font-weight:550}.das.usage .dim-table .cell-value{display:inline-block}
-.das.usage .dim-table .cell-hint{min-width:86px;max-width:150px;margin-inline-start:auto}.das.usage .dim-table .row-empty-cell{padding-block:12px;font-size:12px;color:var(--muted);white-space:normal}
-.das.usage .row-toggle{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:34px;margin-inline-start:-4px;padding:4px 6px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;font-weight:600;line-height:1.4;text-align:start}
+.das.usage .cell-mark{display:inline-block;margin-inline-start:2px;padding:0;font-size:11px;font-weight:600;line-height:1.35;letter-spacing:.01em;color:var(--muted);vertical-align:middle;white-space:nowrap;cursor:help}.das.usage .dim-table .row-empty-cell{padding-block:12px;font-size:12px;color:var(--muted);white-space:normal}
+.das.usage .row-toggle{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:24px;margin-inline-start:-4px;padding:2px 6px;border:0;border-radius:7px;background:transparent;color:inherit;font:inherit;font-weight:600;line-height:1.35;text-align:start}
 .das.usage .row-toggle:not(:disabled):hover{box-shadow:none;color:var(--accent);background:linear-gradient(var(--dsw-alias-interactive-bg-hover,var(--soft)),var(--dsw-alias-interactive-bg-hover,var(--soft))),var(--base)}
 .das.usage .row-chevron{flex:none;width:6px;height:6px;margin:0 3px 0 2px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);color:var(--muted)}.das.usage .row-toggle[aria-expanded=true] .row-chevron{transform:rotate(45deg)}
-.das.usage .row-title{font-weight:600;line-height:1.45;overflow-wrap:anywhere}.das.usage .row-meta{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.4;color:var(--muted)}.das.usage .row-meta+.row-meta{margin-top:1px}
+.das.usage .row-heading{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;min-width:0}.das.usage .row-heading>.row-toggle{min-width:0}.das.usage .row-title{font-weight:600;line-height:1.45;overflow-wrap:anywhere}.das.usage .row-meta{display:inline-flex;align-items:center;max-width:100%;padding:0 5px;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 6%,transparent);font-size:10px;font-weight:450;line-height:1.55;color:var(--muted);letter-spacing:normal;overflow-wrap:anywhere}
 .das.usage .dim-table .effort-row>*{background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 7%,var(--base)),var(--base) 72%)}
 .das.usage .dim-table .effort-row .group-col::before{content:'';position:absolute;inset-inline-start:17px;top:0;bottom:50%;width:7px;border-inline-start:1px solid var(--line);border-block-end:1px solid var(--line);border-end-start-radius:4px}
 .das.usage .dim-table .effort-row th{padding-inline-start:34px;font-weight:500}.das.usage .dim-table .effort-row .row-title{font-weight:550}
 .das.usage .judges-panel{gap:10px}
-@container (max-width:640px){.das.usage .panel{padding:14px 12px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}}
+@container (max-width:760px){.das.usage dl.stats{grid-template-columns:repeat(4,minmax(0,1fr))}.das.usage dl.stats>[data-stat=cacheHitRate]{grid-column:span 2}}
+@container (max-width:640px){.das.usage .panel{padding:14px 12px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}.das.usage dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:375px){.das.usage .panel{padding:12px 10px}.das.usage .dimension-toolbar{gap:6px}.das.usage .segment{flex-basis:100%}.das.usage .dimension-search{flex-basis:100%}.das.usage .usage-refresh{flex-basis:100%;justify-content:center}.das.usage .hero{gap:10px}}
-@media(prefers-reduced-motion:no-preference){.das.usage .usage-refresh[aria-busy=true]::before{animation:das-usage-spin .9s linear infinite}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:transform .15s ease}@keyframes das-usage-spin{to{transform:rotate(360deg)}}}
-@media(prefers-reduced-motion:reduce){.das.usage .usage-refresh::before{animation:none;transition:none}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:none}}
+@media(prefers-reduced-motion:no-preference){.das.usage .usage-refresh[aria-busy=true]::before{animation:das-usage-spin .9s linear infinite}.das.usage .rate-fill{transition:width .18s ease}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:transform .15s ease}@keyframes das-usage-spin{to{transform:rotate(360deg)}}}
+@media(prefers-reduced-motion:reduce){.das.usage .usage-refresh::before{animation:none;transition:none}.das.usage .rate-fill{transition:none}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:none}}
+@media(forced-colors:active){.das.usage .rate-track{outline:1px solid CanvasText;box-shadow:none}.das.usage .rate-fill{background:Highlight;forced-color-adjust:none}.das.usage .rate-meter[data-state=partial] .rate-fill{background:repeating-linear-gradient(135deg,Highlight 0 3px,Canvas 3px 7px)}}
 `
       document.head.appendChild(style)
     }
@@ -1338,13 +1361,22 @@ window.__ModuleLoader__.load({
           : read === calls && write === calls && prompt.complete
       const promptZero = finiteNumber(promptTokens) && promptTokens <= 0
       const cacheCovered = read === calls && write === calls
-      if (complete && !promptZero && finiteNumber(promptTokens) && promptTokens > 0 && finiteNumber(bucket?.cacheHitRate)) {
-        return { value: bucket.cacheHitRate, read, write, calls, noPrompt: false }
+      const raw = bucket?.cacheHitRate
+      const validRate = finiteNumber(raw) && raw >= 0 && raw <= 1
+      const hasPrompt = finiteNumber(promptTokens) && promptTokens > 0
+      // Complete values keep the server flag (or the legacy coverage derivation
+      // when the flag is absent). Partial values are stricter: at least one call
+      // must have reported cacheRead, input must exist, and the server ratio must
+      // be usable. An unreported cacheRead is never read as zero here.
+      if (complete && hasPrompt && validRate) {
+        return { state: 'full', value: raw, read, write, calls, noPrompt: false }
       }
-      return {
-        value: null, read, write, calls,
-        noPrompt: promptZero && (cacheCovered || flag === true) && (prompt.complete || finiteNumber(bucket?.promptTokens)),
+      if (hasPrompt && validRate && read > 0 && finiteNumber(bucket?.cacheRead)) {
+        return { state: 'partial', value: raw, read, write, calls, noPrompt: false }
       }
+      const noPrompt = promptZero && (cacheCovered || flag === true) &&
+        (prompt.complete || finiteNumber(bucket?.promptTokens))
+      return { state: noPrompt ? 'noPrompt' : 'missing', value: null, read, write, calls, noPrompt }
     }
     function reasoningInfo(bucket) {
       const calls = callsOf(bucket)
@@ -1369,38 +1401,81 @@ window.__ModuleLoader__.load({
       const cacheWrite = cacheInfo(bucket, 'cacheWrite')
       const rate = hitRateInfo(bucket)
       const reasoning = reasoningInfo(bucket)
-      const cacheCell = info => {
+      // Table cells keep only a short marker; the old full hint stays available
+      // for KeyStats (non-rate cells) and for the explanatory title / aria text.
+      const marked = (cell, title) => ({ ...cell, mark: t('partialShort'), markTitle: title })
+      const cacheCell = (info, coverageKey) => {
         if (info.state === 'unreported') return { text: t('unreported'), tone: 'muted' }
-        if (info.state === 'missing') {
-          return { text: '—', tone: 'muted', hint: info.count > 0 && info.count < calls ? coverage(info.count) : null }
-        }
-        return { text: num(info.value), hint: info.state === 'partial' ? coverage(info.count) : null }
+        const partial = info.count > 0 && info.count < calls
+        const cell = info.state === 'missing'
+          ? { text: '—', tone: 'muted', hint: partial ? coverage(info.count) : null }
+          : { text: num(info.value), hint: info.state === 'partial' ? coverage(info.count) : null }
+        return partial ? marked(cell, fill(t(coverageKey), f.number.format(info.count), f.number.format(calls))) : cell
       }
-      const rateCell = rate.value !== null
-        ? { text: f.percent.format(rate.value) }
-        : rate.noPrompt
-          ? { text: '—', tone: 'muted', hint: t('noPrompt') }
-          : {
-              text: '—', tone: 'muted',
-              hint: `${fill(t('cacheReadCoverage'), f.number.format(rate.read), f.number.format(calls))} · ${fill(t('cacheWriteCoverage'), f.number.format(rate.write), f.number.format(calls))}`,
-            }
+      const readCoverage = fill(t('cacheReadCoverage'), f.number.format(rate.read), f.number.format(calls))
+      const writeCoverage = fill(t('cacheWriteCoverage'), f.number.format(rate.write), f.number.format(calls))
+      const rateText = rate.value === null ? '—' : `${rate.state === 'partial' ? '≈' : ''}${f.percent.format(rate.value)}`
+      const rateCell = {
+        text: rateText,
+        tone: rate.value === null ? 'muted' : undefined,
+        hint: rate.state === 'full' ? null
+          : rate.state === 'partial'
+            ? fill(t('ratePartialHint'), f.number.format(rate.read), f.number.format(calls), f.number.format(rate.write), f.number.format(calls))
+            : rate.state === 'noPrompt' ? t('noPrompt') : `${readCoverage} · ${writeCoverage}`,
+        rate,
+      }
       let reasoningCell
       if (reasoning.state === 'unreported') reasoningCell = { text: t('unreported'), tone: 'muted' }
       else if (reasoning.state === 'missing') {
         reasoningCell = { text: '—', tone: 'muted', hint: reasoning.full ? null : coverage(reasoning.count) }
-      } else reasoningCell = { text: num(reasoning.value), hint: reasoning.state === 'partial' ? coverage(reasoning.count) : null }
+        if (!reasoning.full) reasoningCell = marked(reasoningCell, fill(t('reasoningCoverageTitle'), f.number.format(reasoning.count), f.number.format(calls)))
+      } else {
+        reasoningCell = { text: num(reasoning.value), hint: reasoning.state === 'partial' ? coverage(reasoning.count) : null }
+        if (reasoning.state === 'partial') reasoningCell = marked(reasoningCell, fill(t('reasoningCoverageTitle'), f.number.format(reasoning.count), f.number.format(calls)))
+      }
       return {
         empty: false, calls, input, cacheRead, cacheWrite, rate, reasoning,
         inputTotal: {
           text: input.value === null ? '—' : num(input.value),
           tone: input.value === null ? 'muted' : undefined,
           hint: input.complete ? null : t('inputPartial'),
+          ...(input.complete ? {} : marked({}, t('inputPartialTitle'))),
         },
-        cacheHit: cacheCell(cacheRead),
+        cacheHit: cacheCell(cacheRead, 'cacheReadCoverageTitle'),
         cacheHitRate: rateCell,
         outputTokens: { text: num(bucket?.outputTokens), tone: finiteNumber(bucket?.outputTokens) ? undefined : 'muted' },
         reasoningTokens: reasoningCell,
       }
+    }
+    function RateMeter({ t, rate }) {
+      const f = formatsFor(t)
+      const label = t('cacheHitRate')
+      const read = f.number.format(rate.read)
+      const write = f.number.format(rate.write)
+      const calls = f.number.format(rate.calls)
+      const hasValue = rate.value !== null
+      const percent = hasValue ? f.percent.format(rate.value) : null
+      const description = rate.state === 'full'
+        ? fill(t('rateValueFull'), percent, read, calls, write, calls)
+        : rate.state === 'partial'
+          ? fill(t('rateValuePartial'), percent, read, calls, write, calls)
+          : rate.state === 'noPrompt'
+            ? fill(t('rateValueNoPrompt'), read, calls, write, calls)
+            : fill(t('rateValueMissing'), read, calls, write, calls)
+      const valueText = hasValue ? `${rate.state === 'partial' ? '≈' : ''}${percent}` : '—'
+      const fraction = hasValue ? Math.max(0, Math.min(1, rate.value)) : 0
+      const meterTitle = `${label} · ${description}`
+      return h('span', { className: 'rate-meter', 'data-state': rate.state, title: meterTitle },
+        h('span', {
+          className: 'rate-track', role: hasValue ? 'meter' : 'img',
+          'aria-label': hasValue ? label : meterTitle, title: meterTitle,
+          ...(hasValue ? {
+            'aria-valuemin': 0, 'aria-valuemax': 100,
+            'aria-valuenow': Math.round(fraction * 1000) / 10,
+            'aria-valuetext': description,
+          } : {}),
+        }, hasValue && h('span', { className: 'rate-fill', style: { width: `${fraction * 100}%` } })),
+        h('span', { className: hasValue ? 'rate-value' : 'rate-value cell-muted', 'aria-hidden': true }, valueText))
     }
 
     function Metrics({ t, bucket }) {
@@ -1424,7 +1499,7 @@ window.__ModuleLoader__.load({
         ['outputTokens', view.outputTokens.text],
         ['cacheRead', cacheDetail(view.cacheRead)],
         ['cacheWrite', cacheDetail(view.cacheWrite)],
-        ['cacheHitRate', view.rate.value !== null ? f.percent.format(view.rate.value) : '—'],
+        ['cacheHitRate', view.cacheHitRate.hint ? [view.cacheHitRate.text, h('small', null, ` · ${view.cacheHitRate.hint}`)] : view.cacheHitRate.text],
         ['calls', f.number.format(view.calls)],
         ['reasoningTokens', reasoningDetail],
         ['reasoningReportedCalls', view.reasoning.reported !== null
@@ -1443,8 +1518,12 @@ window.__ModuleLoader__.load({
       return h('dl', { className: 'stats' }, stats.map(([key, cell]) => h('div', { key, className: 'stat', 'data-stat': key },
         h('dt', null, t(key)),
         h('dd', null,
-          h('span', { className: cell.tone === 'muted' ? 'cell-value cell-muted' : 'cell-value' }, cell.text),
-          cell.hint && h('small', { className: 'cell-hint' }, cell.hint)))))
+          key === 'cacheHitRate'
+            ? h(RateMeter, { t, rate: view.rate })
+            : [
+                h('span', { key: 'value', className: cell.tone === 'muted' ? 'cell-value cell-muted' : 'cell-value' }, cell.text),
+                cell.hint && h('small', { key: 'hint', className: 'cell-hint' }, cell.hint),
+              ]))))
     }
     const isKnownAgentType = label => label === 'main' || roles.includes(label) || label === 'council' ||
       (label.startsWith('councillor-') && label.length > 'councillor-'.length)
@@ -1498,9 +1577,15 @@ window.__ModuleLoader__.load({
         ['outputTokens', view.outputTokens],
         ['reasoningTokens', view.reasoningTokens],
       ]
+      // No stacked .cell-hint here: coverage is a short inline marker whose
+      // title / aria-label keeps the full wording (the old hints stay on view).
       return cells.map(([metric, cell]) => h('td', { key: metric, className: 'num', 'data-metric': metric },
-        h('span', { className: cell.tone === 'muted' ? 'cell-value cell-muted' : 'cell-value' }, cell.text),
-        cell.hint && h('small', { className: 'cell-hint' }, cell.hint)))
+        metric === 'cacheHitRate'
+          ? h(RateMeter, { t, rate: view.rate })
+          : h('span', { className: cell.tone === 'muted' ? 'cell-value cell-muted' : 'cell-value' }, cell.text),
+        metric !== 'cacheHitRate' && cell.mark && h('small', {
+          className: 'cell-mark', role: 'note', title: cell.markTitle, 'aria-label': cell.markTitle,
+        }, cell.mark)))
     }
     function DimensionTable({ t, group, source, label, models, topKey, query, toggled, onToggle }) {
       const f = formatsFor(t)
@@ -1509,7 +1594,10 @@ window.__ModuleLoader__.load({
         h('table', { className: 'dim-table', 'data-dimension': group, 'data-source': source, 'aria-label': label },
           h('thead', null, h('tr', null,
             h('th', { scope: 'col', className: 'group-col' }, t('dimension')),
-            columns.map(metric => h('th', { key: metric, scope: 'col', className: 'num', 'data-column': metric },
+            columns.map(metric => h('th', {
+              key: metric, scope: 'col', className: 'num', 'data-column': metric,
+              title: metric === 'cacheHitRate' ? t('cacheHitRateNote') : undefined,
+            },
               h('span', null, t(metric === 'calls' ? 'callsShort' : metric)),
               metric === 'reasoningTokens' && h('small', null, t('reasoningIncluded')))))),
           models.map((model, index) => {
@@ -1528,8 +1616,9 @@ window.__ModuleLoader__.load({
             return h(React.Fragment, { key: model.key },
               h('tbody', { className: 'group-row' },
                 h('tr', { 'data-label': model.row.label, 'data-kind': 'group' },
-                  h('th', { scope: 'row', className: 'group-col' }, head,
-                    meta.map((text, index) => h('small', { key: index, className: 'row-meta' }, text))),
+                  h('th', { scope: 'row', className: 'group-col' },
+                    h('div', { className: 'row-heading' }, head,
+                      meta.map((text, index) => h('small', { key: index, className: 'row-meta' }, text)))),
                   model.view.empty
                     ? h('td', { className: 'row-empty-cell', colSpan: columns.length }, t('noCalls'))
                     : h(MetricCells, { t, bucket: model.row, view: model.view }))),
@@ -1540,7 +1629,7 @@ window.__ModuleLoader__.load({
                     key: `${model.key}:${effort.row.label}:${effortIndex}`, className: 'effort-row', 'data-kind': 'effort',
                     'data-parent': model.row.label, 'data-effort': effort.row.label,
                   },
-                    h('th', { scope: 'row', className: 'group-col' }, h('span', { className: 'row-title' }, effort.title)),
+                    h('th', { scope: 'row', className: 'group-col' }, h('div', { className: 'row-heading' }, h('span', { className: 'row-title' }, effort.title))),
                     view.empty
                       ? h('td', { className: 'row-empty-cell', colSpan: columns.length }, t('noCalls'))
                       : h(MetricCells, { t, bucket: effort.row, view }))

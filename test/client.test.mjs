@@ -1795,30 +1795,30 @@ test('usage shows only reported cache values and withholds rates without complet
   const root = host.usage('A')
   assert.equal(heroText(root), 'Total tokens8Main session470Subagents402')
   assert.deepEqual(statsOf(root), {
-    inputTotal: '8Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—Read 0 / 2 · Write 0 / 2',
+    inputTotal: '8Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—',
     outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.equal(metricsText(root),
-    'Uncached input8Output0Cache readNot reportedCache writeNot reportedCache hit rate—Reported calls2ReasoningNot reportedReasoning reported—')
+    'Uncached input8Output0Cache readNot reportedCache writeNot reportedCache hit rate— · Read 0 / 2 · Write 0 / 2Reported calls2ReasoningNot reportedReasoning reported—')
 
   assert.deepEqual(parentLabels(root, 'byModel'), ['Legacy report', 'No prompt', 'No write field', 'Reported zero'])
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Legacy report')), {
-    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '8', inputTotal: '8*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Reported zero')), {
     calls: '2', totalTokens: '8', inputTotal: '8', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'No prompt')), {
-    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—No input tokens', outputTokens: '8', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—', outputTokens: '8', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'No write field')), {
-    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: '0',
-    cacheHitRate: '—Read 2 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '8', inputTotal: '8*', cacheHit: '0',
+    cacheHitRate: '≈0%', outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(metricsOf(rowOf(root, 'judges', 'Judge')), {
-    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 2 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '8', inputTotal: '8*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.equal(host.requests.length, 1)
 })
@@ -1834,11 +1834,11 @@ test('usage marks partial cache reporting per field, also within a confirmed cou
   let root = host.usage('A')
   assert.equal(heroText(root), 'Total tokens872Main session470Subagents402')
   assert.deepEqual(statsOf(root), {
-    inputTotal: '800Partial coverage', cacheHit: '400Coverage 3 / 5', cacheHitRate: '—Read 3 / 5 · Write 5 / 5',
+    inputTotal: '800Partial coverage', cacheHit: '400Coverage 3 / 5', cacheHitRate: '≈50%',
     outputTokens: '72', reasoningTokens: 'Not reported',
   })
   assert.equal(metricsText(root),
-    'Uncached input300Output72Cache read400 · Partial: 3 / 5Cache write100Cache hit rate—Reported calls5ReasoningNot reportedReasoning reported—')
+    'Uncached input300Output72Cache read400 · Partial: 3 / 5Cache write100Cache hit rate≈50% · Reported partial value · Read 3 / 5 · Write 5 / 5Reported calls5ReasoningNot reportedReasoning reported—')
 
   host.click('Agent instances (legacy)')
   root = host.usage('A')
@@ -1851,8 +1851,8 @@ test('usage marks partial cache reporting per field, also within a confirmed cou
   const seat = rowOf(root, 'council', 'councillor-alpha')
   assert.equal(rowTitleOf(seat), '席位 alpha')
   assert.deepEqual(metricsOf(seat), {
-    calls: '5', totalTokens: '402', inputTotal: '700部分覆盖', cacheHit: '400',
-    cacheHitRate: '—读 5 / 5 · 写 1 / 5', outputTokens: '72', reasoningTokens: '未上报',
+    calls: '5', totalTokens: '402', inputTotal: '700*', cacheHit: '400',
+    cacheHitRate: '≈50%', outputTokens: '72', reasoningTokens: '未上报',
   })
   assert.equal(host.requests.length, 1)
 })
@@ -1871,14 +1871,14 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
   let root = host.usage('A')
   assert.equal(heroText(root), 'Total tokens0Main session0SubagentsNo reported calls yet')
   assert.deepEqual(statsOf(root), {
-    inputTotal: '0Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—Read 0 / 2 · Write 0 / 2',
+    inputTotal: '0Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—',
     outputTokens: '0', reasoningTokens: '0Coverage 1 / 2',
   })
   assert.equal(metricsText(root),
-    'Uncached input0Output0Cache readNot reportedCache writeNot reportedCache hit rate—Reported calls2Reasoning0 · Coverage 1 / 2Reasoning reported1 / 2')
+    'Uncached input0Output0Cache readNot reportedCache writeNot reportedCache hit rate— · Read 0 / 2 · Write 0 / 2Reported calls2Reasoning0 · Coverage 1 / 2Reasoning reported1 / 2')
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Reported model')), {
-    calls: '2', totalTokens: '0', inputTotal: '0Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '0', inputTotal: '0*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '0', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(parentLabels(root, 'judges'), ['Judge Missing', 'Judge Zero'])
   const missingJudge = rowOf(root, 'judges', 'Judge Missing')
@@ -1889,16 +1889,19 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
   const zeroJudge = rowOf(root, 'judges', 'Judge Zero')
   assert.equal(textOf(findNode(zeroJudge, n => n.tag === 'th')), 'Judge ZeroNot reported × 3')
   assert.deepEqual(metricsOf(zeroJudge), {
-    calls: '2', totalTokens: '0', inputTotal: '0Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: '0Coverage 1 / 2',
+    calls: '2', totalTokens: '0', inputTotal: '0*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '0', reasoningTokens: '0*',
   })
 
   const refresh = host.click('Refresh usage')
   host.requests[1].reply({ ...data, totals: absent, rootTotals: absent, byModel: [], judges: [] })
   await refresh
-  const missing = textOf(host.usage('A', 'zh'))
+  const missingRoot = host.usage('A', 'zh')
+  const missing = textOf(missingRoot)
   assert.match(missing, /总用量暂无已上报调用主会话暂无已上报调用子代理暂无已上报调用/)
-  assert.doesNotMatch(missing, /输入0|输出0|推理0|命中率0%|未上报/)
+  const hint = textOf(findNode(missingRoot, n => n.tag === 'p' && hasClass(n, 'note') && textOf(n).startsWith('输入合计 = ')))
+  assert.match(hint, /≈ 与斜纹条显示已上报部分的近似值，未上报部分不计入/)
+  assert.doesNotMatch(missing.replace(hint, ''), /输入0|输出0|推理0|命中率0%|未上报/)
 })
 
 test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
@@ -1979,10 +1982,10 @@ test('usage group filters and council drill-down are local; unreported judge usa
   assert.equal(textOf(beta), 'Seat betaNot reported × 2No reported calls yet')
   const synthesis = rowOf(root, 'council', 'council')
   assert.equal(rowTitleOf(synthesis), 'Council synthesis')
-  assert.equal(textOf(synthesis), 'Council synthesis10—Partial coverage——Read 0 / 1 · Write 0 / 1—Not reported')
+  assert.equal(textOf(synthesis), 'Council synthesis10—*———Not reported')
   assert.deepEqual(metricsOf(synthesis), {
-    calls: '1', totalTokens: '0', inputTotal: '—Partial coverage', cacheHit: '—',
-    cacheHitRate: '—Read 0 / 1 · Write 0 / 1', outputTokens: '—', reasoningTokens: 'Not reported',
+    calls: '1', totalTokens: '0', inputTotal: '—*', cacheHit: '—',
+    cacheHitRate: '—', outputTokens: '—', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(findAllNodes(tableOf(root, 'council'), n => n.tag === 'button'), [])
 
@@ -2048,10 +2051,10 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.equal(heroText(root), 'Total tokens1,530Main session1,200Subagents330')
   assert.deepEqual(statsOf(root), {
     inputTotal: '1,250Partial coverage', cacheHit: '400Coverage 4 / 7',
-    cacheHitRate: '—Read 4 / 7 · Write 5 / 7', outputTokens: '280', reasoningTokens: '75Coverage 4 / 7',
+    cacheHitRate: '≈32%', outputTokens: '280', reasoningTokens: '75Coverage 4 / 7',
   })
   assert.equal(metricsText(root),
-    'Uncached input750Output280Cache read400 · Partial: 4 / 7Cache write100 · Partial: 5 / 7Cache hit rate—Reported calls7Reasoning75 · Coverage 4 / 7Reasoning reported4 / 7')
+    'Uncached input750Output280Cache read400 · Partial: 4 / 7Cache write100 · Partial: 5 / 7Cache hit rate≈32% · Reported partial value · Read 4 / 7 · Write 5 / 7Reported calls7Reasoning75 · Coverage 4 / 7Reasoning reported4 / 7')
 
   let table = tableOf(root, 'byModel')
   assert.equal(table['data-dimension'], 'byModel')
@@ -2069,7 +2072,7 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   const alpha = rowOf(root, 'byModel', 'p/alpha')
   assert.deepEqual(metricsOf(alpha), {
     calls: '4', totalTokens: '1,200', inputTotal: '1,000', cacheHit: '400', cacheHitRate: '40%',
-    outputTokens: '200', reasoningTokens: '70Coverage 3 / 4',
+    outputTokens: '200', reasoningTokens: '70*',
   })
   assert.equal(rowToggleOf(alpha)['aria-expanded'], true)
   assert.equal(effortLabels(root, 'byModel', 'p/alpha').length, 2)
@@ -2077,7 +2080,7 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.ok(findNode(table, n => n.id === rowToggleOf(alpha)['aria-controls']).tag === 'tbody')
   assert.deepEqual(metricsOf(effortRowsOf(root, 'byModel', 'p/alpha')[0]), {
     calls: '3', totalTokens: '1,060', inputTotal: '900', cacheHit: '400', cacheHitRate: '44.4%',
-    outputTokens: '160', reasoningTokens: '60Coverage 2 / 3',
+    outputTokens: '160', reasoningTokens: '60*',
   })
   assert.equal(rowTitleOf(effortRowsOf(root, 'byModel', 'p/alpha')[0]), 'high')
   assert.deepEqual(metricsOf(effortRowsOf(root, 'byModel', 'p/alpha')[1]), {
@@ -2089,13 +2092,13 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.equal(rowToggleOf(beta)['aria-expanded'], false)
   assert.equal(effortLabels(root, 'byModel', 'q/beta').length, 0)
   const betaCells = {
-    calls: '2', totalTokens: '260', inputTotal: '200Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '60', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '260', inputTotal: '200*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '60', reasoningTokens: 'Not reported',
   }
   assert.deepEqual(metricsOf(beta), betaCells)
   assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'r/gamma')), {
-    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+    calls: '1', totalTokens: '70', inputTotal: '50*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '20', reasoningTokens: '5',
   })
   rowToggleOf(beta).onClick()
   root = view()
@@ -2124,8 +2127,8 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'main')), metricsOf(alpha))
   assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'fixer')), betaCells)
   assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'other')), {
-    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+    calls: '1', totalTokens: '70', inputTotal: '50*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '20', reasoningTokens: '5',
   })
   assert.deepEqual(effortLabels(root, 'byAgentType', 'main'), ['high', 'default'])
   assert.equal(effortLabels(root, 'byAgentType', 'fixer').length, 0)
@@ -2154,7 +2157,7 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'main')), ['角色来源：创建时登记'])
   assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'other')), ['未上报 × 2', '角色来源：来源未知'])
   assert.deepEqual(statsOf(root), {
-    inputTotal: '1,250部分覆盖', cacheHit: '400覆盖 4 / 7', cacheHitRate: '—读 4 / 7 · 写 5 / 7',
+    inputTotal: '1,250部分覆盖', cacheHit: '400覆盖 4 / 7', cacheHitRate: '≈32%',
     outputTokens: '280', reasoningTokens: '75覆盖 4 / 7',
   })
   assert.equal(findNode(root, n => n.tag === 'section' && hasClass(n, 'overview'))['aria-label'], '用量总览')
@@ -2175,7 +2178,7 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'medium')), 'medium')
   assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'high')), {
     calls: '3', totalTokens: '1,060', inputTotal: '900', cacheHit: '400', cacheHitRate: '44.4%',
-    outputTokens: '160', reasoningTokens: '60Coverage 2 / 3',
+    outputTokens: '160', reasoningTokens: '60*',
   })
   assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'default')), {
     calls: '1', totalTokens: '140', inputTotal: '100', cacheHit: '0', cacheHitRate: '0%',
@@ -2183,8 +2186,8 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   })
   assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'low')), betaCells)
   assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'medium')), {
-    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+    calls: '1', totalTokens: '70', inputTotal: '50*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '20', reasoningTokens: '5',
   })
   assert.deepEqual(findAllNodes(table, n => n.tag === 'button'), [], 'effort rows never nest another effort table')
   assert.equal(findAllNodes(table, n => n.tag === 'tr' && n['data-kind'] === 'effort').length, 0)
@@ -2492,8 +2495,8 @@ test('usage refresh is manual and single-flight; the same dataVersion keeps stat
   assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'])
   assert.equal(rowToggleOf(rowOf(root, 'byAgentType', 'fixer'))['aria-expanded'], true)
   assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'fixer')), {
-    calls: '2', totalTokens: '333', inputTotal: '200Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '66', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '333', inputTotal: '200*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '66', reasoningTokens: 'Not reported',
   })
   assert.equal(metricsOf(effortRowsOf(root, 'byAgentType', 'fixer')[0])['outputTokens'], '66')
   host.find('input', null, 0).onChange({ target: { value: '' } })
@@ -2736,26 +2739,26 @@ test('usage follows completeness flags, sums available input parts and shows exp
   assert.deepEqual(statsOf(root), { inputTotal: '10', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: '0' })
   const cells = label => metricsOf(rowOf(root, 'byModel', label))
   assert.deepEqual(cells('Missing read'), {
-    calls: '3', totalTokens: '180', inputTotal: '150Partial coverage', cacheHit: '—',
-    cacheHitRate: '—Read 0 / 3 · Write 3 / 3', outputTokens: '30', reasoningTokens: '5',
+    calls: '3', totalTokens: '180', inputTotal: '150*', cacheHit: '—',
+    cacheHitRate: '—', outputTokens: '30', reasoningTokens: '5',
   })
   assert.deepEqual(cells('No input'), {
-    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—No input tokens',
+    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—',
     outputTokens: '8', reasoningTokens: '0',
   })
   assert.deepEqual(cells('Explicit zero'), {
     calls: '1', totalTokens: '10', inputTotal: '10', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: '0',
   })
   assert.deepEqual(cells('Unreported'), {
-    calls: '2', totalTokens: '30', inputTotal: '20Partial coverage', cacheHit: 'Not reported',
-    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '10', reasoningTokens: 'Not reported',
+    calls: '2', totalTokens: '30', inputTotal: '20*', cacheHit: 'Not reported',
+    cacheHitRate: '—', outputTokens: '10', reasoningTokens: 'Not reported',
   })
   assert.deepEqual(cells('Partial reasoning'), {
     calls: '4', totalTokens: '100', inputTotal: '80', cacheHit: '40', cacheHitRate: '50%',
-    outputTokens: '20', reasoningTokens: '0Coverage 1 / 4',
+    outputTokens: '20', reasoningTokens: '0*',
   })
   assert.deepEqual(cells('Flag incomplete'), {
-    calls: '1', totalTokens: '25', inputTotal: '20', cacheHit: '10', cacheHitRate: '—Read 1 / 1 · Write 1 / 1',
+    calls: '1', totalTokens: '25', inputTotal: '20', cacheHit: '10', cacheHitRate: '≈50%',
     outputTokens: '5', reasoningTokens: '2',
   })
   const noInputCells = metricsOf(rowOf(root, 'byModel', 'No input'))
@@ -2798,7 +2801,7 @@ test('usage typed council drilldown renders confirmed seats with effort splits a
   const effort = effortRowsOf(root, 'council', 'councillor-alpha')[0]
   assert.equal(rowTitleOf(effort), 'high')
   assert.deepEqual(metricsOf(effort), metricsOf(seat))
-  assert.equal(metricsOf(seat)['reasoningTokens'], '60Coverage 2 / 3')
+  assert.equal(metricsOf(seat)['reasoningTokens'], '60*')
   const beta = rowOf(root, 'council', 'councillor-beta')
   assert.equal(textOf(beta), 'Seat betaNot reported × 2No reported calls yet')
   assert.deepEqual(metricsOf(beta), {})
@@ -2807,4 +2810,333 @@ test('usage typed council drilldown renders confirmed seats with effort splits a
   assert.equal(rowTitleOf(effortRowsOf(root, 'council', 'councillor-alpha')[0]), 'high')
   assert.ok(findNode(root, n => n.tag === 'h3' && textOf(n) === '议会明细'))
   assert.equal(host.requests.length, 1)
+})
+
+const screenshotRateBucket = {
+  calls: 1349, inputTokens: 15000, cacheRead: 60000, cacheWrite: 5000, outputTokens: 12000,
+  totalTokens: 92000, reasoningTokens: 1200, reasoningReportedCalls: 1000,
+  cacheReadReportedCalls: 1341, cacheWriteReportedCalls: 0, cacheHitRate: 0.75, cacheHitRateComplete: false,
+}
+
+function meterReport(bucket, { label = 'p/meter', efforts = [] } = {}) {
+  return {
+    schemaVersion: 2, sessionId: 'S', generatedAt: 1766560000000, dataVersion: 'meter-v1',
+    totals: bucket, rootTotals: bucket, subagentTotals: { calls: 0, totalTokens: 0 },
+    byModel: [{ ...bucket, label, efforts: efforts.map(effort => ({ ...bucket, ...effort })) }],
+    byEffort: efforts.map(effort => ({ ...bucket, ...effort })),
+    byAgent: [], byAgentType: [], council: [], judges: [], unavailable: [], warnings: [],
+    range: { sessionCount: 1, subagentCount: 0, activeSessionCount: 1, idleSessionCount: 0,
+      excludedNonSubagentCount: 0, assistantWithoutUsage: 0 },
+  }
+}
+
+function assertRateMeter(container, expected) {
+  const { state, value, now, width, description, muted = false,
+    label = 'Cache hit rate' } = expected
+  const outer = findNode(container, node => hasClass(node, 'rate-meter'), 'missing rate meter')
+  assert.equal(outer.tag, 'span')
+  assert.equal(outer['data-state'], state)
+  assert.equal(outer.title, label + ' · ' + description)
+  const track = findNode(outer, node => hasClass(node, 'rate-track'), 'missing meter track')
+  assert.equal(track.tag, 'span')
+  assert.equal(track.className, 'rate-track')
+  assert.equal(track.title, outer.title)
+  if (now === null) {
+    assert.equal(track.role, 'img')
+    assert.equal(track['aria-label'], outer.title)
+    for (const attribute of ['aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext']) {
+      assert.equal(Object.hasOwn(track, attribute), false, state + ': no ' + attribute + ' without a value')
+    }
+  } else {
+    assert.equal(track.role, 'meter')
+    assert.equal(track['aria-label'], label)
+    assert.equal(track['aria-valuemin'], 0)
+    assert.equal(track['aria-valuemax'], 100)
+    assert.equal(track['aria-valuenow'], now)
+    assert.equal(track['aria-valuetext'], description)
+  }
+  const fill = track.children.find(child => hasClass(child, 'rate-fill'))
+  if (width === null) {
+    assert.equal(fill, undefined, state + ': empty track without a value')
+    assert.equal(track.children.length, 0)
+  } else {
+    assert.ok(fill, 'missing rate fill')
+    assert.equal(fill.style.width, width)
+    assert.equal(fill.children.length, 0)
+  }
+  const valueNode = findNode(outer, node => hasClass(node, 'rate-value'), 'missing rate value')
+  assert.equal(valueNode['aria-hidden'], true)
+  assert.equal(textOf(valueNode), value)
+  assert.equal(hasClass(valueNode, 'cell-muted'), muted)
+  assert.equal(findAllNodes(outer, node => hasClass(node, 'rate-partial')).length, 0,
+    state + ': no rate-partial node')
+}
+
+test('usage rate meter exposes complete, partial, missing, no-prompt and explicit-zero states in summary and tables', async t => {
+  const cases = [
+    {
+      label: 'full',
+      bucket: { calls: 5, inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872,
+        cacheReadReportedCalls: 5, cacheWriteReportedCalls: 5, cacheHitRate: 0.5 },
+      expected: { state: 'full', value: '50%', now: 50, width: '50%', summary: '50%',
+        description: '50%, complete value; cache read 5 / 5, cache write 5 / 5.' },
+    },
+    {
+      label: 'screenshot partial with unreported writes',
+      bucket: screenshotRateBucket,
+      expected: { state: 'partial', value: '≈75%', now: 75, width: '75%', summary: '≈75%',
+        description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; unreported calls are not counted, so treat it as an estimate.' },
+    },
+    {
+      label: 'explicit false downgrades full counters to partial',
+      bucket: { calls: 5, inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872,
+        cacheReadReportedCalls: 5, cacheWriteReportedCalls: 5, cacheHitRate: 0.5, cacheHitRateComplete: false },
+      expected: { state: 'partial', value: '≈50%', now: 50, width: '50%', summary: '≈50%',
+        description: 'Approximately 50%, reported partial value; cache read 5 / 5, cache write 5 / 5; unreported calls are not counted, so treat it as an estimate.' },
+    },
+    {
+      label: 'missing without reported reads',
+      bucket: { calls: 2, inputTokens: 8, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 8,
+        cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, cacheHitRate: 0 },
+      expected: { state: 'missing', value: '—', now: null, width: null, summary: '—', muted: true,
+        description: 'Hit rate unavailable, not counted as zero; cache read 0 / 2, cache write 0 / 2.' },
+    },
+    {
+      label: 'no prompt tokens',
+      bucket: { calls: 2, inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 8, totalTokens: 8, promptTokens: 0,
+        cacheReadReportedCalls: 2, cacheWriteReportedCalls: 2, cacheHitRate: null, cacheHitRateComplete: false },
+      expected: { state: 'noPrompt', value: '—', now: null, width: null, summary: '—', muted: true,
+        description: 'No input tokens, so the hit rate cannot be calculated; cache read 2 / 2, cache write 2 / 2.' },
+    },
+    {
+      label: 'explicit zero stays complete',
+      bucket: { calls: 1, inputTokens: 10, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 10, promptTokens: 10,
+        cacheReadReportedCalls: 1, cacheWriteReportedCalls: 1, cacheHitRate: 0, cacheHitRateComplete: true },
+      expected: { state: 'full', value: '0%', now: 0, width: '0%', summary: '0%',
+        description: '0%, complete value; cache read 1 / 1, cache write 1 / 1.' },
+    },
+  ]
+  for (const { label, bucket, expected } of cases) {
+    const host = fixture(t)
+    host.usage('S')
+    host.requests[0].reply(meterReport(bucket, { efforts: [{ label: 'high' }] }))
+    await setImmediate()
+    const root = host.usage('S')
+    const stats = findNode(root, node => node.tag === 'dl' && hasClass(node, 'stats'))
+    const stat = findNode(stats, node => node.tag === 'div' && node['data-stat'] === 'cacheHitRate', 'missing summary stat: ' + label)
+    const dd = stat.children.find(child => child.tag === 'dd')
+    assertRateMeter(dd, expected)
+    assert.equal(statsOf(root)['cacheHitRate'], expected.summary, label)
+    assert.equal(findAllNodes(stats, node => hasClass(node, 'rate-meter')).length, 1, label + ': one summary meter')
+    const parent = rowOf(root, 'byModel', 'p/meter')
+    assertRateMeter(cellsOf(parent).find(cell => cell['data-metric'] === 'cacheHitRate'), expected)
+    assert.equal(metricsOf(parent)['cacheHitRate'], expected.summary, label + ': parent row')
+    const effortRows = effortRowsOf(root, 'byModel', 'p/meter')
+    assert.equal(effortRows.length, 1, label + ': expanded effort row')
+    assertRateMeter(cellsOf(effortRows[0]).find(cell => cell['data-metric'] === 'cacheHitRate'), expected)
+    assert.equal(metricsOf(effortRows[0])['cacheHitRate'], expected.summary, label + ': effort row')
+    assert.equal(host.requests.length, 1)
+  }
+})
+
+test('usage tables replace stacked hints with short inline markers and keep the reported partial rate when writes are unreported', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  host.requests[0].reply(meterReport(screenshotRateBucket, { efforts: [{ label: 'high' }] }))
+  await setImmediate()
+  let root = host.usage('S')
+  const table = tableOf(root, 'byModel')
+  assert.equal(findAllNodes(table, node => hasClass(node, 'cell-hint')).length, 0, 'tables do not stack hint lines')
+  const parent = rowOf(root, 'byModel', 'p/meter')
+  const effortRows = effortRowsOf(root, 'byModel', 'p/meter')
+  assert.equal(effortRows.length, 1)
+  const expectedCells = {
+    calls: '1,349', totalTokens: '92,000', inputTotal: '80,000*', cacheHit: '60,000*',
+    cacheHitRate: '≈75%', outputTokens: '12,000', reasoningTokens: '1,200*',
+  }
+  assert.deepEqual(metricsOf(parent), expectedCells)
+  assert.deepEqual(metricsOf(effortRows[0]), expectedCells)
+  const titles = {
+    inputTotal: 'Partial coverage: not every call reported uncached input, cache read, and cache write.',
+    cacheHit: 'Cache read coverage: 1,341 / 1,349 calls.',
+    reasoningTokens: 'Reasoning reported coverage: 1,000 / 1,349 calls.',
+  }
+  for (const row of [parent, effortRows[0]]) {
+    assert.equal(findAllNodes(row, node => hasClass(node, 'cell-hint')).length, 0)
+    const cells = cellsOf(row)
+    for (const [metric, title] of Object.entries(titles)) {
+      const cell = cells.find(candidate => candidate['data-metric'] === metric)
+      const marks = findAllNodes(cell, node => hasClass(node, 'cell-mark'))
+      assert.equal(marks.length, 1, metric + ': exactly one inline mark')
+      assert.equal(textOf(marks[0]), '*')
+      assert.equal(marks[0].role, 'note')
+      assert.equal(marks[0].title, title)
+      assert.equal(marks[0]['aria-label'], title)
+      assert.equal(findAllNodes(cell, node => hasClass(node, 'cell-hint')).length, 0)
+    }
+    for (const metric of ['calls', 'totalTokens', 'cacheHitRate', 'outputTokens']) {
+      const cell = cells.find(candidate => candidate['data-metric'] === metric)
+      assert.equal(findAllNodes(cell, node => hasClass(node, 'cell-mark')).length, 0, metric + ': no coverage mark')
+    }
+    assertRateMeter(cells.find(candidate => candidate['data-metric'] === 'cacheHitRate'), {
+      state: 'partial', value: '≈75%', now: 75, width: '75%',
+      description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; unreported calls are not counted, so treat it as an estimate.',
+    })
+  }
+  const header = findNode(table, node => node.tag === 'th' && node['data-column'] === 'cacheHitRate')
+  assert.equal(header.title, 'A complete value needs fully reported cache reads and writes with input present. When cache reads or writes are not fully reported (incomplete coverage), ≈ and stripes mark an estimate; unreported calls are not counted. No input or no usable report shows —, never 0. Hover for cache read / write coverage.')
+  assert.equal(statsOf(root)['cacheHitRate'], '≈75%')
+  assert.ok(metricsText(root).includes('Cache hit rate≈75% · Reported partial value · Read 1,341 / 1,349 · Write 0 / 1,349'))
+
+  root = host.usage('S', 'zh')
+  const zhTable = tableOf(root, 'byModel')
+  assert.equal(findAllNodes(zhTable, node => hasClass(node, 'cell-hint')).length, 0)
+  const zhParent = rowOf(root, 'byModel', 'p/meter')
+  const zhEffort = effortRowsOf(root, 'byModel', 'p/meter')[0]
+  assert.deepEqual(metricsOf(zhParent), {
+    calls: '1,349', totalTokens: '92,000', inputTotal: '80,000*', cacheHit: '60,000*',
+    cacheHitRate: '≈75%', outputTokens: '12,000', reasoningTokens: '1,200*',
+  })
+  assert.deepEqual(metricsOf(zhEffort), metricsOf(zhParent))
+  const zhTitles = {
+    inputTotal: '部分覆盖：并非每次调用都上报了未缓存输入、缓存读和缓存写。',
+    cacheHit: '缓存读覆盖：1,341 / 1,349 次调用。',
+    reasoningTokens: '推理上报覆盖：1,000 / 1,349 次调用。',
+  }
+  for (const row of [zhParent, zhEffort]) {
+    const cells = cellsOf(row)
+    for (const [metric, title] of Object.entries(zhTitles)) {
+      const mark = findNode(cells.find(candidate => candidate['data-metric'] === metric), node => hasClass(node, 'cell-mark'))
+      assert.equal(textOf(mark), '*')
+      assert.equal(mark.title, title)
+      assert.equal(mark['aria-label'], title)
+    }
+  }
+  assertRateMeter(cellsOf(zhParent).find(candidate => candidate['data-metric'] === 'cacheHitRate'), {
+    state: 'partial', value: '≈75%', now: 75, width: '75%',
+    label: '缓存命中率',
+    description: '约 75%，已上报部分值；缓存读 1,341 / 1,349，缓存写 0 / 1,349；未上报部分未计入，仅供参考。',
+  })
+  assert.equal(statsOf(root)['cacheHitRate'], '≈75%')
+  assert.ok(metricsText(root).includes('缓存命中率≈75% · 已上报部分值 · 读 1,341 / 1,349 · 写 0 / 1,349'))
+  assert.equal(findNode(zhTable, node => node.tag === 'th' && node['data-column'] === 'cacheHitRate').title,
+    '完整值需要缓存读写均完整上报且有输入。缓存读写未完整上报（覆盖率不完整）时显示 ≈ 与斜纹近似值，未上报部分不计入。没有输入或没有可估算的上报时显示 —，不按 0 计。悬停可查看缓存读 / 写覆盖。')
+  assert.equal(host.requests.length, 1)
+})
+
+function parseCssRules(css, start = 0, end = css.length, context = []) {
+  const rules = []
+  let index = start
+  while (index < end) {
+    const open = css.indexOf('{', index)
+    if (open === -1 || open >= end) break
+    const selector = css.slice(index, open).trim()
+    let depth = 1, cursor = open + 1
+    while (cursor < end && depth > 0) {
+      if (css[cursor] === '{') depth++
+      else if (css[cursor] === '}') depth--
+      cursor++
+    }
+    assert.equal(depth, 0, 'unclosed CSS block: ' + selector)
+    const bodyEnd = cursor - 1
+    if (selector.startsWith('@media') || selector.startsWith('@container')) {
+      rules.push(...parseCssRules(css, open + 1, bodyEnd, [...context, selector]))
+    } else {
+      rules.push({ selector, body: css.slice(open + 1, bodyEnd), context })
+    }
+    index = cursor
+  }
+  return rules
+}
+
+function cssDeclarations(body) {
+  return Object.fromEntries(body.split(';').filter(Boolean).map(part => {
+    const colon = part.indexOf(':')
+    return [part.slice(0, colon).trim(), part.slice(colon + 1).trim()]
+  }))
+}
+
+function cssRule(rules, selector, inContext = null) {
+  const rule = rules.find(item => item.selector === selector &&
+    (inContext === null ? item.context.length === 0 : item.context.some(context => context.includes(inContext))))
+  assert.ok(rule, 'missing CSS rule ' + selector + (inContext ? ' in ' + inContext : ''))
+  return cssDeclarations(rule.body)
+}
+
+test('usage CSS keeps tables compact and gives the rate meter solid and striped fills', t => {
+  const styles = []
+  const document = {
+    querySelector: () => null,
+    createElement() {
+      return {
+        setAttribute() {},
+        set textContent(value) { styles.push(value) },
+      }
+    },
+    head: { appendChild() {} },
+  }
+  fixture(t, defaultConfig(), { document })
+  assert.equal(styles.length, 1)
+  const rules = parseCssRules(styles[0])
+
+  // Wide-screen usage page and note caps; other max-width rules are out of scope.
+  assert.equal(cssRule(rules, '.das.usage')['max-width'], '1200px')
+  assert.equal(cssRule(rules, '.das.usage .usage-note')['max-width'], '100ch')
+  for (const [selector, old] of [['.das.usage', '960px'], ['.das.usage .usage-note', '66ch']]) {
+    for (const rule of rules.filter(item => item.selector === selector)) {
+      assert.notEqual(cssDeclarations(rule.body)['max-width'], old, selector + ' no longer uses ' + old)
+    }
+  }
+
+  const tableCells = cssRule(rules, '.das.usage .dim-table th,.das.usage .dim-table td')
+  assert.equal(tableCells.padding, '7px 5px')
+  assert.equal(tableCells['vertical-align'], 'middle')
+  assert.equal(tableCells['text-align'], 'start')
+  assert.equal(cssRule(rules, '.das.usage .dim-table thead th').padding, '7px 5px')
+  assert.equal(cssRule(rules, '.das.usage .dim-table .group-col')['min-width'], '200px')
+  const rowToggle = cssRule(rules, '.das.usage .row-toggle')
+  assert.equal(rowToggle['min-height'], '24px')
+  assert.equal(rowToggle.padding, '2px 6px')
+  assert.equal(cssRule(rules, '.das.usage .row-heading').display, 'flex')
+  assert.equal(cssRule(rules, '.das.usage .row-meta').display, 'inline-flex')
+  const cellMark = cssRule(rules, '.das.usage .cell-mark')
+  assert.equal(cellMark.display, 'inline-block')
+  assert.equal(cellMark['font-size'], '11px')
+  assert.equal(cellMark['margin-inline-start'], '2px')
+  assert.equal(cellMark.cursor, 'help')
+  assert.equal(cellMark['white-space'], 'nowrap')
+  assert.equal(cellMark['vertical-align'], 'middle')
+  assert.equal(rules.some(rule => rule.selector.includes('.dim-table') && rule.selector.includes('.cell-hint')), false,
+    'tables no longer stack .cell-hint rows')
+  const stats = cssRule(rules, '.das.usage dl.stats')
+  assert.equal(stats.display, 'grid')
+  assert.equal(stats['grid-template-columns'], 'repeat(5,minmax(0,1fr))')
+  assert.equal(rules.some(rule => rule.selector === '.das.usage dl.stats>[data-stat=cacheHitRate]' && rule.context.length === 0), false,
+    'no base cacheHitRate column span')
+  assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:760px')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.usage dl.stats>[data-stat=cacheHitRate]', 'max-width:760px')['grid-column'], 'span 2')
+  assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:640px')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+
+  const meter = cssRule(rules, '.das.usage .rate-meter')
+  assert.equal(meter.display, 'inline-flex')
+  assert.equal(meter['align-items'], 'center')
+  const track = cssRule(rules, '.das.usage .rate-track')
+  assert.equal(track.width, '64px')
+  assert.equal(cssRule(rules, '.das.usage dl.stats .rate-track').width, 'auto')
+  assert.equal(track.height, '8px')
+  assert.equal(track['border-radius'], '999px')
+  assert.equal(track.overflow, 'hidden')
+  const fill = cssRule(rules, '.das.usage .rate-fill')
+  assert.equal(fill.height, '100%')
+  assert.equal(fill.background, 'var(--accent)')
+  const striped = cssRule(rules, '.das.usage .rate-meter[data-state=partial] .rate-fill')
+  assert.ok(striped.background.startsWith('repeating-linear-gradient(135deg,var(--accent) 0 3px,transparent 3px 7px)'),
+    'partial fills use a striped approximation')
+  assert.equal(rules.some(rule => rule.selector.includes('rate-partial')), false, 'no rate-partial CSS remains')
+  assert.equal(cssRule(rules, '.das.usage .rate-value')['white-space'], 'nowrap')
+  const forcedFill = cssRule(rules, '.das.usage .rate-fill', 'forced-colors:active')
+  assert.equal(forcedFill.background, 'Highlight')
+  const forcedStripes = cssRule(rules, '.das.usage .rate-meter[data-state=partial] .rate-fill', 'forced-colors:active')
+  assert.ok(forcedStripes.background.startsWith('repeating-linear-gradient(135deg,Highlight 0 3px,Canvas 3px 7px)'),
+    'forced colors keep the partial fill distinguishable')
 })
