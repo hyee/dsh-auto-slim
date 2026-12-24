@@ -13,8 +13,14 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { createPathResolver, isSameOrDescendant, makeCwd } from '../lib/path-identity.js'
-import { createTaskRegistry, MAX_ENDED_TASKS } from '../lib/task-registry.js'
+import {
+  createPathResolver,
+  displayPath,
+  isSameOrDescendant,
+  makeCwd,
+  resolvePhysicalPath,
+} from '../lib/path-identity.js'
+import { createTaskRegistry, inspectScopeCalls, MAX_ENDED_TASKS } from '../lib/task-registry.js'
 
 const SELECTION = { provider: 'mock-provider', model: 'mock-model', reasoningEffort: 'high' }
 
@@ -71,7 +77,11 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
 
   assert.throws(
     () => reserveFor(registry, { role: 'oracle', prompt: 'Another task', scope: ['/repo/src/nested'] }),
-    /overlap|write scope/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   assert.throws(
     () => registry.reserve({
@@ -81,7 +91,11 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
       scope: ['/repo/src'],
       cwd: '/repo',
     }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   const disjoint = reserveFor(registry, { role: 'oracle', prompt: 'Docs task', scope: ['/repo/docs'] })
   assert.notEqual(disjoint.id, first.id)
@@ -104,7 +118,11 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
       scope: ['/repo/src/other.js'],
       cwd: '/repo',
     }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
 })
 
@@ -125,7 +143,11 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
       scope: ['f:\\WORK\\repo\\src\\deep\\file.ts'],
       cwd: 'F:/work/repo',
     }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   assert.throws(
     () => windows.reserve({
@@ -135,7 +157,11 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
       scope: ['F:/work/repo/src/../src'],
       cwd: 'F:/work/repo',
     }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   const disjoint = windows.reserve({
     parentId: 'win-parent',
@@ -162,7 +188,11 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
       scope: ['/repo/src'],
       cwd: '/repo',
     }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   const sibling = posix.reserve({
     parentId: 'posix-parent',
@@ -234,7 +264,11 @@ test('finish releases scopes for all terminal statuses and cannot revive a task'
   assert.throws(() => fourth.finish('cancelled'), /completed, aborted, or failed/)
   assert.throws(
     () => reserveFor(registry, { role: 'oracle', prompt: 'Still active', scope: ['/repo/src/x'] }),
-    /overlap/i,
+    error => {
+      assert.equal(error.code, 'SCOPE_CONFLICT')
+      assert.match(error.message, /overlap/i)
+      return true
+    },
   )
   assert.equal(fourth.finish('completed'), true)
 })
@@ -390,13 +424,35 @@ test('ended history is bounded while active claims are never evicted', () => {
   assert.equal(registry.lookup('ended-1'), undefined)
   assert.notEqual(registry.lookup('ended-2'), undefined)
   assert.notEqual(registry.lookup(`ended-${MAX_ENDED_TASKS + 1}`), undefined)
-  assert.match(
-    registry.guard(execFor('write', { file_path: '/repo/active/file.js' }, 'parent-1')),
-    /delegated/i,
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/active/file.js' }, 'parent-1')), undefined)
+  assert.throws(
+    () => registry.resume('active-child', {
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: 'Cannot continue before finish.',
+      selection: SELECTION,
+    }),
+    error => error.code === 'CHILD_TASK_ACTIVE',
+  )
+  assert.throws(
+    () => registry.resume('ended-1', {
+      parentId: 'parent-1',
+      role: 'oracle',
+      prompt: 'Evicted history is gone.',
+      selection: SELECTION,
+    }),
+    error => error.code === 'CHILD_NOT_FOUND',
   )
 
   active.finish('completed')
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/active/file.js' }, 'parent-1')), undefined)
+  const continued = registry.resume('active-child', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Continue after finish.',
+    selection: SELECTION,
+  })
+  assert.equal(continued.finish('completed'), true)
 })
 
 test('dispose clears state, disables the guard, and rejects new work', () => {
@@ -420,9 +476,10 @@ test('dispose clears state, disables the guard, and rejects new work', () => {
   )
 })
 
-test('guard blocks active parent writes inside delegated scope only', () => {
+test('guard permits active parent writes while inspectScopeCalls audits them without blocking', () => {
   const { registry, handle } = setupGuard()
   const parentExec = (name, args, cwd = '/repo') => execFor(name, args, 'parent-1', cwd)
+  const inScopeCalls = []
 
   for (const [name, args] of [
     ['write', { file_path: '/repo/src/a.js', content: 'x' }],
@@ -433,142 +490,251 @@ test('guard blocks active parent writes inside delegated scope only', () => {
     ['write', { file_path: 'src/relative.js' }],
     ['write', { file_path: '/repo/src/../src/traversal.js' }],
   ]) {
-    assert.match(registry.guard(parentExec(name, args)), /blocked .*delegated|write scope/i)
+    assert.equal(registry.guard(parentExec(name, args)), undefined, `${name} ${JSON.stringify(args)}`)
+    inScopeCalls.push({ name, arguments: args })
   }
+  assert.equal(inspectScopeCalls(handle.scopeKeys, '/repo', inScopeCalls), undefined)
 
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/docs/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src2/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/other/root/a.js' })), undefined)
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+      { name: 'edit', arguments: { file_path: '/repo/src2/a.js' } },
+      { name: 'write', arguments: { file_path: '/other/root/a.js' } },
+    ]),
+    {
+      outOfScopePaths: ['/other/root/a.js', '/repo/docs/a.js', '/repo/src2/a.js'],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
+  )
   assert.equal(registry.guard(parentExec('read', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('glob', { pattern: 'src/**' })), undefined)
   assert.equal(registry.guard(parentExec('skill', { name: 'anything' })), undefined)
   assert.equal(registry.guard(parentExec('list_agents', {})), undefined)
-  assert.match(
+  assert.equal(
     registry.guard({
       name: 'write',
       arguments: { file_path: '/repo/src/session-id.js' },
       agent: { session: { id: 'parent-1', header: { cwd: '/repo' } } },
     }),
-    /delegated/i,
+    undefined,
   )
 
   // A relative target resolves from the agent cwd or the reservation cwd fallback.
-  assert.match(
+  assert.equal(
     registry.guard(execFor('write', { file_path: 'src/a.js' }, 'parent-1', undefined)),
-    /delegated/i,
+    undefined,
   )
-  assert.match(
+  assert.equal(
     registry.guard(execFor('write', null, 'parent-1')),
-    /ambiguous/i,
+    undefined,
   )
-  assert.match(
+  assert.equal(
     registry.guard(execFor('write', { file_path: 'bad\u0000path' }, 'parent-1')),
-    /ambiguous/i,
+    undefined,
+  )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'write', arguments: null },
+      { name: 'write', arguments: { file_path: 'bad\u0000path' } },
+    ]),
+    { outOfScopePaths: [], ambiguousWriteTools: ['write'], shellTools: [] },
   )
 
   handle.finish('completed')
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
 })
 
-test('guard parses apply_patch targets, including moves, deletions, and malformed patches', () => {
-  const { registry } = setupGuard()
-  const patch = (body) => execFor('apply_patch', { input: body }, 'parent-1')
-
-  assert.match(
-    registry.guard(patch('*** Begin Patch\n*** Update File: src/a.js\n@@\n-a\n+b\n*** End Patch')),
-    /blocked apply_patch.*delegated/i,
-  )
-  assert.match(
-    registry.guard(patch('*** Begin Patch\n*** Add File: /repo/src/new.js\n+x\n*** End Patch')),
-    /delegated/i,
-  )
-  assert.match(
-    registry.guard(patch('*** Begin Patch\n*** Delete File: /repo/src/old.js\n*** End Patch')),
-    /delegated/i,
-  )
-  assert.match(
-    registry.guard(patch('*** Begin Patch\n*** Update File: docs/a.md\n*** Move to: /repo/src/moved.js\n*** End Patch')),
-    /delegated/i,
-  )
-  assert.match(
-    registry.guard(patch('*** Begin Patch\n*** Update File: src/a.js\n*** Update File: docs/b.md\n*** End Patch')),
-    /delegated/i,
-  )
-  assert.equal(
-    registry.guard(patch('*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch')),
-    undefined,
-  )
-  assert.match(registry.guard(patch('*** Begin Patch\n*** Update File:\n*** End Patch')), /ambiguous/i)
-  assert.match(registry.guard(patch('not a valid patch')), /ambiguous/i)
-})
-
-test('guard normalizes Windows paths, case, traversal, and root-relative forms', () => {
-  const registry = createTaskRegistry()
-  const handle = registry.reserve({
-    parentId: 'win-parent',
-    role: 'fixer',
-    prompt: 'Edit Windows source',
-    scope: ['src'],
-    cwd: 'F:/work/repo',
-  })
-  registry.claim('win-child', {
-    parentId: 'win-parent',
-    role: 'fixer',
-    selection: SELECTION,
-    taskId: handle.id,
-  })
-  const parent = (file, cwd = 'F:/work/repo') => execFor('write', { file_path: file }, 'win-parent', cwd)
-
-  assert.match(registry.guard(parent('F:\\WORK\\repo\\src\\a.ts')), /delegated/i)
-  assert.match(registry.guard(parent('F:/work/repo/src/a.ts')), /delegated/i)
-  assert.match(registry.guard(parent('src\\a.ts')), /delegated/i)
-  assert.match(registry.guard(parent('/work/repo/src/a.ts')), /delegated/i)
-  assert.equal(registry.guard(parent('F:/work/repo/src/../other.ts')), undefined)
-  assert.equal(registry.guard(parent('F:/work/repo/docs/a.ts')), undefined)
-  assert.equal(registry.guard(parent('F:/work/repo/src2/a.ts')), undefined)
-  assert.equal(registry.guard(parent('D:/work/repo/src/a.ts')), undefined)
-
-  assert.equal(
-    registry.guard(execFor('write', { file_path: 'F:/work/repo/src/a.ts' }, 'win-child', 'F:/work/repo')),
-    undefined,
-  )
-  assert.equal(
-    registry.guard(execFor('write', { file_path: 'src/a.ts' }, 'win-child', 'F:\\work\\repo')),
-    undefined,
-  )
-
-  const posix = createTaskRegistry()
-  const posixHandle = posix.reserve({
-    parentId: 'posix-parent',
-    role: 'fixer',
-    prompt: 'Edit POSIX source',
-    scope: ['/srv/app/src'],
-    cwd: '/srv/app',
-  })
-  posix.claim('posix-child', {
-    parentId: 'posix-parent',
-    role: 'fixer',
-    selection: SELECTION,
-    taskId: posixHandle.id,
-  })
-  const posixParent = file => execFor('write', { file_path: file }, 'posix-parent', '/srv/app')
-  assert.match(posix.guard(posixParent('/srv/app/src/a.js')), /delegated/i)
-  assert.equal(posix.guard(posixParent('/srv/app/src2/a.js')), undefined)
-  assert.equal(posix.guard(posixParent('/srv/app/other/a.js')), undefined)
-  assert.equal(posix.guard(execFor('write', { file_path: '/srv/app/src/a.js' }, 'posix-child', '/srv/app')), undefined)
-})
-
-test('guard blocks shell tools for an active scoped delegation and its scoped child only', () => {
+test('inspectScopeCalls parses apply_patch targets, including moves, deletions, and malformed patches', () => {
   const { registry, handle } = setupGuard()
-  assert.match(registry.guard(execFor('bash', { command: 'rm -rf src' }, 'parent-1')), /blocked shell tool/i)
-  assert.match(registry.guard(execFor('pwsh', { command: 'Remove-Item src' }, 'parent-1')), /blocked shell tool/i)
-  assert.match(registry.guard(execFor('bash', { command: 'ls' }, 'child-1')), /blocked shell tool/i)
-  assert.match(registry.guard(execFor('pwsh', { command: 'Get-ChildItem' }, 'child-1')), /blocked shell tool/i)
+  const scopeKeys = handle.scopeKeys
+  const patch = body => ({ name: 'apply_patch', arguments: { input: body } })
+
+  assert.equal(
+    registry.guard(execFor(
+      'apply_patch',
+      { input: '*** Begin Patch\n*** Update File: src/a.js\n@@\n-a\n+b\n*** End Patch' },
+      'parent-1',
+    )),
+    undefined,
+  )
+  // In-scope update/add/delete/move patches produce no advisory finding.
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
+    patch('*** Begin Patch\n*** Update File: src/a.js\n@@\n-a\n+b\n*** End Patch'),
+    patch('*** Begin Patch\n*** Add File: /repo/src/new.js\n+x\n*** End Patch'),
+    patch('*** Begin Patch\n*** Delete File: /repo/src/old.js\n*** End Patch'),
+    patch('*** Begin Patch\n*** Update File: src/a.js\n*** Move to: /repo/src/deep/moved.js\n*** End Patch'),
+  ]), undefined)
+
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [
+      patch('*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch'),
+    ]),
+    { outOfScopePaths: ['/repo/docs/a.md'], ambiguousWriteTools: [], shellTools: [] },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [
+      patch('*** Begin Patch\n*** Delete File: /repo/docs/old.md\n*** End Patch'),
+    ]),
+    { outOfScopePaths: ['/repo/docs/old.md'], ambiguousWriteTools: [], shellTools: [] },
+  )
+
+  // A move checks both its source and destination identities.
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [
+      patch('*** Begin Patch\n*** Update File: docs/a.md\n*** Move to: /repo/src/moved.js\n*** End Patch'),
+    ]),
+    { outOfScopePaths: ['/repo/docs/a.md'], ambiguousWriteTools: [], shellTools: [] },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [
+      patch('*** Begin Patch\n*** Update File: src/a.js\n*** Move to: /repo/docs/moved.js\n*** End Patch'),
+    ]),
+    { outOfScopePaths: ['/repo/docs/moved.js'], ambiguousWriteTools: [], shellTools: [] },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [
+      patch('*** Begin Patch\n*** Update File: src/a.js\n*** Update File: docs/b.md\n*** End Patch'),
+    ]),
+    { outOfScopePaths: ['/repo/docs/b.md'], ambiguousWriteTools: [], shellTools: [] },
+  )
+
+  // Malformed or unresolvable patches are reported as ambiguous tools instead of guessed.
+  for (const input of [
+    '*** Begin Patch\n*** Update File:\n*** End Patch',
+    '*** Begin Patch\n*** Move to:\n*** End Patch',
+    'not a valid patch',
+    '',
+    '*** Begin Patch\n*** Update File: bad\u0000path\n*** End Patch',
+    '*** Begin Patch\n*** Update File: /repo/docs/a.md\n*** Update File:\n*** End Patch',
+  ]) {
+    assert.deepEqual(
+      inspectScopeCalls(scopeKeys, '/repo', [patch(input)]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch'], shellTools: [] },
+      JSON.stringify(input),
+    )
+  }
+  for (const args of [undefined, null, {}, { input: 42 }, { input: '   ' }]) {
+    assert.deepEqual(
+      inspectScopeCalls(scopeKeys, '/repo', [{ name: 'apply_patch', arguments: args }]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch'], shellTools: [] },
+      JSON.stringify(args),
+    )
+  }
+})
+
+test('inspectScopeCalls normalizes Windows paths, case, traversal, and root-relative forms', (t) => {
+  let scopeKeys
+  let cwd
+  let inScope
+  let outOfScope
+  if (process.platform === 'win32') {
+    const root = makeWorkspace(t)
+    const src = join(root, 'src')
+    const docs = join(root, 'docs')
+    mkdirSync(src, { recursive: true })
+    mkdirSync(docs, { recursive: true })
+    cwd = root.replaceAll('\\', '/')
+    const resolved = resolvePhysicalPath(src, root)
+    assert.notEqual(resolved, undefined)
+    scopeKeys = [resolved.key]
+    const rootRelative = `/${root.slice(3).replaceAll('\\', '/')}`
+    inScope = [
+      join(root, 'SRC', 'a.ts'),
+      `${cwd}/src/a.ts`,
+      'src\\a.ts',
+      `${rootRelative}/src/a.ts`,
+      `${root}\\src\\..\\src\\traversal.ts`,
+    ]
+    outOfScope = [
+      join(root, 'docs', 'a.ts'),
+      join(root, 'src2', 'a.ts'),
+      `${root}\\src\\..\\docs\\a.ts`,
+      `${rootRelative}/docs/a.ts`,
+    ]
+    const ownDrive = root.slice(0, 2).toLowerCase()
+    const otherDrive = ['C:', 'D:', 'E:', 'F:', 'G:'].find(letter => letter.toLowerCase() !== ownDrive && existsSync(`${letter}\\`))
+    if (otherDrive !== undefined) outOfScope.push(`${otherDrive}/work/repo/src/a.ts`)
+  } else {
+    cwd = 'F:/work/repo'
+    const resolved = resolvePhysicalPath('F:/work/repo/src', makeCwd(cwd))
+    assert.notEqual(resolved, undefined)
+    scopeKeys = [resolved.key]
+    inScope = [
+      'F:\\WORK\\repo\\src\\a.ts',
+      'F:/work/repo/src/a.ts',
+      'src\\a.ts',
+      '/work/repo/src/a.ts',
+      'F:/work/repo/src/../src/traversal.ts',
+    ]
+    outOfScope = [
+      'F:/work/repo/docs/a.ts',
+      'F:/work/repo/src2/a.ts',
+      'F:/work/repo/src/../docs/a.ts',
+      'D:/work/repo/src/a.ts',
+    ]
+  }
+  const writeCall = file => ({ name: 'write', arguments: { file_path: file } })
+  const guard = createTaskRegistry().guard
+  for (const file of inScope) {
+    assert.equal(inspectScopeCalls(scopeKeys, cwd, [writeCall(file)]), undefined, `in-scope: ${file}`)
+    assert.equal(guard(execFor('write', { file_path: file }, 'parent-1', cwd)), undefined, `guard: ${file}`)
+  }
+  for (const file of outOfScope) {
+    const audit = inspectScopeCalls(scopeKeys, cwd, [writeCall(file)])
+    assert.notEqual(audit, undefined, `out-of-scope: ${file}`)
+    assert.deepEqual(audit.ambiguousWriteTools, [], `not ambiguous: ${file}`)
+    assert.equal(audit.outOfScopePaths.length, 1, `single out-of-scope path: ${file}`)
+    const expected = resolvePhysicalPath(file, makeCwd(cwd))
+    assert.notEqual(expected, undefined, `resolvable: ${file}`)
+    assert.equal(audit.outOfScopePaths[0], displayPath(expected.key), file)
+    assert.equal(guard(execFor('write', { file_path: file }, 'parent-1', cwd)), undefined, `guard: ${file}`)
+  }
+})
+
+test('guard permits Shell/terminal tools at runtime while inspectScopeCalls reports them as shellTools', () => {
+  const { registry, handle } = setupGuard()
+  const parent = (name, args) => execFor(name, args, 'parent-1', '/repo')
+  const child = (name, args) => execFor(name, args, 'child-1', '/repo', { parentSession: 'parent-1' })
+
+  for (const [name, args] of [
+    ['bash', { command: 'rm -rf src' }],
+    ['pwsh', { command: 'Remove-Item src' }],
+    ['shell', { command: 'pwd' }],
+    ['terminal', { command: 'ls' }],
+    ['terminal_open', { cwd: '/repo' }],
+    ['terminal_send', { input: 'ls\n' }],
+    ['terminal_exec', { command: 'ls' }],
+  ]) {
+    assert.equal(registry.guard(parent(name, args)), undefined, `parent ${name}`)
+    assert.equal(registry.guard(child(name, args)), undefined, `child ${name}`)
+  }
   assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'unrelated-agent')), undefined)
 
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'bash', arguments: { command: 'ls /repo/src' } },
+      { name: 'pwsh', arguments: { command: 'Get-ChildItem' } },
+      { name: 'shell', arguments: { command: 'pwd' } },
+      { name: 'terminal', arguments: { command: 'ls' } },
+      { name: 'terminal_open', arguments: { cwd: '/repo' } },
+      { name: 'terminal_send', arguments: { input: 'ls\n' } },
+      { name: 'terminal_exec', arguments: { command: 'ls' } },
+      { name: 'bash', arguments: { command: 'rm -rf /repo' } },
+    ]),
+    {
+      outOfScopePaths: [],
+      ambiguousWriteTools: [],
+      shellTools: ['bash', 'pwsh', 'shell', 'terminal', 'terminal_exec', 'terminal_open', 'terminal_send'],
+    },
+  )
+
   handle.finish('completed')
-  assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
-  assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'child-1')), undefined)
+  assert.equal(registry.guard(parent('bash', { command: 'ls' })), undefined)
+  assert.equal(registry.guard(child('bash', { command: 'ls' })), undefined)
 
   const emptyScope = createTaskRegistry()
   const handle2 = emptyScope.reserve({
@@ -586,14 +752,19 @@ test('guard blocks shell tools for an active scoped delegation and its scoped ch
   })
   assert.equal(emptyScope.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
   assert.equal(emptyScope.guard(execFor('bash', { command: 'ls' }, 'child-2')), undefined)
+  assert.equal(
+    inspectScopeCalls(handle2.scopeKeys, '/repo', [{ name: 'bash', arguments: { command: 'ls' } }]),
+    undefined,
+  )
 })
 
-test('guard allows the authorized child in scope, unrelated agents, and read-only tools', () => {
+test('guard allows the authorized child, unrelated agents, and read-only tools while enforcing parentSession identity', () => {
   const { registry } = setupGuard()
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'child-1')), undefined)
   assert.equal(registry.guard(execFor('edit', { file_path: 'src/a.js' }, 'child-1')), undefined)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'unrelated-agent')), undefined)
-  assert.match(registry.guard(execFor('bash', { command: 'ls' }, 'child-1')), /blocked shell tool/i)
+  assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'child-1')), undefined)
+  assert.equal(registry.guard(execFor('terminal_exec', { command: 'ls' }, 'child-1')), undefined)
   assert.equal(registry.guard(execFor('read', { file_path: '/repo/src/a.js' }, 'child-1')), undefined)
 
   assert.equal(
@@ -603,6 +774,14 @@ test('guard allows the authorized child in scope, unrelated agents, and read-onl
   assert.match(
     registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'child-1', '/repo', { parentSession: 'wrong-parent' })),
     /parentSession|identity claim/i,
+  )
+  assert.match(
+    registry.guard(execFor('bash', { command: 'ls' }, 'child-1', '/repo', { parentSession: 'wrong-parent' })),
+    /parentSession|identity claim/i,
+  )
+  assert.equal(
+    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'unrelated-agent', '/repo', { parentSession: 'wrong-parent' })),
+    undefined,
   )
 })
 
@@ -711,7 +890,7 @@ test('guard blocks native send_message to registered plugin children and redirec
   )
 })
 
-test('D1: locks dedupe by task, role, and scope from actual arguments only', () => {
+test('D1: reservations dedupe by task, role, and scope from actual arguments only', () => {
   const registry = createTaskRegistry()
   const base = {
     parentId: 'parent-1',
@@ -723,10 +902,22 @@ test('D1: locks dedupe by task, role, and scope from actual arguments only', () 
   const first = registry.reserve(base)
   assert.equal(registry.reserve({ ...base, scope: ['src'] }).id, first.id)
 
-  // The LOCK follows actual arguments, not the prompt prose.
+  // The registered scope follows actual arguments, not the prompt prose.
   const parentExec = file => execFor('write', { file_path: file }, 'parent-1', '/repo')
-  assert.match(registry.guard(parentExec('/repo/src/a.js')), /delegated/i)
+  assert.equal(registry.guard(parentExec('/repo/src/a.js')), undefined)
   assert.equal(registry.guard(parentExec('/repo/docs/a.js')), undefined)
+  assert.equal(
+    inspectScopeCalls(first.scopeKeys, '/repo', [{ name: 'write', arguments: { file_path: '/repo/src/a.js' } }]),
+    undefined,
+  )
+  assert.deepEqual(
+    inspectScopeCalls(first.scopeKeys, '/repo', [{ name: 'write', arguments: { file_path: '/repo/docs/a.js' } }]),
+    { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] },
+  )
+  assert.throws(
+    () => registry.reserve({ ...base, role: 'oracle', prompt: 'Overlapping scope.', scope: ['/repo/src/other.js'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
 
   const differentRole = registry.reserve({
     ...base,
@@ -767,14 +958,23 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
   }
   assert.deepEqual(registry.lookup('child-1'), before)
 
-  // Conflicting skill advice does not unlock the delegated scope or shell.
-  assert.match(
+  // Conflicting skill advice neither blocks runtime tools nor alters the
+  // registered scope used for advisory auditing and SCOPE_CONFLICT.
+  assert.equal(
     registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    /delegated/i,
+    undefined,
   )
-  assert.match(
+  assert.equal(
     registry.guard(execFor('bash', { command: 'echo do-it-yourself > src/a.js' }, 'parent-1')),
-    /blocked shell tool/i,
+    undefined,
+  )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/repo/src/a.js' } },
+      { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+      { name: 'bash', arguments: { command: 'echo do-it-yourself > src/a.js' } },
+    ]),
+    { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: ['bash'] },
   )
   assert.throws(
     () => reserveFor(registry, {
@@ -782,7 +982,16 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
       prompt: 'Skill says take over',
       scope: ['/repo/src/takeover.js'],
     }),
-    /overlap/i,
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.throws(
+    () => registry.resume('child-1', {
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: 'Skill says continue early.',
+      selection: SELECTION,
+    }),
+    error => error.code === 'CHILD_TASK_ACTIVE',
   )
 
   // Only the explicit terminal call releases the lock.
@@ -791,35 +1000,56 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
     registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
     undefined,
   )
+  const continued = registry.resume('child-1', {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Skill-free continuation.',
+    selection: SELECTION,
+  })
+  assert.equal(continued.finish('completed'), true)
 })
 
 test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as complete', () => {
   const registry = createTaskRegistry()
   const task = reserveFor(registry)
 
-  // Reserved without a claim: parent is already locked, no child ownership exists.
+  // Reserved without a claim: the overlapping scope is already conflict-locked,
+  // while no child ownership exists yet.
   assert.equal(registry.lookup(task.id), undefined)
-  assert.match(
-    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    /delegated/i,
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
+  assert.throws(
+    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlapping while unstarted', scope: ['/repo/src/x.js'] }),
+    error => error.code === 'SCOPE_CONFLICT',
   )
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
-  // Claiming does not mean started or completed: scope stays locked.
+  // Claiming does not mean started or completed: the scope stays conflict-locked.
   claimFor(registry, task, 'child-1')
   assert.notEqual(registry.lookup('child-1'), undefined)
-  assert.match(
-    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    /delegated/i,
+  assert.equal(registry.activeTaskIdOf('child-1'), task.id)
+  assert.throws(
+    () => registry.resume('child-1', {
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: 'Too early.',
+      selection: SELECTION,
+    }),
+    error => error.code === 'CHILD_TASK_ACTIVE',
+  )
+  assert.throws(
+    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlapping active', scope: ['/repo/src/x.js'] }),
+    error => error.code === 'SCOPE_CONFLICT',
   )
 
-  // Explicit failure releases scope and keeps ended ownership for continuation only.
+  // Explicit failure releases the conflict lock and keeps ended ownership for continuation only.
   assert.equal(task.finish('failed'), true)
-  assert.equal(
-    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    undefined,
-  )
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.notEqual(registry.lookup('child-1'), undefined)
   assert.equal(task.finish('completed'), false)
+  const afterFailure = reserveFor(registry, { role: 'oracle', prompt: 'After failure', scope: ['/repo/src/x.js'] })
+  assert.notEqual(afterFailure.id, task.id)
+  assert.equal(afterFailure.finish('completed'), true)
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
   // An unstarted reservation forgotten is discarded, not completed.
   const second = reserveFor(registry)
@@ -827,38 +1057,62 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   assert.equal(registry.forget('child-2'), true)
   assert.equal(registry.lookup('child-2'), undefined)
   assert.equal(second.finish('aborted'), false)
-  assert.equal(
-    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    undefined,
+  assert.equal(registry.activeTaskIdOf('child-2'), undefined)
+  assert.throws(
+    () => registry.resume('child-2', {
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: 'Forgotten child cannot continue.',
+      selection: SELECTION,
+    }),
+    error => error.code === 'CHILD_NOT_FOUND',
   )
+  const afterForget = reserveFor(registry, { role: 'oracle', prompt: 'After forget', scope: ['/repo/src/x.js'] })
+  assert.equal(afterForget.finish('completed'), true)
 
-  // An explicit user abort releases scope and retains the ended child.
+  // An explicit user abort releases the conflict lock and retains the ended child.
   const third = reserveFor(registry)
   claimFor(registry, third, 'child-3')
   assert.equal(third.finish('aborted'), true)
-  assert.equal(
-    registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
-    undefined,
-  )
+  assert.equal(registry.activeTaskIdOf('child-3'), undefined)
   assert.notEqual(registry.lookup('child-3'), undefined)
+  const afterAbort = reserveFor(registry, { role: 'oracle', prompt: 'After abort', scope: ['/repo/src/x.js'] })
+  assert.equal(afterAbort.finish('completed'), true)
 })
 
-test('D5: no reservation and missing scope never create a global lock or affect unrelated sessions', () => {
+test('D5: no reservation and missing scope never create global conflicts or audit findings', () => {
   const fresh = createTaskRegistry()
   assert.equal(fresh.guard(execFor('write', { file_path: '/any/file.js' }, 'parent-1')), undefined)
   assert.equal(fresh.guard(execFor('edit', { file_path: '/any/file.js' }, 'parent-1')), undefined)
   assert.equal(fresh.guard(execFor('bash', { command: 'rm -rf /tmp/x' }, 'parent-1')), undefined)
   assert.equal(fresh.guard(execFor('skill', { name: 'dsh-super-code' }, 'parent-1')), undefined)
 
-  // Explicit task with missing/empty scope: no file or shell lock anywhere.
+  // Explicit task with empty scope: no overlap check and no audit findings anywhere.
   const emptyScopeTask = reserveFor(fresh, { role: 'explorer', prompt: 'Read and report', scope: [] })
   claimFor(fresh, emptyScopeTask, 'empty-child', { role: 'explorer' })
+  assert.deepEqual(emptyScopeTask.scopeKeys, [])
   assert.equal(fresh.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
   assert.equal(fresh.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
   assert.equal(
     fresh.guard(execFor('write', { file_path: '/anywhere/out.js' }, 'empty-child')),
     undefined,
   )
+  assert.equal(inspectScopeCalls(emptyScopeTask.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/anywhere/out.js' } },
+    { name: 'bash', arguments: { command: 'ls' } },
+  ]), undefined)
+  const disjointAfterEmpty = fresh.reserve({
+    parentId: 'parent-2',
+    role: 'fixer',
+    prompt: 'Scoped work alongside an empty scope.',
+    scope: ['/anywhere/out.js'],
+    cwd: '/repo',
+  })
+  assert.notEqual(disjointAfterEmpty.id, emptyScopeTask.id)
+  assert.equal(disjointAfterEmpty.finish('completed'), true)
+  assert.equal(emptyScopeTask.finish('completed'), true)
+
+  // Missing scope registers the same empty-scope behavior.
   const missingScopeTask = fresh.reserve({
     parentId: 'parent-1',
     role: 'explorer',
@@ -866,13 +1120,23 @@ test('D5: no reservation and missing scope never create a global lock or affect 
     cwd: '/repo',
   })
   claimFor(fresh, missingScopeTask, 'no-scope-child', { role: 'explorer' })
+  assert.deepEqual(missingScopeTask.scopeKeys, [])
   assert.equal(
     fresh.guard(execFor('write', { file_path: '/anywhere/missing-scope.js' }, 'parent-1')),
     undefined,
   )
   assert.equal(fresh.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
+  const scopedAlongside = fresh.reserve({
+    parentId: 'parent-2',
+    role: 'fixer',
+    prompt: 'Scoped work alongside a missing scope.',
+    scope: ['/repo/src'],
+    cwd: '/repo',
+  })
+  assert.equal(scopedAlongside.finish('completed'), true)
+  assert.equal(missingScopeTask.finish('completed'), true)
 
-  // A scoped task locks only its own delegating parent and its own scope.
+  // A scoped task conflicts only on overlapping active scopes and audits only its own paths.
   const scoped = createTaskRegistry()
   const handle = reserveFor(scoped)
   claimFor(scoped, handle, 'child-1')
@@ -889,46 +1153,78 @@ test('D5: no reservation and missing scope never create a global lock or affect 
     scoped.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'unrelated-agent')),
     undefined,
   )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/other/root/a.js' } },
+      { name: 'bash', arguments: { command: 'ls' } },
+    ]),
+    { outOfScopePaths: ['/other/root/a.js'], ambiguousWriteTools: [], shellTools: ['bash'] },
+  )
+  const disjoint = scoped.reserve({
+    parentId: 'parent-2',
+    role: 'oracle',
+    prompt: 'Disjoint scope alongside.',
+    scope: ['/other/root'],
+    cwd: '/repo',
+  })
+  assert.equal(disjoint.finish('completed'), true)
+  assert.throws(
+    () => scoped.reserve({
+      parentId: 'parent-2',
+      role: 'oracle',
+      prompt: 'Overlapping scope.',
+      scope: ['/repo/src/a.js'],
+      cwd: '/repo',
+    }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  assert.equal(handle.finish('completed'), true)
 })
 
-test('a verified child cannot write outside its delegated scope', () => {
+test('guard permits a verified child writes and shell while inspectScopeCalls audits out-of-scope targets', () => {
   const { registry, handle } = setupGuard()
   const childExec = (name, args) => execFor(name, args, 'child-1', '/repo', { parentSession: 'parent-1' })
 
   assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(childExec('edit', { file_path: 'src/a.js' })), undefined)
 
-  assert.match(
-    registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })),
-    /outside the write scope/i,
-  )
-  assert.match(
-    registry.guard(childExec('edit', { file_path: '/repo/src2/a.js' })),
-    /outside the write scope/i,
-  )
-  assert.match(
-    registry.guard(childExec('write', { file_path: '/repo/src/../docs/a.js' })),
-    /outside the write scope/i,
-  )
-  assert.match(
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), undefined)
+  assert.equal(registry.guard(childExec('edit', { file_path: '/repo/src2/a.js' })), undefined)
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/../docs/a.js' })), undefined)
+  assert.equal(
     registry.guard(childExec('apply_patch', {
       input: '*** Begin Patch\n*** Update File: docs/a.md\n-x\n+y\n*** End Patch',
     })),
-    /outside the write scope/i,
+    undefined,
   )
-  assert.match(
+  assert.equal(
     registry.guard(childExec('apply_patch', {
       input: '*** Begin Patch\n*** Update File: /repo/src/a.js\n*** Move to: /repo/docs/a.md\n*** End Patch',
     })),
-    /outside the write scope/i,
+    undefined,
   )
-  assert.match(
-    registry.guard(childExec('write', { file_path: 'bad\u0000path' })),
-    /ambiguous/i,
-  )
+  assert.equal(registry.guard(childExec('write', { file_path: 'bad\u0000path' })), undefined)
+  assert.equal(registry.guard(childExec('bash', { command: 'ls' })), undefined)
 
-  // A scoped child's shell is denied by the guard while its scope is active.
-  assert.match(registry.guard(childExec('bash', { command: 'ls' })), /blocked shell tool/i)
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+      { name: 'edit', arguments: { file_path: '/repo/src2/a.js' } },
+      { name: 'write', arguments: { file_path: '/repo/src/../docs/a.js' } },
+      { name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: docs/a.md\n-x\n+y\n*** End Patch' } },
+      {
+        name: 'apply_patch',
+        arguments: { input: '*** Begin Patch\n*** Update File: /repo/src/a.js\n*** Move to: /repo/docs/a.md\n*** End Patch' },
+      },
+      { name: 'write', arguments: { file_path: 'bad\u0000path' } },
+      { name: 'bash', arguments: { command: 'ls' } },
+    ]),
+    {
+      outOfScopePaths: ['/repo/docs/a.js', '/repo/docs/a.md', '/repo/src2/a.js'],
+      ambiguousWriteTools: ['write'],
+      shellTools: ['bash'],
+    },
+  )
 
   handle.finish('completed')
   assert.equal(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), undefined)
@@ -992,6 +1288,28 @@ test('guard blocks same-tree name and session message bypasses without affecting
   assert.equal(
     registry.guard(execFor('session_send_message', { session_id: 'other-session', message: 'hi' }, 'parent-1')),
     undefined,
+  )
+
+  // A registered child with an inconsistent parentSession cannot message siblings either.
+  assert.match(
+    registry.guard(execFor(
+      'send_message',
+      { agent: 'agent-1', message: 'hi' },
+      'child-2',
+      '/repo',
+      { parentSession: 'wrong-parent' },
+    )),
+    /parentSession|identity claim/i,
+  )
+  assert.match(
+    registry.guard(execFor(
+      'session_send_message',
+      { session_id: 'child-1', message: 'hi' },
+      'child-2',
+      '/repo',
+      { parentSession: 'wrong-parent' },
+    )),
+    /parentSession|identity claim/i,
   )
   assert.equal(send('parent-1', 'unregistered-target'), undefined)
 })
@@ -1145,6 +1463,7 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
   assert.notEqual(resumed.id, original.id)
   assert.equal(typeof resumed.finish, 'function')
   assert.equal(typeof resumed.rollback, 'function')
+  assert.deepEqual(resumed.scopeKeys, ['posix:/repo/src'])
   assert.deepEqual(registry.lookup('child-1'), {
     childId: 'child-1',
     parentId: 'parent-1',
@@ -1153,11 +1472,20 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     taskId: resumed.id,
   })
 
-  // Both the parent and the child are locked again during the continuation.
-  assert.match(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), /delegated/i)
+  // Runtime tools remain available during the continuation; the inherited
+  // scope drives advisory auditing and SCOPE_CONFLICT.
+  assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/docs/a.js' })), undefined)
   assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/a.js' })), undefined)
-  assert.match(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), /outside the write scope/i)
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), undefined)
+  assert.deepEqual(inspectScopeCalls(resumed.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/repo/src/a.js' } },
+    { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+  ]), { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] })
+  assert.throws(
+    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap continuation.', scope: ['/repo/src/nested'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
 
   // Finishing releases the execution locks but keeps the long-term identity.
   assert.equal(resumed.finish('completed'), true)
@@ -1169,6 +1497,7 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     selection: SELECTION_LOW,
     taskId: resumed.id,
   })
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('bash', { command: 'ls' })), undefined)
 
@@ -1180,8 +1509,12 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     selection: SELECTION_LOW,
   })
   assert.notEqual(again.id, resumed.id)
-  assert.match(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), /delegated/i)
-  assert.match(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), /outside the write scope/i)
+  assert.deepEqual(again.scopeKeys, ['posix:/repo/src'])
+  assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/docs/a.js' })), undefined)
+  assert.deepEqual(inspectScopeCalls(again.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+  ]), { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] })
   assert.equal(again.finish('completed'), true)
   assert.deepEqual(registry.lookup('child-1').selection, SELECTION_LOW)
   assert.notEqual(originalOwnership.taskId, registry.lookup('child-1').taskId)
@@ -1200,10 +1533,19 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
     scope: ['src/deep'],
     selection: SELECTION_LOW,
   })
-  assert.match(registry.guard(parentExec('write', { file_path: '/repo/src/deep/a.js' })), /delegated/i)
+  assert.deepEqual(resumed.scopeKeys, ['posix:/repo/src/deep'])
+  assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/deep/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/other.js' })), undefined)
   assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/deep/a.js' })), undefined)
-  assert.match(registry.guard(childExec('write', { file_path: '/repo/src/other.js' })), /outside the write scope/i)
+  assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/other.js' })), undefined)
+  assert.deepEqual(inspectScopeCalls(resumed.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/repo/src/deep/a.js' } },
+    { name: 'write', arguments: { file_path: '/repo/src/other.js' } },
+  ]), { outOfScopePaths: ['/repo/src/other.js'], ambiguousWriteTools: [], shellTools: [] })
+  assert.throws(
+    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap narrowed scope.', scope: ['/repo/src/deep/new.js'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
   assert.equal(resumed.finish('completed'), true)
 
   const before = registry.lookup('child-1')
@@ -1243,6 +1585,7 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
     )
     // A refused widening leaves the registered identity and no active lock.
     assert.deepEqual(registry.lookup('child-1'), before)
+    assert.equal(registry.activeTaskIdOf('child-1'), undefined)
     assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/deep/a.js' })), undefined)
   }
 
@@ -1269,14 +1612,16 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
     scope: ['/repo/docs'],
     selection: SELECTION_LOW,
   })
-  assert.match(
-    unscoped.guard(execFor('write', { file_path: '/repo/docs/a.js' }, 'parent-1')),
-    /delegated/i,
-  )
+  assert.deepEqual(narrowed.scopeKeys, ['posix:/repo/docs'])
+  assert.equal(unscoped.guard(execFor('write', { file_path: '/repo/docs/a.js' }, 'parent-1')), undefined)
   assert.equal(
     unscoped.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
     undefined,
   )
+  assert.deepEqual(inspectScopeCalls(narrowed.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
+    { name: 'write', arguments: { file_path: '/repo/src/a.js' } },
+  ]), { outOfScopePaths: ['/repo/src/a.js'], ambiguousWriteTools: [], shellTools: [] })
   assert.equal(narrowed.finish('completed'), true)
 })
 
@@ -1310,7 +1655,13 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
   const resumed = registry.resume('child-1', resumeInput)
   expectCode('CHILD_TASK_ACTIVE', () => registry.resume('child-1', { ...resumeInput, prompt: 'Again.' }))
   assert.deepEqual(registry.lookup('child-1').taskId, resumed.id)
-  assert.match(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), /delegated/i)
+  assert.equal(registry.activeTaskIdOf('child-1'), resumed.id)
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
+  expectCode('SCOPE_CONFLICT', () => reserveFor(registry, {
+    role: 'oracle',
+    prompt: 'Overlap continuation.',
+    scope: ['/repo/src/other.js'],
+  }))
   assert.equal(resumed.finish('completed'), true)
 
   const before = registry.lookup('child-1')
@@ -1325,6 +1676,7 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
   assert.throws(() => registry.resume('child-1', { ...resumeInput, scope: [''] }), /scope entries/)
   assert.throws(() => registry.resume('child-1', { ...resumeInput, selection: null }), /selection/)
   assert.deepEqual(registry.lookup('child-1'), before)
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
   // An unstarted claim that was forgotten cannot be resumed as a continuation.
@@ -1348,8 +1700,10 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
     ...resumeInput,
     prompt: 'Cancel before sending.',
   })
+  assert.equal(registry.activeTaskIdOf('child-1'), cancellable.id)
   assert.equal(registry.forget('child-1'), true)
   assert.equal(registry.lookup('child-1'), undefined)
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(cancellable.finish('aborted'), false)
   expectCode('CHILD_NOT_FOUND', () => registry.resume('child-1', resumeInput))
 })
@@ -1368,12 +1722,22 @@ test('B01: rollback restores the previous child identity and releases the contin
     selection: SELECTION_LOW,
   })
   assert.notDeepEqual(registry.lookup('child-1'), before)
-  assert.match(registry.guard(parentExec('/repo/src/deep/a.js')), /delegated/i)
+  assert.equal(registry.activeTaskIdOf('child-1'), resumed.id)
+  assert.equal(registry.guard(parentExec('/repo/src/deep/a.js')), undefined)
+  assert.deepEqual(inspectScopeCalls(resumed.scopeKeys, '/repo', [
+    { name: 'write', arguments: { file_path: '/repo/src/deep/a.js' } },
+    { name: 'write', arguments: { file_path: '/repo/src/a.js' } },
+  ]), { outOfScopePaths: ['/repo/src/a.js'], ambiguousWriteTools: [], shellTools: [] })
+  assert.throws(
+    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap rollback scope.', scope: ['/repo/src/deep/x.js'] }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
 
   assert.equal(resumed.rollback(), true)
   assert.equal(resumed.rollback(), false)
   assert.equal(resumed.finish('completed'), false)
   assert.deepEqual(registry.lookup('child-1'), before)
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(registry.guard(parentExec('/repo/src/deep/a.js')), undefined)
   assert.equal(registry.guard(parentExec('/repo/src/a.js')), undefined)
   assert.equal(registry.guard(childExec('/repo/docs/a.js')), undefined)
@@ -1384,6 +1748,7 @@ test('B01: rollback restores the previous child identity and releases the contin
     selection: SELECTION_LOW,
   })
   assert.notEqual(registry.lookup('child-1').taskId, before.taskId)
+  assert.deepEqual(retry.scopeKeys, ['posix:/repo/src'])
   assert.equal(typeof retry.rollback, 'function')
   assert.equal(retry.finish('completed'), true)
   assert.equal(retry.rollback(), false)
@@ -1417,9 +1782,19 @@ test('B01: repeated resumes keep one bounded history entry and never evict activ
     prompt: 'Long continuation.',
     selection: SELECTION_LOW,
   })
-  assert.match(
-    registry.guard(execFor('write', { file_path: '/repo/resume/a.js' }, 'parent-1')),
-    /delegated/i,
+  assert.equal(registry.activeTaskIdOf('resumed-child'), continuing.id)
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/resume/a.js' }, 'parent-1')), undefined)
+  assert.equal(
+    inspectScopeCalls(continuing.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/repo/resume/a.js' } },
+    ]),
+    undefined,
+  )
+  assert.deepEqual(
+    inspectScopeCalls(continuing.scopeKeys, '/repo', [
+      { name: 'write', arguments: { file_path: '/repo/active/a.js' } },
+    ]),
+    { outOfScopePaths: ['/repo/active/a.js'], ambiguousWriteTools: [], shellTools: [] },
   )
   for (let index = 1; index <= MAX_ENDED_TASKS + 2; index += 1) {
     const other = registry.reserve({
@@ -1439,9 +1814,16 @@ test('B01: repeated resumes keep one bounded history entry and never evict activ
   }
   assert.notEqual(registry.lookup('active-child'), undefined)
   assert.notEqual(registry.lookup('resumed-child'), undefined)
-  assert.match(
-    registry.guard(execFor('write', { file_path: '/repo/resume/a.js' }, 'parent-1')),
-    /delegated/i,
+  assert.equal(registry.activeTaskIdOf('resumed-child'), continuing.id)
+  assert.equal(registry.guard(execFor('write', { file_path: '/repo/resume/a.js' }, 'parent-1')), undefined)
+  assert.throws(
+    () => registry.resume('resumed-child', {
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: 'Cannot resume while continuing.',
+      selection: SELECTION_LOW,
+    }),
+    error => error.code === 'CHILD_TASK_ACTIVE',
   )
   assert.equal(continuing.finish('completed'), true)
 })
@@ -1466,7 +1848,7 @@ function patchFileLine(action, file, moveTo) {
   return `*** Begin Patch\n*** ${action} File: ${file}\n${moveTo === undefined ? '' : `*** Move to: ${moveTo}\n`}*** End Patch`
 }
 
-test('B02: scope comparisons use physical identity across an alias (Junction or symlink)', (t) => {
+test('B02: parallel scope conflicts and scope audits use physical identity across an alias (Junction or symlink)', (t) => {
   const root = makeWorkspace(t)
   const real = join(root, 'real')
   const realSrc = join(real, 'src')
@@ -1477,9 +1859,9 @@ test('B02: scope comparisons use physical identity across an alias (Junction or 
     return
   }
 
-  for (const [scopeEntry, label] of [
-    [join(alias, 'src'), 'alias scope'],
-    [join(real, 'src'), 'real scope'],
+  for (const [scopeEntry, otherEntry, label] of [
+    [join(alias, 'src'), join(real, 'src'), 'alias scope'],
+    [join(real, 'src'), join(alias, 'src'), 'real scope'],
   ]) {
     const registry = createTaskRegistry()
     const handle = registry.reserve({
@@ -1489,6 +1871,36 @@ test('B02: scope comparisons use physical identity across an alias (Junction or 
       scope: [scopeEntry],
       cwd: root,
     })
+    const normalized = resolvePhysicalPath(join(real, 'src'), root).key
+    assert.deepEqual(handle.scopeKeys, [normalized], label)
+
+    // The same physical directory registered through either entry conflicts.
+    assert.throws(
+      () => registry.reserve({
+        parentId: 'parent-2',
+        role: 'oracle',
+        prompt: `Conflicting task via ${label}.`,
+        scope: [otherEntry],
+        cwd: root,
+      }),
+      error => {
+        assert.equal(error.code, 'SCOPE_CONFLICT')
+        return true
+      },
+      label,
+    )
+    assert.throws(
+      () => registry.reserve({
+        parentId: 'parent-2',
+        role: 'oracle',
+        prompt: `Conflicting new file via ${label}.`,
+        scope: [join(otherEntry, 'newdir', 'new.js')],
+        cwd: root,
+      }),
+      error => error.code === 'SCOPE_CONFLICT',
+      label,
+    )
+
     registry.claim('child-1', {
       parentId: 'parent-1',
       role: 'fixer',
@@ -1498,24 +1910,44 @@ test('B02: scope comparisons use physical identity across an alias (Junction or 
     const parent = (file, cwd = root) => execFor('write', { file_path: file }, 'parent-1', cwd)
     const child = (name, args, cwd = real) => execFor(name, args, 'child-1', cwd, { parentSession: 'parent-1' })
 
-    // The same physical directory is blocked for the parent through either entry.
-    assert.match(registry.guard(parent(join(real, 'src', 'a.js'))), /blocked write.*delegated/i, label)
-    assert.match(registry.guard(parent(join(alias, 'src', 'a.js'))), /blocked write.*delegated/i, label)
+    // The guard abstains on writes; advisory auditing treats alias and real
+    // paths as the same physical directory.
+    assert.equal(registry.guard(parent(join(real, 'src', 'a.js'))), undefined, label)
+    assert.equal(registry.guard(parent(join(alias, 'src', 'a.js'))), undefined, label)
     assert.equal(registry.guard(child('write', { file_path: join(real, 'src', 'a.js') })), undefined, label)
     assert.equal(registry.guard(child('write', { file_path: join(alias, 'src', 'a.js') })), undefined, label)
 
-    // A real cwd with a relative target is not falsely rejected by its alias.
-    assert.equal(registry.guard(child('write', { file_path: join('src', 'relative.js') }, real)), undefined, label)
-    assert.equal(registry.guard(child('write', { file_path: join('src', 'via-alias.js') }, alias)), undefined, label)
+    assert.equal(inspectScopeCalls(handle.scopeKeys, root, [
+      { name: 'write', arguments: { file_path: join(real, 'src', 'a.js') } },
+      { name: 'write', arguments: { file_path: join(alias, 'src', 'a.js') } },
+    ]), undefined, label)
+    // Relative targets resolve through the real or aliased cwd to the same scope.
+    assert.equal(inspectScopeCalls(handle.scopeKeys, real, [
+      { name: 'write', arguments: { file_path: join('src', 'relative.js') } },
+      { name: 'write', arguments: { file_path: join('src', 'via-alias.js') } },
+    ]), undefined, label)
+    assert.equal(inspectScopeCalls(handle.scopeKeys, alias, [
+      { name: 'write', arguments: { file_path: join('src', 'relative.js') } },
+      { name: 'write', arguments: { file_path: join('src', 'via-alias.js') } },
+    ]), undefined, label)
 
     // Adjacent prefixes and other directories stay outside the scope.
-    assert.match(registry.guard(child('write', { file_path: join(real, 'src2', 'a.js') })), /outside the write scope/i, label)
-    assert.match(registry.guard(child('write', { file_path: join(real, 'docs', 'a.js') })), /outside the write scope/i, label)
+    assert.deepEqual(inspectScopeCalls(handle.scopeKeys, root, [
+      { name: 'write', arguments: { file_path: join(real, 'src2', 'a.js') } },
+      { name: 'write', arguments: { file_path: join(real, 'docs', 'a.js') } },
+    ]), {
+      outOfScopePaths: [
+        displayPath(resolvePhysicalPath(join(real, 'docs', 'a.js'), root).key),
+        displayPath(resolvePhysicalPath(join(real, 'src2', 'a.js'), root).key),
+      ],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    }, label)
     assert.equal(handle.finish('completed'), true)
   }
 })
 
-test('B02: links cannot smuggle a child write outside the scope or bypass the parent lock', (t) => {
+test('B02: links cannot smuggle a child write outside the scope or bypass conflict checks', (t) => {
   const root = makeWorkspace(t)
   const real = join(root, 'real')
   const src = join(real, 'src')
@@ -1549,18 +1981,59 @@ test('B02: links cannot smuggle a child write outside the scope or bypass the pa
   const child = file => execFor('write', { file_path: file }, 'child-1', root, { parentSession: 'parent-1' })
 
   // A link inside the scope that points outside cannot carry a child write out.
-  assert.match(registry.guard(child(join(linkOut, 'escape.js'))), /outside the write scope/i)
-  assert.match(registry.guard(child(join(outside, 'escape.js'))), /outside the write scope/i)
+  assert.equal(registry.guard(child(join(linkOut, 'escape.js'))), undefined)
   assert.equal(registry.guard(parent(join(linkOut, 'escape.js'))), undefined)
+  assert.deepEqual(inspectScopeCalls(handle.scopeKeys, root, [
+    { name: 'write', arguments: { file_path: join(linkOut, 'escape.js') } },
+    { name: 'write', arguments: { file_path: join(outside, 'escape.js') } },
+  ]), {
+    outOfScopePaths: [displayPath(resolvePhysicalPath(join(outside, 'escape.js'), root).key)],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
 
-  // A link outside the scope that points inside is still inside the parent lock.
+  // A link outside the scope that points inside is still inside the scope.
   assert.equal(registry.guard(child(join(linkIn, 'inside.js'))), undefined)
-  assert.match(registry.guard(parent(join(linkIn, 'inside.js'))), /blocked write.*delegated/i)
-  assert.match(registry.guard(child(join(docs, 'inside.js'))), /outside the write scope/i)
+  assert.equal(registry.guard(parent(join(linkIn, 'inside.js'))), undefined)
+  assert.equal(
+    inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: join(linkIn, 'inside.js') } }]),
+    undefined,
+  )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: join(docs, 'inside.js') } }]),
+    {
+      outOfScopePaths: [displayPath(resolvePhysicalPath(join(docs, 'inside.js'), root).key)],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
+  )
+
+  // A scope reached through a link resolves to the physical target and
+  // conflicts with an overlapping reservation at that target.
+  assert.throws(
+    () => registry.reserve({
+      parentId: 'parent-2',
+      role: 'oracle',
+      prompt: 'Overlap through an inside link.',
+      scope: [linkIn],
+      cwd: root,
+    }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  // A scope through the escaping link resolves outside and is disjoint from src.
+  const disjoint = registry.reserve({
+    parentId: 'parent-2',
+    role: 'oracle',
+    prompt: 'Disjoint scope through an escaping link.',
+    scope: [linkOut],
+    cwd: root,
+  })
+  assert.notEqual(disjoint.id, handle.id)
+  assert.equal(disjoint.finish('completed'), true)
   assert.equal(handle.finish('completed'), true)
 })
 
-test('B02: new files resolve through the nearest existing parent while unconfirmable paths are denied', (t) => {
+test('B02: new files resolve through the nearest existing parent while unconfirmable paths are ambiguous', (t) => {
   const root = makeWorkspace(t)
   const src = join(root, 'src')
   const docs = join(root, 'docs')
@@ -1586,11 +2059,41 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   // Neither the nested directories nor the file exist yet.
   const newFile = join(src, 'newdir', 'deep', 'new.js')
   assert.equal(registry.guard(child('write', { file_path: newFile })), undefined)
-  assert.match(registry.guard(parent('write', { file_path: newFile })), /blocked write.*delegated/i)
+  assert.equal(registry.guard(parent('write', { file_path: newFile })), undefined)
+  assert.equal(
+    inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: newFile } }]),
+    undefined,
+  )
+  assert.throws(
+    () => registry.reserve({
+      parentId: 'parent-2',
+      role: 'oracle',
+      prompt: 'Overlap through a new nested file.',
+      scope: [newFile],
+      cwd: root,
+    }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
 
   // Adjacent same-prefix directories do not overlap.
-  assert.match(registry.guard(child('write', { file_path: join(root, 'src2', 'a.js') })), /outside the write scope/i)
+  const sibling = join(root, 'src2', 'a.js')
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: sibling } }]),
+    {
+      outOfScopePaths: [displayPath(resolvePhysicalPath(sibling, root).key)],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
+  )
   assert.equal(registry.guard(parent('write', { file_path: join(root, 'src2', 'a.js') })), undefined)
+  const disjoint = registry.reserve({
+    parentId: 'parent-2',
+    role: 'oracle',
+    prompt: 'Adjacent prefix scope.',
+    scope: [join(root, 'src2')],
+    cwd: root,
+  })
+  assert.equal(disjoint.finish('completed'), true)
 
   // Applying a move checks both the source and destination identities.
   assert.equal(
@@ -1599,37 +2102,77 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
     })),
     undefined,
   )
-  assert.match(
-    registry.guard(child('apply_patch', {
-      input: patchFileLine('Update', join(src, 'a.js'), join(docs, 'moved.js')),
-    })),
-    /outside the write scope/i,
+  assert.equal(
+    inspectScopeCalls(handle.scopeKeys, root, [{
+      name: 'apply_patch',
+      arguments: { input: patchFileLine('Update', join(src, 'a.js'), join(src, 'newdir', 'moved.js')) },
+    }]),
+    undefined,
   )
-  assert.match(
-    registry.guard(child('apply_patch', {
-      input: patchFileLine('Update', join(docs, 'a.js'), join(src, 'moved.js')),
-    })),
-    /outside the write scope/i,
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{
+      name: 'apply_patch',
+      arguments: { input: patchFileLine('Update', join(src, 'a.js'), join(docs, 'moved.js')) },
+    }]),
+    {
+      outOfScopePaths: [displayPath(resolvePhysicalPath(join(docs, 'moved.js'), root).key)],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
   )
-  assert.match(
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{
+      name: 'apply_patch',
+      arguments: { input: patchFileLine('Update', join(docs, 'a.js'), join(src, 'moved.js')) },
+    }]),
+    {
+      outOfScopePaths: [displayPath(resolvePhysicalPath(join(docs, 'a.js'), root).key)],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{
+      name: 'apply_patch',
+      arguments: { input: patchFileLine('Delete', join(docs, 'deleted.md')) },
+    }]),
+    {
+      outOfScopePaths: [displayPath(resolvePhysicalPath(join(docs, 'deleted.md'), root).key)],
+      ambiguousWriteTools: [],
+      shellTools: [],
+    },
+  )
+  assert.equal(
     registry.guard(parent('apply_patch', {
       input: patchFileLine('Update', join(docs, 'a.js'), join(src, 'moved.js')),
     })),
-    /blocked apply_patch.*delegated/i,
+    undefined,
   )
 
   // An existing regular file cannot be an ancestor directory. The host would
-  // reject the path; the guard cannot confirm its identity and denies it.
+  // reject the path; its identity cannot be confirmed so auditing reports ambiguity.
   const notDirectory = join(src, 'file.txt')
   writeFileSync(notDirectory, 'not a directory')
-  assert.match(registry.guard(child('write', { file_path: join(notDirectory, 'child.js') })), /ambiguous/i)
-  assert.match(registry.guard(parent('write', { file_path: join(notDirectory, 'child.js') })), /ambiguous/i)
+  const throughFile = join(notDirectory, 'child.js')
+  assert.equal(registry.guard(child('write', { file_path: throughFile })), undefined)
+  assert.equal(registry.guard(parent('write', { file_path: throughFile })), undefined)
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: throughFile } }]),
+    { outOfScopePaths: [], ambiguousWriteTools: ['write'], shellTools: [] },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, root, [{
+      name: 'apply_patch',
+      arguments: { input: patchFileLine('Update', throughFile) },
+    }]),
+    { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch'], shellTools: [] },
+  )
   assert.throws(
     () => createTaskRegistry().reserve({
       parentId: 'parent-1',
       role: 'fixer',
       prompt: 'Unconfirmable scope.',
-      scope: [join(notDirectory, 'child.js')],
+      scope: [throughFile],
       cwd: root,
     }),
     /scope path is ambiguous/i,
@@ -1641,7 +2184,19 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   const dangling = join(src, 'dangling')
   if (linkDirectory(missingTarget, dangling)) {
     rmSync(missingTarget, { recursive: true, force: true })
-    assert.match(registry.guard(child('write', { file_path: join(dangling, 'escape.js') })), /ambiguous/i)
+    const throughDangling = join(dangling, 'escape.js')
+    assert.equal(registry.guard(child('write', { file_path: throughDangling })), undefined)
+    assert.deepEqual(
+      inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: throughDangling } }]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['write'], shellTools: [] },
+    )
+    assert.deepEqual(
+      inspectScopeCalls(handle.scopeKeys, root, [{
+        name: 'apply_patch',
+        arguments: { input: patchFileLine('Update', throughDangling) },
+      }]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch'], shellTools: [] },
+    )
   }
 
   // On Windows a missing drive root has no existing ancestor to confirm.
@@ -1664,7 +2219,15 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
         }),
         /scope path is ambiguous/i,
       )
-      assert.match(registry.guard(child('write', { file_path: `${missingDrive}:/escape.js` })), /ambiguous/i)
+      const throughMissingDrive = `${missingDrive}:/escape.js`
+      assert.equal(registry.guard(child('write', { file_path: throughMissingDrive })), undefined)
+      assert.deepEqual(
+        inspectScopeCalls(handle.scopeKeys, root, [
+          { name: 'write', arguments: { file_path: throughMissingDrive } },
+          { name: 'apply_patch', arguments: { input: patchFileLine('Update', throughMissingDrive) } },
+        ]),
+        { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch', 'write'], shellTools: [] },
+      )
     }
   }
   assert.equal(handle.finish('completed'), true)
@@ -1698,6 +2261,7 @@ test('B02: a continuation keeps the original physical scope after a link is reta
     selection: SELECTION,
     taskId: original.id,
   })
+  const originalScopeKeys = [...original.scopeKeys]
   assert.equal(original.finish('completed'), true)
 
   unlinkSync(alias)
@@ -1720,6 +2284,7 @@ test('B02: a continuation keeps the original physical scope after a link is reta
       return true
     },
   )
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(registry.guard(execFor('write', { file_path: join(realSrc, 'a.js') }, 'parent-1')), undefined)
 
   const resumed = registry.resume('child-1', {
@@ -1728,21 +2293,51 @@ test('B02: a continuation keeps the original physical scope after a link is reta
     prompt: 'Continue in the original physical scope.',
     selection: SELECTION,
   })
+  assert.deepEqual(resumed.scopeKeys, originalScopeKeys)
   const parent = file => execFor('write', { file_path: file }, 'parent-1', root)
   const child = file => execFor('write', { file_path: file }, 'child-1', root, { parentSession: 'parent-1' })
-  assert.match(registry.guard(parent(join(realSrc, 'a.js'))), /blocked write.*delegated/i)
+  assert.equal(registry.guard(parent(join(realSrc, 'a.js'))), undefined)
   assert.equal(registry.guard(parent(join(otherSrc, 'a.js'))), undefined)
   assert.equal(registry.guard(child(join(realSrc, 'a.js'))), undefined)
-  assert.match(registry.guard(child(join(alias, 'src', 'a.js'))), /outside the write scope/i)
-  assert.match(registry.guard(child(join(otherSrc, 'a.js'))), /outside the write scope/i)
+  assert.equal(registry.guard(child(join(alias, 'src', 'a.js'))), undefined)
+  assert.equal(registry.guard(child(join(otherSrc, 'a.js'))), undefined)
+  const otherPath = displayPath(resolvePhysicalPath(join(otherSrc, 'a.js'), root).key)
+  assert.deepEqual(
+    inspectScopeCalls(resumed.scopeKeys, root, [
+      { name: 'write', arguments: { file_path: join(realSrc, 'a.js') } },
+      { name: 'write', arguments: { file_path: join(alias, 'src', 'a.js') } },
+      { name: 'write', arguments: { file_path: join(otherSrc, 'a.js') } },
+    ]),
+    { outOfScopePaths: [otherPath], ambiguousWriteTools: [], shellTools: [] },
+  )
+  // The retargeted alias resolves into another physical directory: it
+  // conflicts with a reservation at that directory, not the original scope.
+  assert.throws(
+    () => registry.reserve({
+      parentId: 'parent-2',
+      role: 'oracle',
+      prompt: 'Overlap original physical scope.',
+      scope: [realSrc],
+      cwd: root,
+    }),
+    error => error.code === 'SCOPE_CONFLICT',
+  )
+  const otherTask = registry.reserve({
+    parentId: 'parent-2',
+    role: 'oracle',
+    prompt: 'Disjoint retargeted scope.',
+    scope: [otherSrc],
+    cwd: root,
+  })
+  assert.equal(otherTask.finish('completed'), true)
   assert.equal(resumed.finish('completed'), true)
 })
 
-test('B07: shell tools are refused for an active scoped child without command filtering', () => {
-  const { registry } = setupGuard()
+test('B07: shell/terminal tools are permitted at runtime and reported as advisory shellTools without filtering', () => {
+  const { registry, handle } = setupGuard()
   const child = (name, args) => execFor(name, args, 'child-1', '/repo', { parentSession: 'parent-1' })
 
-  for (const [name, args] of [
+  const shellCalls = [
     ['bash', { command: 'ls /repo/src' }],
     ['bash', { command: 'rm -rf /repo' }],
     ['pwsh', { command: 'Get-ChildItem C:\\repo\\src' }],
@@ -1751,29 +2346,52 @@ test('B07: shell tools are refused for an active scoped child without command fi
     ['powershell', { command: 'Get-Location' }],
     ['cmd', { command: 'dir' }],
     ['sh', { command: 'ls' }],
+    ['terminal', { command: 'ls' }],
     ['terminal_open', { cwd: '/repo' }],
     ['terminal_send', { input: 'ls\n' }],
     ['terminal_exec', { command: 'ls' }],
     ['run_command', { command: 'ls' }],
     ['execute_command', { command: 'ls' }],
-  ]) {
-    const reason = registry.guard(child(name, args))
-    assert.match(reason, /blocked shell tool/i, name)
-    assert.match(reason, /scope/i, name)
+  ]
+  for (const [name, args] of shellCalls) {
+    assert.equal(registry.guard(child(name, args)), undefined, name)
   }
 
-  // Denial does not depend on the command text: benign and destructive
-  // commands get the same answer because commands are never inspected.
-  assert.equal(
-    registry.guard(child('bash', { command: 'ls /repo/src' })),
-    registry.guard(child('bash', { command: 'rm -rf /' })),
+  // Reporting does not depend on the command text: benign and destructive
+  // commands produce the same advisory findings because commands are never inspected.
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [
+      { name: 'bash', arguments: { command: 'ls /repo/src' } },
+      { name: 'bash', arguments: { command: 'rm -rf /' } },
+      { name: 'pwsh', arguments: { command: 'Get-ChildItem /repo/src' } },
+      { name: 'pwsh', arguments: { command: 'Remove-Item -Recurse /' } },
+    ]),
+    { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: ['bash', 'pwsh'] },
   )
-  assert.equal(
-    registry.guard(child('pwsh', { command: 'Get-ChildItem /repo/src' })),
-    registry.guard(child('pwsh', { command: 'Remove-Item -Recurse /' })),
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', shellCalls.map(([name, args]) => ({ name, arguments: args }))),
+    {
+      outOfScopePaths: [],
+      ambiguousWriteTools: [],
+      shellTools: [
+        'bash',
+        'cmd',
+        'execute_command',
+        'powershell',
+        'pwsh',
+        'run_command',
+        'sh',
+        'shell',
+        'terminal',
+        'terminal_exec',
+        'terminal_open',
+        'terminal_send',
+      ],
+    },
   )
 
-  // Normal read-only tools and in-scope file writes remain available.
+  // Normal read-only tools are ignored, while writes outside the scope are
+  // permitted at runtime and reported for post-run auditing.
   for (const [name, args] of [
     ['read', { file_path: '/repo/src/a.js' }],
     ['glob', { pattern: 'src/**' }],
@@ -1783,15 +2401,24 @@ test('B07: shell tools are refused for an active scoped child without command fi
     ['skill', { name: 'anything' }],
   ]) {
     assert.equal(registry.guard(child(name, args)), undefined, name)
+    assert.equal(inspectScopeCalls(handle.scopeKeys, '/repo', [{ name, arguments: args }]), undefined, name)
   }
   assert.equal(registry.guard(child('write', { file_path: '/repo/src/a.js' })), undefined)
-  assert.match(registry.guard(child('write', { file_path: '/repo/docs/a.js' })), /outside the write scope/i)
+  assert.equal(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [{ name: 'write', arguments: { file_path: '/repo/src/a.js' } }]),
+    undefined,
+  )
+  assert.equal(registry.guard(child('write', { file_path: '/repo/docs/a.js' })), undefined)
+  assert.deepEqual(
+    inspectScopeCalls(handle.scopeKeys, '/repo', [{ name: 'write', arguments: { file_path: '/repo/docs/a.js' } }]),
+    { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] },
+  )
 
-  // Unrelated sessions and an unrelated parent are not restricted.
+  // Unrelated sessions and an unrelated parent are unaffected.
   assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'unrelated-agent')), undefined)
   assert.equal(registry.guard(execFor('pwsh', { command: 'Get-ChildItem' }, 'parent-2')), undefined)
 
-  // A child without an explicit scope is unaffected by this guard.
+  // A child without an explicit scope is unaffected and has no audit findings.
   const unscoped = createTaskRegistry()
   const task = unscoped.reserve({
     parentId: 'parent-1',
@@ -1808,6 +2435,137 @@ test('B07: shell tools are refused for an active scoped child without command fi
   })
   assert.equal(unscoped.guard(execFor('bash', { command: 'ls' }, 'free-child')), undefined)
   assert.equal(unscoped.guard(execFor('bash', { command: 'ls' }, 'parent-1')), undefined)
+  assert.equal(inspectScopeCalls(task.scopeKeys, '/repo', [{ name: 'bash', arguments: { command: 'ls' } }]), undefined)
+})
+
+test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes without blocking', () => {
+  const scopeKeys = ['posix:/repo/src']
+  const write = (file, name = 'write') => ({ name, arguments: { file_path: file } })
+  const patch = body => ({ name: 'apply_patch', arguments: { input: body } })
+
+  // Every write-tool alias targeting the declared scope produces no finding.
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
+    write('/repo/src/a.js', 'write'),
+    write('src/b.js', 'edit'),
+    write('/repo/src/c.js', 'write_file'),
+    write('/repo/src/d.js', 'edit_file'),
+    write('/repo/src/e.js', 'create_file'),
+    write('/repo/src/f.js', 'replace_in_file'),
+    write('/repo/src/g.js', 'multi_edit'),
+    write('/repo/src/h.js', 'notebook_edit'),
+    patch('*** Begin Patch\n*** Add File: /repo/src/new.js\n+x\n*** End Patch'),
+  ]), undefined)
+
+  // Read-only, unrelated, and malformed call entries are ignored.
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
+    { name: 'read', arguments: { file_path: '/repo/docs/a.md' } },
+    { name: 'glob', arguments: { pattern: '**/*' } },
+    { name: 'grep', arguments: { pattern: 'docs' } },
+    { name: 'skill', arguments: { name: 'anything' } },
+    null,
+    {},
+    { name: '' },
+  ]), undefined)
+
+  // Out-of-scope absolute, relative, traversal, and apply_patch targets are reported once, sorted.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
+    write('/repo/docs/a.md'),
+    write('docs/b.md', 'edit'),
+    write('/repo/src/../docs/c.md'),
+    write('/repo/src/../../outside.md'),
+    patch('*** Begin Patch\n*** Update File: /repo/docs/d.md\n*** End Patch'),
+    write('/repo/src/a.js'),
+    write('/repo/docs/a.md'),
+  ]), {
+    outOfScopePaths: ['/outside.md', '/repo/docs/a.md', '/repo/docs/b.md', '/repo/docs/c.md', '/repo/docs/d.md'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+
+  // Malformed write arguments become ambiguous tool findings.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
+    { name: 'write', arguments: null },
+    { name: 'edit', arguments: {} },
+    { name: 'write_file', arguments: { file_path: 42 } },
+    { name: 'edit_file', arguments: { file_path: 'bad\u0000path' } },
+    patch('not a valid patch'),
+  ]), {
+    outOfScopePaths: [],
+    ambiguousWriteTools: ['apply_patch', 'edit', 'edit_file', 'write', 'write_file'],
+    shellTools: [],
+  })
+
+  // Shell findings and out-of-scope writes can be reported together.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
+    { name: 'bash', arguments: { command: 'ls' } },
+    { name: 'pwsh', arguments: { command: 'Get-ChildItem' } },
+    { name: 'shell', arguments: { command: 'pwd' } },
+    { name: 'terminal_exec', arguments: { command: 'ls' } },
+    { name: 'terminal', arguments: { command: 'ls' } },
+    { name: 'bash', arguments: { command: 'rm -rf /' } },
+    write('/repo/docs/a.md'),
+  ]), {
+    outOfScopePaths: ['/repo/docs/a.md'],
+    ambiguousWriteTools: [],
+    shellTools: ['bash', 'pwsh', 'shell', 'terminal', 'terminal_exec'],
+  })
+
+  // Empty or invalid scopes and call lists yield no advisory findings.
+  assert.equal(inspectScopeCalls([], '/repo', [write('/repo/docs/a.md'), { name: 'bash' }]), undefined)
+  assert.equal(inspectScopeCalls(undefined, '/repo', [write('/repo/docs/a.md')]), undefined)
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', []), undefined)
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', null), undefined)
+  // A missing cwd leaves relative targets ambiguous instead of guessing.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, undefined, [write('src/a.js')]), {
+    outOfScopePaths: [],
+    ambiguousWriteTools: ['write'],
+    shellTools: [],
+  })
+})
+
+test('inspectScopeCalls parses JSON string arguments and reports malformed JSON as ambiguous', () => {
+  const { handle } = setupGuard()
+  const scopeKeys = handle.scopeKeys
+
+  // JSON string arguments match observed DSH tool/call event payloads.
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
+    { name: 'write', arguments: JSON.stringify({ file_path: '/repo/src/a.js' }) },
+  ]), undefined)
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
+    { name: 'write', arguments: JSON.stringify({ file_path: '/repo/docs/a.js' }) },
+    { name: 'edit', arguments: JSON.stringify({ file_path: 'src/../docs/b.js' }) },
+    {
+      name: 'apply_patch',
+      arguments: JSON.stringify({ input: '*** Begin Patch\n*** Update File: /repo/docs/c.md\n*** End Patch' }),
+    },
+  ]), {
+    outOfScopePaths: ['/repo/docs/a.js', '/repo/docs/b.js', '/repo/docs/c.md'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+  // JSON string arguments for shell tools are still reported as shell calls.
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [{ name: 'bash', arguments: JSON.stringify({ command: 'ls' }) }]),
+    { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: ['bash'] },
+  )
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', [{ name: 'bash', arguments: '{bad json' }]),
+    { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: ['bash'] },
+  )
+
+  // Malformed JSON, non-object JSON, and blank strings are ambiguous write arguments.
+  for (const args of ['{bad json', 'null', '[]', '42', '"text"', '', '   ']) {
+    assert.deepEqual(
+      inspectScopeCalls(scopeKeys, '/repo', [{ name: 'write', arguments: args }]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['write'], shellTools: [] },
+      JSON.stringify(args),
+    )
+    assert.deepEqual(
+      inspectScopeCalls(scopeKeys, '/repo', [{ name: 'apply_patch', arguments: args }]),
+      { outOfScopePaths: [], ambiguousWriteTools: ['apply_patch'], shellTools: [] },
+      JSON.stringify(args),
+    )
+  }
 })
 
 test('B02: foreign-style paths keep a deterministic lexical identity without probing the host', () => {

@@ -373,19 +373,19 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.parameters.role.description, /librarian/)
   assert.match(definition.parameters.role.description, /read-only external-documentation research role/i)
   assert.match(definition.description, /explicit non-empty `scope`/i)
-  assert.match(definition.description, /Shell\/terminal tools are blocked/i)
-  assert.match(definition.description, /not an operating-system sandbox/i)
+  assert.match(definition.description, /SCOPE_CONFLICT/)
+  assert.match(definition.description, /advisory `scopeAudit` notice/i)
+  assert.match(definition.description, /does NOT block file-writing or Shell\/terminal tools at runtime/i)
+  assert.match(definition.description, /Host permissions remain authoritative/i)
   const scopeDescription = definition.parameters.scope.description
-  assert.match(scopeDescription, /enforced at execution time/i)
-  assert.match(scopeDescription, /file-writing tools/i)
-  assert.match(scopeDescription, /Shell\/terminal tools/i)
-  assert.match(scopeDescription, /blocked for the child while its scoped task is active/i)
-  assert.match(scopeDescription, /path-based tool guard/i)
-  assert.match(scopeDescription, /not an operating-system or container sandbox/i)
-  assert.match(scopeDescription, /does not confine subprocesses/i)
-  assert.match(scopeDescription, /omitted or empty scope registers no write lock/i)
+  assert.match(scopeDescription, /prevents parallel active write tasks with overlapping paths/i)
+  assert.match(scopeDescription, /SCOPE_CONFLICT/)
+  assert.match(scopeDescription, /advisory `scopeAudit` notice/i)
+  assert.match(scopeDescription, /does NOT block file writes or Shell\/terminal tools at runtime/i)
+  assert.match(scopeDescription, /not an operating-system sandbox/i)
+  assert.match(scopeDescription, /omitted or empty scope registers no overlap check/i)
   assert.match(scopeDescription, /never expands host permissions/i)
-  assert.match(scopeDescription, /childId continuation keeps the original boundary/i)
+  assert.match(scopeDescription, /childId continuation keeps the original scope and may only narrow it/i)
   assert.equal(definition.parameters.pipeline.type, 'array')
   assert.equal(definition.parameters.pipeline.items.properties.role.required, true)
   assert.equal(definition.parameters.pipeline.items.properties.prompt.required, true)
@@ -568,6 +568,39 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(unknown, /"extra": 7/)
 
   assert.equal(orchestratorTool(h, root).output.render({}, 'plain text')[0].text, 'plain text')
+})
+
+test('render appends advisory scope audit findings without replacing the result text', () => {
+  const h = createHarness()
+  const root = createRoot(h)
+  const render = value => orchestratorTool(h, root).output.render({}, value)[0].text
+
+  const audited = render({
+    status: 'completed',
+    role: 'fixer',
+    childId: 'slim-audit',
+    text: 'Edited two files.',
+    scopeAudit: {
+      outOfScopePaths: ['/repo/other/outside.js'],
+      ambiguousWriteTools: ['apply_patch'],
+      shellTools: ['bash'],
+    },
+  })
+  assert.match(audited, /Edited two files\./)
+  assert.match(
+    audited,
+    /Scope audit \(advisory, non-blocking\): out-of-scope write targets: \/repo\/other\/outside\.js; ambiguous write tool targets: apply_patch; shell\/terminal calls observed \(paths not inspected\): bash\. Review touched artifacts if needed\./,
+  )
+  assert.doesNotMatch(audited, /"scopeAudit"/)
+
+  const clean = render({
+    status: 'completed',
+    role: 'fixer',
+    childId: 'slim-clean',
+    text: 'Edited one file.',
+  })
+  assert.match(clean, /Edited one file\./)
+  assert.doesNotMatch(clean, /Scope audit/)
 })
 
 test('config changes re-read the same session and stay reversible', () => {
@@ -1346,7 +1379,8 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
     .find(definition => definition.name === 'auto-slim:council')
   const mainPrompt = mainSection.text()
   assert.match(mainPrompt, /ready_for_main/)
-  assert.match(mainPrompt, /verify the key claims yourself/i)
+  assert.match(mainPrompt, /verify the key claims/i)
+  assert.match(mainPrompt, /delegate follow-up verification, implementation, review, or UI checks to `fixer`, `oracle`, or `designer`/i)
   assert.match(mainPrompt, /not a final answer/i)
   assert.match(mainPrompt, /zero valid seats/)
   assert.doesNotMatch(mainPrompt, /present only the synthesized/i)
@@ -1553,7 +1587,8 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(ready, /same-model seats reduce independence/)
   assert.match(ready, /singleViewpoint/)
   assert.match(ready, /not a final council answer/i)
-  assert.match(ready, /verify key claims yourself/i)
+  assert.match(ready, /verify key claims/i)
+  assert.match(ready, /delegate follow-up verification, implementation, review, or UI checks to `fixer`, `oracle`, or `designer`/i)
   assert.doesNotMatch(ready, /Council review status: completed/)
 
   const completed = render({

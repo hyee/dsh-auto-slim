@@ -225,6 +225,7 @@ test('unanimous but wrong add(2, 3) = 4 answers stay raw and cannot count as pro
   assert.match(result.warnings[0], /same-model correlation: seats alpha, beta, gamma were sampled from p\/parent-model/)
   assert.match(result.instructions, /same-model correlation: seats alpha, beta, gamma were sampled from p\/parent-model/)
   assert.match(result.instructions, /Do not treat unanimous or majority agreement as proof/i)
+  assert.match(result.instructions, /delegate follow-up verification, reproduction, or targeted fixes\/reviews to `fixer`, `oracle`, or `designer` through `orchestrator`/i)
   assert.match(result.instructions, /Verify each key claim[^.]*individually[^.]*including unanimous claims[^.]*against source evidence/i)
   assert.match(result.instructions, /supported, refuted, or unverified/i)
   for (const text of Object.values(texts)) assert.equal(result.instructions.includes(text), false)
@@ -340,6 +341,7 @@ test('a wrong 4-majority and the correct 5 minority are handed over without vote
     assert.match(result.instructions, /List the points of consensus and disagreement/i)
     assert.match(result.instructions, /Where seats disagree, decide with evidence and discriminating tests, not vote count/i)
     assert.match(result.instructions, /Do not treat unanimous or majority agreement as proof/i)
+  assert.match(result.instructions, /delegate follow-up verification, reproduction, or targeted fixes\/reviews to `fixer`, `oracle`, or `designer` through `orchestrator`/i)
     for (const text of Object.values(texts)) assert.equal(result.instructions.includes(text), false)
     assertSeatOnlyPermissions(env, ['alpha', 'beta', 'gamma'])
   } finally {

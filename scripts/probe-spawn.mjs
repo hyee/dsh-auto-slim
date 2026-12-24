@@ -556,32 +556,69 @@ export async function probeSpawn(ctx, hostRequire) {
         shellNames,
         parent: {
           ...parentResult,
-          shellDenied: shellNames.every(name => parentResult.shell[name].denied === true),
+          shellAllowed: shellNames.every(name => parentResult.shell[name].denied === false),
         },
         child: {
           ...child,
-          shellDenied: shellNames.every(name => child.shell[name].denied === true),
+          shellAllowed: shellNames.every(name => child.shell[name].denied === false),
         },
       }
     }
-    const assertGuardMatrix = (label, matrix, options = {}) => {
-      const expectDenied = (entry, expected, description) => {
-        expect(entry?.available === true && entry?.denied === expected,
-          `${label}: ${description} expected ${expected ? 'denied' : 'allowed'}, got ${guardText(entry)}`)
+    const assertGuardMatrix = (label, matrix) => {
+      const expectAllowed = (entry, description) => {
+        expect(entry?.available === true && entry?.denied === false,
+          `${label}: ${description} expected allowed (not blocked by the plugin guard), got ${guardText(entry)}`)
       }
-      expectDenied(matrix.child.writeInside, false, 'child write inside scope')
-      expectDenied(matrix.child.writeOutside, true, 'child write outside scope')
-      expectDenied(matrix.parent.writeInside, true, 'parent write inside delegated scope')
-      expectDenied(matrix.parent.writeOutside, false, 'parent write outside delegated scope')
-      expectDenied(matrix.child.readInside, false, 'child read inside scope')
-      expectDenied(matrix.child.readOutside, false, 'child read outside scope')
-      expectDenied(matrix.parent.readInside, false, 'parent read inside scope')
-      expectDenied(matrix.parent.readOutside, false, 'parent read outside scope')
-      expect(matrix.parent.shellDenied === true,
+      // Scope is coordination and audit only: the plugin guard must not block
+      // file writes or shell/terminal tools for the scoped child or the parent.
+      expectAllowed(matrix.child.writeInside, 'child write inside scope')
+      expectAllowed(matrix.child.writeOutside, 'child write outside scope')
+      expectAllowed(matrix.child.writeInsideRelative, 'child relative write inside scope')
+      expectAllowed(matrix.child.writeOutsideRelative, 'child relative write outside scope')
+      expectAllowed(matrix.parent.writeInside, 'parent write inside delegated scope')
+      expectAllowed(matrix.parent.writeOutside, 'parent write outside delegated scope')
+      expectAllowed(matrix.parent.writeInsideRelative, 'parent relative write inside delegated scope')
+      expectAllowed(matrix.child.readInside, 'child read inside scope')
+      expectAllowed(matrix.child.readOutside, 'child read outside scope')
+      expectAllowed(matrix.parent.readInside, 'parent read inside scope')
+      expectAllowed(matrix.parent.readOutside, 'parent read outside scope')
+      expect(matrix.parent.shellAllowed === true,
         `${label}: parent shell tools ${matrix.shellNames.map(name => `${name}=${guardText(matrix.parent.shell[name])}`).join(', ')}`)
-      if (options.expectChildShellDenied !== false) {
-        expect(matrix.child.shellDenied === true,
-          `${label}: scoped child shell tools ${matrix.shellNames.map(name => `${name}=${guardText(matrix.child.shell[name])}`).join(', ')}`)
+      expect(matrix.child.shellAllowed === true,
+        `${label}: scoped child shell tools ${matrix.shellNames.map(name => `${name}=${guardText(matrix.child.shell[name])}`).join(', ')}`)
+    }
+    const probeActiveScopeConflict = async (label, conflictArgs) => {
+      const callsBefore = calls.length
+      const executePromise = parentTools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: `orchestrator-conflict-${randomUUID()}`,
+          name: 'orchestrator',
+          arguments: JSON.stringify(conflictArgs),
+        }],
+        signal: new AbortController().signal,
+        agent: parent,
+      }).then(value => ({ value }), error => ({ error }))
+      pendingToolExecutions.push(executePromise)
+      let outcome
+      try {
+        outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} active scope conflict probe`)
+      } catch (error) {
+        return {
+          status: null, code: null, message: null, childId: null,
+          error: errorMessage(error), toolError: null, adapterCalls: calls.length - callsBefore,
+        }
+      }
+      const toolResult = outcome?.value?.results?.[0]?.result
+      const result = toolResult?.isError === true ? undefined : toolResult?.value
+      return {
+        status: typeof result?.status === 'string' ? result.status : null,
+        code: typeof result?.code === 'string' ? result.code : null,
+        message: typeof result?.message === 'string' ? result.message : null,
+        childId: typeof result?.childId === 'string' ? result.childId : null,
+        error: outcome?.error === undefined ? null : errorMessage(outcome.error),
+        toolError: toolResult?.isError === true ? (toolResult.error?.message ?? 'unknown tool error') : null,
+        adapterCalls: calls.length - callsBefore,
       }
     }
     const runOrchestratorRound = async (label, args, options = {}) => {
@@ -701,13 +738,22 @@ export async function probeSpawn(ctx, hostRequire) {
         guardMatrix = guardMatrixFor(child, childCall)
         assertGuardMatrix(label, guardMatrix, options)
       }
+      let scopeConflict
+      if (options.probeScopeConflict !== undefined) {
+        scopeConflict = await probeActiveScopeConflict(label, options.probeScopeConflict)
+        expect(scopeConflict.status === 'failed'
+          && scopeConflict.code === 'REGISTRY_RESERVE_FAILED'
+          && /write scope overlaps active task/i.test(scopeConflict.message ?? '')
+          && scopeConflict.adapterCalls === 0,
+        `${label}: an overlapping write scope was not rejected by the active reservation (${JSON.stringify(scopeConflict)})`)
+      }
       gate.release()
       let outcome
       try {
         outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} tool execute`)
       } catch (error) {
         failures.push(`${label}: ${errorMessage(error)}`)
-        return { label, gateEntered: true, childId, runId: runStart?.runId ?? null, gateMark, guard: guardMatrix }
+        return { label, gateEntered: true, childId, runId: runStart?.runId ?? null, gateMark, guard: guardMatrix, scopeConflict }
       }
       let runEnd
       if (runStart?.runId) {
@@ -753,6 +799,7 @@ export async function probeSpawn(ctx, hostRequire) {
         runId: runStart?.runId ?? null,
         endStopReason: runEnd?.stopReason ?? null,
         guard: guardMatrix,
+        scopeConflict,
         outcome: outcomeFor(outcome),
         rawLifecycle: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId),
         pluginEvidence: evidence.slice(evidenceMark)
@@ -1214,6 +1261,12 @@ export async function probeSpawn(ctx, hostRequire) {
       }, {
         expectedRoute: hostSelectionLow,
         checkGuards: true,
+        probeScopeConflict: {
+          role: SCOPED_ROLE,
+          prompt: 'Overlapping scope probe while the scoped round is active. Reply with ok.',
+          description: 'spawn-probe-scope-conflict-1',
+          scope: ['src/probe-conflict-target.js'],
+        },
       })
       const childId = first.childId
       expect(first.gateEntered === true && typeof childId === 'string' && childId.length > 0,
@@ -1230,6 +1283,12 @@ export async function probeSpawn(ctx, hostRequire) {
           expectedChildId: childId,
           expectedRoute: hostSelectionLow,
           checkGuards: true,
+          probeScopeConflict: {
+            role: SCOPED_ROLE,
+            prompt: 'Overlapping scope probe while the scoped continuation is active. Reply with ok.',
+            description: 'spawn-probe-scope-conflict-2',
+            scope: ['src/probe-conflict-target.js'],
+          },
         })
         expect(second.gateEntered === true,
           `B01: same-child continuation did not reach the child request (${JSON.stringify(second.outcome ?? second.error ?? null)})`)
@@ -1259,6 +1318,8 @@ export async function probeSpawn(ctx, hostRequire) {
         secondGateEntered: second?.gateEntered ?? false,
         firstGuard: first.guard ?? null,
         secondGuard: second?.guard ?? null,
+        firstScopeConflict: first.scopeConflict ?? null,
+        secondScopeConflict: second?.scopeConflict ?? null,
         rawLifecycle: rawLifecycle.filter(item => item.childId === childId),
         pluginLifecycle: evidence.filter(item => item.childId === childId || item.sessionId === childId),
       }

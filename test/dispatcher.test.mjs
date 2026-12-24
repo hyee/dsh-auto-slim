@@ -220,12 +220,12 @@ function createSubagents(events, parentId, {
               ...overrides,
             })
           },
-          toolCall(name, callId = `call-${++callSequence}`) {
+          toolCall(name, callId = `call-${++callSequence}`, args = '{}') {
             events.emit('session/event', { id: childId }, {
               type: 'tool/call',
               seq: callSequence,
               time: callSequence,
-              data: { turn: 1, step: 1, callId, name, arguments: '{}' },
+              data: { turn: 1, step: 1, callId, name, arguments: args },
             })
           },
           manual() {
@@ -1686,6 +1686,45 @@ function guardWrite(registry, agentId, file, header = {}) {
   })
 }
 
+function guardShell(registry, agentId, name = 'bash', header = {}) {
+  return registry.inner.guard({
+    name,
+    arguments: { command: 'echo ok' },
+    agent: { id: agentId, session: { header: { cwd: CWD, ...header } } },
+  })
+}
+
+let scopeProbeSequence = 0
+
+/** An overlapping active reservation must be rejected by the registry itself. */
+function expectScopeConflict(registry, scope, label) {
+  scopeProbeSequence += 1
+  assert.throws(
+    () => registry.inner.reserve({
+      parentId: 'parent-1',
+      role: 'fixer',
+      prompt: `${label} conflict probe ${scopeProbeSequence}`,
+      scope,
+      cwd: CWD,
+    }),
+    error => error?.code === 'SCOPE_CONFLICT',
+    `${label}: overlapping scope ${JSON.stringify(scope)} must be rejected with SCOPE_CONFLICT`,
+  )
+}
+
+/** A free scope can be reserved; release the probe task immediately. */
+function expectScopeAvailable(registry, scope, label) {
+  scopeProbeSequence += 1
+  const handle = registry.inner.reserve({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: `${label} available probe ${scopeProbeSequence}`,
+    scope,
+    cwd: CWD,
+  })
+  assert.equal(handle.finish('completed'), true, `${label}: probe reservation must finish`)
+}
+
 function emitRun(env, kind, { runId, childId, parentId = 'parent-1', stopReason, ...overrides }) {
   env.events.emit(kind, {
     runId,
@@ -1698,7 +1737,7 @@ function emitRun(env, kind, { runId, childId, parentId = 'parent-1', stopReason,
   })
 }
 
-test('B01: continuation re-arms the parent and child write-scope guard until the real run ends', async () => {
+test('B01: continuation re-arms the active scope reservation and conflict exclusion until the real run ends', async () => {
   const firstStarted = deferred()
   const firstTerminal = deferred()
   let eventBus
@@ -1745,19 +1784,30 @@ test('B01: continuation re-arms the parent and child write-scope guard until the
   const child = { parentSession: 'parent-1' }
 
   tools.startEvent()
-  // First delegated round: the child may write inside its scope; the parent may not.
+  // First delegated round: the child task is the active reservation, overlapping
+  // write scopes are rejected, and the runtime guard no longer blocks writes or
+  // shell tools for either the parent or the scoped child.
+  const firstActiveTaskId = env.registry.inner.activeTaskIdOf(childId)
+  assert.equal(typeof firstActiveTaskId, 'string')
+  assert.equal(env.registry.inner.lookup(childId).taskId, firstActiveTaskId)
+  expectScopeConflict(env.registry, ['src'], 'first delegated round')
   assert.equal(guardWrite(env.registry, childId, 'src/file.js', child), undefined)
-  assert.match(guardWrite(env.registry, childId, 'other/file.js', child), /outside the write scope/i)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
+  assert.equal(guardShell(env.registry, childId, 'bash', child), undefined)
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
 
   tools.endEvent('completed')
   firstTerminal.resolve({ output: [{ type: 'text', text: 'first done' }], stopReason: 'completed' })
   const first = await withTimeout(execution, 'first dispatch')
   assert.equal(first.status, 'completed')
 
-  // After the terminal event the execution locks are gone, but the child identity stays.
+  // After the terminal event the active reservation is gone, the scope is free
+  // again, and the child identity stays for continuation.
   assert.equal(env.events.total(), 0)
   assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'completed first round')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
 
@@ -1782,10 +1832,14 @@ test('B01: continuation re-arms the parent and child write-scope guard until the
   const resumedTaskId = env.registry.inner.lookup(childId).taskId
   assert.equal(env.events.total(), 2)
 
-  // `accepted` only queued the increment: both guards stay armed while the run is live.
+  // `accepted` already holds the continuation reservation while the run is live.
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), resumedTaskId)
+  expectScopeConflict(env.registry, ['src'], 'live continuation')
   assert.equal(guardWrite(env.registry, childId, 'src/file.js', child), undefined)
-  assert.match(guardWrite(env.registry, childId, 'other/file.js', child), /outside the write scope/i)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
+  assert.equal(guardShell(env.registry, childId, 'bash', child), undefined)
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
 
   const duplicate = await env.dispatcher.execute(env.parent, {
     role: 'fixer',
@@ -1802,7 +1856,8 @@ test('B01: continuation re-arms the parent and child write-scope guard until the
   emitRun(env, 'subagent/end', { runId: 'continuation-run-1', childId, parentId: 'other-parent', stopReason: 'completed' })
   emitRun(env, 'subagent/end', { runId: 'unknown-run', childId, stopReason: 'completed' })
   emitRun(env, 'subagent/end', { runId: 'continuation-run-1', childId: 'other-child', stopReason: 'completed' })
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), resumedTaskId)
+  expectScopeConflict(env.registry, ['src'], 'late continuation end')
   assert.equal(env.registry.calls.finish.some(entry => entry.id === resumedTaskId), false)
 
   emitRun(env, 'subagent/end', { runId: 'continuation-run-1', childId, stopReason: 'completed' })
@@ -1812,6 +1867,8 @@ test('B01: continuation re-arms the parent and child write-scope guard until the
     { id: resumedTaskId, status: 'completed' },
   )
   assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
 
@@ -1825,18 +1882,29 @@ test('B01: continuation re-arms the parent and child write-scope guard until the
   assert.equal(third.messageId, 'message-2')
   const thirdTaskId = env.registry.inner.lookup(childId).taskId
   assert.notEqual(thirdTaskId, resumedTaskId)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), thirdTaskId)
+  expectScopeConflict(env.registry, ['src'], 'third continuation')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/end', { runId: 'continuation-run-2', childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended third continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(env.events.total(), 0)
 })
 
 test('B01: continuation scope may only narrow the original authorization and inherits when omitted', async () => {
   let continuationRuns = 0
+  const resumedScopeKeys = []
   const env = environment({
     config: makeConfig({
       fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
     }),
+    registry: {
+      onResume(_childId, _input, handle) {
+        resumedScopeKeys.push(handle.scopeKeys)
+      },
+    },
     host: {
       send(parent, childId) {
         continuationRuns += 1
@@ -1865,11 +1933,19 @@ test('B01: continuation scope may only narrow the original authorization and inh
     scope: ['src/deep'],
   })
   assert.equal(narrowed.status, 'accepted')
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), /delegated/i)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  assert.deepEqual(resumedScopeKeys[0], ['posix:/repo/src/deep'])
+  expectScopeConflict(env.registry, ['src/deep/file.js'], 'narrowed increment')
+  expectScopeAvailable(env.registry, ['src/file.js'], 'outside narrowed scope')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), undefined)
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardWrite(env.registry, childId, 'src/deep/file.js', child), undefined)
-  assert.match(guardWrite(env.registry, childId, 'src/file.js', child), /outside the write scope/i)
+  assert.equal(guardWrite(env.registry, childId, 'src/file.js', child), undefined)
+  assert.equal(guardShell(env.registry, childId, 'bash', child), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/end', { runId: 'scope-run-1', childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src/deep'], 'ended narrowed increment')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), undefined)
 
   const before = env.registry.inner.lookup(childId)
@@ -1892,10 +1968,18 @@ test('B01: continuation scope may only narrow the original authorization and inh
     prompt: 'inherit increment',
   })
   assert.equal(inherited.status, 'accepted')
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), /delegated/i)
-  assert.match(guardWrite(env.registry, childId, 'other/file.js', child), /outside the write scope/i)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  assert.deepEqual(resumedScopeKeys[1], ['posix:/repo/src'])
+  expectScopeConflict(env.registry, ['src/file.js'], 'inherited increment')
+  expectScopeConflict(env.registry, ['src/deep/file.js'], 'inherited increment nested')
+  expectScopeAvailable(env.registry, ['docs'], 'outside inherited scope')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), undefined)
+  assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/end', { runId: 'scope-run-2', childId, stopReason: 'aborted' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended aborted increment')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(
     env.registry.calls.finish.filter(entry => entry.status === 'aborted').length,
@@ -1910,8 +1994,13 @@ test('B01: continuation scope may only narrow the original authorization and inh
   })
   assert.equal(explicitInherit.status, 'accepted')
   assert.deepEqual(env.registry.calls.resume.at(-1).scope, [])
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.deepEqual(resumedScopeKeys.at(-1), ['posix:/repo/src'])
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  expectScopeConflict(env.registry, ['src/file.js'], 'explicit inheritance')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   emitRun(env, 'subagent/end', { runId: 'scope-run-3', childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended explicit inheritance')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
 })
 
@@ -1965,6 +2054,8 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
   assert.equal(sends, 1)
   assert.equal(env.registry.calls.rollback.length, 1)
   assert.deepEqual(env.registry.inner.lookup(childId), before)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'refused increment rollback')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
   assert.equal(env.events.total(), 0)
@@ -1981,6 +2072,7 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
   assert.equal(sends, 1)
   assert.equal(env.registry.calls.rollback.length, 2)
   assert.deepEqual(env.registry.inner.lookup(childId), before)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   assert.equal(env.events.total(), 0)
 
   // Abort while sendMessage is waiting: the continuation task is rolled back.
@@ -1995,6 +2087,7 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
   assert.equal(sends, 2)
   assert.equal(env.registry.calls.rollback.length, 3)
   assert.deepEqual(env.registry.inner.lookup(childId), before)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   assert.equal(env.events.total(), 0)
 
   // The same child can still be continued after the rolled-back attempts.
@@ -2006,9 +2099,14 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
   })
   assert.equal(continued.status, 'accepted')
   assert.equal(sends, 3)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  expectScopeConflict(env.registry, ['src'], 'retry increment')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/start', { runId: 'retry-run', childId })
   emitRun(env, 'subagent/end', { runId: 'retry-run', childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended retry increment')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(env.events.total(), 0)
 })
@@ -2047,12 +2145,17 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
   assert.equal(running.status, 'accepted')
   const failedTaskId = env.registry.inner.lookup(childId).taskId
   emitRun(env, 'subagent/end', { runId: 'stale-run', childId, stopReason: 'completed' })
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), failedTaskId)
+  expectScopeConflict(env.registry, ['src'], 'error continuation')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'error' })
   assert.deepEqual(
     env.registry.calls.finish.find(entry => entry.id === failedTaskId),
     { id: failedTaskId, status: 'failed' },
   )
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended failed continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.ok(env.registry.inner.lookup(childId))
 
@@ -2068,9 +2171,76 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
     env.registry.calls.finish.find(entry => entry.id === abortedTaskId),
     { id: abortedTaskId, status: 'aborted' },
   )
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended aborted continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.ok(env.registry.inner.lookup(childId))
   assert.equal(env.events.total(), 0)
+})
+
+test('B01: a completed scoped write-capable run reports out-of-scope writes and shell calls as advisory scopeAudit', async () => {
+  const env = environment({
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        // Real tool/call arguments are raw JSON strings. All of these calls are
+        // observed while the scoped task is active; none blocks the task.
+        tools.toolCall('write', 'call-inside', JSON.stringify({ file_path: 'src/inside.js' }))
+        tools.toolCall('write', 'call-outside', JSON.stringify({ file_path: 'other/outside.js' }))
+        tools.toolCall('bash', 'call-shell', JSON.stringify({ command: 'npm test' }))
+        tools.toolCall('write', 'call-broken', '{not json')
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit src only and run the checks.',
+    description: 'scope audit',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'done')
+  assert.deepEqual(result.scopeAudit, {
+    outOfScopePaths: ['/repo/other/outside.js'],
+    ambiguousWriteTools: ['write'],
+    shellTools: ['bash'],
+  })
+})
+
+test('B01: in-scope scoped writes do not produce a scopeAudit notice', async () => {
+  const env = environment({
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        tools.toolCall('write', 'call-inside', JSON.stringify({ file_path: 'src/inside.js' }))
+        tools.toolCall('read', 'call-read', JSON.stringify({ file_path: 'docs/readme.md' }))
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Edit src only.',
+    description: 'clean scope',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(Object.hasOwn(result, 'scopeAudit'), false)
 })
 
 test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or continuable child identity', async () => {
@@ -2232,10 +2402,15 @@ test('B05: an effort-only change selects the new strength on the same child befo
   })
   assert.notEqual(env.registry.inner.lookup(childId).taskId, before.taskId)
   assert.equal(env.registry.inner.lookup(childId).selection.reasoningEffort, 'high')
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), env.registry.inner.lookup(childId).taskId)
+  expectScopeConflict(env.registry, ['src'], 'B05 continuation')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
 
   emitRun(env, 'subagent/start', { runId: 'effort-run', childId })
   emitRun(env, 'subagent/end', { runId: 'effort-run', childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended B05 continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(env.events.total(), 0)
   assert.deepEqual(env.registry.inner.lookup(childId).selection, {
@@ -3480,12 +3655,11 @@ test('ledger: a start rejection after a real subagent/start keeps the scope lock
   assert.equal(typeof lockId, 'string')
   assert.ok(env.registry.inner.lookup(startedChildId))
   assert.equal(env.registry.calls.finish.length, 0)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  expectScopeConflict(env.registry, ['src'], 'uncertain start lock')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   const childHeader = { parentSession: 'parent-1' }
-  assert.match(
-    guardWrite(env.registry, startedChildId, 'other/file.js', childHeader),
-    /outside the write scope/i,
-  )
+  assert.equal(guardWrite(env.registry, startedChildId, 'other/file.js', childHeader), undefined)
+  assert.equal(guardShell(env.registry, startedChildId, 'bash', childHeader), undefined)
 
   // The retained execution lock also blocks a continuation from reopening it.
   const blocked = await env.dispatcher.execute(env.parent, {
@@ -3510,7 +3684,8 @@ test('ledger: a start rejection after a real subagent/start keeps the scope lock
   await settle()
   assert.equal(env.registry.inner.activeTaskIdOf(startedChildId), lockId)
   assert.equal(env.registry.calls.finish.length, 0)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  expectScopeConflict(env.registry, ['src'], 'late end for uncertain start')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.deepEqual(
     ledger.observes.map(entry => entry.state),
     ['admitted', 'dispatched', 'unreconciled'],
@@ -3523,6 +3698,7 @@ test('ledger: a start rejection after a real subagent/start keeps the scope lock
     stopReason: 'completed',
   })
   assert.equal(env.registry.inner.activeTaskIdOf(startedChildId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended uncertain start')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.deepEqual(
     env.registry.calls.finish.find(entry => entry.id === lockId),
@@ -3670,7 +3846,9 @@ test('ledger: a rejected continuation send after a real start keeps the scope lo
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
   const lockId = env.registry.inner.activeTaskIdOf(childId)
   assert.equal(typeof lockId, 'string')
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  expectScopeConflict(env.registry, ['src'], 'rejected send lock')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   assert.ok(env.registry.inner.lookup(childId))
   assert.equal(env.registry.inner.lookup(childId).selection.reasoningEffort, before.selection.reasoningEffort)
   await settle()
@@ -3704,7 +3882,8 @@ test('ledger: a rejected continuation send after a real start keeps the scope lo
   await settle()
   assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
   assert.equal(env.registry.calls.finish.length, 1)
-  assert.match(guardWrite(env.registry, 'parent-1', 'src/file.js'), /delegated/i)
+  expectScopeConflict(env.registry, ['src'], 'late end for rejected send')
+  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
 
   // Only the matching real end releases the retained scope lock and reconciles.
   emitRun(env, 'subagent/end', {
@@ -3713,6 +3892,7 @@ test('ledger: a rejected continuation send after a real start keeps the scope lo
     stopReason: 'completed',
   })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'ended rejected send')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
   await settle()

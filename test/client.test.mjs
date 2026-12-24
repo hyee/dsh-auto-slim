@@ -208,9 +208,9 @@ test('settings describe delegation choices in both languages without changing co
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
     ['zh', '专家委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守.*均衡.*积极/,
-      [/匹配.*上下文.*小事/, /独立.*并行.*小事/, /并行.*整合.*确认.*观点/]],
+      [/高推理.*上下文.*低难度/, /高推理.*独立.*并行/, /高推理.*并行/]],
     ['en', 'Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
-      /Conservative.*Balanced.*Aggressive/, [/match.*context.*small/i, /independent.*parallel.*small/i, /parallel.*integrat.*confirmation.*opinion/i]],
+      /Conservative.*Balanced.*Aggressive/, [/higher-reasoning.*low-difficulty/i, /higher-reasoning.*independent.*parallel/i, /higher-reasoning.*parallel/i]],
   ]) {
     const section = host.render(lang)
     assert.equal(section['aria-label'], heading)
