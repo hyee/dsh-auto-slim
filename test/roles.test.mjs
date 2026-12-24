@@ -381,6 +381,38 @@ test('routingPrompt follows conservative, balanced, and aggressive strategies', 
   assert.equal(routingPrompt(make('unknown')), balanced)
 })
 
+test('routingPrompt states model capability and cost priorities and Fixer test ownership', () => {
+  const prompt = routingPrompt(defaultConfig())
+  for (const pattern of [
+    /Orchestrator \(main session\): comprehensive reasoning, task planning, instruction following — capability first/i,
+    /Oracle: deep reasoning, architecture analysis, complex code understanding — capability first/i,
+    /Explorer: fast reading, code search, long context — speed and cost first/i,
+    /Librarian: tool use, web research, source synthesis — cost-performance first/i,
+    /Designer: frontend development, visual taste, interaction design — capability first/i,
+    /Fixer: code generation, accurate execution, tool use — cost-performance first, escalate after failure; Fixer also owns test writing and execution/i,
+    /Observer: multimodal visual understanding and OCR — visual capability first/i,
+    /Councillor seats: independent analysis and different-model perspectives — model diversity first/i,
+    /Council synthesis: long-context understanding, logical synthesis, disagreement analysis — balance overall capability and cost/i,
+  ]) assert.match(prompt, pattern)
+
+  assert.match(prompt, /`explorer` \(read-only\): .*Model focus: fast reading, code search, long-context handling; priority: speed and cost first/i)
+  assert.match(prompt, /`oracle` \(read-only\): .*Model focus: deep reasoning, architecture analysis, complex code understanding; priority: capability first/i)
+  assert.match(prompt, /`designer` \(may change files\): .*Model focus: frontend development, visual taste, interaction design; priority: capability first/i)
+  assert.match(prompt, /`fixer` \(may change files\): .*Model focus: code generation, accurate execution, tool use; priority: cost-performance first, escalate after failure/i)
+  assert.match(prompt, /`observer` \(read-only\): .*Model focus: multimodal visual understanding, OCR; priority: visual capability first/i)
+  assert.match(prompt, /`librarian` \(read-only\): .*Model focus: tool use, web research, source synthesis; priority: cost-performance first/i)
+  assert.match(prompt, /Prefer `fixer` for test writing and execution when enabled/i)
+
+  const fixer = rolePrompt('fixer', 'Add a regression test and fix the failing parser case.')
+  assert.match(fixer, /Own the assigned test work: write or extend regression tests, run the relevant tests\/checks/i)
+  assert.match(fixer, /report exact commands, results, and skips/i)
+  assert.match(fixer, /fix failures within the declared scope and escalate when unresolved/i)
+  assert.match(fixer, /write or extend tests, run assigned tests, and report exact results/i)
+
+  const withoutFixer = configFor('explorer')
+  assert.equal(routingPrompt(withoutFixer).includes('Prefer `fixer` for test writing and execution'), false)
+})
+
 test('routingPrompt contributes nothing when disabled or no role is enabled', () => {
   assert.equal(routingPrompt(null), '')
   assert.equal(routingPrompt(configFor('explorer', {}, { enabled: false })), '')

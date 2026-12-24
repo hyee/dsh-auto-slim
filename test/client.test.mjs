@@ -545,6 +545,46 @@ test('settings explain every specialist, role-level access, prompts and each fal
   assert.equal(host.writes.length, 0)
 })
 
+test('settings explain role model priorities and Fixer test ownership in both languages', t => {
+  const host = fixture(t)
+  for (const [lang, lead, roles, fixerDetail] of [
+    ['zh', /模型选择优先级/, [
+      /Orchestrator.*综合推理.*任务规划.*指令遵循.*能力优先/,
+      /Oracle.*深度推理.*架构分析.*复杂代码理解.*能力优先/,
+      /Explorer.*快速阅读.*代码检索.*长上下文.*速度与成本优先/,
+      /Librarian.*工具调用.*联网研究.*资料归纳.*性价比优先/,
+      /Designer.*前端开发.*视觉审美.*交互设计.*能力优先/,
+      /Fixer.*代码生成.*准确执行.*工具调用.*性价比优先.*失败再升级.*测试/,
+      /Observer.*多模态视觉理解.*OCR.*视觉能力优先/,
+      /Councillor.*独立分析.*不同模型.*模型多样性优先/,
+      /Council.*长文本理解.*逻辑归纳.*分歧分析.*综合能力与成本平衡/,
+    ], /Fixer 同时承担测试工作.*编写或补充回归测试.*运行相关测试.*精确命令.*结果.*跳过项/],
+    ['en', /Model priorities/, [
+      /Orchestrator.*comprehensive reasoning.*task planning.*instruction following.*capability first/i,
+      /Oracle.*deep reasoning.*architecture analysis.*complex code understanding.*capability first/i,
+      /Explorer.*fast reading.*code search.*long context.*speed and cost first/i,
+      /Librarian.*tool use.*web research.*source synthesis.*cost-performance first/i,
+      /Designer.*frontend development.*visual taste.*interaction design.*capability first/i,
+      /Fixer.*code generation.*accurate execution.*tool use.*cost-performance first.*escalate after failure.*test writing and execution/i,
+      /Observer.*multimodal visual understanding.*OCR.*visual capability first/i,
+      /Councillor.*independent analysis.*different-model perspectives.*model diversity first/i,
+      /Council.*long-context understanding.*logical synthesis.*disagreement analysis.*balance overall capability and cost/i,
+    ], /Fixer also owns testing.*write or extend regression tests.*run the relevant tests.*exact commands.*results.*skips/i],
+  ]) {
+    const section = host.render(lang)
+    const visible = readingView(section)
+    assert.match(visible, lead)
+    for (const pattern of roles) assert.match(visible, pattern)
+    assert.match(visible, lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
+    assert.match(visible, lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
+    host.expand(3)
+    const expanded = textOf(host.render(lang))
+    assert.match(expanded, fixerDetail)
+    host.expand(3)
+  }
+  assert.equal(host.writes.length, 0)
+})
+
 test('council explains the request before opening, then separates seating, outcomes and synthesis', t => {
   const host = fixture(t)
   for (const [lang, intro, request, seats, outcomes, synthesis] of [
@@ -1311,7 +1351,7 @@ test('progress separates multiple attempts, known past steps and unconfirmed out
   assert.ok(rows.includes('议会合成 · 未对账'))
   assert.ok(rows.includes('席位 epsilon · 已取消'))
   assert.ok(rows.includes('设计 · 重试中 · 第 2 次尝试'))
-  assert.ok(rows.includes('审查 · 切换备选 · 备选 1'))
+  assert.ok(rows.includes('观察 · 切换备选 · 备选 1'))
   assert.ok(rows.includes('文献检索 · 已完成 · 第 3 次尝试 · 备选 2 · 曾等待 · 曾调用判断模型'))
   assert.match(textOf(view()), /Council synthesis · Unreconciled/)
   assert.match(textOf(view()), /Waited · Judge model called/)

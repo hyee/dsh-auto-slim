@@ -12,6 +12,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import {
+  MAX_ATTEMPTS_PER_TASK,
+  MAX_LOCAL_FAILED_TASKS,
   TASK_LEDGER_DOMAIN,
   createTaskLedger,
   getTaskLedger,
@@ -45,6 +47,8 @@ function createStorage(medium = createMedium()) {
     rejectReads: false,
     /** Number of successful puts allowed before the next put rejects. */
     failPutAfter: null,
+    /** Optional async hook (key, storedRecord) awaited before a validated put commits. */
+    beforePut: null,
     opens: [],
   }
 
@@ -118,13 +122,35 @@ function createStorage(medium = createMedium()) {
               } catch (error) {
                 return Promise.reject(error)
               }
-              records.set(key, stored)
-              let mediumTable = medium.tables.get(name)
-              if (mediumTable === undefined) {
-                mediumTable = new Map()
-                medium.tables.set(name, mediumTable)
+              let gate
+              if (typeof control.beforePut === 'function') {
+                try {
+                  gate = control.beforePut(key, stored)
+                } catch (error) {
+                  return Promise.reject(error)
+                }
               }
-              mediumTable.set(key, clone(stored))
+              const commit = () => {
+                if (closed) {
+                  const error = new Error('domain closed')
+                  error.code = 'closed'
+                  throw error
+                }
+                records.set(key, stored)
+                let mediumTable = medium.tables.get(name)
+                if (mediumTable === undefined) {
+                  mediumTable = new Map()
+                  medium.tables.set(name, mediumTable)
+                }
+                mediumTable.set(key, clone(stored))
+                return undefined
+              }
+              if (gate !== null && typeof gate === 'object' && typeof gate.then === 'function') {
+                return Promise.resolve(gate).then(commit, error => {
+                  throw error
+                })
+              }
+              commit()
               return Promise.resolve()
             },
             delete(key) {
@@ -1395,5 +1421,81 @@ test('an unreconciled gate never attaches a persisted attempt without identity t
     attempt: 1,
     state: 'unreconciled',
   }])
+  await ledger.close()
+})
+
+function deferredPromise() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('a slow ledger put for one task does not block another task\'s writes', async () => {
+  const storage = createStorage()
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  let held = false
+  storage.control.beforePut = (key) => {
+    if (!held && key === 'task-slow') {
+      held = true
+      entered.resolve()
+      return gate.promise
+    }
+    return undefined
+  }
+  const ledger = createTaskLedger(ctxFor(storage), { recordEvent: () => {} })
+  const slow = ledger.beginAttempt({ taskId: 'task-slow', requestId: 'r-slow', revision: 1 })
+  await entered.promise
+  let fast
+  const raced = await Promise.race([
+    ledger.beginAttempt({ taskId: 'task-fast', requestId: 'r-fast', revision: 1 })
+      .then(value => { fast = value; return 'done' }),
+    new Promise(resolve => { setTimeout(() => resolve('blocked'), 250) }),
+  ])
+  gate.resolve()
+  assert.equal(raced, 'done', 'unrelated task was blocked behind a slow per-task write')
+  assert.deepEqual(fast, { ok: true, attemptId: 'a1' })
+  assert.deepEqual(await slow, { ok: true, attemptId: 'a1' })
+  assert.equal(recordOf(storage, 'task-fast').attemptSeq, 1)
+  assert.equal(recordOf(storage, 'task-slow').attemptSeq, 1)
+  await ledger.close()
+})
+
+test('a task accepts a bounded number of attempts and then refuses conservatively', async () => {
+  const ledger = createTaskLedger({})
+  const taskId = 'task-attempt-cap'
+  const requestId = 'r-cap'
+  assert.deepEqual(await ledger.beginAttempt({ taskId, requestId }), { ok: true, attemptId: 'a1' })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'failed' }), true)
+  for (let index = 2; index <= MAX_ATTEMPTS_PER_TASK; index += 1) {
+    const attemptId = `a${index}`
+    assert.deepEqual(await ledger.beginAttempt({ taskId, requestId, retry: true }), { ok: true, attemptId })
+    assert.equal(await ledger.observe({ taskId, attemptId, state: 'failed' }), true)
+  }
+  assert.deepEqual(await ledger.beginAttempt({ taskId, requestId, retry: true }), {
+    ok: false, reason: 'attempt-limit',
+  })
+  await ledger.close()
+})
+
+test('same-process failed-attempt retry memory is bounded and evicts oldest conservatively', async () => {
+  const ledger = createTaskLedger({})
+  for (let index = 0; index <= MAX_LOCAL_FAILED_TASKS; index += 1) {
+    const taskId = `task-fail-${index}`
+    const requestId = `r-${index}`
+    assert.deepEqual(await ledger.beginAttempt({ taskId, requestId }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'failed' }), true)
+  }
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'task-fail-0', requestId: 'r-0', retry: true,
+  }), { ok: false, reason: 'retry-denied' })
+  const latestTask = `task-fail-${MAX_LOCAL_FAILED_TASKS}`
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: latestTask, requestId: `r-${MAX_LOCAL_FAILED_TASKS}`, retry: true,
+  }), { ok: true, attemptId: 'a2' })
   await ledger.close()
 })

@@ -6,6 +6,7 @@ import test from 'node:test'
 import {
   SESSION_API_MAX_BODY_BYTES,
   SESSION_API_PATH,
+  SESSION_SETTINGS_DOMAIN,
   createSessionHandler,
   createSessionSettings,
   mountSessionApi,
@@ -882,6 +883,234 @@ test('write-intent tokens are per-session and released on commit, manual takeove
 
   settings.disposeSessions()
   assert.equal(settings.isSessionWriteCurrent('B', other), false)
+})
+
+function createStorageFacility(options = {}) {
+  const records = new Map()
+  const stats = { opens: 0, closes: 0, puts: 0, lastSpec: null }
+  const facility = {
+    async open(spec) {
+      stats.opens += 1
+      stats.lastSpec = spec
+      if (options.failOpen === true) throw new Error('storage unavailable')
+      let closed = false
+      return {
+        async close() {
+          if (!closed) {
+            closed = true
+            stats.closes += 1
+          }
+        },
+        table(name) {
+          if (name !== 'sessions') throw new Error('unknown table')
+          return {
+            get(key) {
+              if (closed) throw new Error('closed')
+              return records.has(key) ? structuredClone(records.get(key)) : undefined
+            },
+            async put(key, value) {
+              if (closed) throw new Error('closed')
+              if (options.failPut === true) throw new Error('write failed')
+              const parsed = spec.tables.sessions.valueSchema.parse(value)
+              if (typeof options.beforePut === 'function') await options.beforePut({ key, value: parsed })
+              stats.puts += 1
+              records.set(key, structuredClone(parsed))
+            },
+          }
+        },
+      }
+    },
+  }
+  return { facility, records, stats }
+}
+
+test('persists session overrides across plugin restart and awaits durable HTTP writes', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'high' })
+  const storage = createStorageFacility()
+  const first = createSessionSettings(base, { storageDomain: storage.facility })
+  await first.ready()
+  assert.equal(storage.stats.lastSpec.name, SESSION_SETTINGS_DOMAIN)
+  assert.equal(storage.stats.opens, 1)
+
+  assert.deepEqual(await first.setSessionPersisted('session-1', { enabled: false }), {
+    enabled: false, mainEffort: 'high',
+  })
+  assert.deepEqual(storage.records.get('session-1'), {
+    schema: 1, sessionId: 'session-1', enabled: false,
+  })
+  // A second write builds on the persisted entry instead of resetting it.
+  assert.deepEqual(await first.setSessionPersisted('session-1', { mainEffort: 'low' }), {
+    enabled: false, mainEffort: 'low',
+  })
+  // Another session stays on the global default.
+  assert.deepEqual(first.getSession('session-2'), { enabled: true, mainEffort: 'high' })
+  await first.disposeSessions()
+  assert.equal(storage.stats.closes, 1)
+
+  // A fresh plugin instance sees the durable off state despite global enabled=true.
+  const restarted = createSessionSettings(base, { storageDomain: storage.facility })
+  await restarted.ready()
+  assert.deepEqual(restarted.getSession('session-1'), { enabled: false, mainEffort: 'low' })
+  const handler = createSessionHandler(restarted)
+  const got = await handler(request(`${SESSION_API_PATH}?sessionId=session-1`))
+  assert.equal(got.status, 200)
+  assert.deepEqual(await got.json(), { enabled: false, mainEffort: 'low' })
+
+  const enable = await handler(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true }),
+  }))
+  assert.equal(enable.status, 200)
+  assert.deepEqual(await enable.json(), { enabled: true, mainEffort: 'dynamic' })
+  assert.equal(storage.records.get('session-1').enabled, true)
+  await restarted.disposeSessions()
+})
+
+test('a rejected durable write leaves the switch unchanged and returns an explicit failure', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const storage = createStorageFacility({ failPut: true })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  const handler = createSessionHandler(settings)
+  const response = await handler(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  }))
+  assert.equal(response.status, 500)
+  assert.deepEqual(await response.json(), { error: 'session_unavailable' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'dynamic' })
+  assert.equal(base.current().enabled, true)
+  await settings.disposeSessions()
+})
+
+test('a manual takeover during table.put discards the stale durable write and keeps manual on disk', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const entered = deferred()
+  const gate = deferred()
+  let held = false
+  const storage = createStorageFacility({
+    async beforePut({ key, value }) {
+      if (!held && key === 'session-1' && value.enabled === false) {
+        held = true
+        entered.resolve()
+        await gate.promise
+      }
+    },
+  })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const pending = registrations[0].fetch(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  }))
+  await entered.promise
+  // The host records a manual takeover while the durable write is in flight.
+  settings.setManual('session-1')
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
+  gate.resolve()
+  const response = await pending
+  assert.equal(response.status, 409)
+  assert.deepEqual(await response.json(), { error: 'stale_selection' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
+  await settings.disposeSessions()
+  assert.deepEqual(storage.records.get('session-1'), {
+    schema: 1, sessionId: 'session-1', manual: true,
+  })
+  const restarted = createSessionSettings(base, { storageDomain: storage.facility })
+  await restarted.ready()
+  assert.deepEqual(restarted.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
+  await restarted.disposeSessions()
+})
+
+test('a newer POST during table.put wins over the stale durable write and reports 409', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'high' })
+  const entered = deferred()
+  const gate = deferred()
+  let held = false
+  const storage = createStorageFacility({
+    async beforePut({ key, value }) {
+      if (!held && key === 'session-1' && value.enabled === false) {
+        held = true
+        entered.resolve()
+        await gate.promise
+      }
+    },
+  })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  settings.registerEffortValidator(() => 'supported')
+  const { connection, registrations } = createConnection()
+  mountSessionApi(connection, settings)
+  const post = patch => registrations[0].fetch(request(`${SESSION_API_PATH}?sessionId=session-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  }))
+  const first = post({ enabled: false })
+  await entered.promise
+  const second = post({ mainEffort: 'max' })
+  // Let the second handler read its body and capture the newer write intent
+  // before the first durable put is allowed to finish.
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  const [one, two] = await Promise.all([first, second])
+  assert.equal(one.status, 409)
+  assert.deepEqual(await one.json(), { error: 'stale_selection' })
+  assert.equal(two.status, 200)
+  assert.deepEqual(await two.json(), { enabled: true, mainEffort: 'max' })
+  assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'max' })
+  await settings.disposeSessions()
+  const restarted = createSessionSettings(base, { storageDomain: storage.facility })
+  await restarted.ready()
+  assert.deepEqual(restarted.getSession('session-1'), { enabled: true, mainEffort: 'max' })
+  await restarted.disposeSessions()
+})
+
+test('a failed best-effort manual persistence is observable and contained', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const noticed = deferred()
+  const issues = []
+  const storage = createStorageFacility({ failPut: true })
+  const settings = createSessionSettings(base, {
+    storageDomain: storage.facility,
+    onPersistenceIssue(issue) {
+      issues.push(issue)
+      noticed.resolve()
+      throw new Error('observer failure must be contained')
+    },
+  })
+  await settings.ready()
+  settings.setManual('session-7')
+  assert.deepEqual(settings.getSession('session-7'), { enabled: true, mainEffort: 'follow' })
+  await noticed.promise
+  assert.deepEqual(issues, [{ type: 'session.manual.persist-failed', sessionId: 'session-7' }])
+  assert.equal(settings.manualPersistenceFailureCount('session-7'), 1)
+  assert.equal(settings.manualPersistenceFailureCount('session-8'), 0)
+  await settings.disposeSessions()
+})
+
+test('missing or failed storage falls back to process-local session settings without blocking mount', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const noStorage = createSessionSettings(base)
+  assert.equal(await noStorage.ready(), undefined)
+  assert.deepEqual(noStorage.setSession('session-1', { enabled: false }), {
+    enabled: false, mainEffort: 'dynamic',
+  })
+  noStorage.disposeSessions()
+
+  const broken = createStorageFacility({ failOpen: true })
+  const fallback = createSessionSettings(base, { storageDomain: broken.facility })
+  await fallback.ready()
+  assert.deepEqual(fallback.getSession('session-1'), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(await fallback.setSessionPersisted('session-1', { enabled: false }), {
+    enabled: false, mainEffort: 'dynamic',
+  })
+  await fallback.disposeSessions()
 })
 
 test('requires a fetch registry, session-capable settings, and a current() store', () => {

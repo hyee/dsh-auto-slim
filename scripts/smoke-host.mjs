@@ -256,10 +256,10 @@ async function runParent(options) {
   }
   process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
   if (!pass) {
-    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, route, or task ledger probe did not pass\n')
+    process.stderr.write('smoke: FAILED — host load, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, route, or task ledger probe did not pass\n')
     process.exitCode = 1
   } else {
-    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, route, and task ledger probe matched\n')
+    process.stdout.write('smoke: PASS — host ACTIVE, simulated lifecycle, config update, spawn isolation, Auto effort, council, PTC child surface, route, and task ledger probe matched\n')
   }
 }
 
@@ -389,6 +389,7 @@ function failedResult(error) {
     spawnProbe: { pass: false },
     autoProbe: { pass: false },
     councilProbe: { pass: false },
+    ptcProbe: { pass: false },
     routeProbe: null,
     ledgerProbe: { pass: false },
     pass: false,
@@ -425,6 +426,8 @@ async function runChild(hostRoot) {
     const autoProbe = await probeAuto(booted.ctx, hostRequire)
     const { probeCouncil } = await import('./probe-council.mjs')
     const councilProbe = await probeCouncil(booted.ctx, hostRequire)
+    const { probePtc } = await import('./probe-ptc.mjs')
+    const ptcProbe = await probePtc(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
     const { probeLedger } = await import('./probe-ledger.mjs')
@@ -436,10 +439,12 @@ async function runChild(hostRoot) {
       spawnProbe,
       autoProbe,
       councilProbe,
+      ptcProbe,
       routeProbe,
       ledgerProbe,
       pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass
-        && autoProbe.pass && councilProbe.pass && routeProbe?.pass === true && ledgerProbe.pass,
+        && autoProbe.pass && councilProbe.pass && ptcProbe.pass
+        && routeProbe?.pass === true && ledgerProbe.pass,
     }
   } catch (error) {
     result = failedResult(error)

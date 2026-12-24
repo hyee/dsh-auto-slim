@@ -2854,3 +2854,40 @@ test('sanitized task summaries and Auto context never carry raw secrets', async 
   )
   dispose()
 })
+
+
+test('HMR-style remount attaches pre-existing live main agents and skips children', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host, { returnValue: 'host-result' })
+  const child = createAgent(host, { depth: 1 })
+  const originalFollowup = fixture.agent.followup
+  const originalSteer = fixture.agent.steer
+  const originalChildFollowup = child.agent.followup
+  const live = [fixture.agent, child.agent]
+  host.ctx.get = name => name === 'agents' ? { list: () => live } : undefined
+
+  const first = mount(host, store, { resolveEffort: createResolver(options => selectionFromRoute(options, 'low')) })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+  assert.notEqual(fixture.agent.followup, originalFollowup)
+  first()
+  assert.equal(fixture.agent.followup, originalFollowup, 'dispose must restore the original methods')
+  assert.equal(fixture.agent.steer, originalSteer)
+
+  const resolver = createResolver(options => selectionFromRoute(options, 'max'))
+  const second = mount(host, store, { resolveEffort: resolver })
+  assert.notEqual(fixture.agent.followup, originalFollowup, 'existing live main Agent must be re-wrapped without agent/created')
+  assert.notEqual(fixture.agent.steer, originalSteer)
+  assert.equal(child.agent.followup, originalChildFollowup, 'a live delegated child is never wrapped')
+
+  fixture.agent.followup(userMessage('after reload task'))
+  await until(() => fixture.delivered.length === 1, 'the re-attached main Agent did not deliver')
+  assert.equal(resolver.calls.length, 1)
+  assert.deepEqual(fixture.selections.at(-1), {
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'max',
+  })
+  second()
+})

@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  AUTO_CONSUMED_CACHE_LIMIT,
   AUTO_DECISION_CACHE_LIMIT,
   AUTO_DEFAULT_TIMEOUT_MS,
   AUTO_MAX_TIMEOUT_MS,
@@ -917,6 +918,37 @@ test('the judge decision cache is bounded and an evicted task is not re-judged',
 
   assert.deepEqual(await run(`bounded-${AUTO_DECISION_CACHE_LIMIT}`), { effort: 'high' })
   assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
+})
+
+test('the ledger-less consumed set is bounded and refuses new judgements instead of re-judging', async () => {
+  const fake = createJudgeLlm({ replies: ['high'] })
+  const parent = { session: { id: 'consumed-cap-parent' } }
+  const config = { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } }
+  const run = taskId => resolveDynamicEffort({
+    llm: fake.llm,
+    route: { provider: 'target-provider', model: 'target-model' },
+    supportedEfforts: ['low', 'high', 'max'],
+    task: 'Fix a typo in README.md',
+    taskId,
+    parent,
+    config,
+  })
+  for (let index = 0; index < AUTO_CONSUMED_CACHE_LIMIT; index += 1) {
+    assert.deepEqual(await run(`consumed-${index}`), { effort: 'high' })
+  }
+  assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
+
+  const overflow = await run('consumed-overflow')
+  assert.equal(overflow.effort, 'low')
+  assert.match(overflow.reason, /reached its capacity/i)
+  assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
+
+  // The first key is no longer in the 64-entry outcome cache, but its consumed
+  // marker still prevents a second judge call; it falls back to local rules.
+  const first = await run('consumed-0')
+  assert.equal(first.effort, 'low')
+  assert.match(first.reason, /already attempted/i)
+  assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
 })
 
 test('a cached judge verdict is revalidated on a candidate target and falls back through local rules', async () => {

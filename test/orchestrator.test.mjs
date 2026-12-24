@@ -194,6 +194,25 @@ function createHarness(options = {}) {
       sections: [],
       effects: [],
       warnings,
+      liveRoot: undefined,
+      rootCalls: [],
+    }
+    const visibleNamesForBindings = () => {
+      let inherited = [...state.allTools]
+      for (const entry of state.restrictions) {
+        if (!entry.active) continue
+        if (Array.isArray(entry.filter.allow)) {
+          inherited = inherited.filter(name => entry.filter.allow.includes(name))
+        }
+        if (Array.isArray(entry.filter.deny)) {
+          inherited = inherited.filter(name => !entry.filter.deny.includes(name))
+        }
+      }
+      const names = [...state.ownTools, ...inherited]
+      for (const entry of state.toolRegistrations) {
+        if (entry.active && typeof entry.tool?.name === 'string') names.push(entry.tool.name)
+      }
+      return [...new Set(names)]
     }
     const agentTools = {
       register(tool) {
@@ -206,22 +225,67 @@ function createHarness(options = {}) {
       getAll(scope) {
         state.getAllCalls.push(scope)
         if (agentOptions.getAll === 'throw') throw new Error('no selected root')
-        let inherited = [...state.allTools]
-        for (const entry of state.restrictions) {
-          if (!entry.active) continue
-          if (Array.isArray(entry.filter.allow)) {
-            inherited = inherited.filter(name => entry.filter.allow.includes(name))
-          }
-          if (Array.isArray(entry.filter.deny)) {
-            inherited = inherited.filter(name => !entry.filter.deny.includes(name))
-          }
-        }
-        const names = [...state.ownTools, ...inherited]
-        for (const entry of state.toolRegistrations) {
-          if (entry.active && typeof entry.tool?.name === 'string') names.push(entry.tool.name)
-        }
-        return [...new Set(names)].map(name => ({ name }))
+        // A selected PTC root lists only its reserved entry; its real bindings
+        // are visible through bindings() and only after a native root replaces it.
+        if (agentOptions.ptc === true && state.liveRoot === undefined) return [{ name: 'run_code' }]
+        if (state.liveRoot !== undefined) return state.liveRoot.getAll(scope)
+        return visibleNamesForBindings().map(name => ({ name }))
       },
+    }
+    if (agentOptions.ptc === true) {
+      const ptcRoot = agentOptions.ptcWrapper === true
+        ? {
+            get(name) {
+              return name === 'run_code' ? { name: 'run_code' } : undefined
+            },
+            getAll() {
+              return [{ name: 'run_code' }]
+            },
+          }
+        : {
+            get(name) {
+              return name === 'run_code' ? { name: 'run_code' } : undefined
+            },
+            getAll() {
+              return [{ name: 'run_code' }]
+            },
+            bindings() {
+              if (agentOptions.bindings === 'throw') throw new Error('PTC bindings unavailable')
+              return visibleNamesForBindings().map(name => ({ name }))
+            },
+          }
+      // Mirrors ToolsService.registrations: the host's scoped registration
+      // view, including own-layer entries that restrict() cannot mask.
+      agentTools.registrations = {
+        get(name) {
+          return visibleNamesForBindings().includes(name) ? { name } : undefined
+        },
+        getAll() {
+          return visibleNamesForBindings().map(name => ({ name }))
+        },
+      }
+      agentTools.selectBaseRoot = () => state.liveRoot ?? ptcRoot
+      agentTools.setRoot = (root) => {
+        state.rootCalls.push(root)
+        if (state.liveRoot !== undefined) throw new Error('scope already has a live root')
+        root.include({ get: () => undefined, getAll: () => [] })
+        if (!Array.isArray(root.getAll(agent))) throw new Error('root getAll must return a list')
+        state.liveRoot = root
+        return () => {
+          if (state.liveRoot === root) state.liveRoot = undefined
+        }
+      }
+    } else {
+      agentTools.setRoot = (root) => {
+        state.rootCalls.push(root)
+        if (state.liveRoot !== undefined) throw new Error('scope already has a live root')
+        root.include({ get: () => undefined, getAll: () => [] })
+        if (!Array.isArray(root.getAll(agent))) throw new Error('root getAll must return a list')
+        state.liveRoot = root
+        return () => {
+          if (state.liveRoot === root) state.liveRoot = undefined
+        }
+      }
     }
     if (agentOptions.restrict !== 'missing') {
       agentTools.restrict = (filter) => {
@@ -281,8 +345,8 @@ function createHarness(options = {}) {
     return { agent, state }
   }
 
-  function emit(name, payload) {
-    for (const listener of [...(listeners.get(name) ?? [])]) listener(payload)
+  function emit(name, ...args) {
+    for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
   }
 
   const activeTools = handle => handle.state.toolRegistrations.filter(entry => entry.active)
@@ -356,8 +420,8 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.equal(h.lookupCalls.length, 0)
   assert.equal(h.defineToolCalls.length, 1)
   assert.equal(h.globalActiveGuards().length, 1)
-  assert.equal(h.globalActiveGuards()[0].fn, h.registryGuard)
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'loader/volatile-update'])
+  assert.equal(typeof h.globalActiveGuards()[0].fn, 'function')
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'loader/volatile-update', 'session/event'])
 
   const definition = h.defineToolCalls[0]
   assert.equal(definition.name, 'orchestrator')
@@ -1317,7 +1381,7 @@ test('dispose removes listeners, root registrations, masks, and the global guard
   const restriction = root.state.restrictions.find(entry => entry.active)
   const section = root.state.sections.find(entry => entry.active)
   const guard = h.globalActiveGuards()[0]
-  assert.equal(h.listenerCount(), 2)
+  assert.equal(h.listenerCount(), 3)
 
   h.dispose()
   assert.equal(h.listenerCount(), 0)
@@ -1662,7 +1726,7 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(unknown, /"extra": 7/)
 })
 
-test('children with own-layer or run_code tools outside the role policy are refused', () => {
+test('native own-layer tools are hidden behind the role root; write re-delegation is still refused', () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const hostTools = [
@@ -1675,12 +1739,18 @@ test('children with own-layer or run_code tools outside the role policy are refu
     id: 'child-councillor',
     parentId: 'root-1',
     hostTools,
-    ownTools: ['bash'],
+    ownTools: ['bash', 'cua_run_code'],
   })
-  assert.throws(
-    () => h.emit('agent/created', { agent: badSeat.agent }),
-    /refusing child role "councillor-alpha".*visible tool\(s\) outside the role policy.*bash/i,
+  h.emit('agent/created', { agent: badSeat.agent })
+  assert.equal(badSeat.state.rootCalls.length, 1)
+  assert.deepEqual(
+    badSeat.state.liveRoot.getAll(badSeat.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
   )
+  const seatGuard = h.activeGuards(badSeat)[0]
+  for (const name of ['bash', 'cua_run_code', 'run_code']) {
+    assert.equal(typeof seatGuard({ agent: badSeat.agent, name }), 'string', `${name} must be denied`)
+  }
 
   lookupTable.set('child-council', childRecord('root-1', 'council'))
   const badCouncil = h.addAgent({
@@ -1689,10 +1759,10 @@ test('children with own-layer or run_code tools outside the role policy are refu
     hostTools,
     ownTools: ['run_code'],
   })
-  assert.throws(
-    () => h.emit('agent/created', { agent: badCouncil.agent }),
-    /refusing child role "council".*visible tool\(s\) outside the role policy.*run_code/i,
-  )
+  h.emit('agent/created', { agent: badCouncil.agent })
+  assert.equal(badCouncil.state.rootCalls.length, 1)
+  assert.deepEqual(badCouncil.state.liveRoot.getAll(badCouncil.agent), [])
+  assert.equal(typeof h.activeGuards(badCouncil)[0]({ agent: badCouncil.agent, name: 'run_code' }), 'string')
 
   lookupTable.set('child-reader', childRecord('root-1', 'explorer'))
   const badReader = h.addAgent({
@@ -1701,10 +1771,13 @@ test('children with own-layer or run_code tools outside the role policy are refu
     hostTools,
     ownTools: ['read_image'],
   })
-  assert.throws(
-    () => h.emit('agent/created', { agent: badReader.agent }),
-    /refusing child role "explorer".*visible tool\(s\) outside the role policy.*read_image/i,
+  h.emit('agent/created', { agent: badReader.agent })
+  assert.equal(badReader.state.rootCalls.length, 1)
+  assert.deepEqual(
+    badReader.state.liveRoot.getAll(badReader.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
   )
+  assert.equal(typeof h.activeGuards(badReader)[0]({ agent: badReader.agent, name: 'read_image' }), 'string')
 
   lookupTable.set('child-librarian-own', childRecord('root-1', 'librarian'))
   const badLibrarianOwn = h.addAgent({
@@ -1713,10 +1786,13 @@ test('children with own-layer or run_code tools outside the role policy are refu
     hostTools,
     ownTools: ['bash'],
   })
-  assert.throws(
-    () => h.emit('agent/created', { agent: badLibrarianOwn.agent }),
-    /refusing child role "librarian".*visible tool\(s\) outside the role policy.*bash/i,
+  h.emit('agent/created', { agent: badLibrarianOwn.agent })
+  assert.equal(badLibrarianOwn.state.rootCalls.length, 1)
+  assert.deepEqual(
+    badLibrarianOwn.state.liveRoot.getAll(badLibrarianOwn.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
   )
+  assert.equal(typeof h.activeGuards(badLibrarianOwn)[0]({ agent: badLibrarianOwn.agent, name: 'bash' }), 'string')
 
   lookupTable.set('child-librarian-run', childRecord('root-1', 'librarian'))
   const badLibrarianRun = h.addAgent({
@@ -1725,10 +1801,13 @@ test('children with own-layer or run_code tools outside the role policy are refu
     hostTools,
     ownTools: ['run_code'],
   })
-  assert.throws(
-    () => h.emit('agent/created', { agent: badLibrarianRun.agent }),
-    /refusing child role "librarian".*visible tool\(s\) outside the role policy.*run_code/i,
+  h.emit('agent/created', { agent: badLibrarianRun.agent })
+  assert.equal(badLibrarianRun.state.rootCalls.length, 1)
+  assert.deepEqual(
+    badLibrarianRun.state.liveRoot.getAll(badLibrarianRun.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
   )
+  assert.equal(typeof h.activeGuards(badLibrarianRun)[0]({ agent: badLibrarianRun.agent, name: 'run_code' }), 'string')
 
   lookupTable.set('child-writer', childRecord('root-1', 'fixer'))
   const badWriter = h.addAgent({
@@ -1756,6 +1835,159 @@ test('children with own-layer or run_code tools outside the role policy are refu
   )
 
   assert.equal(CHILD_DENY_TOOLS.includes(COUNCIL_TOOL_NAME), true)
+})
+
+test('PTC read-only children keep only policy-allowed bindings through a per-child native root', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostTools = [
+    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council',
+  ]
+  lookupTable.set('child-ptc-councillor', childRecord('root-1', 'councillor-alpha'))
+  const child = h.addAgent({ id: 'child-ptc-councillor', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: child.agent })
+
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
+  assert.equal(child.state.rootCalls.length, 1)
+  assert.ok(child.state.liveRoot)
+  assert.deepEqual(
+    child.state.liveRoot.getAll(child.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
+  )
+  assert.equal(child.state.liveRoot.get('read', child.agent).name, 'read')
+  assert.equal(child.state.liveRoot.get('bash', child.agent), undefined)
+  assert.deepEqual(child.state.liveRoot.getAll({ unrelated: true }), [])
+  assert.throws(() => child.state.liveRoot.register({ name: 'x' }), /must be a function|read-only/i)
+  const includeDispose = child.state.liveRoot.include({})
+  assert.equal(typeof includeDispose, 'function')
+  includeDispose()
+
+  const guard = h.activeGuards(child)[0]
+  assert.equal(guard({ agent: child.agent, name: 'read' }), undefined)
+  for (const name of ['bash', 'write', 'run_code', 'web_search']) {
+    assert.equal(typeof guard({ agent: child.agent, name }), 'string', `${name} must be denied`)
+  }
+
+  // Ordinary sessions and unclaimed children still see their original PTC root.
+  const ordinary = h.addAgent({ id: 'ordinary-ptc', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: ordinary.agent })
+  assert.equal(ordinary.state.rootCalls.length, 0)
+  assert.equal(ordinary.state.liveRoot, undefined)
+  assert.equal(ordinary.state.getAllCalls.length, 0)
+})
+
+test('PTC wrapper roots without bindings use the host scoped registrations fallback', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostTools = ['read', 'glob', 'grep', 'bash', 'write', 'edit', 'web_search', 'subagent']
+  lookupTable.set('child-ptc-wrapper', childRecord('root-1', 'oracle'))
+  const child = h.addAgent({
+    id: 'child-ptc-wrapper', parentId: 'root-1', hostTools, ptc: true, ptcWrapper: true,
+  })
+  h.emit('agent/created', { agent: child.agent })
+
+  assert.equal(child.state.rootCalls.length, 1)
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
+  assert.deepEqual(
+    child.state.liveRoot.getAll(child.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
+  )
+  assert.equal(child.state.liveRoot.get('bash', child.agent), undefined)
+  assert.equal(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }).includes('council seat'), false)
+  assert.match(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }), /read-only specialist role/)
+})
+
+test('PTC librarian and zero-tool roles resolve bindings without exposing run_code', () => {
+  const lookupTable = new Map()
+  const h = createHarness({
+    config: makeConfig({
+      assignments: { librarian: { externalTools: ['docs'] } },
+      policies: { docs: 'read-only', crm: 'read-only' },
+    }),
+    lookup: id => lookupTable.get(id),
+  })
+  const hostTools = [
+    ...LIBRARIAN_READ_TOOLS, 'bash', 'write', 'edit', 'read_image', 'subagent', 'orchestrator',
+    'slim_council', 'mcp__docs__get_page', 'mcp__docs__delete_page',
+    'mcp__docs__write_anything', 'mcp__context7__resolve',
+  ]
+  lookupTable.set('child-ptc-librarian', childRecord('root-1', 'librarian'))
+  const librarian = h.addAgent({ id: 'child-ptc-librarian', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: librarian.agent })
+  const allowedLibrarian = [
+    ...LIBRARIAN_READ_TOOLS, 'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__docs__write_anything',
+  ]
+  assert.deepEqual(h.activeRestrictions(librarian), [{ allow: allowedLibrarian }])
+  assert.deepEqual(
+    librarian.state.liveRoot.getAll(librarian.agent).map(tool => tool.name).sort(),
+    [...allowedLibrarian].sort(),
+  )
+  assert.equal(librarian.state.liveRoot.get('run_code', librarian.agent), undefined)
+
+  for (const [id, role] of [
+    ['child-ptc-council', 'council'],
+    ['child-ptc-unknown', 'some-future-role'],
+  ]) {
+    lookupTable.set(id, childRecord('root-1', role))
+    const zeroTool = h.addAgent({ id, parentId: 'root-1', hostTools, ptc: true })
+    h.emit('agent/created', { agent: zeroTool.agent })
+    assert.deepEqual(h.activeRestrictions(zeroTool), [{ allow: [] }])
+    assert.deepEqual(zeroTool.state.liveRoot.getAll(zeroTool.agent), [])
+    assert.equal(zeroTool.state.liveRoot.get('read', zeroTool.agent), undefined)
+  }
+})
+
+test('PTC child roots fail closed on unreadable bindings and hide extra host bindings behind the role root', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostTools = ['read', 'glob', 'grep', 'bash', 'write']
+
+  lookupTable.set('ptc-bindings-broken', childRecord('root-1', 'explorer'))
+  const unreadable = h.addAgent({
+    id: 'ptc-bindings-broken', parentId: 'root-1', hostTools, ptc: true, bindings: 'throw',
+  })
+  assert.throws(
+    () => h.emit('agent/created', { agent: unreadable.agent }),
+    /refusing child role "explorer".*PTC root exposes run_code but its bindings could not be read/i,
+  )
+  assert.equal(unreadable.state.rootCalls.length, 0)
+
+  lookupTable.set('ptc-mask-failed', childRecord('root-1', 'explorer'))
+  const unmasked = h.addAgent({
+    id: 'ptc-mask-failed', parentId: 'root-1', hostTools, ptc: true, restrict: 'throw',
+  })
+  h.emit('agent/created', { agent: unmasked.agent })
+  assert.equal(unmasked.state.rootCalls.length, 1)
+  assert.deepEqual(
+    unmasked.state.liveRoot.getAll(unmasked.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
+  )
+  assert.equal(unmasked.state.liveRoot.getAll(unmasked.agent).some(tool => tool.name === 'bash'), false)
+  assert.equal(typeof h.activeGuards(unmasked)[0]({ agent: unmasked.agent, name: 'bash' }), 'string')
+
+  lookupTable.set('ptc-own-layer', childRecord('root-1', 'councillor-alpha'))
+  const ownLayer = h.addAgent({
+    id: 'ptc-own-layer', parentId: 'root-1', hostTools, ptc: true, ownTools: ['bash', 'cua_run_code'],
+  })
+  h.emit('agent/created', { agent: ownLayer.agent })
+  assert.equal(ownLayer.state.rootCalls.length, 1)
+  assert.deepEqual(
+    ownLayer.state.liveRoot.getAll(ownLayer.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read'],
+  )
+  const ownGuard = h.activeGuards(ownLayer)[0]
+  for (const name of ['bash', 'cua_run_code', 'run_code']) {
+    assert.equal(typeof ownGuard({ agent: ownLayer.agent, name }), 'string', `${name} must be denied`)
+  }
+
+  // A write role keeps its existing PTC surface and deny mask; no native root
+  // replacement is attempted for roles that are allowed write/shell tools.
+  lookupTable.set('ptc-writer', childRecord('root-1', 'fixer'))
+  const writer = h.addAgent({ id: 'ptc-writer', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: writer.agent })
+  assert.deepEqual(h.activeRestrictions(writer), [{ deny: [...CHILD_DENY_TOOLS] }])
+  assert.equal(writer.state.rootCalls.length, 0)
 })
 
 test('council configuration without an injected implementation exposes no tool or prompt', () => {
@@ -1803,4 +2035,139 @@ test('mountOrchestrator rejects missing wiring inputs', () => {
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { lookup: registry.lookup } }), /registry must expose lookup\(childId\) and guard/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { guard: registry.guard } }), /registry must expose lookup\(childId\) and guard/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, council: {} }), /deps\.council must expose execute/)
+})
+
+
+// ── conversation gate: council-first and aggressive delegation-first ─────────
+
+function policyUserEvent(text) {
+  return {
+    type: 'user/message',
+    data: {
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user', rpcId: 'rpc-policy' },
+    },
+  }
+}
+
+test('explicit council request locks the root to slim_council until it is invoked', async () => {
+  const councilCalls = []
+  const council = {
+    async execute(parent, args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ delegationStrategy: 'balanced', council: councilSettings() }), council })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+
+  h.emit('session/event', root.agent.session, policyUserEvent('启动议会，从性能、重构和缺陷三方面分析这个工作区的代码'))
+  const deniedRead = guard({ agent: root.agent, name: 'read' })
+  assert.equal(typeof deniedRead, 'string')
+  assert.match(deniedRead, /slim_council/)
+  assert.match(deniedRead, /first tool call/i)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
+  assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
+
+  const result = await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
+  assert.equal(result.status, 'completed')
+  assert.equal(councilCalls.length, 1)
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'the lock lifts after slim_council is entered')
+
+  // Asking why a council did not start is a question, not a new council request.
+  h.emit('session/event', root.agent.session, policyUserEvent('为什么没启动议会？'))
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+
+  // Runtime snapshots/tool notices never open or reset a gate.
+  h.emit('session/event', root.agent.session, {
+    type: 'user/message',
+    data: { role: 'user', content: [{ type: 'text', text: '启动议会' }], source: { kind: 'runtime-context', form: 'snapshot' } },
+  })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  h.dispose()
+})
+
+test('aggressive delegation gate blocks self-work until a completed orchestrator delegation in that turn', async () => {
+  const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }) })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  const tool = orchestratorTool(h, root)
+
+  h.emit('session/event', root.agent.session, policyUserEvent('先处理 top 5，并自动更新插件和 commit'))
+  const deniedBash = guard({ agent: root.agent, name: 'bash' })
+  assert.equal(typeof deniedBash, 'string')
+  assert.match(deniedBash, /orchestrator/)
+  assert.match(deniedBash, /aggressive delegation/i)
+  assert.match(guard({ agent: root.agent, name: 'edit' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'write' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'cua_run_code' }), /orchestrator/)
+  assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
+  assert.equal(guard({ agent: root.agent, name: 'grep' }), undefined)
+  assert.equal(guard({ agent: root.agent, name: 'todo_write' }), undefined)
+  assert.match(guard({ agent: root.agent, name: 'subagent' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'subagent_fork' }), /orchestrator/)
+  assert.equal(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), undefined)
+
+  // A failed delegation is reported but does not open the gate.
+  h.setDispatcherResult({ status: 'failed', code: 'CHILD_ERROR', role: 'fixer' })
+  await tool.execute({ role: 'fixer', prompt: 'fix x', scope: ['lib/x.js'] }, {
+    agent: root.agent, signal: new AbortController().signal, callId: 'call-fail',
+  })
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+
+  // Only a completed/accepted handoff satisfies the turn.
+  h.setDispatcherResult({ status: 'completed', role: 'fixer', childId: 'slim-new', text: 'done', stopReason: 'completed' })
+  await tool.execute({ role: 'fixer', prompt: 'fix x', scope: ['lib/x.js'] }, {
+    agent: root.agent, signal: new AbortController().signal, callId: 'call-ok',
+  })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  assert.equal(guard({ agent: root.agent, name: 'edit' }), undefined)
+
+  // A later user turn requires its own delegation.
+  h.emit('session/event', root.agent.session, policyUserEvent('再处理下一个问题'))
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  h.dispose()
+})
+
+test('explicit council request runs before delegation, then aggressive mode still requires a delegation before self-work', async () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }), council })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+
+  h.emit('session/event', root.agent.session, policyUserEvent('/council 分析这个工作区'))
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), /slim_council/)
+  await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+
+  await orchestratorTool(h, root).execute({ role: 'oracle', prompt: 'verify claims' }, {
+    agent: root.agent, signal: new AbortController().signal, callId: 'call-oracle',
+  })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  h.dispose()
+})
+
+test('the conversation gate respects a disabled plugin or non-aggressive strategy', async () => {
+  const h = createHarness({ config: makeConfig({ enabled: false, delegationStrategy: 'aggressive', council: councilSettings() }) })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  h.emit('session/event', root.agent.session, policyUserEvent('启动议会并修复这个工作区'))
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  h.dispose()
+
+  const balanced = createHarness({ config: makeConfig({ delegationStrategy: 'balanced', council: councilSettings() }) })
+  const root2 = createRoot(balanced)
+  const guard2 = balanced.globalActiveGuards()[0].fn
+  balanced.emit('session/event', root2.agent.session, policyUserEvent('修复这个工作区的缺陷'))
+  assert.equal(guard2({ agent: root2.agent, name: 'bash' }), undefined)
+  balanced.dispose()
 })
