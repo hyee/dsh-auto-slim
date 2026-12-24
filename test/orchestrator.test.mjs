@@ -2065,7 +2065,7 @@ test('explicit council request locks the root to slim_council until it is invoke
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
   h.emit('session/event', root.agent.session, policyUserEvent('启动议会，从性能、重构和缺陷三方面分析这个工作区的代码'))
-  assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined, 'PTC outer transport must not deadlock the council-first lock')
+  assert.match(guard({ agent: root.agent, name: 'run_code' }), /slim_council/, 'a native non-PTC run_code is not an allowed outer transport')
   const deniedRead = guard({ agent: root.agent, name: 'read' })
   assert.equal(typeof deniedRead, 'string')
   assert.match(deniedRead, /slim_council/)
@@ -2091,6 +2091,24 @@ test('explicit council request locks the root to slim_council until it is invoke
   h.dispose()
 })
 
+test('a PTC-only root may call its outer run_code but inner bindings still hit the council gate', () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ delegationStrategy: 'balanced', council: councilSettings() }), council })
+  const root = createRoot(h, 'root-ptc', { ptc: true })
+  const guard = h.globalActiveGuards()[0].fn
+
+  h.emit('session/event', root.agent.session, policyUserEvent('/council 评审这个工作区'))
+  assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined, 'the confirmed PTC outer transport stays reachable')
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
+  assert.equal(guard({ agent: root.agent, name: 'slim_council' }), undefined)
+  h.dispose()
+})
+
 test('aggressive delegation gate blocks self-work until a completed orchestrator delegation in that turn', async () => {
   const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }) })
   const root = createRoot(h)
@@ -2105,6 +2123,7 @@ test('aggressive delegation gate blocks self-work until a completed orchestrator
   assert.match(guard({ agent: root.agent, name: 'edit' }), /orchestrator/)
   assert.match(guard({ agent: root.agent, name: 'write' }), /orchestrator/)
   assert.match(guard({ agent: root.agent, name: 'cua_run_code' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'run_code' }), /orchestrator/, 'a native non-PTC run_code is self-work')
   assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'grep' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'todo_write' }), undefined)

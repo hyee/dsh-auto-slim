@@ -3,10 +3,45 @@ import test from 'node:test'
 import {
   MAIN_SELF_WORK_TOOL_NAMES,
   NATIVE_DELEGATION_TOOL_NAMES,
+  PTC_TRANSPORT_TOOL_NAMES,
   createDelegationGate,
   isExplicitCouncilRequest,
   userTextOf,
 } from '../lib/delegation-gate.js'
+import {
+  PATH_WRITE_TOOL_NAMES,
+  SHELL_TOOL_NAMES,
+} from '../lib/tool-names.js'
+
+/** A fake live PTC-only agent surface: run_code is the only visible entry. */
+function makePtcExec(session, options = {}) {
+  const visible = options.visible ?? [{ name: 'run_code' }]
+  const bindings = options.bindings ?? [
+    { name: 'read' },
+    { name: 'bash' },
+    { name: 'slim_council' },
+    { name: 'orchestrator' },
+  ]
+  const agent = { session }
+  const root = {
+    get: name => (name === 'run_code' ? { name: 'run_code' } : undefined),
+    getAll: () => visible,
+  }
+  if (options.useRegistrations !== true) root.bindings = () => bindings
+  const tools = {
+    getAll: scope => (scope === agent ? visible : undefined),
+  }
+  if (options.selectBaseRoot !== false) {
+    tools.selectBaseRoot = scope => (scope === agent ? root : undefined)
+  }
+  if (options.useRegistrations === true) {
+    tools.registrations = { getAll: scope => (scope === agent ? bindings : undefined) }
+  }
+  agent.ctx = options.viaGet === true
+    ? { get: name => (name === 'tools' ? tools : undefined) }
+    : { tools }
+  return { agent, name: 'run_code' }
+}
 
 test('explicit council requests match imperative leading forms only', () => {
   for (const text of [
@@ -40,6 +75,31 @@ test('explicit council requests match imperative leading forms only', () => {
   assert.equal(isExplicitCouncilRequest(undefined), false)
 })
 
+test('slash council is only a leading slash command with a valid boundary', () => {
+  for (const text of [
+    '/council 评审这个工作区的门控改动',
+    '  /council 评审这个 PR',
+    '/council',
+    '/council?',
+    '/council！',
+    '/council。',
+    '／council 评审',
+    '/council\n评审这个工作区',
+    '/council（评审）',
+  ]) {
+    assert.equal(isExplicitCouncilRequest(text), true, text)
+  }
+  for (const text of [
+    '请不要调用 /council 评审代码',
+    '为什么没执行 /council 呢？',
+    '请说明 /council 命令怎么用',
+    '/councilx 不是命令',
+    '/council/README.md 不存在',
+  ]) {
+    assert.equal(isExplicitCouncilRequest(text), false, text)
+  }
+})
+
 test('userTextOf accepts only genuine plain-text user turns', () => {
   const source = { kind: 'user', rpcId: 'r1' }
   assert.equal(userTextOf({ role: 'user', source, content: [{ type: 'text', text: 'hello' }, { type: 'image' }] }), 'hello')
@@ -66,7 +126,7 @@ test('delegation gate resets per turn and only accepts completed or accepted del
   assert.equal(gate.check(exec('bash')), undefined, 'no gate without an observed user turn')
 
   gate.observeUserMessage(session, '先处理 top 5，并自动更新插件和 commit')
-  assert.equal(gate.check(exec('run_code')), undefined, 'a PTC root still reaches its inner bindings')
+  assert.match(gate.check(exec('run_code')), /orchestrator/, 'an unconfirmed run_code is a self-executing code tool')
   assert.match(gate.check(exec('bash')), /orchestrator/)
   assert.match(gate.check(exec('edit')), /orchestrator/)
   assert.equal(gate.check(exec('read')), undefined)
@@ -79,9 +139,11 @@ test('delegation gate resets per turn and only accepts completed or accepted del
   assert.match(gate.check(exec('bash')), /orchestrator/)
   gate.noteDelegationResult(session, { status: 'accepted' })
   assert.equal(gate.check(exec('bash')), undefined)
+  assert.equal(gate.check(exec('run_code')), undefined, 'an accepted delegation also unlocks run_code')
 
   gate.observeUserMessage(session, '再处理下一个问题')
   assert.match(gate.check(exec('bash')), /orchestrator/, 'a new user turn requires its own delegation')
+  assert.match(gate.check(exec('run_code')), /orchestrator/, 'run_code is gated again in the new turn')
   assert.ok(MAIN_SELF_WORK_TOOL_NAMES.includes('bash'))
   assert.ok(NATIVE_DELEGATION_TOOL_NAMES.includes('subagent'))
 })
@@ -96,9 +158,12 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   })
   const exec = (name) => ({ agent: { session }, name })
   gate.observeUserMessage(session, '启动议会，分析这个工作区')
-  assert.equal(gate.check(exec('run_code')), undefined, 'the PTC outer transport must stay reachable')
+  assert.match(gate.check(exec('run_code')), /slim_council/, 'an unconfirmed run_code must not bypass the council lock')
+  const ptc = makePtcExec(session)
+  assert.equal(gate.check(ptc), undefined, 'a confirmed PTC outer transport stays reachable')
+  assert.match(gate.check({ ...ptc, name: 'bash' }), /slim_council/, 'inner PTC bindings are checked by their real name')
+  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
   assert.match(gate.check(exec('bash')), /slim_council/)
-  assert.match(gate.check(exec('read')), /slim_council/)
   assert.match(gate.check(exec('read')), /slim_council/)
   assert.equal(gate.check(exec('slim_council')), undefined)
   gate.noteCouncilStarted(session)
@@ -106,4 +171,77 @@ test('council-first lock is limited to explicit requests and lifted by the counc
 
   gate.observeUserMessage(session, '为什么没启动议会？')
   assert.equal(gate.check(exec('bash')), undefined)
+})
+
+test('only a confirmed PTC-only root may send run_code through the gates', () => {
+  const session = { id: 'session-main' }
+  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+  })
+  gate.observeUserMessage(session, '修复工作区的门控缺陷')
+
+  const unconfirmed = [
+    { agent: { session }, name: 'run_code' },
+    { agent: { session, ctx: {} }, name: 'run_code' },
+    makePtcExec(session, { visible: [{ name: 'run_code' }, { name: 'read' }] }),
+    makePtcExec(session, { visible: [] }),
+    makePtcExec(session, { selectBaseRoot: false }),
+    makePtcExec(session, { useRegistrations: true, bindings: 'not-an-array' }),
+    makePtcExec(session, { bindings: [{ name: 'run_code' }] }),
+    makePtcExec(session, { bindings: [{ name: 'read' }, { name: 'read' }] }),
+    makePtcExec(session, { bindings: [{ name: 'read' }, { name: '' }] }),
+    makePtcExec(session, { bindings: 'not-an-array' }),
+  ]
+  for (const exec of unconfirmed) {
+    assert.match(gate.check(exec), /orchestrator/, 'unconfirmed run_code must fail closed as self-work')
+  }
+
+  const unreadable = makePtcExec(session)
+  unreadable.agent.ctx.tools.getAll = () => { throw new Error('surface unavailable') }
+  assert.match(gate.check(unreadable), /orchestrator/)
+
+  const brokenBindings = makePtcExec(session)
+  brokenBindings.agent.ctx.tools.selectBaseRoot = () => ({
+    getAll: () => [{ name: 'run_code' }],
+    bindings: () => { throw new Error('bindings unavailable') },
+  })
+  assert.match(gate.check(brokenBindings), /orchestrator/)
+
+  for (const exec of [
+    makePtcExec(session),
+    makePtcExec(session, { viaGet: true }),
+    makePtcExec(session, { useRegistrations: true }),
+  ]) {
+    assert.equal(gate.check(exec), undefined, 'confirmed PTC-only transport stays reachable in aggressive mode')
+  }
+  const ptc = makePtcExec(session)
+  assert.equal(gate.check({ ...ptc, name: 'read' }), undefined)
+  assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined)
+  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
+  assert.match(gate.check({ ...ptc, name: 'bash' }), /orchestrator/)
+  assert.match(gate.check({ ...ptc, name: 'write_file' }), /orchestrator/)
+})
+
+test('shared self-work names cover write/shell aliases without blocking read-only tools', () => {
+  const session = { id: 'session-main' }
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => ({ enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }),
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+  })
+  gate.observeUserMessage(session, '实现这个改动')
+  const exec = name => ({ agent: { session }, name })
+  for (const name of [...PATH_WRITE_TOOL_NAMES, ...SHELL_TOOL_NAMES, 'terminal_open', 'terminal_exec', 'cua_run_code']) {
+    assert.match(gate.check(exec(name)), /orchestrator/, name)
+  }
+  for (const name of ['read', 'glob', 'grep', 'read_image', 'list_agents', 'skill', 'todo_write']) {
+    assert.equal(gate.check(exec(name)), undefined, name)
+  }
+  for (const name of PATH_WRITE_TOOL_NAMES) assert.ok(MAIN_SELF_WORK_TOOL_NAMES.includes(name), name)
+  for (const name of SHELL_TOOL_NAMES) assert.ok(MAIN_SELF_WORK_TOOL_NAMES.includes(name), name)
+  assert.equal(MAIN_SELF_WORK_TOOL_NAMES.includes('run_code'), true)
+  assert.equal(PTC_TRANSPORT_TOOL_NAMES.includes('run_code'), true)
 })

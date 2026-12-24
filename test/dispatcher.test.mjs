@@ -5,10 +5,14 @@
 // (lib/task-registry.js) and the real roles/effort modules behind the
 // dispatcher. They do not boot a real DSH host or start a real subagent/Session.
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
+import { displayPath, resolvePhysicalPath } from '../lib/path-identity.js'
 import { rolePrompt } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
@@ -306,6 +310,7 @@ function environment({
   recordEvent,
   mainTasks,
   onProgress,
+  dispatcherOptions,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
@@ -335,6 +340,7 @@ function environment({
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
     ...(onProgress === undefined ? {} : { onProgress }),
+    ...(dispatcherOptions === undefined ? {} : dispatcherOptions),
   })
   return {
     parent: parentAgent,
@@ -2505,12 +2511,14 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
         },
       }),
       disposeCalls: 1,
+      unconfirmedDispose: true,
     },
     {
       label: 'invalid activation after completed-looking events',
       evidence: true,
       build: () => null,
       disposeCalls: 0,
+      retainsChild: true,
     },
   ]
 
@@ -2544,23 +2552,69 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
       scope: ['src'],
     })
     assert.equal(result.status, 'failed', variant.label)
-    assert.equal(result.code, 'INVALID_ACTIVATION', variant.label)
     assert.equal(env.host.starts.length, 1, variant.label)
     assert.equal(disposeCalls, variant.disposeCalls, variant.label)
+    const claimedId = env.registry.calls.claim[0].childId
+    if (variant.unconfirmedDispose === true) {
+      // A throwing disposal is not a confirmed stop. Even without a start
+      // event the invalid handle's claim and task/scope lock are retained so
+      // a late child cannot race an ordinary release or fallback.
+      assert.equal(result.code, 'TASK_UNRECONCILED', variant.label)
+      assert.equal(result.reason, 'stop-unconfirmed', variant.label)
+      assert.equal(result.childId, claimedId, variant.label)
+      assert.ok(env.events.total() > 0, variant.label)
+      assert.ok(env.registry.inner.lookup(claimedId), variant.label)
+      assert.equal(typeof env.registry.inner.activeTaskIdOf(claimedId), 'string', variant.label)
+      assert.equal(env.host.sends.length, 0, variant.label)
+      const blocked = await env.dispatcher.execute(env.parent, {
+        role: 'explorer',
+        childId: claimedId,
+        prompt: 'continue while invalid activation disposal is unconfirmed',
+      })
+      assert.equal(blocked.code, 'CHILD_TASK_ACTIVE', variant.label)
+      assert.throws(
+        () => env.registry.inner.reserve({
+          parentId: 'parent-1',
+          role: 'oracle',
+          prompt: `held probe after ${variant.label}`,
+          scope: ['src'],
+          cwd: CWD,
+        }),
+        error => error.code === 'SCOPE_CONFLICT',
+        variant.label,
+      )
+      await env.dispatcher.dispose()
+      assert.equal(env.events.total(), 0, variant.label)
+      assert.equal(env.registry.inner.activeTaskIdOf(claimedId), undefined, variant.label)
+      assert.ok(env.registry.inner.lookup(claimedId), variant.label)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), variant.label)
+      continue
+    }
+    assert.equal(result.code, 'INVALID_ACTIVATION', variant.label)
     assert.equal(env.events.total(), 0, variant.label)
 
-    const claimedId = env.registry.calls.claim[0].childId
-    assert.equal(env.registry.inner.lookup(claimedId), undefined, variant.label)
-    const continued = await env.dispatcher.execute(env.parent, {
-      role: 'explorer',
-      childId: claimedId,
-      prompt: 'continue an invalid child',
-    })
-    assert.equal(continued.status, 'failed', variant.label)
-    assert.equal(continued.code, 'CHILD_NOT_FOUND', variant.label)
-    assert.equal(env.host.sends.length, 0, variant.label)
+    if (variant.retainsChild === true) {
+      // A real start followed by a matching real end leaves a verifiable
+      // child identity, while its execution lock is released once the end is
+      // observed. The invalid handle itself still reports INVALID_ACTIVATION.
+      assert.equal(result.childId, claimedId, variant.label)
+      assert.ok(env.registry.inner.lookup(claimedId), variant.label)
+      assert.equal(env.registry.inner.activeTaskIdOf(claimedId), undefined, variant.label)
+      assert.equal(env.host.sends.length, 0, variant.label)
+    } else {
+      assert.equal(env.registry.inner.lookup(claimedId), undefined, variant.label)
+      const continued = await env.dispatcher.execute(env.parent, {
+        role: 'explorer',
+        childId: claimedId,
+        prompt: 'continue an invalid child',
+      })
+      assert.equal(continued.status, 'failed', variant.label)
+      assert.equal(continued.code, 'CHILD_NOT_FOUND', variant.label)
+      assert.equal(env.host.sends.length, 0, variant.label)
+    }
 
-    // No active execution lock survives the invalid handle.
+    // No active execution lock survives the invalid handle once no real
+    // start remains open (or its matching end was already observed).
     const probe = env.registry.inner.reserve({
       parentId: 'parent-1',
       role: 'oracle',
@@ -4917,4 +4971,766 @@ test('onProgress failures and rejections cannot change dispatcher results or dia
   assert.equal(rejectedCalls > 0, true)
   assert.deepEqual(actualRejected, expected)
   assert.deepEqual(progressDiagnostics(rejectedDiagnostics), progressDiagnostics(expectedDiagnostics))
+})
+
+test('dispatcher: a start rejection followed by a next-tick real start retains the lock and starts no fallback', async () => {
+  for (const [label, schedule] of [
+    ['timeout', fn => setTimeout(fn, 0)],
+    ['immediate', fn => setImmediate(fn)],
+  ]) {
+    let captured
+    let childId
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          schedule(() => tools.startEvent())
+          const error = new Error('start rejected before the real start event arrived')
+          error.code = 'START_REJECTED'
+          throw error
+        },
+      },
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'task',
+      description: 'd',
+      scope: ['src'],
+    })
+    assert.equal(result.status, 'failed', label)
+    assert.equal(result.code, 'TASK_UNRECONCILED', label)
+    assert.equal(result.reason, 'started-before-reject', label)
+    assert.equal(result.childId, childId, label)
+    assert.equal(env.host.starts.length, 1, `${label}: fallback must not start after a late real start`)
+    assert.equal(env.registry.calls.claim.length, 1, label)
+    assert.deepEqual(env.registry.calls.forget, [], label)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    expectScopeConflict(env.registry, ['src'], `late start ${label}`)
+    emitRun(env, 'subagent/end', { runId: `${captured.runId}-wrong`, childId, stopReason: 'completed' })
+    emitRun(env, 'subagent/end', { runId: captured.runId, childId, parentId: 'other-parent', stopReason: 'completed' })
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    expectScopeConflict(env.registry, ['src'], `wrong ends for late start ${label}`)
+    emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'error' })
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, label)
+    expectScopeAvailable(env.registry, ['src'], `late start ended ${label}`)
+    assert.ok(env.registry.inner.lookup(childId), label)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'], label)
+    assert.equal(env.events.total(), 0, label)
+  }
+})
+
+test('dispatcher: unconfirmed cancellation after a real start keeps the claim and task lock', async () => {
+  for (const releaseMode of ['matching-end', 'dispose']) {
+    const started = deferred()
+    let captured
+    let childId
+    let disposeCalls = 0
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      dispatcherOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          tools.startEvent()
+          started.resolve()
+          return {
+            childId: spec.childId,
+            result: new Promise(() => {}),
+            dispose() {
+              disposeCalls += 1
+              return new Promise(() => {})
+            },
+          }
+        },
+      },
+    })
+    const controller = new AbortController()
+    const execution = env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'task that cannot confirm cancellation',
+      description: 'd',
+      scope: ['src'],
+    }, controller.signal, EXEC_INFO.spawn('call-cancel-unconfirmed'))
+    await withTimeout(started.promise, `${releaseMode} real start`)
+    controller.abort(new Error('parent cancelled'))
+    const result = await withTimeout(execution, `${releaseMode} bounded unconfirmed cancellation`)
+    assert.equal(result.status, 'failed', releaseMode)
+    assert.equal(result.code, 'CANCEL_CONFIRMATION_FAILED', releaseMode)
+    assert.equal(result.reason, 'cancel-unconfirmed', releaseMode)
+    assert.equal(result.childId, childId, releaseMode)
+    assert.equal(disposeCalls, 1, releaseMode)
+    assert.equal(env.host.starts.length, 1, releaseMode)
+    assert.equal(env.registry.calls.claim.length, 1, releaseMode)
+    assert.deepEqual(env.registry.calls.forget, [], releaseMode)
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+    expectScopeConflict(env.registry, ['src'], `unconfirmed cancellation ${releaseMode}`)
+    const overlapping = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'overlap while cancellation is unconfirmed',
+      description: 'd',
+      scope: ['src'],
+    }, undefined, EXEC_INFO.spawn(`call-cancel-unconfirmed-overlap-${releaseMode}`))
+    assert.equal(overlapping.status, 'failed', releaseMode)
+    assert.equal(env.host.starts.length, 1, releaseMode)
+    if (releaseMode === 'matching-end') {
+      emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'aborted' })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      expectScopeAvailable(env.registry, ['src'], `unconfirmed cancellation ${releaseMode}`)
+      assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'], releaseMode)
+      assert.ok(env.registry.inner.lookup(childId), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    } else {
+      await withTimeout(env.dispatcher.dispose(), 'dispatcher dispose releases retention')
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      expectScopeAvailable(env.registry, ['src'], `unconfirmed cancellation ${releaseMode}`)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+      assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    }
+  }
+})
+
+test('dispatcher: invalid activation after a real start keeps the claim and task lock until the matching end', async () => {
+  let captured
+  let childId
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        childId = spec.childId
+        captured = tools
+        tools.startEvent()
+        return null
+      },
+    },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'task with invalid activation after start',
+    description: 'd',
+    scope: ['src'],
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'INVALID_ACTIVATION')
+  assert.equal(result.childId, childId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.forget, [])
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  expectScopeConflict(env.registry, ['src'], 'invalid activation real start')
+  emitRun(env, 'subagent/end', { runId: `${captured.runId}-wrong`, childId, stopReason: 'completed' })
+  emitRun(env, 'subagent/end', { runId: captured.runId, childId, parentId: 'other-parent', stopReason: 'completed' })
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  expectScopeConflict(env.registry, ['src'], 'invalid activation wrong ends')
+  emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'completed' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, ['src'], 'invalid activation matching end')
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.events.total(), 0)
+})
+
+function makeAuditWorkspace(t) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-dispatch-audit-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
+function linkAuditDirectory(target, link) {
+  try {
+    symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+    return true
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'ENOSYS') return false
+    throw error
+  }
+}
+
+test('B01: one audited observation reuses its path-resolution cache across tool/call events', async (t) => {
+  const root = makeAuditWorkspace(t)
+  const src = join(root, 'src')
+  const first = join(root, 'outside-first')
+  const second = join(root, 'outside-second')
+  mkdirSync(src, { recursive: true })
+  mkdirSync(first, { recursive: true })
+  mkdirSync(second, { recursive: true })
+  const link = join(src, 'link')
+  if (!linkAuditDirectory(first, link)) {
+    t.skip('directory links are unavailable')
+    return
+  }
+  const firstTarget = displayPath(resolvePhysicalPath(join(first, 'escape.js'), root).key)
+  const parent = createParent({ cwd: root })
+  const env = environment({
+    parent,
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        tools.toolCall('write', 'call-before-retarget', JSON.stringify({ file_path: join('src', 'link', 'escape.js') }))
+        // The second observed call uses the same raw target after the link
+        // moves elsewhere. Reuse within this observation keeps the first
+        // resolved identity; a fresh lookup would report a second path.
+        unlinkSync(link)
+        if (!linkAuditDirectory(second, link)) throw new Error('directory link could not be recreated')
+        tools.toolCall('write', 'call-after-retarget', JSON.stringify({ file_path: join('src', 'link', 'escape.js') }))
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Edit src only.',
+    description: 'cached observation audit',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.scopeAudit, {
+    outOfScopePaths: [firstTarget],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+})
+
+test('B01: a retargeted link is resolved fresh by the next audited observation', async (t) => {
+  const root = makeAuditWorkspace(t)
+  const src = join(root, 'src')
+  const outside = join(root, 'outside')
+  const inside = join(src, 'inside')
+  mkdirSync(outside, { recursive: true })
+  mkdirSync(inside, { recursive: true })
+  const link = join(src, 'link')
+  if (!linkAuditDirectory(outside, link)) {
+    t.skip('directory links are unavailable')
+    return
+  }
+  const outsideTarget = displayPath(resolvePhysicalPath(join(outside, 'escape.js'), root).key)
+  const parent = createParent({ cwd: root })
+  let starts = 0
+  const env = environment({
+    parent,
+    config: makeConfig({
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec, tools) {
+        starts += 1
+        tools.manual()
+        tools.startEvent()
+        const target = starts === 1
+          ? join('src', 'link', 'escape.js')
+          : join('src', 'link', 'file.js')
+        tools.toolCall('write', `call-run-${starts}`, JSON.stringify({ file_path: target }))
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, `done-${starts}`)
+      },
+    },
+  })
+  const request = {
+    role: 'fixer',
+    prompt: 'Edit src only.',
+    description: 'observation cache isolation',
+    scope: ['src'],
+  }
+
+  const firstResult = await env.dispatcher.execute(parent, request)
+  assert.equal(firstResult.status, 'completed')
+  assert.deepEqual(firstResult.scopeAudit, {
+    outOfScopePaths: [outsideTarget],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+
+  unlinkSync(link)
+  if (!linkAuditDirectory(inside, link)) {
+    t.skip('directory link could not be recreated')
+    return
+  }
+
+  const secondResult = await env.dispatcher.execute(parent, request)
+  assert.equal(secondResult.status, 'completed')
+  assert.equal(secondResult.text, 'done-2')
+  assert.equal(Object.hasOwn(secondResult, 'scopeAudit'), false)
+})
+
+test('dispatcher dispose aborts an accepted continuation, finishes it once, and records one cancelled ledger terminal', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'First task before an accepted continuation.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-accepted-dispose-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Accepted increment with no terminal event.',
+  }, undefined, EXEC_INFO.spawn('call-accepted-dispose-continue'))
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.attemptId, 'a2')
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  assert.ok(env.events.total() > 0)
+
+  const finishesBefore = env.registry.calls.finish.length
+  const shutdown = env.dispatcher.dispose()
+  assert.equal(env.dispatcher.dispose(), shutdown)
+  await withTimeout(shutdown, 'accepted continuation dispose')
+
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
+  assert.equal(env.registry.calls.finish.at(-1).status, 'aborted')
+  const a2 = ledger.observes.filter(entry => entry.attemptId === 'a2')
+  assert.deepEqual(a2.map(entry => entry.state), ['admitted', 'cancelled'])
+  assert.equal(a2.filter(entry => entry.state === 'cancelled').length, 1)
+  assert.equal(a2.at(-1).reason, 'aborted')
+  assert.equal(a2.at(-1).childId, childId)
+  assert.equal(
+    ledger.events.filter(event => event.attemptId === 'a2' && event.state === 'cancelled').length,
+    1,
+  )
+  assert.equal(env.events.total(), 0)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
+})
+
+test('dispatcher: invalid activation waits one turn for a late start before deciding to release', async () => {
+  for (const [label, schedule] of [
+    ['timeout', fn => setTimeout(fn, 0)],
+    ['immediate', fn => setImmediate(fn)],
+  ]) {
+    let captured
+    let childId
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          schedule(() => tools.startEvent())
+          return null
+        },
+      },
+    })
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'invalid handle with a late real start',
+      description: 'd',
+      scope: ['src'],
+    })
+    assert.equal(result.status, 'failed', label)
+    assert.equal(result.code, 'INVALID_ACTIVATION', label)
+    assert.equal(result.childId, childId, label)
+    assert.equal(env.host.starts.length, 1, label)
+    assert.equal(env.registry.calls.claim.length, 1, label)
+    assert.deepEqual(env.registry.calls.forget, [], label)
+    assert.ok(env.registry.inner.lookup(childId), label)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    expectScopeConflict(env.registry, ['src'], `invalid late start ${label}`)
+    emitRun(env, 'subagent/end', { runId: `${captured.runId}-wrong`, childId, stopReason: 'completed' })
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'completed' })
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, label)
+    expectScopeAvailable(env.registry, ['src'], `invalid late start end ${label}`)
+    assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'], label)
+    assert.equal(env.events.total(), 0, label)
+  }
+})
+
+test('dispatcher: invalid activation whose discard is unconfirmed retains the reserved claim and accepts a late start+end', async () => {
+  for (const releaseMode of ['late-end', 'dispose']) {
+    let captured
+    let childId
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      dispatcherOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          return {
+            childId: 42,
+            result: Promise.resolve({ output: [], stopReason: 'completed' }),
+            dispose() {
+              return new Promise(() => {})
+            },
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'invalid handle whose disposal cannot be confirmed',
+      description: 'd',
+      scope: ['src'],
+    }), `invalid unconfirmed ${releaseMode}`)
+    assert.equal(result.status, 'failed', releaseMode)
+    assert.equal(result.code, 'TASK_UNRECONCILED', releaseMode)
+    assert.equal(result.reason, 'stop-unconfirmed', releaseMode)
+    assert.equal(result.causeCode, 'INVALID_ACTIVATION', releaseMode)
+    assert.equal(result.childId, childId, releaseMode)
+    assert.equal(env.host.starts.length, 1, releaseMode)
+    assert.equal(env.registry.calls.claim.length, 1, releaseMode)
+    assert.deepEqual(env.registry.calls.forget, [], releaseMode)
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+    expectScopeConflict(env.registry, ['src'], `invalid unconfirmed ${releaseMode}`)
+    assert.ok(env.events.total() > 0, releaseMode)
+    if (releaseMode === 'late-end') {
+      emitRun(env, 'subagent/start', { runId: captured.runId, childId })
+      assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+      emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'completed' })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'), releaseMode)
+      expectScopeAvailable(env.registry, ['src'], `invalid unconfirmed late end ${releaseMode}`)
+      assert.equal(env.events.total(), 0, releaseMode)
+    } else {
+      await withTimeout(env.dispatcher.dispose(), `invalid unconfirmed dispose ${releaseMode}`)
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    }
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+  }
+})
+
+test('dispatcher: an unconfirmed stop after a rejected activation result retains the lock and blocks read-only fallback', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const started = deferred()
+  const terminal = deferred()
+  let childId
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    dispatcherOptions: { cancelGraceMs: 20 },
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        childId = spec.childId
+        started.resolve()
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          dispose() {
+            return new Promise(() => {})
+          },
+        }
+      },
+    },
+  })
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'read-only fallback must wait for a confirmed stop',
+    description: 'd',
+    scope: ['src'],
+  })
+  await withTimeout(started.promise, 'rejected result start')
+  await settle(5)
+  terminal.reject(new Error('activation result lost'))
+  const result = await withTimeout(execution, 'rejected result unconfirmed stop')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'TASK_UNRECONCILED')
+  assert.equal(result.reason, 'stop-unconfirmed')
+  assert.equal(result.childId, childId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.forget, [])
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  expectScopeConflict(env.registry, ['src'], 'rejected result unconfirmed stop')
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'unreconciled'])
+  assert.equal(ledger.observes.at(-1).reason, 'stop-unconfirmed')
+  assert.equal(ledger.begins.length, 1)
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.events.total(), 0)
+})
+
+test('dispatcher: unconfirmed disposal after a ledger dispatched/running refusal retains the lock and records unreconciled', async (t) => {
+  for (const failState of ['dispatched', 'running']) {
+    const ledger = createRecordingLedger(t, {
+      observe(input, real) {
+        if (input.state === failState) return Promise.resolve(false)
+        return real.observe(input)
+      },
+    })
+    let childId
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      ledger,
+      dispatcherOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            result: new Promise(() => {}),
+            dispose() {
+              return new Promise(() => {})
+            },
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `ledger ${failState} refusal with unconfirmed disposal`,
+      description: 'd',
+      scope: ['src'],
+    }), `ledger ${failState} unconfirmed`)
+    assert.equal(result.status, 'failed', failState)
+    assert.equal(result.code, 'TASK_UNRECONCILED', failState)
+    assert.equal(result.reason, 'stop-unconfirmed', failState)
+    assert.equal(result.causeCode, 'TASK_LEDGER_PERSISTENCE', failState)
+    assert.equal(result.childId, childId, failState)
+    assert.equal(env.host.starts.length, 1, failState)
+    assert.equal(env.registry.calls.claim.length, 1, failState)
+    assert.deepEqual(env.registry.calls.forget, [], failState)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', failState)
+    expectScopeConflict(env.registry, ['src'], `ledger ${failState} unconfirmed`)
+    assert.equal(ledger.observes.at(-1).state, 'unreconciled', failState)
+    assert.equal(ledger.observes.at(-1).reason, 'stop-unconfirmed', failState)
+    await env.dispatcher.dispose()
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, failState)
+    assert.equal(env.events.total(), 0, failState)
+  }
+})
+
+test('dispatcher: child id mismatch with an unconfirmed stop retains the reserved claim and lock', async () => {
+  let actualChildId
+  let reservedChildId
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    dispatcherOptions: { cancelGraceMs: 20 },
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        reservedChildId = spec.childId
+        actualChildId = `${spec.childId}-other`
+        return {
+          childId: actualChildId,
+          result: Promise.resolve({ output: [], stopReason: 'completed' }),
+          dispose() {
+            return new Promise(() => {})
+          },
+        }
+      },
+    },
+  })
+  const result = await withTimeout(env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'mismatched child whose disposal cannot be confirmed',
+    description: 'd',
+    scope: ['src'],
+  }), 'mismatch unconfirmed')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'TASK_UNRECONCILED')
+  assert.equal(result.reason, 'stop-unconfirmed')
+  assert.equal(result.causeCode, 'CHILD_ID_MISMATCH')
+  assert.equal(result.childId, actualChildId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.forget, [])
+  assert.ok(env.registry.inner.lookup(reservedChildId))
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(reservedChildId), 'string')
+  expectScopeConflict(env.registry, ['src'], 'mismatch unconfirmed')
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(reservedChildId), undefined)
+  assert.equal(env.events.total(), 0)
+})
+
+test('dispatcher dispose waits for an active execution that enters retention after abort and then releases it', async (t) => {
+  const unreconciledStarted = deferred()
+  const releaseUnreconciled = deferred()
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.state === 'unreconciled') {
+        unreconciledStarted.resolve()
+        return releaseUnreconciled.promise.then(() => real.observe(input))
+      }
+      return real.observe(input)
+    },
+  })
+  const started = deferred()
+  let childId
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    ledger,
+    dispatcherOptions: { cancelGraceMs: 0 },
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        childId = spec.childId
+        tools.startEvent()
+        started.resolve()
+        return {
+          childId: spec.childId,
+          result: new Promise(() => {}),
+          dispose() {
+            return new Promise(() => {})
+          },
+        }
+      },
+    },
+  })
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'dispose race enters retention after abort',
+    description: 'd',
+    scope: ['src'],
+  })
+  await withTimeout(started.promise, 'dispose race start')
+  const shutdown = env.dispatcher.dispose()
+  let shutdownSettled = false
+  void shutdown.then(() => { shutdownSettled = true })
+  await withTimeout(unreconciledStarted.promise, 'dispose race unreconciled wait')
+  await settle(5)
+  assert.equal(shutdownSettled, false, 'dispose must wait for the active execution to settle')
+  releaseUnreconciled.resolve()
+  const result = await withTimeout(execution, 'dispose race execution')
+  assert.equal(result.code, 'CANCEL_CONFIRMATION_FAILED')
+  await withTimeout(shutdown, 'dispose race shutdown')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.events.total(), 0)
+  assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
+  assert.ok(env.registry.inner.lookup(childId))
+})
+
+test('dispatcher: missing stopReason with unconfirmed disposal retains the lock; a confirmed stop keeps CHILD_NOT_COMPLETED', async (t) => {
+  for (const confirmed of [false, true]) {
+    const ledger = createRecordingLedger(t)
+    let childId
+    let disposeCalls = 0
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      ledger,
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          childId = spec.childId
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            result: Promise.resolve({ output: [{ type: 'text', text: 'RAW' }] }),
+            dispose() {
+              disposeCalls += 1
+              if (confirmed) return Promise.resolve()
+              throw new Error('teardown failed')
+            },
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'activation result without a usable stopReason',
+      description: 'd',
+      scope: ['src'],
+    }), `missing stopReason ${confirmed ? 'confirmed' : 'unconfirmed'}`)
+    assert.equal(disposeCalls, 1)
+    assert.equal(result.status, 'failed')
+    if (confirmed) {
+      assert.equal(result.code, 'CHILD_NOT_COMPLETED')
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+      assert.equal(env.events.total(), 0)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'failed'))
+    } else {
+      assert.equal(result.code, 'TASK_UNRECONCILED')
+      assert.equal(result.reason, 'stop-unconfirmed')
+      assert.equal(result.causeCode, 'CHILD_NOT_COMPLETED')
+      assert.equal(result.childId, childId)
+      assert.equal(env.host.starts.length, 1)
+      assert.deepEqual(env.registry.calls.forget, [])
+      assert.ok(env.registry.inner.lookup(childId))
+      assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+      assert.ok(env.events.total() > 0)
+      assert.deepEqual(
+        ledger.observes.filter(entry => entry.attemptId === 'a1').map(entry => entry.state),
+        ['admitted', 'dispatched', 'running', 'unreconciled'],
+      )
+      await env.dispatcher.dispose()
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+      assert.equal(env.events.total(), 0)
+    }
+  }
 })

@@ -2401,6 +2401,42 @@ test('dynamic Auto passes the previous effort and sanitized task summary into th
   dispose()
 })
 
+test('a dynamic model-default task clears the previous task effort for a continuation', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const taskA = 'Fix the login retry bug and add regression tests.'
+  const taskB = 'Refactor the billing report exporter.'
+  const resolver = createResolver((options) => {
+    if (options.task === taskA) return selectionFromRoute(options, 'high')
+    if (options.task === taskB) return selectionFromRoute(options)
+    return selectionFromRoute(options, 'low')
+  })
+  const dispose = mount(host, store, { resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage(taskA))
+  await until(() => fixture.delivered.length === 1, 'task A was not delivered')
+  assert.equal(fixture.selections[0].reasoningEffort, 'high')
+
+  fixture.agent.followup(userMessage(taskB))
+  await until(() => fixture.delivered.length === 2, 'task B was not delivered')
+  assert.deepEqual(fixture.selections[1], {
+    provider: 'provider-a',
+    model: 'model-a',
+  }, 'task B commits the model default without reasoningEffort')
+
+  fixture.agent.followup(userMessage('继续'))
+  await until(() => resolver.calls.length === 3, 'the continuation was not judged')
+  assert.equal(resolver.calls[2].autoContext?.previousEffort, undefined,
+    'a model-default task must not leave the earlier task effort in Auto context')
+  assert.equal(resolver.calls[2].autoContext?.previousSummary, taskB,
+    'the new task summary is kept even though the effort was cleared')
+  await until(() => fixture.delivered.length === 3, 'the continuation was not delivered')
+  dispose()
+})
+
 test('a standalone small question preserves the remembered Auto context', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()

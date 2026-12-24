@@ -20,6 +20,14 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+function withTimeout(promise, label, milliseconds = 1000) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), milliseconds)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 function seat(overrides = {}) {
   return { enabled: true, model: 'inherit', effort: 'default', prompt: '', ...overrides }
 }
@@ -333,6 +341,7 @@ function environment({
   recordEvent,
   ledger,
   mainTasks,
+  councilOptions,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const snapshot = config ?? councilSnapshot()
@@ -361,6 +370,7 @@ function environment({
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(ledger === undefined ? {} : { ledger }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
+    ...(councilOptions === undefined ? {} : councilOptions),
   })
   return {
     parent: parentAgent,
@@ -1737,4 +1747,518 @@ test('dispose restores a pending main synthesis selection and removes its listen
   assert.equal(runnable.current.reasoningEffort, 'low')
   assert.deepEqual(runnable.selectCalls.map(call => call.reasoningEffort), ['high', 'low'])
   assert.equal(env.events.total(), 0)
+})
+
+test('council: a rejected start after a real start retains the task lock until matching end or dispose', async () => {
+  for (const variant of ['sync-end', 'late-end', 'late-dispose']) {
+    let captured
+    let childId
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          if (variant === 'sync-end') tools.startEvent()
+          else setTimeout(() => tools.startEvent(), 0)
+          const error = new Error('start rejected after a real start')
+          error.code = 'START_REJECTED'
+          throw error
+        },
+      },
+    })
+    const result = await withTimeout(env.council.execute(env.parent, { question: `retain ${variant}` }), `${variant} council`)
+    assert.equal(result.status, 'failed', variant)
+    assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', variant)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', variant)
+    assert.equal(alpha.started, true, variant)
+    assert.equal(alpha.code, 'START_REJECTED_UNRECONCILED', variant)
+    assert.equal(alpha.childId, childId, variant)
+    assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length, 1, variant)
+    assert.equal(env.registry.calls.forget.includes(childId), false, variant)
+    assert.ok(env.registry.inner.lookup(childId), variant)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', variant)
+    if (variant.endsWith('end')) {
+      env.events.emit('subagent/end', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+        stopReason: 'completed',
+      })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, variant)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'), variant)
+      assert.equal(env.events.total(), 0, variant)
+    } else {
+      await withTimeout(env.council.dispose(), `${variant} dispose`)
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, variant)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), variant)
+      assert.equal(env.events.total(), 0, variant)
+    }
+    assert.ok(env.registry.inner.lookup(childId), variant)
+  }
+})
+
+test('council: an invalid activation handle after a real start keeps the claim and task lock', async () => {
+  let captured
+  let childId
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    host: {
+      start(spec, tools) {
+        const text = spec.prompt[0].text
+        if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+        tools.manual()
+        childId = spec.childId
+        captured = tools
+        tools.startEvent()
+        // Missing dispose(): the host wrapper returns it, and the handle is invalid.
+        return { childId: spec.childId, result: new Promise(() => {}) }
+      },
+    },
+  })
+  const result = await withTimeout(env.council.execute(env.parent, { question: 'invalid activation after start' }), 'invalid activation council')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.equal(alpha.status, 'unverified')
+  assert.equal(alpha.code, 'INVALID_ACTIVATION')
+  assert.equal(alpha.childId, childId)
+  assert.equal(env.registry.calls.forget.includes(childId), false)
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  env.events.emit('subagent/end', {
+    runId: 'wrong-run',
+    provider: 'spawn',
+    parentSessionId: env.parent.session.id,
+    id: childId,
+    local: true,
+    stopReason: 'completed',
+  })
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  env.events.emit('subagent/end', {
+    runId: captured.runId,
+    provider: 'spawn',
+    parentSessionId: env.parent.session.id,
+    id: childId,
+    local: true,
+    stopReason: 'completed',
+  })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'))
+  assert.ok(env.registry.inner.lookup(childId))
+  assert.equal(env.events.total(), 0)
+})
+
+test('council: unconfirmed cancellation returns bounded, keeps the real child lock, and releases on end or dispose', async () => {
+  for (const releaseMode of ['matching-end', 'dispose']) {
+    const started = deferred()
+    let captured
+    let childId
+    let disposeCalls = 0
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      councilOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          tools.startEvent()
+          started.resolve()
+          return {
+            childId: spec.childId,
+            result: new Promise(() => {}),
+            dispose() {
+              disposeCalls += 1
+              return new Promise(() => {})
+            },
+          }
+        },
+      },
+    })
+    const controller = new AbortController()
+    const execution = env.council.execute(env.parent, { question: 'unconfirmed cancellation' }, controller.signal)
+    await withTimeout(started.promise, `${releaseMode} council start`)
+    controller.abort()
+    const result = await withTimeout(execution, `${releaseMode} bounded council cancellation`)
+    assert.equal(result.status, 'aborted', releaseMode)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', releaseMode)
+    assert.equal(alpha.started, true, releaseMode)
+    assert.equal(alpha.verifiedTerminal, false, releaseMode)
+    assert.equal(alpha.code, 'CANCEL_CONFIRMATION_FAILED', releaseMode)
+    assert.equal(alpha.childId, childId, releaseMode)
+    assert.equal(disposeCalls, 1, releaseMode)
+    assert.equal(env.registry.calls.forget.includes(childId), false, releaseMode)
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+    if (releaseMode === 'matching-end') {
+      env.events.emit('subagent/end', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+        stopReason: 'aborted',
+      })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    } else {
+      await withTimeout(env.council.dispose(), `${releaseMode} council dispose`)
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    }
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+  }
+})
+
+test('council: invalid activation waits one turn for a late start before deciding to release', async () => {
+  for (const [label, schedule] of [
+    ['timeout', fn => setTimeout(fn, 0)],
+    ['immediate', fn => setImmediate(fn)],
+  ]) {
+    let captured
+    let childId
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          schedule(() => tools.startEvent())
+          return {
+            childId: spec.childId,
+            result: Promise.resolve({ output: [], stopReason: 'completed' }),
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.council.execute(env.parent, {
+      question: `invalid late start ${label}`,
+    }), `invalid late start council ${label}`)
+    assert.equal(result.status, 'failed', label)
+    assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', label)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', label)
+    assert.equal(alpha.code, 'INVALID_ACTIVATION', label)
+    assert.equal(alpha.childId, childId, label)
+    assert.equal(alpha.started, true, label)
+    assert.equal(alpha.verifiedTerminal, false, label)
+    assert.equal(env.registry.calls.forget.includes(childId), false, label)
+    assert.ok(env.registry.inner.lookup(childId), label)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    assert.ok(env.events.total() > 0, label)
+    env.events.emit('subagent/end', {
+      runId: `${captured.runId}-wrong`,
+      provider: 'spawn',
+      parentSessionId: env.parent.session.id,
+      id: childId,
+      local: true,
+      stopReason: 'completed',
+    })
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
+    env.events.emit('subagent/end', {
+      runId: captured.runId,
+      provider: 'spawn',
+      parentSessionId: env.parent.session.id,
+      id: childId,
+      local: true,
+      stopReason: 'completed',
+    })
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, label)
+    assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'), label)
+    assert.equal(env.events.total(), 0, label)
+  }
+})
+
+test('council: invalid activation whose discard is unconfirmed retains the reserved claim and accepts a late start+end', async () => {
+  for (const releaseMode of ['late-end', 'dispose']) {
+    let captured
+    let childId
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          return {
+            childId: 42,
+            result: Promise.resolve({ output: [], stopReason: 'completed' }),
+            dispose() {
+              throw new Error('teardown failed')
+            },
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.council.execute(env.parent, {
+      question: `invalid unconfirmed ${releaseMode}`,
+    }), `invalid unconfirmed council ${releaseMode}`)
+    assert.equal(result.status, 'failed', releaseMode)
+    assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', releaseMode)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', releaseMode)
+    assert.equal(alpha.code, 'INVALID_ACTIVATION', releaseMode)
+    assert.equal(alpha.reason, 'stop-unconfirmed', releaseMode)
+    assert.equal(alpha.childId, childId, releaseMode)
+    assert.equal(alpha.started, true, releaseMode)
+    assert.equal(alpha.verifiedTerminal, false, releaseMode)
+    assert.equal(env.registry.calls.forget.includes(childId), false, releaseMode)
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+    assert.ok(env.events.total() > 0, releaseMode)
+    if (releaseMode === 'late-end') {
+      env.events.emit('subagent/start', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+      })
+      assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+      env.events.emit('subagent/end', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+        stopReason: 'completed',
+      })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'completed'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    } else {
+      await withTimeout(env.council.dispose(), `invalid unconfirmed council dispose ${releaseMode}`)
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    }
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+  }
+})
+
+test('council: unconfirmed cancellation without a start retains the claim and accepts a late start+end', async () => {
+  for (const releaseMode of ['late-end', 'dispose']) {
+    const started = deferred()
+    let captured
+    let childId
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      councilOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          captured = tools
+          started.resolve()
+          return {
+            childId: spec.childId,
+            result: new Promise(() => {}),
+            dispose() {
+              return new Promise(() => {})
+            },
+          }
+        },
+      },
+    })
+    const controller = new AbortController()
+    const execution = env.council.execute(env.parent, {
+      question: `no-start unconfirmed ${releaseMode}`,
+    }, controller.signal)
+    await withTimeout(started.promise, `no-start unconfirmed start ${releaseMode}`)
+    controller.abort()
+    const result = await withTimeout(execution, `no-start unconfirmed council ${releaseMode}`)
+    assert.equal(result.status, 'aborted', releaseMode)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', releaseMode)
+    assert.equal(alpha.code, 'CANCEL_CONFIRMATION_FAILED', releaseMode)
+    assert.equal(alpha.started, true, releaseMode)
+    assert.equal(alpha.verifiedTerminal, false, releaseMode)
+    assert.equal(alpha.childId, childId, releaseMode)
+    assert.equal(env.registry.calls.forget.includes(childId), false, releaseMode)
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', releaseMode)
+    assert.ok(env.events.total() > 0, releaseMode)
+    if (releaseMode === 'late-end') {
+      env.events.emit('subagent/start', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+      })
+      env.events.emit('subagent/end', {
+        runId: captured.runId,
+        provider: 'spawn',
+        parentSessionId: env.parent.session.id,
+        id: childId,
+        local: true,
+        stopReason: 'aborted',
+      })
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    } else {
+      await withTimeout(env.council.dispose(), `no-start unconfirmed council dispose ${releaseMode}`)
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
+      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
+      assert.equal(env.events.total(), 0, releaseMode)
+    }
+    assert.ok(env.registry.inner.lookup(childId), releaseMode)
+  }
+})
+
+test('council: unconfirmed disposal after result rejection, missing stopReason, or unverified evidence retains the lock', async () => {
+  const variants = [
+    {
+      name: 'result-rejected',
+      code: 'ACTIVATION_RESULT_UNVERIFIED',
+      result: () => Promise.reject(new Error('activation result rejected')),
+    },
+    {
+      name: 'no-stop-reason',
+      code: 'RESULT_UNVERIFIED',
+      result: () => Promise.resolve({ output: [{ type: 'text', text: 'RAW' }] }),
+    },
+    {
+      name: 'evidence-unverified',
+      code: 'TERMINAL_UNVERIFIED',
+      result: () => Promise.resolve({
+        output: [{ type: 'text', text: 'RAW' }],
+        stopReason: 'completed',
+      }),
+    },
+  ]
+  for (const variant of variants) {
+    let childId
+    const env = environment({
+      config: councilSnapshot({
+        useMain: true,
+        synthesizer: null,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+          tools.manual()
+          childId = spec.childId
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            result: variant.result(),
+            dispose() {
+              throw new Error('teardown failed')
+            },
+          }
+        },
+      },
+    })
+    const result = await withTimeout(env.council.execute(env.parent, {
+      question: `unconfirmed stop ${variant.name}`,
+    }), `unconfirmed stop council ${variant.name}`)
+    assert.equal(result.status, 'failed', variant.name)
+    assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', variant.name)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.status, 'unverified', variant.name)
+    assert.equal(alpha.code, variant.code, variant.name)
+    assert.equal(alpha.reason, 'stop-unconfirmed', variant.name)
+    assert.equal(alpha.childId, childId, variant.name)
+    assert.equal(alpha.started, true, variant.name)
+    assert.equal(alpha.verifiedTerminal, false, variant.name)
+    assert.equal(env.registry.calls.forget.includes(childId), false, variant.name)
+    assert.ok(env.registry.inner.lookup(childId), variant.name)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', variant.name)
+    assert.ok(env.events.total() > 0, variant.name)
+    await withTimeout(env.council.dispose(), `unconfirmed stop council dispose ${variant.name}`)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, variant.name)
+    assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), variant.name)
+    assert.equal(env.events.total(), 0, variant.name)
+  }
+})
+
+test('council dispose waits for an active seat that enters retention after abort and then releases it', async () => {
+  const started = deferred()
+  let childId
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    councilOptions: { cancelGraceMs: 30 },
+    host: {
+      start(spec, tools) {
+        const text = spec.prompt[0].text
+        if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+        tools.manual()
+        childId = spec.childId
+        tools.startEvent()
+        started.resolve()
+        return {
+          childId: spec.childId,
+          result: new Promise(() => {}),
+          dispose() {
+            return new Promise(() => {})
+          },
+        }
+      },
+    },
+  })
+  const execution = env.council.execute(env.parent, { question: 'council dispose race' })
+  await withTimeout(started.promise, 'council dispose race start')
+  const shutdown = env.council.dispose()
+  let shutdownSettled = false
+  void shutdown.then(() => { shutdownSettled = true })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(shutdownSettled, false, 'council dispose must wait for the active seat to settle')
+  const result = await withTimeout(execution, 'council dispose race execution')
+  assert.equal(result.status, 'aborted')
+  await withTimeout(shutdown, 'council dispose race shutdown')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.events.total(), 0)
+  assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
+  assert.ok(env.registry.inner.lookup(childId))
 })

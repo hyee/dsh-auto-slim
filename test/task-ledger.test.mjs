@@ -8,12 +8,19 @@
 // mutating memory when persistence fails. A `medium` survives close/reopen so
 // "restart" tests exercise real record round-trips. No host, backend, or real
 // session is touched.
+//
+// Limits of this fixture: it records the requested layout (now `per-record`)
+// but keeps the medium in one record map rather than separate on-disk files. It
+// does NOT simulate the host's legacy single-file bootstrap or on-disk file
+// naming; those real-host migration paths still need a host probe. Delete is
+// optional/failable here to test cleanup fault isolation without a real disk.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import {
   MAX_ATTEMPTS_PER_TASK,
   MAX_LOCAL_FAILED_TASKS,
+  MAX_RETAINED_TASKS,
   TASK_LEDGER_DOMAIN,
   createTaskLedger,
   getTaskLedger,
@@ -47,8 +54,18 @@ function createStorage(medium = createMedium()) {
     rejectReads: false,
     /** Number of successful puts allowed before the next put rejects. */
     failPutAfter: null,
+    /** When set, every put rejects with this error (or the error returned by this function). */
+    failPutWith: null,
     /** Optional async hook (key, storedRecord) awaited before a validated put commits. */
     beforePut: null,
+    /** When set, every delete rejects with this error (or the error returned by this function). */
+    failDeleteWith: null,
+    /** Optional async hook (key) awaited before a validated delete commits. */
+    beforeDelete: null,
+    /** When true, table handles omit delete entirely (optional host capability). */
+    omitDelete: false,
+    /** Keys passed to delete, including calls that were rejected. */
+    deleteCalls: [],
     opens: [],
   }
 
@@ -58,7 +75,7 @@ function createStorage(medium = createMedium()) {
       if (control.rejectOpen) throw new Error('storage open failed')
       assert.equal(spec.name, DOMAIN)
       assert.equal(spec.version, 1)
-      assert.equal(spec.layout, 'single')
+      assert.equal(spec.layout, 'per-record')
       assert.equal(spec.invalidRecords, undefined, 'corrupt records must reject the open, never be skipped')
       assert.deepEqual(Object.keys(spec.tables), [TABLE])
       if (open.has(spec.name)) {
@@ -93,7 +110,7 @@ function createStorage(medium = createMedium()) {
           const records = tables.get(name)
           if (records === undefined) throw new Error(`no table ${name}`)
           const tableSpec = spec.tables[name]
-          return {
+          const handle = {
             get(key) {
               if (closed) {
                 const error = new Error('domain closed')
@@ -115,6 +132,12 @@ function createStorage(medium = createMedium()) {
                   return Promise.reject(new Error('storage write failed'))
                 }
                 control.failPutAfter -= 1
+              }
+              if (control.failPutWith !== null) {
+                const failure = typeof control.failPutWith === 'function'
+                  ? control.failPutWith(key, value)
+                  : control.failPutWith
+                return Promise.reject(failure)
               }
               let stored
               try {
@@ -154,9 +177,47 @@ function createStorage(medium = createMedium()) {
               return Promise.resolve()
             },
             delete(key) {
-              records.delete(key)
-              medium.tables.get(name)?.delete(key)
-              return Promise.resolve(true)
+              control.deleteCalls.push(key)
+              if (closed) {
+                const error = new Error('domain closed')
+                error.code = 'closed'
+                return Promise.reject(error)
+              }
+              if (control.failDeleteWith !== null) {
+                let failure
+                try {
+                  failure = typeof control.failDeleteWith === 'function'
+                    ? control.failDeleteWith(key)
+                    : control.failDeleteWith
+                } catch (error) {
+                  return Promise.reject(error)
+                }
+                return Promise.reject(failure)
+              }
+              let gate
+              if (typeof control.beforeDelete === 'function') {
+                try {
+                  gate = control.beforeDelete(key)
+                } catch (error) {
+                  return Promise.reject(error)
+                }
+              }
+              const commit = () => {
+                if (closed) {
+                  const error = new Error('domain closed')
+                  error.code = 'closed'
+                  throw error
+                }
+                const existed = records.delete(key)
+                medium.tables.get(name)?.delete(key)
+                return existed
+              }
+              if (gate !== null && typeof gate === 'object' && typeof gate.then === 'function') {
+                return Promise.resolve(gate).then(commit, error => {
+                  throw error
+                })
+              }
+              return Promise.resolve(commit())
             },
             entries() {
               return records.entries()
@@ -168,6 +229,8 @@ function createStorage(medium = createMedium()) {
               return records.size
             },
           }
+          if (control.omitDelete) delete handle.delete
+          return handle
         },
         async close() {
           closed = true
@@ -414,7 +477,7 @@ test('judgeOnce validates judge output, caches a negative judgement, and never p
   await ledger.close()
 })
 
-test('storage failures fail closed: no judge invocation, no memory fallback, and persistent refusal', async () => {
+test('storage failures fail closed: no judge invocation, no memory fallback, and only unrecoverable failures persist', async () => {
   {
     const storage = createStorage()
     storage.control.rejectOpen = true
@@ -448,14 +511,15 @@ test('storage failures fail closed: no judge invocation, no memory fallback, and
     })
     assert.deepEqual(result, { ok: false, reason: 'persistence' })
     assert.equal(calls, 0)
-    assert.equal(ledger.failed, true)
+    // An ordinary write failure refuses only this operation; it is not a
+    // permanent ledger failure, and the unconfirmed claim was not recorded.
+    assert.equal(ledger.failed, false)
     assert.equal(recordOf(storage, 'claim-fail'), undefined)
-    const later = await ledger.judgeOnce({ taskId: 'claim-fail', revision: 2 }, async () => {
-      calls += 1
-      return { ok: true, effort: 'high' }
+    assert.deepEqual(await ledger.beginAttempt({ taskId: 'claim-fail', requestId: 'r-fail' }), {
+      ok: true,
+      attemptId: 'a1',
     })
-    assert.deepEqual(later, { ok: false, reason: 'persistence' })
-    assert.equal(calls, 0)
+    assert.equal(ledger.failed, false)
     await ledger.close()
   }
   {
@@ -501,6 +565,266 @@ test('storage failures fail closed: no judge invocation, no memory fallback, and
     assert.equal(calls, 1)
     await ledger.close()
   }
+})
+
+test('an ordinary put failure refuses only that operation and every ledger operation recovers afterwards', async () => {
+  const storage = createStorage()
+  const events = []
+  const progressEvents = []
+  const ledger = createTaskLedger(ctxFor(storage), {
+    recordEvent: event => events.push(event),
+    onProgress: event => progressEvents.push(event),
+  })
+
+  // One attempt exists before the fault so observe can exercise a real transition.
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-observe', requestId: 'r-observe' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'task-observe', attemptId: 'a1', state: 'admitted' }), true)
+  events.length = 0
+  progressEvents.length = 0
+
+  storage.control.failPutWith = new Error('disk temporarily unavailable')
+  let judgeCalls = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-judge', revision: 1 }, async () => {
+    judgeCalls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'persistence' })
+  assert.equal(judgeCalls, 0)
+  assert.equal(recordOf(storage, 'task-judge'), undefined)
+  assert.equal(ledger.failed, false)
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-begin', requestId: 'r-begin' }), {
+    ok: false,
+    reason: 'persistence',
+  })
+  assert.equal(recordOf(storage, 'task-begin'), undefined)
+  assert.equal(ledger.failed, false)
+
+  assert.equal(await ledger.observe({
+    taskId: 'task-observe', attemptId: 'a1', state: 'dispatched', childId: 'child-observe',
+  }), false)
+  assert.equal(recordOf(storage, 'task-observe').attempts[0].state, 'admitted')
+  assert.equal(recordOf(storage, 'task-observe').attempts[0].childId, undefined)
+  assert.equal(ledger.failed, false)
+
+  // The failed calls kept their conservative outcomes and emitted only refusal facts.
+  assert.equal(judgeCalls, 0)
+  assert.equal(events.some(event => event.type === 'auto.judge.used' && event.taskId === 'task-judge'), false)
+  assert.ok(events.some(event => event.type === 'auto.judge.skipped'
+    && event.taskId === 'task-judge' && event.reason === 'persistence'))
+  assert.equal(events.some(event => event.type === 'task.recorded' && event.taskId === 'task-begin'), false)
+  assert.equal(events.some(event => event.type === 'dispatch.gated' && event.taskId === 'task-begin'), true)
+  assert.equal(progressEvents.some(event => event.type === 'attempt.write-failure'
+    && event.taskId === 'task-observe' && event.cause === 'persistence'), true)
+  assert.equal(events.some(event => event.type === 'child.started'), false)
+
+  // With the fault gone, all three entry points proceed and persist normally.
+  storage.control.failPutWith = null
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-judge', revision: 2 }, async () => {
+    judgeCalls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: true, effort: 'high' })
+  assert.equal(judgeCalls, 1)
+  assert.equal(recordOf(storage, 'task-judge').judgement.status, 'done')
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-begin', requestId: 'r-begin' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(recordOf(storage, 'task-begin').attemptSeq, 1)
+
+  assert.equal(await ledger.observe({
+    taskId: 'task-observe', attemptId: 'a1', state: 'dispatched', childId: 'child-observe',
+  }), true)
+  assert.equal(recordOf(storage, 'task-observe').attempts[0].state, 'dispatched')
+  assert.equal(recordOf(storage, 'task-observe').attempts[0].childId, 'child-observe')
+  assert.equal(ledger.failed, false)
+  assert.equal(ledger.mode, 'persistent')
+  assert.equal(ledger.degraded, false)
+  await ledger.close()
+})
+
+test('a transient put failure after judging leaves the pending claim and never re-judges', async () => {
+  const medium = createMedium()
+  const storage = createStorage(medium)
+  const ledger = createTaskLedger(ctxFor(storage))
+  let calls = 0
+  // The pending claim commits, then the result write fails once.
+  storage.control.failPutAfter = 1
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-result-transient', revision: 1 }, async () => {
+    calls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'persistence' })
+  assert.equal(calls, 1)
+  assert.equal(recordOf(storage, 'task-result-transient').judgement.status, 'pending')
+  assert.equal(ledger.failed, false)
+
+  // The ledger stays usable for unrelated work once the fault stops.
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-result-other', revision: 1 }, async () => ({
+    ok: false,
+    reason: 'timeout',
+  })), { ok: false, reason: 'timeout' })
+  assert.equal(recordOf(storage, 'task-result-other').judgement.status, 'done')
+
+  // The unconfirmed result is never re-judged: the durable pending claim still fences it.
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-result-transient', revision: 2 }, async () => {
+    calls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'judge-pending' })
+  assert.equal(calls, 1)
+  assert.equal(recordOf(storage, 'task-result-transient').judgement.status, 'pending')
+  await ledger.close()
+})
+
+test('unknown-state quarantines the ledger permanently while unknown errors only refuse their own call', async () => {
+  const storage = createStorage()
+  const progressEvents = []
+  const ledger = createTaskLedger(ctxFor(storage), { onProgress: event => progressEvents.push(event) })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-quarantine', requestId: 'r1' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'task-quarantine', attemptId: 'a1', state: 'admitted' }), true)
+
+  // Message text, unknown codes, wrong-case codes and non-string codes prove nothing.
+  const unknownErrors = [
+    new Error('unknown-state'),
+    Object.assign(new Error('disk io'), { code: 'EIO' }),
+    Object.assign(new Error('other'), { code: 'UNKNOWN_STATE' }),
+    Object.assign(new Error('numeric'), { code: 1 }),
+    Object.assign(new Error('null code'), { code: null }),
+    Object.defineProperty(new Error('throwing code getter'), 'code', {
+      get() {
+        throw new Error('code access failed')
+      },
+    }),
+    'unknown-state',
+  ]
+  for (const [index, error] of unknownErrors.entries()) {
+    storage.control.failPutWith = error
+    assert.equal(await ledger.observe({
+      taskId: 'task-quarantine', attemptId: 'a1', state: 'dispatched', childId: `child-${index}`,
+    }), false)
+    assert.equal(ledger.failed, false)
+    assert.equal(recordOf(storage, 'task-quarantine').attempts[0].state, 'admitted')
+  }
+  storage.control.failPutWith = null
+  assert.equal(await ledger.observe({
+    taskId: 'task-quarantine', attemptId: 'a1', state: 'dispatched', childId: 'child-ok',
+  }), true)
+  assert.equal(recordOf(storage, 'task-quarantine').attempts[0].childId, 'child-ok')
+
+  // The host's quarantine code permanently poisons this ledger instance.
+  storage.control.failPutWith = Object.assign(new Error('backend state is unknown'), { code: 'unknown-state' })
+  assert.equal(await ledger.observe({
+    taskId: 'task-quarantine', attemptId: 'a1', state: 'running',
+  }), false)
+  assert.equal(ledger.failed, true)
+  assert.equal(recordOf(storage, 'task-quarantine').attempts[0].state, 'dispatched')
+  assert.equal(progressEvents.at(-1).type, 'attempt.write-failure')
+  assert.equal(progressEvents.at(-1).cause, 'persistence')
+
+  // Withdrawing the injected error changes nothing: the domain cannot be trusted.
+  storage.control.failPutWith = null
+  let calls = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-quarantined-judge', revision: 1 }, async () => {
+    calls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'persistence' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-quarantined-begin', requestId: 'r2' }), {
+    ok: false,
+    reason: 'persistence',
+  })
+  assert.equal(await ledger.observe({
+    taskId: 'task-quarantine', attemptId: 'a1', state: 'running',
+  }), false)
+  assert.equal(calls, 0)
+  assert.equal(recordOf(storage, 'task-quarantined-judge'), undefined)
+  assert.equal(recordOf(storage, 'task-quarantined-begin'), undefined)
+  assert.equal(ledger.failed, true)
+  await ledger.close()
+
+  // unknown-state on the judge claim path is equally permanent.
+  const claimStorage = createStorage()
+  const claimLedger = createTaskLedger(ctxFor(claimStorage))
+  claimStorage.control.failPutWith = Object.assign(new Error('poisoned'), { code: 'unknown-state' })
+  assert.deepEqual(await claimLedger.judgeOnce({ taskId: 'task-claim-quarantine', revision: 1 }, async () => {
+    throw new Error('must not judge')
+  }), { ok: false, reason: 'persistence' })
+  claimStorage.control.failPutWith = null
+  assert.equal(claimLedger.failed, true)
+  assert.deepEqual(await claimLedger.beginAttempt({ taskId: 'task-claim-quarantine', requestId: 'r3' }), {
+    ok: false,
+    reason: 'persistence',
+  })
+  await claimLedger.close()
+})
+
+test('a closed domain refuses conservatively with closed semantics and never recovers as ordinary persistence', async () => {
+  const storage = createStorage()
+  const events = []
+  const progressEvents = []
+  const ledger = createTaskLedger(ctxFor(storage), {
+    recordEvent: event => events.push(event),
+    onProgress: event => progressEvents.push(event),
+  })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-domain-closed', requestId: 'r1' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'task-domain-closed', attemptId: 'a1', state: 'admitted' }), true)
+
+  storage.control.failPutWith = Object.assign(new Error('domain closed'), { code: 'closed' })
+  assert.equal(await ledger.observe({
+    taskId: 'task-domain-closed', attemptId: 'a1', state: 'dispatched', childId: 'child-c',
+  }), false)
+  assert.equal(progressEvents.at(-1).type, 'attempt.write-failure')
+  assert.equal(progressEvents.at(-1).cause, 'closed')
+  assert.equal(recordOf(storage, 'task-domain-closed').attempts[0].state, 'admitted')
+
+  // The error disappears, but a closed domain must not be mistaken for transient recovery.
+  storage.control.failPutWith = null
+  let calls = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-closed-judge', revision: 1 }, async () => {
+    calls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'closed' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-closed-begin', requestId: 'r2' }), {
+    ok: false,
+    reason: 'closed',
+  })
+  assert.equal(await ledger.observe({
+    taskId: 'task-domain-closed', attemptId: 'a1', state: 'dispatched', childId: 'child-c',
+  }), false)
+  assert.equal(calls, 0)
+  assert.equal(recordOf(storage, 'task-closed-judge'), undefined)
+  assert.equal(recordOf(storage, 'task-closed-begin'), undefined)
+  assert.equal(recordOf(storage, 'task-domain-closed').attempts[0].state, 'admitted')
+  assert.equal(events.some(event => event.type === 'task.recorded'
+    && event.taskId === 'task-closed-begin'), false)
+  assert.ok(progressEvents.some(event => event.type === 'attempt.gate'
+    && event.taskId === 'task-closed-begin' && event.reason === 'closed'))
+  assert.equal(progressEvents.some(event => event.type === 'attempt.write-failure'
+    && event.taskId === 'task-domain-closed' && event.cause === 'closed'), true)
+
+  // Explicit close still releases the singleton cleanly.
+  await ledger.close()
+  assert.equal(getTaskLedger(ctxFor(storage)), undefined)
+
+  // closed on the judge claim path is reported as closed and stays closed.
+  const claimStorage = createStorage()
+  const claimLedger = createTaskLedger(ctxFor(claimStorage))
+  claimStorage.control.failPutWith = Object.assign(new Error('domain closed'), { code: 'closed' })
+  assert.deepEqual(await claimLedger.judgeOnce({ taskId: 'task-claim-closed', revision: 1 }, async () => {
+    throw new Error('must not judge')
+  }), { ok: false, reason: 'closed' })
+  claimStorage.control.failPutWith = null
+  assert.deepEqual(await claimLedger.judgeOnce({ taskId: 'task-claim-closed', revision: 2 }, async () => {
+    throw new Error('must not judge')
+  }), { ok: false, reason: 'closed' })
+  await claimLedger.close()
 })
 
 function withoutAt(event) {
@@ -1172,7 +1496,15 @@ test('private progress failures, gate refusals and reopen facts are emitted with
     type: 'attempt.gate', taskId: 'task-persist', parentId: 'p2', role: 'fixer',
     reason: 'persistence', nextAttempt: 1,
   }])
-  assert.equal(ledger.failed, true)
+  assert.equal(ledger.failed, false)
+  // The failed write was operation-local: once the fault is gone the request can proceed.
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'task-persist', requestId: 'r1', parentId: 'p2', role: 'fixer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.deepEqual(progressEvents.slice(1), [{
+    type: 'attempt.begin', taskId: 'task-persist', attemptId: 'a1', attempt: 1,
+    parentId: 'p2', role: 'fixer', retry: false, continuation: false,
+  }])
   await ledger.close()
 
   // Observation persistence failure (no child yet and after a recorded child).
@@ -1497,5 +1829,486 @@ test('same-process failed-attempt retry memory is bounded and evicts oldest cons
   assert.deepEqual(await ledger.beginAttempt({
     taskId: latestTask, requestId: `r-${MAX_LOCAL_FAILED_TASKS}`, retry: true,
   }), { ok: true, attemptId: 'a2' })
+  await ledger.close()
+})
+
+test('the ledger opens its domain with the per-record layout', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'layout-task', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(storage.control.opens, [{
+    name: TASK_LEDGER_DOMAIN,
+    version: 1,
+    layout: 'per-record',
+  }])
+  await ledger.close()
+})
+
+test('unsafe, overlong, and ordinary taskIds map to deterministic host-safe keys and round-trip across restart', async () => {
+  const medium = createMedium()
+  const storage = createStorage(medium)
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 0 })
+  const unsafe = 'task/with: unsafe\\id 雪'
+  const longSafe = 'z'.repeat(300)
+  const ordinary = 'task-safe_01'
+  const keyFor = taskId => `t_${createHash('sha256').update(taskId).digest('hex')}`
+  const unsafeKey = keyFor(unsafe)
+  const longKey = keyFor(longSafe)
+  assert.match(unsafeKey, /^t_[0-9a-f]{64}$/)
+  assert.match(longKey, /^t_[0-9a-f]{64}$/)
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: unsafe, requestId: 'r/unsafe:1' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: unsafe, attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: unsafe, attemptId: 'a1', state: 'dispatched', childId: 'child:unsafe/1',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: unsafe, attemptId: 'a1', state: 'succeeded' }), true)
+  assert.deepEqual(await ledger.judgeOnce({ taskId: unsafe, revision: 2 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: ordinary, revision: 1 }, async () => ({
+    ok: false, reason: 'timeout',
+  })), { ok: false, reason: 'timeout' })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: longSafe, revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+
+  const table = storage.facility.get(DOMAIN).table(TABLE)
+  const keys = [...table.keys()]
+  assert.deepEqual(keys.slice().sort(), [ordinary, unsafeKey, longKey].sort())
+  assert.equal(table.get(unsafe), undefined, 'unsafe raw taskId is never used as a key')
+  assert.equal(table.get(longSafe), undefined, 'overlong safe text is hashed instead of becoming a file name')
+  assert.equal(table.get(ordinary).taskId, ordinary, 'short safe taskIds keep the legacy raw key')
+  const storedUnsafe = table.get(unsafeKey)
+  assert.equal(storedUnsafe.taskId, unsafe, 'record preserves the original taskId')
+  assert.equal(storedUnsafe.attemptSeq, 1)
+  assert.equal(storedUnsafe.attempts[0].state, 'succeeded')
+  assert.equal(storedUnsafe.attempts[0].childId, 'child:unsafe/1')
+  assert.deepEqual(storedUnsafe.judgement, {
+    status: 'done', revision: 2, outcome: { ok: true, effort: 'high' },
+  })
+  assert.equal(table.get(longKey).taskId, longSafe)
+  assert.equal(table.get(ordinary).judgement.status, 'done')
+  for (const key of keys) assert.match(key, /^[A-Za-z0-9_-]+$/)
+  await ledger.close()
+
+  const next = createStorage(medium)
+  const reopened = createTaskLedger(ctxFor(next), { maxRetainedTasks: 0 })
+  let calls = 0
+  const forbiddenJudge = async () => {
+    calls += 1
+    throw new Error('cached judgement must not be recomputed')
+  }
+  assert.deepEqual(await reopened.judgeOnce({ taskId: unsafe, revision: 9 }, forbiddenJudge), {
+    ok: true, effort: 'high',
+  })
+  assert.deepEqual(await reopened.judgeOnce({ taskId: ordinary, revision: 9 }, forbiddenJudge), {
+    ok: false, reason: 'timeout',
+  })
+  assert.deepEqual(await reopened.judgeOnce({ taskId: longSafe, revision: 9 }, forbiddenJudge), {
+    ok: true, effort: 'low',
+  })
+  assert.equal(calls, 0)
+  assert.deepEqual(await reopened.beginAttempt({
+    taskId: unsafe, requestId: 'r-cont', continuation: true,
+  }), { ok: true, attemptId: 'a2' })
+  const continued = recordOf(next, unsafeKey)
+  assert.equal(continued.taskId, unsafe)
+  assert.equal(continued.attemptSeq, 2)
+  assert.equal(continued.attempts[0].state, 'succeeded')
+  assert.equal(continued.attempts[1].state, 'planned')
+  assert.deepEqual([...next.facility.get(DOMAIN).table(TABLE).keys()].sort(), [ordinary, unsafeKey, longKey].sort())
+  await reopened.close()
+})
+
+test('maxRetainedTasks defaults to 2048, rejects invalid values, and zero disables cleanup', async () => {
+  assert.equal(MAX_RETAINED_TASKS, 2048)
+  for (const invalid of [-1, 1.5, NaN, Infinity, '2', null]) {
+    assert.throws(() => createTaskLedger({}, { maxRetainedTasks: invalid }), TypeError)
+  }
+  const ledger = createTaskLedger({}, { maxRetainedTasks: 0 })
+  for (const taskId of ['zero-1', 'zero-2', 'zero-3']) {
+    assert.deepEqual(await ledger.judgeOnce({ taskId, revision: 1 }, async () => ({
+      ok: true, effort: 'low',
+    })), { ok: true, effort: 'low' })
+  }
+  let calls = 0
+  for (const taskId of ['zero-1', 'zero-2', 'zero-3']) {
+    assert.deepEqual(await ledger.judgeOnce({ taskId, revision: 2 }, async () => {
+      calls += 1
+      return { ok: true, effort: 'high' }
+    }), { ok: true, effort: 'low' })
+  }
+  assert.equal(calls, 0, 'zero keeps every completed record so all judgements stay cached')
+  await ledger.close()
+})
+
+test('memory mode retention uses the in-memory table delete path', async () => {
+  const ledger = createTaskLedger({}, { maxRetainedTasks: 1 })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'mem-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'mem-2', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  let calls = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'mem-2', revision: 2 }, async () => {
+    calls += 1
+    return { ok: false, reason: 'timeout' }
+  }), { ok: true, effort: 'high' })
+  assert.equal(calls, 0, 'newest completed record is retained')
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'mem-1', revision: 2 }, async () => {
+    calls += 1
+    return { ok: false, reason: 'rerun' }
+  }), { ok: false, reason: 'rerun' })
+  assert.equal(calls, 1, 'oldest completed record was deleted from memory')
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'mem-1', revision: 3 }, async () => {
+    calls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'rerun' })
+  assert.equal(calls, 1)
+  await ledger.close()
+})
+
+test('bounded retention deletes oldest completed records and preserves active, unreconciled, and retryable failed tasks', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 2 })
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'active-task', requestId: 'r-active' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'active-task', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'active-task', attemptId: 'a1', state: 'dispatched', childId: 'child-active',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'active-task', attemptId: 'a1', state: 'running' }), true)
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'unreconciled-task', requestId: 'r-unrec' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'unreconciled-task', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'unreconciled-task', attemptId: 'a1', state: 'unreconciled',
+  }), true)
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'planned-task', requestId: 'r-planned' }), {
+    ok: true, attemptId: 'a1',
+  })
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'retryable-failed', requestId: 'r-fail' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({
+    taskId: 'retryable-failed', attemptId: 'a1', state: 'failed', reason: 'pre-dispatch',
+  }), true)
+
+  // A final done judgement with no attempts is a completed task.
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'done-1', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.notEqual(recordOf(storage, 'done-1'), undefined)
+
+  // A terminal succeeded attempt is a completed task.
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'done-2', requestId: 'r-done-2' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'done-2', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'done-2', attemptId: 'a1', state: 'dispatched', childId: 'child-done-2',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'done-2', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.notEqual(recordOf(storage, 'done-1'), undefined)
+  assert.notEqual(recordOf(storage, 'done-2'), undefined)
+
+  // A final failed judgement is completed too; this third completion evicts the oldest.
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'done-3', revision: 1 }, async () => ({
+    ok: false, reason: 'SECRET invalid reason',
+  })), { ok: false, reason: 'judge-invalid' })
+  assert.equal(recordOf(storage, 'done-1'), undefined, 'oldest completed record was evicted')
+  for (const taskId of ['done-2', 'done-3']) assert.notEqual(recordOf(storage, taskId), undefined)
+  assert.deepEqual(storage.control.deleteCalls, ['done-1'])
+  assert.equal(recordOf(storage, 'done-3').judgement.status, 'failed')
+
+  // Protected records survive even while completions exceed the cap.
+  assert.equal(recordOf(storage, 'active-task').attempts[0].state, 'running')
+  assert.equal(recordOf(storage, 'unreconciled-task').attempts[0].state, 'unreconciled')
+  assert.equal(recordOf(storage, 'planned-task').attempts[0].state, 'planned')
+  assert.equal(recordOf(storage, 'retryable-failed').attempts[0].state, 'failed')
+
+  // Starting a new attempt removes a previously completed task from the cleanup queue.
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'done-2', requestId: 'r-done-2-next', continuation: true,
+  }), { ok: true, attemptId: 'a2' })
+  assert.equal(recordOf(storage, 'done-2').attempts[1].state, 'planned')
+
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'done-4', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.notEqual(recordOf(storage, 'done-3'), undefined, 'active continuation freed a retention slot')
+  assert.notEqual(recordOf(storage, 'done-4'), undefined)
+
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'done-5', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.equal(recordOf(storage, 'done-3'), undefined, 'next overflow evicts the next-oldest completion')
+  assert.notEqual(recordOf(storage, 'done-4'), undefined)
+  assert.notEqual(recordOf(storage, 'done-5'), undefined)
+  assert.equal(recordOf(storage, 'done-2').attemptSeq, 2, 'a task starting a new attempt is never deleted')
+  assert.equal(recordOf(storage, 'done-2').attempts[1].state, 'planned')
+
+  // The locally retryable failure was never evicted, so its retry still starts a second attempt.
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'retryable-failed', requestId: 'r-fail', retry: true,
+  }), { ok: true, attemptId: 'a2' })
+  assert.equal(recordOf(storage, 'retryable-failed').attempts[1].state, 'planned')
+
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'done-6', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.equal(recordOf(storage, 'done-4'), undefined)
+  assert.notEqual(recordOf(storage, 'done-5'), undefined)
+  assert.notEqual(recordOf(storage, 'done-6'), undefined)
+  assert.equal(recordOf(storage, 'active-task').attempts[0].state, 'running')
+  assert.equal(recordOf(storage, 'unreconciled-task').attempts[0].state, 'unreconciled')
+  assert.equal(recordOf(storage, 'planned-task').attempts[0].state, 'planned')
+  assert.equal(recordOf(storage, 'retryable-failed').attemptSeq, 2)
+  assert.equal(recordOf(storage, 'done-2').attemptSeq, 2)
+  assert.deepEqual(storage.control.deleteCalls, ['done-1', 'done-3', 'done-4'])
+  assert.equal(ledger.failed, false)
+  await ledger.close()
+})
+
+test('reopening enforces maxRetainedTasks over recovered terminal records while keeping active ones', async () => {
+  const medium = createMedium()
+  const first = createStorage(medium)
+  const ledger = createTaskLedger(ctxFor(first))
+
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'rec-done-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'rec-failed-1', requestId: 'r-f' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({
+    taskId: 'rec-failed-1', attemptId: 'a1', state: 'failed', reason: 'pre-dispatch',
+  }), true)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'rec-active', requestId: 'r-a' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'rec-active', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'rec-active', attemptId: 'a1', state: 'dispatched', childId: 'child-rec-active',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'rec-active', attemptId: 'a1', state: 'running' }), true)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'rec-unreconciled', requestId: 'r-u' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'rec-unreconciled', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'rec-unreconciled', attemptId: 'a1', state: 'unreconciled',
+  }), true)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'rec-done-2', requestId: 'r-d2' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'rec-done-2', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'rec-done-2', attemptId: 'a1', state: 'dispatched', childId: 'child-rec-done-2',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'rec-done-2', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'rec-judged-failed', revision: 1 }, async () => ({
+    ok: false, reason: 'not a short code',
+  })), { ok: false, reason: 'judge-invalid' })
+  assert.equal(recordOf(first, 'rec-failed-1').attempts[0].state, 'failed')
+  await ledger.close()
+
+  const second = createStorage(medium)
+  const reopened = createTaskLedger(ctxFor(second), { maxRetainedTasks: 2 })
+  assert.deepEqual(await reopened.judgeOnce({ taskId: 'rec-trigger-new', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.deepEqual(second.control.deleteCalls, ['rec-done-1', 'rec-failed-1', 'rec-done-2'])
+  assert.equal(recordOf(second, 'rec-done-1'), undefined)
+  assert.equal(recordOf(second, 'rec-failed-1'), undefined, 'previous-process failures are no longer locally retryable')
+  assert.equal(recordOf(second, 'rec-done-2'), undefined)
+  assert.notEqual(recordOf(second, 'rec-judged-failed'), undefined)
+  assert.equal(recordOf(second, 'rec-judged-failed').judgement.status, 'failed')
+  assert.notEqual(recordOf(second, 'rec-trigger-new'), undefined)
+  assert.equal(recordOf(second, 'rec-active').attempts[0].state, 'running')
+  assert.equal(recordOf(second, 'rec-unreconciled').attempts[0].state, 'unreconciled')
+  assert.equal(reopened.failed, false)
+  await reopened.close()
+})
+
+test('missing table delete leaves retention best-effort without breaking primary results', async () => {
+  const storage = createStorage()
+  storage.control.omitDelete = true
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'nodelete-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'nodelete-2', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'nodelete-active', requestId: 'r' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'nodelete-active', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'nodelete-active', attemptId: 'a1', state: 'dispatched', childId: 'child-nodelete',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'nodelete-active', attemptId: 'a1', state: 'running' }), true)
+  assert.notEqual(recordOf(storage, 'nodelete-1'), undefined)
+  assert.notEqual(recordOf(storage, 'nodelete-2'), undefined)
+  assert.equal(recordOf(storage, 'nodelete-active').attempts[0].state, 'running')
+  assert.deepEqual(storage.control.deleteCalls, [])
+  assert.equal(ledger.failed, false)
+  assert.equal(ledger.mode, 'persistent')
+  await ledger.close()
+})
+
+test('delete failures never falsify a successful observe and unknown-state or closed still classify conservatively', async () => {
+  // Ordinary/transient delete failure: observe remains true and ledger stays usable.
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'del-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'del-2', requestId: 'r-del-2' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'del-2', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'del-2', attemptId: 'a1', state: 'dispatched', childId: 'child-del-2',
+  }), true)
+  storage.control.failDeleteWith = new Error('delete temporarily failed')
+  assert.equal(await ledger.observe({ taskId: 'del-2', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.equal(ledger.failed, false)
+  assert.equal(recordOf(storage, 'del-2').attempts[0].state, 'succeeded')
+  assert.notEqual(recordOf(storage, 'del-1'), undefined)
+  assert.deepEqual(storage.control.deleteCalls, ['del-1'])
+
+  storage.control.failDeleteWith = null
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'del-3', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.equal(recordOf(storage, 'del-1'), undefined, 'transient failure candidate is retried on a later tick')
+  assert.equal(recordOf(storage, 'del-2'), undefined)
+  assert.notEqual(recordOf(storage, 'del-3'), undefined)
+  assert.deepEqual(storage.control.deleteCalls, ['del-1', 'del-1', 'del-2'])
+  assert.equal(ledger.failed, false)
+  await ledger.close()
+
+  // unknown-state from delete: the already-committed judge result is still reported,
+  // while the ledger conservatively quarantines afterwards.
+  const unknownStorage = createStorage()
+  const unknownLedger = createTaskLedger(ctxFor(unknownStorage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await unknownLedger.judgeOnce({ taskId: 'unkdel-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  unknownStorage.control.failDeleteWith = Object.assign(new Error('delete state unknown'), {
+    code: 'unknown-state',
+  })
+  assert.deepEqual(await unknownLedger.judgeOnce({ taskId: 'unkdel-2', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: true, effort: 'high' })
+  assert.equal(unknownLedger.failed, true)
+  assert.notEqual(recordOf(unknownStorage, 'unkdel-1'), undefined)
+  assert.equal(recordOf(unknownStorage, 'unkdel-2').judgement.status, 'done')
+  unknownStorage.control.failDeleteWith = null
+  assert.deepEqual(await unknownLedger.judgeOnce({ taskId: 'unkdel-3', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: false, reason: 'persistence' })
+  assert.equal(recordOf(unknownStorage, 'unkdel-3'), undefined)
+  await unknownLedger.close()
+
+  // closed from delete: observe stays true, then later operations report closed.
+  const closedStorage = createStorage()
+  const closedLedger = createTaskLedger(ctxFor(closedStorage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await closedLedger.judgeOnce({ taskId: 'clsdel-1', revision: 1 }, async () => ({
+    ok: true, effort: 'low',
+  })), { ok: true, effort: 'low' })
+  assert.deepEqual(await closedLedger.beginAttempt({ taskId: 'clsdel-2', requestId: 'r-clsdel-2' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await closedLedger.observe({ taskId: 'clsdel-2', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await closedLedger.observe({
+    taskId: 'clsdel-2', attemptId: 'a1', state: 'dispatched', childId: 'child-clsdel-2',
+  }), true)
+  closedStorage.control.failDeleteWith = Object.assign(new Error('closed during delete'), {
+    code: 'closed',
+  })
+  assert.equal(await closedLedger.observe({ taskId: 'clsdel-2', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.equal(closedStorage.control.deleteCalls.length, 1)
+  assert.equal(recordOf(closedStorage, 'clsdel-2').attempts[0].state, 'succeeded')
+  closedStorage.control.failDeleteWith = null
+  assert.deepEqual(await closedLedger.judgeOnce({ taskId: 'clsdel-3', revision: 1 }, async () => ({
+    ok: true, effort: 'high',
+  })), { ok: false, reason: 'closed' })
+  assert.equal(closedStorage.control.deleteCalls.length, 1)
+  await closedLedger.close()
+})
+
+test('a queued cleanup cannot delete a task while beginAttempt is starting a new attempt', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'race-a', requestId: 'r-a' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'race-a', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'race-a', attemptId: 'a1', state: 'dispatched', childId: 'child-race-a',
+  }), true)
+  assert.equal(await ledger.observe({ taskId: 'race-a', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'race-b', requestId: 'r-b' }), {
+    ok: true, attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId: 'race-b', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({
+    taskId: 'race-b', attemptId: 'a1', state: 'dispatched', childId: 'child-race-b',
+  }), true)
+
+  // Hold A's serial chain on a judge claim put that will fail transiently.
+  const claimEntered = deferredPromise()
+  const claimGate = deferredPromise()
+  let held = false
+  storage.control.beforePut = (key) => {
+    if (!held && key === 'race-a') {
+      held = true
+      claimEntered.resolve()
+      return claimGate.promise
+    }
+    return undefined
+  }
+  const claim = ledger.judgeOnce({ taskId: 'race-a', revision: 2 }, async () => {
+    throw new Error('claim put is expected to fail before judging')
+  })
+  await claimEntered.promise
+
+  // Completing B overflows the cap; its cleanup queues behind A's blocked claim.
+  const observedB = ledger.observe({ taskId: 'race-b', attemptId: 'a1', state: 'succeeded' })
+  await waitFor(() => recordOf(storage, 'race-b')?.attempts[0].state === 'succeeded', 'race-b durable completion')
+  await new Promise(resolve => setImmediate(resolve))
+
+  // beginAttempt(A) now guards A and queues its new-attempt job behind that cleanup.
+  const retriedA = ledger.beginAttempt({
+    taskId: 'race-a', requestId: 'r-a-next', continuation: true,
+  })
+  claimGate.reject(Object.assign(new Error('transient claim write failure'), { code: 'EIO' }))
+
+  assert.deepEqual(await claim, { ok: false, reason: 'persistence' })
+  assert.equal(await observedB, true)
+  assert.deepEqual(await retriedA, { ok: true, attemptId: 'a2' })
+  assert.deepEqual(storage.control.deleteCalls, [], 'cleanup skipped the guarded task instead of deleting its old record')
+  const current = recordOf(storage, 'race-a')
+  assert.equal(current.attemptSeq, 2)
+  assert.equal(current.attempts[0].state, 'succeeded')
+  assert.equal(current.attempts[1].attemptId, 'a2')
+  assert.equal(current.attempts[1].state, 'planned')
+  assert.equal(ledger.failed, false)
+  assert.equal(recordOf(storage, 'race-b').attempts[0].state, 'succeeded')
   await ledger.close()
 })

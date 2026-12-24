@@ -20,7 +20,8 @@ import {
   makeCwd,
   resolvePhysicalPath,
 } from '../lib/path-identity.js'
-import { createTaskRegistry, inspectScopeCalls, MAX_ENDED_TASKS } from '../lib/task-registry.js'
+import { createTaskRegistry, inspectScopeCalls, MAX_ENDED_TASKS, MAX_RESOLVED_CACHE_ENTRIES } from '../lib/task-registry.js'
+import { PATH_WRITE_TOOL_NAMES, SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 
 const SELECTION = { provider: 'mock-provider', model: 'mock-model', reasoningEffort: 'high' }
 
@@ -2568,6 +2569,87 @@ test('inspectScopeCalls parses JSON string arguments and reports malformed JSON 
   }
 })
 
+test('inspectScopeCalls reuses a caller-supplied resolution cache across calls and isolates cwds', () => {
+  const scopeKeys = ['posix:/repo/src']
+  const write = file => ({ name: 'write', arguments: { file_path: file } })
+  const cache = new Map()
+
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [write('src/live.js')], cache), undefined)
+  assert.equal(cache.size, 1)
+  const [[cacheKey, resolved]] = cache
+  assert.equal(resolved.key, 'posix:/repo/src/live.js')
+
+  // Replacing the cached identity proves the next call reads the Map instead
+  // of resolving the raw target against the filesystem again.
+  cache.set(cacheKey, { style: 'posix', path: '/cached/sentinel.js', key: 'posix:/cached/sentinel.js' })
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [write('src/live.js')], cache), {
+    outOfScopePaths: ['/cached/sentinel.js'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+  assert.equal(cache.size, 1)
+
+  // The same raw target under another cwd gets a distinct key and leaves the
+  // first cwd's cached identity untouched.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/other', [write('src/live.js')], cache), {
+    outOfScopePaths: ['/other/src/live.js'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+  assert.equal(cache.size, 2)
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [write('src/live.js')], cache), {
+    outOfScopePaths: ['/cached/sentinel.js'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+})
+
+test('inspectScopeCalls bounds a caller-supplied cache and still resolves targets when full', () => {
+  const scopeKeys = ['posix:/repo/src']
+  const write = file => ({ name: 'write', arguments: { file_path: file } })
+  const cache = new Map()
+  for (let index = 0; index < MAX_RESOLVED_CACHE_ENTRIES - 1; index += 1) {
+    cache.set(`prefilled:${index}`, undefined)
+  }
+
+  // One slot remains: a new resolved target fills it to the cap.
+  assert.equal(inspectScopeCalls(scopeKeys, '/repo', [write('src/fits.js')], cache), undefined)
+  assert.equal(cache.size, MAX_RESOLVED_CACHE_ENTRIES)
+  const filledKey = [...cache.keys()][cache.size - 1]
+  assert.equal(cache.get(filledKey).key, 'posix:/repo/src/fits.js')
+
+  // Existing entries are still served at capacity.
+  cache.set(filledKey, { style: 'posix', path: '/cached/full-hit.js', key: 'posix:/cached/full-hit.js' })
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [write('src/fits.js')], cache), {
+    outOfScopePaths: ['/cached/full-hit.js'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+
+  // New targets still resolve for this invocation, including repeated ones,
+  // but the caller's Map must not grow beyond the cap.
+  assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
+    write('docs/overflow.js'),
+    write('docs/overflow.js'),
+  ], cache), {
+    outOfScopePaths: ['/repo/docs/overflow.js'],
+    ambiguousWriteTools: [],
+    shellTools: [],
+  })
+  assert.equal(cache.size, MAX_RESOLVED_CACHE_ENTRIES)
+  assert.equal(cache.get(filledKey).key, 'posix:/cached/full-hit.js')
+
+  // An unconfirmable target is memoized as undefined rather than dropped.
+  const unresolved = new Map()
+  assert.deepEqual(inspectScopeCalls(scopeKeys, undefined, [write('src/no-cwd.js')], unresolved), {
+    outOfScopePaths: [],
+    ambiguousWriteTools: ['write'],
+    shellTools: [],
+  })
+  assert.equal(unresolved.size, 1)
+  assert.equal([...unresolved.values()][0], undefined)
+})
+
 test('B02: foreign-style paths keep a deterministic lexical identity without probing the host', () => {
   let probes = 0
   const fail = () => {
@@ -2588,4 +2670,30 @@ test('B02: foreign-style paths keep a deterministic lexical identity without pro
   assert.equal(isSameOrDescendant(nested.key, scope.key), true)
   assert.equal(isSameOrDescendant(resolver.resolve('F:/work/repo/src2', cwd).key, scope.key), false)
   assert.equal(probes, 0)
+})
+
+test('scope audit classifies every shared write and shell tool name', () => {
+  const scopeKeys = ['posix:/repo/src']
+  for (const name of PATH_WRITE_TOOL_NAMES) {
+    const args = name === 'apply_patch'
+      ? { input: '*** Begin Patch\n*** Update File: /repo/docs/a.js\n*** End Patch' }
+      : { file_path: '/repo/docs/a.js' }
+    assert.deepEqual(
+      inspectScopeCalls(scopeKeys, '/repo', [{ name, arguments: args }]),
+      { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] },
+      name,
+    )
+  }
+  const shellNames = [...SHELL_TOOL_NAMES, 'terminal_open', 'terminal_send']
+  assert.deepEqual(
+    inspectScopeCalls(scopeKeys, '/repo', shellNames.map(name => ({ name, arguments: { command: 'ls' } }))),
+    { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: [...shellNames].sort() },
+  )
+  for (const name of ['read', 'glob', 'grep', 'read_image']) {
+    assert.equal(
+      inspectScopeCalls(scopeKeys, '/repo', [{ name, arguments: { file_path: '/repo/docs/a.js' } }]),
+      undefined,
+      name,
+    )
+  }
 })

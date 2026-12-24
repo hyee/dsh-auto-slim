@@ -1383,8 +1383,15 @@ test('a call that never admitted a seat still fences its callId against replay',
 // ── real start followed by a rejected startActivation ──────────────────────
 
 test('a start rejection after a real start is unreconciled, never retried and never synthesized', async () => {
-  for (const variant of ['sync-start', 'late-start']) {
+  const scenarios = [
+    { variant: 'sync-start', release: 'matching-end' },
+    { variant: 'late-start', release: 'matching-end' },
+    { variant: 'sync-start', release: 'dispose' },
+    { variant: 'late-start', release: 'dispose' },
+  ]
+  for (const { variant, release } of scenarios) {
     const records = { begins: [], observes: [] }
+    let alphaTools
     const env = createEnvironment({
       config: councilSnapshot({
         useMain: false,
@@ -1398,6 +1405,7 @@ test('a start rejection after a real start is unreconciled, never retried and ne
           const text = spec.prompt[0].text
           if (text.includes('Council seat alpha')) {
             tools.manual()
+            alphaTools = tools
             if (variant === 'sync-start') tools.startEvent()
             else setTimeout(() => tools.startEvent(), 0)
             const error = new Error('start rejected after a real start')
@@ -1459,7 +1467,7 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       assert.equal(records.begins.filter(entry => entry.taskId === alpha.taskId).length, 1, variant)
 
       // No terminal child evidence was fabricated, and the started child keeps
-      // its registry identity with no active task lock.
+      // its registry identity, claim and active task lock.
       assert.equal(
         env.diagnostics.some(event => event.type === 'attempt.terminal' && event.taskId === alpha.taskId),
         false,
@@ -1472,7 +1480,9 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       )
       assert.equal(env.registry.calls.forget.includes(alpha.childId), false, variant)
       assert.ok(env.registry.inner.lookup(alpha.childId), variant)
-      assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), undefined, variant)
+      const activeTaskId = env.registry.inner.activeTaskIdOf(alpha.childId)
+      assert.equal(typeof activeTaskId, 'string', variant)
+      assert.equal(env.registry.inner.lookup(alpha.childId).taskId, activeTaskId, variant)
 
       // The same callId is refused on replay because the attempt stays unreconciled.
       const replay = await env.council.execute(
@@ -1488,6 +1498,27 @@ test('a start rejection after a real start is unreconciled, never retried and ne
         1,
         variant,
       )
+
+      // The claim and active task lock stay retained across replay refusal and
+      // are released only by a matching end for the observed run or by council
+      // dispose.
+      const label = `${variant}/${release}`
+      if (release === 'matching-end') {
+        alphaTools.endEvent('completed')
+      } else {
+        await env.council.dispose()
+      }
+      assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), undefined, label)
+      assert.equal(env.registry.calls.forget.includes(alpha.childId), false, label)
+      assert.ok(env.registry.inner.lookup(alpha.childId), label)
+      const finishes = env.registry.calls.finish.filter(entry => entry.id === activeTaskId)
+      assert.equal(finishes.length, 1, label)
+      assert.equal(
+        finishes[0].status,
+        release === 'matching-end' ? 'completed' : 'aborted',
+        label,
+      )
+      assert.equal(env.events.total(), 0, label)
     } finally {
       await env.ledger.close()
     }
@@ -2063,4 +2094,67 @@ test('onProgress failures and rejections cannot change council results or public
   assert.equal(rejections > 0, true)
   assert.deepEqual(actualRejecting, expected)
   assert.deepEqual(diagnosticsWithoutDynamicFields(rejecting.diagnostics), expectedDiagnostics)
+})
+
+test('a ledger dispatch refusal with unconfirmed disposal retains the seat claim and task lock and records unreconciled', async () => {
+  let alphaChildId
+  const observes = []
+  const ledger = {
+    async beginAttempt() {
+      return { ok: true, attemptId: 'a1' }
+    },
+    async observe(input) {
+      observes.push(input)
+      if (input.state === 'dispatched' && input.childId === alphaChildId) return false
+      return true
+    },
+  }
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    ledger,
+    host: {
+      start(spec, tools) {
+        const text = spec.prompt[0].text
+        if (!text.includes('Council seat alpha')) return settledActivation(spec.childId, 'BETA OK')
+        tools.manual()
+        alphaChildId = spec.childId
+        tools.startEvent()
+        return {
+          childId: spec.childId,
+          result: new Promise(() => {}),
+          dispose() {
+            throw new Error('teardown failed')
+          },
+        }
+      },
+    },
+  })
+  const result = await env.council.execute(env.parent, {
+    question: 'ledger refused dispatch and disposal could not be confirmed',
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.equal(alpha.status, 'unverified')
+  assert.equal(alpha.code, 'LEDGER_REFUSED')
+  assert.equal(alpha.reason, 'stop-unconfirmed')
+  assert.equal(alpha.ledgerRefused, true)
+  assert.equal(alpha.childId, alphaChildId)
+  assert.equal(alpha.started, true)
+  assert.equal(alpha.verifiedTerminal, false)
+  assert.equal(env.registry.calls.forget.includes(alphaChildId), false)
+  assert.ok(env.registry.inner.lookup(alphaChildId))
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(alphaChildId), 'string')
+  assert.ok(env.events.total() > 0)
+  assert.ok(observes.some(entry => entry.state === 'unreconciled'
+    && entry.childId === alphaChildId
+    && entry.reason === 'stop-unconfirmed'))
+  await env.council.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(alphaChildId), undefined)
+  assert.equal(env.events.total(), 0)
+  assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
 })

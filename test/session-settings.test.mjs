@@ -924,6 +924,72 @@ function createStorageFacility(options = {}) {
   return { facility, records, stats }
 }
 
+test('setManual loads a cold durable row and preserves its overrides when persisting', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const storage = createStorageFacility()
+  storage.records.set('session-1', {
+    schema: 1, sessionId: 'session-1', enabled: false, mainEffort: 'high',
+  })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+
+  // Do not warm the cache with a read before the host records its takeover.
+  settings.setManual('session-1')
+  assert.deepEqual(settings.getSession('session-1'), { enabled: false, mainEffort: 'follow' })
+  await settings.disposeSessions()
+  assert.deepEqual(storage.records.get('session-1'), {
+    schema: 1, sessionId: 'session-1', enabled: false, mainEffort: 'high', manual: true,
+  })
+
+  const restarted = createSessionSettings(base, { storageDomain: storage.facility })
+  await restarted.ready()
+  assert.deepEqual(restarted.getSession('session-1'), { enabled: false, mainEffort: 'follow' })
+  await restarted.disposeSessions()
+})
+
+test('disposeSessions drains an in-flight durable write before clearing state and closing', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const entered = deferred()
+  const gate = deferred()
+  let held = false
+  const storage = createStorageFacility({
+    async beforePut({ key, value }) {
+      if (!held && key === 'session-1' && value.mainEffort === 'high') {
+        held = true
+        entered.resolve()
+        await gate.promise
+      }
+    },
+  })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  assert.deepEqual(await settings.setSessionPersisted('session-1', { enabled: false }), {
+    enabled: false, mainEffort: 'dynamic',
+  })
+
+  const pending = settings.setSessionPersisted('session-1', { mainEffort: 'high' })
+  await entered.promise
+  const disposal = settings.disposeSessions()
+  let drained = false
+  void disposal.then(() => { drained = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(drained, false)
+  assert.equal(storage.stats.closes, 0)
+
+  gate.resolve()
+  assert.deepEqual(await pending, { enabled: false, mainEffort: 'high' })
+  await disposal
+  assert.equal(storage.stats.closes, 1)
+  assert.deepEqual(storage.records.get('session-1'), {
+    schema: 1, sessionId: 'session-1', enabled: false, mainEffort: 'high', manual: false,
+  })
+
+  const restarted = createSessionSettings(base, { storageDomain: storage.facility })
+  await restarted.ready()
+  assert.deepEqual(restarted.getSession('session-1'), { enabled: false, mainEffort: 'high' })
+  await restarted.disposeSessions()
+})
+
 test('persists session overrides across plugin restart and awaits durable HTTP writes', async () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'high' })
   const storage = createStorageFacility()
