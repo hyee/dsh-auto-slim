@@ -95,6 +95,7 @@ function liveSession(sessionHeader, events, inheritedEventCount = 0) {
     events,
     reads: [],
     failRead: undefined,
+    revision: 'r1',
     get seq() { return this.events.length },
     async readEvents(fromSeq = 0, toSeq = this.events.length) {
       this.reads.push([fromSeq, toSeq])
@@ -107,7 +108,7 @@ function liveSession(sessionHeader, events, inheritedEventCount = 0) {
 }
 
 function coldRecord(sessionHeader, events, inheritedEventCount = 0) {
-  return { header: sessionHeader, events, inheritedEventCount, fail: false }
+  return { header: sessionHeader, events, inheritedEventCount, fail: false, revision: 'r1' }
 }
 
 /**
@@ -182,9 +183,17 @@ function makeHost({ live = [], cold = [], walkerEntries, walkerError = false, pe
       async stat(id) {
         calls.stat += 1
         const live = liveSessions.get(id)
-        if (live !== undefined) return { header: live.header, revision: 'r1' }
+        if (live !== undefined) {
+          return live.revision === null
+            ? { header: live.header }
+            : { header: live.header, revision: live.revision }
+        }
         const record = coldRecords.get(id)
-        if (record !== undefined) return { header: record.header, revision: 'r1' }
+        if (record !== undefined) {
+          return record.revision === null
+            ? { header: record.header }
+            : { header: record.header, revision: record.revision }
+        }
         return undefined
       },
     }
@@ -244,10 +253,19 @@ test('live reports fold only new tails, keep attribution across reports, and ski
   assert.equal(host.calls.listSessions, 0)
   assert.equal(host.calls.listDescendants, 1)
   assert.deepEqual(first.byEffort, [
-    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 18, cacheHitRate: 0, calls: 2 },
-    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 10, cacheHitRate: 0, calls: 1 },
-    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 25, cacheHitRate: 0, calls: 1 },
+    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 18, cacheHitRate: 0, calls: 2, promptTokens: 12, cacheHitRateComplete: false, reasoningComplete: false },
+    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 10, cacheHitRate: 0, calls: 1, promptTokens: 6, cacheHitRateComplete: false, reasoningComplete: false },
+    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 25, cacheHitRate: 0, calls: 1, promptTokens: 20, cacheHitRateComplete: false, reasoningComplete: false },
   ])
+  // Model and agent rows carry the same effort classification from the first fold.
+  assert.deepEqual(rows(rows(first.byModel)['p/m'].efforts).high, first.byEffort[0])
+  assert.deepEqual(rows(rows(first.byModel)['p/m'].efforts).low, first.byEffort[1])
+  assert.deepEqual(rows(rows(first.byModel)['p/m'].efforts).medium, first.byEffort[2])
+  assert.deepEqual(rows(rows(first.byAgent).main.efforts).high,
+    { ...first.byEffort[0], inputTokens: 10, outputTokens: 5, totalTokens: 15, promptTokens: 10, calls: 1 })
+  assert.deepEqual(rows(rows(first.byAgent).main.efforts).low, first.byEffort[1])
+  assert.deepEqual(rows(rows(first.byAgent).fixer.efforts).medium, first.byEffort[2])
+  assert.deepEqual(Object.keys(rows(first.byAgent).scout.efforts[0]), ['label', ...Object.keys(first.byEffort[0]).filter(key => key !== 'label')])
 
   // Only the live tail is requested; the cold child/grandchild stay cached.
   root.events.push(assistantMessage(5, { inputTokens: 2, outputTokens: 1 }, { provider: 'p', model: 'm' }))
@@ -262,6 +280,11 @@ test('live reports fold only new tails, keep attribution across reports, and ski
   // effective header (`low`) from the cached per-session route.
   assert.equal(rows(second.byEffort).low.totalTokens, 13)
   assert.equal(rows(second.byEffort).high.totalTokens, 18)
+  // Only the live tail moved the effort split; cached cold children stay folded once.
+  assert.equal(rows(rows(second.byModel)['p/m'].efforts).low.totalTokens, 13)
+  assert.equal(rows(rows(second.byAgent).main.efforts).low.totalTokens, 13)
+  assert.equal(rows(rows(second.byAgent).fixer.efforts).medium.totalTokens, 25)
+  assert.equal(rows(rows(second.byAgent).scout.efforts).high.totalTokens, 3)
 
   clock.advance(1_000)
   const third = await tracker.report('root-live')
@@ -280,6 +303,10 @@ test('live reports fold only new tails, keep attribution across reports, and ski
   assert.equal(rows(fourth.byEffort).max.totalTokens, 2)
   assert.equal(rows(fourth.byEffort).low.totalTokens, 13)
   assert.equal(rows(fourth.byEffort).high.totalTokens, 18)
+  assert.equal(rows(rows(fourth.byModel)['p/m'].efforts).max.totalTokens, 2)
+  assert.deepEqual(Object.keys(rows(rows(fourth.byModel)['p/m'].efforts)), ['high', 'low', 'max', 'medium'])
+  assert.equal(rows(rows(fourth.byAgent).main.efforts).max.totalTokens, 2)
+  assert.deepEqual(Object.keys(rows(rows(fourth.byAgent).main.efforts)), ['high', 'low', 'max'])
   assert.equal(fourth.range.sessionCount, 3)
   assert.equal(fourth.range.subagentCount, 2)
   assert.deepEqual(fourth.unavailable, [])
@@ -456,7 +483,7 @@ test('a reset session identity replaces state; a shortened log resets and is not
 // Slice 2: cold TTL, refresh bypass, live tail, cache bounds
 // ---------------------------------------------------------------------------
 
-test('only cold sessions use the 15s TTL; refresh bypasses it and live tails still read new events', async () => {
+test('only cold sessions use the 15s TTL; revision reuse, refresh bypass and live tails', async () => {
   assert.equal(USAGE_REPORT_TTL_MS, 15_000)
   const root = coldRecord(header('root-cold'), [
     requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
@@ -467,6 +494,8 @@ test('only cold sessions use the 15s TTL; refresh bypasses it and live tails sti
     requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
     assistantMessage(1, { inputTokens: 20, outputTokens: 10 }, { provider: 'p', model: 'm' }),
   ])
+  root.revision = 'rev-1'
+  child.revision = 'rev-1'
   const host = makeHost({ cold: [root, child] })
   const clock = makeClock()
   const tracker = createUsageTracker(host.ctx, { now: clock.now })
@@ -487,16 +516,43 @@ test('only cold sessions use the 15s TTL; refresh bypasses it and live tails sti
   assert.equal(host.readCounts.get('root-cold'), 2)
   assert.equal(host.readCounts.get('child-a'), 2)
 
+  // Past the TTL, the same durable revision and header identity prove the log
+  // unchanged: reuse the cached fold and refresh checkedAt without readSession.
   clock.advance(USAGE_REPORT_TTL_MS)
-  const expired = await tracker.report('root-cold')
-  assert.equal(expired.totals.totalTokens, 45)
+  const reused = await tracker.report('root-cold')
+  assert.equal(reused.totals.totalTokens, 45)
+  assert.equal(host.readCounts.get('root-cold'), 2)
+  assert.equal(host.readCounts.get('child-a'), 2)
+  // Reuse moved checkedAt forward, so the next report inside the new TTL also
+  // stays cached without reading either cold log.
+  clock.advance(USAGE_REPORT_TTL_MS - 1)
+  const reusedAgain = await tracker.report('root-cold')
+  assert.equal(reusedAgain.totals.totalTokens, 45)
+  assert.equal(host.readCounts.get('root-cold'), 2)
+  assert.equal(host.readCounts.get('child-a'), 2)
+
+  // A changed durable revision re-reads only that session; the unchanged cold
+  // child keeps reusing its state.
+  root.events.push(assistantMessage(3, { inputTokens: 10, outputTokens: 10 }, { provider: 'p', model: 'm' }))
+  root.revision = 'rev-2'
+  clock.advance(1)
+  const changed = await tracker.report('root-cold')
+  assert.equal(changed.totals.totalTokens, 65)
   assert.equal(host.readCounts.get('root-cold'), 3)
+  assert.equal(host.readCounts.get('child-a'), 2)
+
+  // Explicit refresh still bypasses both TTL and revision reuse.
+  const forced = await tracker.report('root-cold', { refresh: true })
+  assert.equal(forced.totals.totalTokens, 65)
+  assert.equal(host.readCounts.get('root-cold'), 4)
   assert.equal(host.readCounts.get('child-a'), 3)
 
   child.events.push(assistantMessage(2, { inputTokens: 1, outputTokens: 1 }, { provider: 'p', model: 'm' }))
   clock.advance(100)
   const grown = await tracker.report('root-cold', { refresh: true })
-  assert.equal(grown.totals.totalTokens, 47)
+  assert.equal(grown.totals.totalTokens, 67)
+  assert.equal(host.readCounts.get('root-cold'), 5)
+  assert.equal(host.readCounts.get('child-a'), 4)
 
   // A cold session resumed live keeps its cursor: only the appended tail is read.
   const liveChild = liveSession(header('child-a', { origin: 'subagent', parentSession: 'root-cold' }), [
@@ -506,10 +562,99 @@ test('only cold sessions use the 15s TTL; refresh bypasses it and live tails sti
   host.liveSessions.set('child-a', liveChild)
   clock.advance(100)
   const resumed = await tracker.report('root-cold')
-  assert.equal(resumed.totals.totalTokens, 49)
+  assert.equal(resumed.totals.totalTokens, 69)
   assert.deepEqual(liveChild.reads, [[3, 4]])
-  assert.equal(host.readCounts.get('root-cold'), 4)
+  assert.equal(host.readCounts.get('root-cold'), 5)
   assert.equal(host.readCounts.get('child-a'), 4)
+})
+
+test('cold revision reuse requires a matching identity and valid stat revision', async () => {
+  const fixture = () => {
+    const root = coldRecord(header('root-revidence'), [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 10, outputTokens: 5 }, { provider: 'p', model: 'm' }),
+      catalog(2, 'child-revidence', 'fixer'),
+    ])
+    const child = coldRecord(header('child-revidence', { origin: 'subagent', parentSession: 'root-revidence' }), [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 20, outputTokens: 10 }, { provider: 'p', model: 'm' }),
+    ])
+    return { root, child, host: makeHost({ cold: [root, child] }) }
+  }
+
+  // Header identity changes make the old revision token unusable even when the
+  // revision string is unchanged: only that session is fully re-read.
+  {
+    const { root, host } = fixture()
+    const clock = makeClock()
+    const tracker = createUsageTracker(host.ctx, { now: clock.now })
+    assert.equal((await tracker.report('root-revidence')).totals.totalTokens, 45)
+    root.header.createdAt = T0 + 9_999
+    clock.advance(USAGE_REPORT_TTL_MS)
+    const report = await tracker.report('root-revidence')
+    assert.equal(report.totals.totalTokens, 45)
+    assert.equal(host.readCounts.get('root-revidence'), 2)
+    assert.equal(host.readCounts.get('child-revidence'), 1)
+  }
+
+  // A stat that no longer exposes a usable revision cannot prove the cached
+  // cold log unchanged: that session falls back to a full read while an
+  // unaffected sibling still reuses its revision.
+  {
+    const { host } = fixture()
+    const clock = makeClock()
+    const tracker = createUsageTracker(host.ctx, { now: clock.now })
+    assert.equal((await tracker.report('root-revidence')).totals.totalTokens, 45)
+    const stat = host.ctx.sessionPersistence.stat
+    host.ctx.sessionPersistence.stat = async id => {
+      const snapshot = await stat(id)
+      if (id !== 'child-revidence') return snapshot
+      const { revision: _revision, ...withoutRevision } = snapshot
+      return withoutRevision
+    }
+    clock.advance(USAGE_REPORT_TTL_MS)
+    const report = await tracker.report('root-revidence')
+    assert.equal(report.totals.totalTokens, 45)
+    assert.equal(host.readCounts.get('root-revidence'), 1)
+    assert.equal(host.readCounts.get('child-revidence'), 2)
+    assert.deepEqual(report.warnings, [])
+  }
+
+  // No usable revision (omitted, empty or non-string) means no reuse proof.
+  for (const revision of [null, undefined, '', 42]) {
+    const { root, child, host } = fixture()
+    root.revision = revision
+    child.revision = revision
+    const clock = makeClock()
+    const tracker = createUsageTracker(host.ctx, { now: clock.now })
+    assert.equal((await tracker.report('root-revidence')).totals.totalTokens, 45)
+    clock.advance(USAGE_REPORT_TTL_MS)
+    const report = await tracker.report('root-revidence')
+    assert.equal(report.totals.totalTokens, 45)
+    assert.equal(host.readCounts.get('root-revidence'), 2)
+    assert.equal(host.readCounts.get('child-revidence'), 2)
+  }
+
+  // A live read clears the cold revision token: after the session becomes cold
+  // again, an unchanged durable revision must still force a full cold read.
+  {
+    const { root, child, host } = fixture()
+    const clock = makeClock()
+    const tracker = createUsageTracker(host.ctx, { now: clock.now })
+    assert.equal((await tracker.report('root-revidence')).totals.totalTokens, 45)
+    host.liveSessions.set('child-revidence', liveSession(child.header, child.events))
+    clock.advance(100)
+    assert.equal((await tracker.report('root-revidence')).totals.totalTokens, 45)
+    assert.equal(host.readCounts.get('child-revidence'), 1)
+    host.liveSessions.delete('child-revidence')
+    clock.advance(USAGE_REPORT_TTL_MS)
+    const report = await tracker.report('root-revidence')
+    assert.equal(report.totals.totalTokens, 45)
+    // The root's revision is still unchanged, while the child's live read
+    // invalidated its cold revision proof.
+    assert.equal(host.readCounts.get('root-revidence'), 1)
+    assert.equal(host.readCounts.get('child-revidence'), 2)
+  }
 })
 
 test('the session-state cache is bounded and eviction only forces a recompute', async () => {
@@ -583,7 +728,7 @@ test('missing classification lists external/missing/unreadable rows without read
   ]
 
   const withWalker = makeHost({ cold: [root, ok, unreadable, fork], walkerEntries })
-  const walkerReport = await createUsageTracker(withWalker.ctx).report('root-gaps')
+  const walkerReport = await createUsageTracker(withWalker.ctx, { now: () => T0 }).report('root-gaps')
   assert.equal(walkerReport.totals.totalTokens, 45)
   assert.equal(walkerReport.totals.calls, 2)
   assert.deepEqual(walkerReport.unavailable, expectedUnavailable)
@@ -605,7 +750,7 @@ test('missing classification lists external/missing/unreadable rows without read
   // The fallback header path produces the same report and likewise never
   // reads the excluded fork log.
   const fallback = makeHost({ cold: [root, ok, unreadable, fork] })
-  const fallbackReport = await createUsageTracker(fallback.ctx).report('root-gaps')
+  const fallbackReport = await createUsageTracker(fallback.ctx, { now: () => T0 }).report('root-gaps')
   assert.deepEqual(fallbackReport, walkerReport)
   assert.equal(fallback.readCounts.get('child-fork'), undefined)
   assert.equal(fallback.readCounts.get('child-missing'), undefined)
@@ -736,6 +881,70 @@ test('without a stat service, read-only headers still authorize inclusion and bl
   assert.equal(host.readCounts.get('child-missing'), undefined)
 })
 
+test('fallback header discovery indexes children by parent once across nested descendants', async () => {
+  const usageEvents = (inputTokens, outputTokens) => [
+    requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+    assistantMessage(1, { inputTokens, outputTokens }, { provider: 'p', model: 'm' }),
+  ]
+  const root = liveSession(header('root-index'), [
+    ...usageEvents(5, 5),
+    catalog(2, 'child-a', 'fixer'),
+    catalog(3, 'child-b', 'explorer'),
+    catalog(4, 'side-branch', 'spy'),
+  ])
+  const childA = coldRecord(
+    header('child-a', { origin: 'subagent', parentSession: 'root-index' }),
+    [
+      ...usageEvents(10, 10),
+      catalog(2, 'grand-a', 'explorer'),
+    ],
+  )
+  const grandA = coldRecord(
+    header('grand-a', { origin: 'subagent', parentSession: 'child-a' }),
+    usageEvents(2, 1),
+  )
+  const childB = coldRecord(
+    header('child-b', { origin: 'subagent', parentSession: 'root-index' }),
+    usageEvents(3, 1),
+  )
+  const side = coldRecord(
+    header('side-branch', { origin: 'side', parentSession: 'root-index' }),
+    usageEvents(500, 500),
+  )
+  const unrelated = Array.from({ length: 100 }, (_, index) => coldRecord(
+    header(`unrelated-${index}`, { origin: 'subagent', parentSession: `other-root-${index}` }),
+    usageEvents(1000, 1000),
+  ))
+  const host = makeHost({
+    live: [root],
+    cold: [childA, grandA, childB, side, ...unrelated],
+    persistence: false,
+  })
+  const tracker = createUsageTracker(host.ctx, { now: makeClock().now })
+  const report = await tracker.report('root-index')
+
+  assert.equal(report.totals.totalTokens, 37)
+  assert.equal(report.totals.calls, 4)
+  assert.deepEqual(report.byAgentType.map(row => [row.label, row.roleSource, row.totalTokens]), [
+    ['explorer', 'derived', 7],
+    ['fixer', 'derived', 20],
+    ['main', 'registered', 10],
+  ])
+  assert.deepEqual(report.warnings, [])
+  // One header listing/build and one live-header enrichment feed the whole
+  // nested walk through the parent -> children index.
+  assert.equal(host.calls.listSessions, 1)
+  assert.equal(host.calls.list, 1)
+  assert.deepEqual(root.reads, [[0, 5]])
+  assert.equal(host.calls.readSession, 3)
+  assert.equal(host.readCounts.get('child-a'), 1)
+  assert.equal(host.readCounts.get('grand-a'), 1)
+  assert.equal(host.readCounts.get('child-b'), 1)
+  assert.equal(host.readCounts.get('side-branch'), undefined)
+  assert.equal(host.readCounts.get('unrelated-0'), undefined)
+  assert.equal(report.range.excludedNonSubagentCount, 1)
+})
+
 test('new children join the tree once and a child that stops being subagent is excluded', async () => {
   const root = liveSession(header('root-tree'), [
     requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
@@ -823,6 +1032,8 @@ test('unreported assistant messages, embedded usage, attempts, extended events a
   assert.equal(report.totals.reasoningReportedCalls, 1)
   assert.equal(report.totals.cacheHitRate, 0)
   assert.equal(report.range.assistantWithoutUsage, 1)
+  assert.equal(report.range.unattributedUsageCalls, 0)
+  assert.equal(report.range.invalidUsageCalls, 0)
   assert.equal(report.range.assistantCalls, 3)
   assert.equal(report.range.attemptCalls, 1)
   assert.equal(report.range.compactionCalls, 1)

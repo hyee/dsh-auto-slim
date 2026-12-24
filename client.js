@@ -273,7 +273,9 @@ window.__ModuleLoader__.load({
       sessionCount: ['纳入会话', 'Included sessions'], subagentCount: ['其中子代理', 'Subagents'],
       activeSessionCount: ['有用量上报', 'With usage'], idleSessionCount: ['无用量上报', 'Without usage'],
       assistantWithoutUsage: ['缺少有效用量的助手消息', 'Assistant messages without usage'],
-      excludedNonSubagentCount: ['排除的非子代理', 'Excluded non-subagents'], unreadable: ['不可读', 'Unreadable'],
+      excludedNonSubagentCount: ['排除的非子代理', 'Excluded non-subagents'],
+      unattributedUsageCalls: ['无法归因的有效用量调用', 'Valid usage calls without route attribution'],
+      invalidUsageCalls: ['无效用量上报', 'Invalid reported usage calls'], unreadable: ['不可读', 'Unreadable'],
       external: ['外部执行', 'External'], 'missing-log': ['缺少日志', 'Missing logs'], unavailableLogs: ['未纳入日志', 'Unavailable logs'],
       councilOnly: ['仅议会', 'Council only'], councilNote: ['仅列已确认的席位与独立合成器，用量已计入对应代理，不重复计入总量。由主模型合成时计入主会话。', 'Confirmed seats and the independent synthesizer only. Their usage is already counted under the corresponding agents, not added again. Main-model synthesis stays in the main session.'],
       councilDetails: ['议会明细', 'Council details'],
@@ -1555,11 +1557,15 @@ window.__ModuleLoader__.load({
           h('summary', null, h('strong', null, t('coverage')),
             h('small', null, `${t('sessionCount')} · ${count('sessionCount')}`),
             range.assistantWithoutUsage > 0 && h('small', null, `${t('unreported')} × ${count('assistantWithoutUsage')}`),
+            range.unattributedUsageCalls > 0 && h('small', null, `${t('unattributedUsageCalls')} · ${count('unattributedUsageCalls')}`),
+            range.invalidUsageCalls > 0 && h('small', null, `${t('invalidUsageCalls')} · ${count('invalidUsageCalls')}`),
             list(unavailable).length > 0 && h('small', null, `${t('unavailableLogs')} × ${unavailable.length}`)),
           h('div', { className: 'stack' }, note(t('rangeNote')),
             h('dl', null, ['sessionCount', 'subagentCount', 'activeSessionCount', 'idleSessionCount'].map(key => cell(key, count(key)))),
             h('div', { className: 'gap' }, t('assistantWithoutUsage'), h('strong', null, count('assistantWithoutUsage'))),
             h('dl', null, cell('excludedNonSubagentCount', count('excludedNonSubagentCount')),
+              cell('unattributedUsageCalls', count('unattributedUsageCalls')),
+              cell('invalidUsageCalls', count('invalidUsageCalls')),
               ['unreadable', 'external', 'missing-log'].map(key => cell(key, Array.isArray(unavailable) ?
                 formatsFor(t).number.format(unavailable.filter(record => record?.reason === key).length) : '—'))))))
     }

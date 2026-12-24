@@ -1907,7 +1907,7 @@ test('usage reports the observed range and separates missing reasons without exp
   view()
   const data = usageReport()
   data.range = { sessionCount: 6, subagentCount: 5, activeSessionCount: 2, idleSessionCount: 4,
-    excludedNonSubagentCount: 7, assistantWithoutUsage: 3, private: 'private' }
+    excludedNonSubagentCount: 7, assistantWithoutUsage: 3, unattributedUsageCalls: 4, invalidUsageCalls: 1, private: 'private' }
   data.unavailable = ['unreadable', 'external', 'missing-log', 'unreadable'].map(reason => ({ reason,
     sessionId: 'private', parentSessionId: 'private', name: 'private', label: 'private' }))
   data.warnings = ['private']
@@ -1920,6 +1920,8 @@ test('usage reports the observed range and separates missing reasons without exp
   assert.match(coverage, /Included sessions6Subagents5With usage2Without usage4/)
   assert.match(coverage, /Excluded non-subagents7/)
   assert.match(coverage, /Assistant messages without usage3/)
+  assert.match(coverage, /Valid usage calls without route attribution4/)
+  assert.match(coverage, /Invalid reported usage calls1/)
   assert.match(coverage, /Unreadable2External1Missing logs1/)
   assert.match(textOf(view('zh')), /统计范围与缺报.*不可读2外部执行1缺少日志1/)
   assert.equal(host.requests.length, 1)

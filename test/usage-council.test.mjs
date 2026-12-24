@@ -14,6 +14,7 @@ const BUCKET_KEYS = [
   'reasoningTokens', 'reasoningReportedCalls',
   'cacheReadReportedCalls', 'cacheWriteReportedCalls',
   'totalTokens', 'cacheHitRate', 'calls',
+  'promptTokens', 'cacheHitRateComplete', 'reasoningComplete',
 ]
 
 function header(id, extra = {}) {
@@ -213,6 +214,26 @@ test('council rows trust only registered roles whose parent matches the durable 
       totalTokens: 3,
       cacheHitRate: 0,
       calls: 1,
+      promptTokens: 2,
+      cacheHitRateComplete: false,
+      reasoningComplete: false,
+      efforts: [{
+        label: 'default',
+        inputTokens: 2,
+        cacheRead: 0,
+        cacheWrite: 0,
+        outputTokens: 1,
+        reasoningTokens: 0,
+        reasoningReportedCalls: 0,
+        cacheReadReportedCalls: 0,
+        cacheWriteReportedCalls: 0,
+        totalTokens: 3,
+        cacheHitRate: 0,
+        calls: 1,
+        promptTokens: 2,
+        cacheHitRateComplete: false,
+        reasoningComplete: false,
+      }],
       unreported: 0,
     },
     {
@@ -228,6 +249,26 @@ test('council rows trust only registered roles whose parent matches the durable 
       totalTokens: 60,
       cacheHitRate: 0,
       calls: 2,
+      promptTokens: 40,
+      cacheHitRateComplete: false,
+      reasoningComplete: false,
+      efforts: [{
+        label: 'medium',
+        inputTokens: 40,
+        cacheRead: 0,
+        cacheWrite: 0,
+        outputTokens: 20,
+        reasoningTokens: 0,
+        reasoningReportedCalls: 0,
+        cacheReadReportedCalls: 0,
+        cacheWriteReportedCalls: 0,
+        totalTokens: 60,
+        cacheHitRate: 0,
+        calls: 2,
+        promptTokens: 40,
+        cacheHitRateComplete: false,
+        reasoningComplete: false,
+      }],
       unreported: 1,
     },
     {
@@ -243,11 +284,25 @@ test('council rows trust only registered roles whose parent matches the durable 
       totalTokens: 0,
       cacheHitRate: null,
       calls: 0,
+      promptTokens: 0,
+      cacheHitRateComplete: false,
+      reasoningComplete: false,
+      efforts: [],
       unreported: 1,
     },
   ])
+  const additiveKeys = [
+    'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
+    'reasoningTokens', 'reasoningReportedCalls',
+    'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+    'totalTokens', 'calls', 'promptTokens',
+  ]
   for (const row of report.council) {
-    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'unreported'])
+    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'efforts', 'unreported'])
+    for (const key of additiveKeys) {
+      const summed = row.efforts.reduce((sum, effort) => sum + effort[key], 0)
+      assert.equal(summed, row[key], `council:${row.label}:efforts:${key}`)
+    }
   }
 
   // byAgent keeps its existing label rules (display names still fall back),
@@ -263,6 +318,36 @@ test('council rows trust only registered roles whose parent matches the durable 
     ['fixer', 6, 1],
     ['main', 15, 1],
   ])
+
+  // byAgentType uses only canonical trusted roles or canonical catalog names.
+  // The forged council name derives `council`; the real registered synthesizer
+  // upgrades that row's source to registered. The non-canonical zeta role and
+  // non-canonical catalog names fall into the single additive `other` row.
+  assert.deepEqual(report.byAgentType.map(row => [
+    row.label, row.roleSource, row.calls, row.totalTokens, row.unreported,
+  ]), [
+    ['council', 'registered', 2, 11, 0],
+    ['councillor-alpha', 'registered', 2, 60, 1],
+    ['councillor-beta', 'registered', 0, 0, 1],
+    ['councillor-delta', 'derived', 1, 10, 0],
+    ['councillor-gamma', 'derived', 1, 10, 0],
+    ['fixer', 'registered', 1, 6, 0],
+    ['main', 'registered', 1, 15, 0],
+    ['other', 'unknown', 1, 2, 0],
+  ])
+  assert.equal(report.byAgentType.some(row => row.label === 'unknown'), false)
+  assert.equal(report.byAgentType.some(row => row.label === 'councillor-zeta'), false)
+  for (const row of report.byAgentType) {
+    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'efforts', 'unreported', 'roleSource'])
+    for (const key of additiveKeys) {
+      const summed = row.efforts.reduce((sum, effort) => sum + effort[key], 0)
+      assert.equal(summed, row[key], `${row.label}:efforts:${key}`)
+    }
+  }
+  for (const key of additiveKeys) {
+    const summed = report.byAgentType.reduce((sum, row) => sum + row[key], 0)
+    assert.equal(summed, report.totals[key], `byAgentType:${key}`)
+  }
 
   // Council is a drill-down over already counted session usage: it never adds
   // to the totals, and byAgent still sums to the same bucket.
@@ -439,6 +524,12 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
       totalTokens: promptTokens + outputTokens,
       cacheHitRate: promptTokens > 0 ? cacheRead / promptTokens : null,
       calls,
+      promptTokens,
+      cacheHitRateComplete: calls > 0
+        && cacheReadReportedCalls === calls
+        && cacheWriteReportedCalls === calls
+        && promptTokens > 0,
+      reasoningComplete: calls > 0 && reasoningReportedCalls === calls,
     }
   }
   const host = makeHost([
@@ -525,14 +616,21 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
   assert.equal(body.rootTotals.cacheWriteReportedCalls, 1)
   assert.equal(body.totals.cacheHitRate, 4 / 20)
 
-  assert.deepEqual(body.byModel, [{ label: 'p/m', ...totalBucket }])
+  assert.deepEqual(body.byModel, [{
+    label: 'p/m', ...totalBucket, efforts: [{ label: 'high', ...totalBucket }],
+  }])
   assert.deepEqual(body.byEffort, [{ label: 'high', ...totalBucket }])
   assert.deepEqual(body.byAgent, [
-    { label: 'councillor-alpha', ...seatBucket },
-    { label: 'main', ...rootBucket },
+    { label: 'councillor-alpha', ...seatBucket, efforts: [{ label: 'high', ...seatBucket }] },
+    { label: 'main', ...rootBucket, efforts: [{ label: 'high', ...rootBucket }] },
   ])
   assert.deepEqual(body.council, [
-    { label: 'councillor-alpha', ...seatBucket, unreported: 1 },
+    {
+      label: 'councillor-alpha',
+      ...seatBucket,
+      efforts: [{ label: 'high', ...seatBucket }],
+      unreported: 1,
+    },
   ])
   assert.deepEqual(body.judges, [{
     label: 'j/m',
@@ -549,8 +647,10 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
   // Every group row carries both counts; explicit zeros counted, omissions not.
   for (const row of [
     body.byModel[0],
+    ...body.byModel[0].efforts,
     body.byEffort[0],
     ...body.byAgent,
+    ...body.byAgent.flatMap(row => row.efforts),
     ...body.council,
     ...body.judges,
   ]) {

@@ -917,6 +917,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(dispatcherCall.store, sessions)
   assert.equal(dispatcherCall.registry, stubState.registry)
   assert.equal(dispatcherCall.options.onJudge, tracker.onJudge)
+  assert.equal(dispatcherCall.options.onRole, tracker.onRole)
   assert.equal(dispatcherCall.options.ledger, stubState.ledger)
   assert.equal(dispatcherCall.options.recordEvent, ledgerCall.options.recordEvent)
   assert.equal(dispatcherCall.options.mainTasks, mainTasks)

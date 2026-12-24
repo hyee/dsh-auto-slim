@@ -6,6 +6,7 @@
 // `compaction/summary`, `subagent/catalog`). They use a fake host context and
 // never start a real harness, read real sessions, or reach the network.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { createUsageTracker } from '../lib/usage.js'
 
@@ -226,15 +227,18 @@ function attachDescendantLister(host, { failure = false, entries = undefined } =
   return calls
 }
 
+/** Additive bucket counters; ratios and completeness flags are not additive. */
+const ADDITIVE_KEYS = [
+  'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
+  'reasoningTokens', 'reasoningReportedCalls',
+  'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+  'totalTokens', 'calls', 'promptTokens',
+]
+
 function sumRows(rows) {
-  const total = { inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, calls: 0 }
+  const total = Object.fromEntries(ADDITIVE_KEYS.map(key => [key, 0]))
   for (const row of rows) {
-    total.inputTokens += row.inputTokens
-    total.cacheRead += row.cacheRead
-    total.cacheWrite += row.cacheWrite
-    total.outputTokens += row.outputTokens
-    total.totalTokens += row.totalTokens
-    total.calls += row.calls
+    for (const key of ADDITIVE_KEYS) total[key] += row[key]
   }
   return total
 }
@@ -244,6 +248,7 @@ const BUCKET_KEYS = [
   'reasoningTokens', 'reasoningReportedCalls',
   'cacheReadReportedCalls', 'cacheWriteReportedCalls',
   'totalTokens', 'cacheHitRate', 'calls',
+  'promptTokens', 'cacheHitRateComplete', 'reasoningComplete',
 ]
 
 /** The standalone fixture for the documented 470 + 402 = 872 accounting. */
@@ -362,7 +367,7 @@ function registerMainCallbacks(tracker) {
 test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported judge and excluded origins', async () => {
   const { root, cold } = mainFixture()
   const host = makeHost({ live: [root], cold })
-  const tracker = createUsageTracker(host.ctx)
+  const tracker = createUsageTracker(host.ctx, { now: () => T0 })
 
   // No work happens at construction or registration time.
   assert.deepEqual(host.calls, { get: 0, list: 0, listSessions: 0, readSession: 0, readEvents: 0 })
@@ -392,9 +397,14 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
 
   const report = await tracker.report('root-1')
   assert.deepEqual(Object.keys(report), [
-    'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent',
+    'schemaVersion', 'sessionId', 'generatedAt', 'dataVersion',
+    'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent', 'byAgentType',
     'council', 'judges', 'unavailable', 'range', 'warnings',
   ])
+  assert.equal(report.schemaVersion, 2)
+  assert.equal(report.sessionId, 'root-1')
+  assert.equal(report.generatedAt, T0)
+  assert.match(report.dataVersion, /^[0-9a-f]{64}$/)
 
   const rootExpected = {
     inputTokens: 260,
@@ -408,6 +418,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 470,
     cacheHitRate: 35 / 330,
     calls: 4,
+    promptTokens: 330,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
   }
   const childExpected = {
     inputTokens: 190,
@@ -421,6 +434,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 402,
     cacheHitRate: 70 / 282,
     calls: 3,
+    promptTokens: 282,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
   }
   assert.deepEqual(report.rootTotals, rootExpected)
   assert.deepEqual(report.subagentTotals, childExpected)
@@ -436,6 +452,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 872,
     cacheHitRate: 105 / 612,
     calls: 7,
+    promptTokens: 612,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
   })
   assert.equal(report.rootTotals.totalTokens + report.subagentTotals.totalTokens, 872)
   assert.equal(report.totals.totalTokens, 872)
@@ -458,6 +477,45 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 380,
     cacheHitRate: 20 / 270,
     calls: 3,
+    promptTokens: 270,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
+    efforts: [
+      {
+        label: 'default',
+        inputTokens: 160,
+        cacheRead: 0,
+        cacheWrite: 20,
+        outputTokens: 70,
+        reasoningTokens: 25,
+        reasoningReportedCalls: 1,
+        cacheReadReportedCalls: 1,
+        cacheWriteReportedCalls: 1,
+        totalTokens: 250,
+        cacheHitRate: 0,
+        calls: 2,
+        promptTokens: 180,
+        cacheHitRateComplete: false,
+        reasoningComplete: false,
+      },
+      {
+        label: 'high',
+        inputTokens: 60,
+        cacheRead: 20,
+        cacheWrite: 10,
+        outputTokens: 40,
+        reasoningTokens: 15,
+        reasoningReportedCalls: 1,
+        cacheReadReportedCalls: 1,
+        cacheWriteReportedCalls: 1,
+        totalTokens: 130,
+        cacheHitRate: 20 / 90,
+        calls: 1,
+        promptTokens: 90,
+        cacheHitRateComplete: true,
+        reasoningComplete: true,
+      },
+    ],
   })
   assert.deepEqual(report.byModel[1], {
     label: 'acme/beta-model',
@@ -472,6 +530,26 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 160,
     cacheHitRate: 15 / 110,
     calls: 2,
+    promptTokens: 110,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
+    efforts: [{
+      label: 'low',
+      inputTokens: 90,
+      cacheRead: 15,
+      cacheWrite: 5,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      reasoningReportedCalls: 0,
+      cacheReadReportedCalls: 2,
+      cacheWriteReportedCalls: 1,
+      totalTokens: 160,
+      cacheHitRate: 15 / 110,
+      calls: 2,
+      promptTokens: 110,
+      cacheHitRateComplete: false,
+      reasoningComplete: false,
+    }],
   })
   assert.deepEqual(report.byModel[2], {
     label: 'acme/branch-model',
@@ -486,6 +564,26 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 332,
     cacheHitRate: 70 / 232,
     calls: 2,
+    promptTokens: 232,
+    cacheHitRateComplete: true,
+    reasoningComplete: false,
+    efforts: [{
+      label: 'medium',
+      inputTokens: 140,
+      cacheRead: 70,
+      cacheWrite: 22,
+      outputTokens: 100,
+      reasoningTokens: 25,
+      reasoningReportedCalls: 1,
+      cacheReadReportedCalls: 2,
+      cacheWriteReportedCalls: 2,
+      totalTokens: 332,
+      cacheHitRate: 70 / 232,
+      calls: 2,
+      promptTokens: 232,
+      cacheHitRateComplete: true,
+      reasoningComplete: false,
+    }],
   })
 
   assert.deepEqual(report.byEffort.map(row => row.label), ['default', 'high', 'low', 'medium'])
@@ -494,8 +592,103 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   assert.equal(report.byEffort[0].cacheHitRate, 0)
 
   assert.deepEqual(report.byAgent.map(row => row.label), ['explorer', 'main'])
-  assert.deepEqual(report.byAgent[0], { label: 'explorer', ...childExpected })
-  assert.deepEqual(report.byAgent[1], { label: 'main', ...rootExpected })
+  assert.deepEqual(report.byAgent[0], {
+    label: 'explorer',
+    ...childExpected,
+    efforts: [
+      {
+        label: 'default',
+        inputTokens: 50,
+        cacheRead: 0,
+        cacheWrite: 0,
+        outputTokens: 20,
+        reasoningTokens: 0,
+        reasoningReportedCalls: 0,
+        cacheReadReportedCalls: 0,
+        cacheWriteReportedCalls: 0,
+        totalTokens: 70,
+        cacheHitRate: 0,
+        calls: 1,
+        promptTokens: 50,
+        cacheHitRateComplete: false,
+        reasoningComplete: false,
+      },
+      {
+        label: 'medium',
+        inputTokens: 140,
+        cacheRead: 70,
+        cacheWrite: 22,
+        outputTokens: 100,
+        reasoningTokens: 25,
+        reasoningReportedCalls: 1,
+        cacheReadReportedCalls: 2,
+        cacheWriteReportedCalls: 2,
+        totalTokens: 332,
+        cacheHitRate: 70 / 232,
+        calls: 2,
+        promptTokens: 232,
+        cacheHitRateComplete: true,
+        reasoningComplete: false,
+      },
+    ],
+  })
+  assert.deepEqual(report.byAgent[1], {
+    label: 'main',
+    ...rootExpected,
+    efforts: [
+      {
+        label: 'default',
+        inputTokens: 110,
+        cacheRead: 0,
+        cacheWrite: 20,
+        outputTokens: 50,
+        reasoningTokens: 25,
+        reasoningReportedCalls: 1,
+        cacheReadReportedCalls: 1,
+        cacheWriteReportedCalls: 1,
+        totalTokens: 180,
+        cacheHitRate: 0,
+        calls: 1,
+        promptTokens: 130,
+        cacheHitRateComplete: true,
+        reasoningComplete: true,
+      },
+      {
+        label: 'high',
+        inputTokens: 60,
+        cacheRead: 20,
+        cacheWrite: 10,
+        outputTokens: 40,
+        reasoningTokens: 15,
+        reasoningReportedCalls: 1,
+        cacheReadReportedCalls: 1,
+        cacheWriteReportedCalls: 1,
+        totalTokens: 130,
+        cacheHitRate: 20 / 90,
+        calls: 1,
+        promptTokens: 90,
+        cacheHitRateComplete: true,
+        reasoningComplete: true,
+      },
+      {
+        label: 'low',
+        inputTokens: 90,
+        cacheRead: 15,
+        cacheWrite: 5,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        reasoningReportedCalls: 0,
+        cacheReadReportedCalls: 2,
+        cacheWriteReportedCalls: 1,
+        totalTokens: 160,
+        cacheHitRate: 15 / 110,
+        calls: 2,
+        promptTokens: 110,
+        cacheHitRateComplete: false,
+        reasoningComplete: false,
+      },
+    ],
+  })
 
   // Judges are independent rows: their tokens never enter totals or groups.
   assert.deepEqual(report.judges.map(row => row.label), ['judge-co/judge-large', 'judge-co/judge-small'])
@@ -512,6 +705,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 25,
     cacheHitRate: 0,
     calls: 1,
+    promptTokens: 20,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
     unreported: 0,
   })
   assert.deepEqual(report.judges[1], {
@@ -527,26 +723,63 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     totalTokens: 45,
     cacheHitRate: 5 / 35,
     calls: 1,
+    promptTokens: 35,
+    cacheHitRateComplete: false,
+    reasoningComplete: true,
     unreported: 1,
   })
   assert.equal(report.judges.some(row => row.label === 'judge-co/side-only'), false)
   assert.equal(report.warnings.length, 0)
 
   // Every group is a regroup of the same raw data, never an extra sum.
-  for (const rows of [report.byModel, report.byEffort, report.byAgent]) {
+  for (const rows of [report.byModel, report.byEffort, report.byAgent, report.byAgentType]) {
     const sums = sumRows(rows)
-    assert.equal(sums.totalTokens, 872)
-    assert.equal(sums.calls, 7)
-    assert.equal(sums.inputTokens, 450)
-    assert.equal(sums.cacheRead, 105)
-    assert.equal(sums.cacheWrite, 57)
-    assert.equal(sums.outputTokens, 260)
+    for (const key of ADDITIVE_KEYS) {
+      assert.equal(sums[key], report.totals[key], `group ${key}`)
+    }
   }
-  for (const row of [...report.byModel, ...report.byEffort, ...report.byAgent]) {
+  for (const row of report.byEffort) {
     assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS])
+  }
+  for (const row of [...report.byModel, ...report.byAgent]) {
+    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'efforts'])
+    assert.ok(row.efforts.length > 0)
+    for (const effort of row.efforts) {
+      assert.deepEqual(Object.keys(effort), ['label', ...BUCKET_KEYS])
+    }
+    // The effort split regroups the same calls as its model/agent row.
+    const summed = sumRows(row.efforts)
+    for (const key of ADDITIVE_KEYS) {
+      assert.equal(summed[key], row[key], `${row.label}:${key}`)
+    }
   }
   for (const row of report.judges) {
     assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'unreported'])
+  }
+
+  // byAgentType is additive and derived only from trusted roles or canonical
+  // role-name prefixes; the legacy byAgent label semantics stay untouched.
+  assert.deepEqual(report.byAgentType.map(row => row.label), ['explorer', 'main'])
+  assert.deepEqual(report.byAgentType[0], {
+    label: 'explorer',
+    ...childExpected,
+    efforts: report.byAgent[0].efforts,
+    unreported: 0,
+    roleSource: 'registered',
+  })
+  assert.deepEqual(report.byAgentType[1], {
+    label: 'main',
+    ...rootExpected,
+    efforts: report.byAgent[1].efforts,
+    unreported: 0,
+    roleSource: 'registered',
+  })
+  for (const row of report.byAgentType) {
+    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'efforts', 'unreported', 'roleSource'])
+    const summed = sumRows(row.efforts)
+    for (const key of ADDITIVE_KEYS) {
+      assert.equal(summed[key], row[key], `${row.label}:efforts:${key}`)
+    }
   }
 
   // Only the tree's own events were opened: root live + child-a cold.
@@ -570,6 +803,233 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   // A live session has no new tail; refresh only bypasses the cold child cache.
   assert.equal(root.reads.length, 1)
   tracker.dispose()
+})
+
+test('byAgentType keeps canonical roles separate and merges every unclassifiable subagent into one additive other row', async () => {
+  const missingUsage = seq => event(seq, 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: {
+      id: `assistant-${seq}`,
+      role: 'assistant',
+      content: [{ type: 'text', text: 'raw-secret-gap' }],
+    },
+    stream: [],
+  })
+  const childCalls = (id, inputTokens, outputTokens) => coldRecord(
+    header(id, { origin: 'subagent', parentSession: 'root-types' }),
+    [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens, outputTokens }),
+    ],
+  )
+  const root = coldRecord(header('root-types'), [
+    requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+    assistantMessage(1, { inputTokens: 10, outputTokens: 5 }),
+    catalog(2, 'c-fixer', 'fixer'),
+    catalog(3, 'c-explorer', 'explorer-abcd1234'),
+    catalog(4, 'c-seat', 'councillor-alpha'),
+    catalog(5, 'c-unknown-reg', 'councillor-beta'),
+    catalog(6, 'c-native', 'scout'),
+    catalog(7, 'c-unknown-role', 'mystery'),
+    catalog(8, 'c-wrong-parent', 'oracle'),
+    catalog(9, 'c-gap', 'mystery2'),
+  ])
+  const host = makeHost({
+    cold: [
+      root,
+      childCalls('c-fixer', 20, 10),
+      childCalls('c-explorer', 4, 1),
+      childCalls('c-seat', 6, 2),
+      childCalls('c-unknown-reg', 2, 1),
+      childCalls('c-historical', 1, 1),
+      childCalls('c-native', 3, 2),
+      childCalls('c-unknown-role', 1, 0),
+      childCalls('c-wrong-parent', 2, 2),
+      coldRecord(
+        header('c-gap', { origin: 'subagent', parentSession: 'root-types' }),
+        [missingUsage(0)],
+      ),
+    ],
+  })
+  const tracker = createUsageTracker(host.ctx, { now: () => T0 })
+  tracker.onRole({ childId: 'c-fixer', role: 'fixer', parentId: 'root-types' })
+  // A matching registration for a non-canonical role is still not a reliable
+  // product role type: it must join `other`, never become a new type row.
+  tracker.onRole({ childId: 'c-unknown-reg', role: 'reviewer', parentId: 'root-types' })
+  tracker.onRole({ childId: 'c-unknown-role', role: 'custom-role', parentId: 'root-types' })
+  // Wrong-parent registration is ignored; the canonical catalog name derives.
+  tracker.onRole({ childId: 'c-wrong-parent', role: 'fixer', parentId: 'other-parent' })
+
+  const report = await tracker.report('root-types')
+  assert.deepEqual(report.byAgentType.map(row => row.label), [
+    'councillor-alpha', 'explorer', 'fixer', 'main', 'oracle', 'other',
+  ])
+  assert.equal(report.byAgentType.some(row => row.label === 'unknown'), false)
+  for (const absent of ['reviewer', 'custom-role', 'scout', 'councillor-beta', 'explorer-abcd1234']) {
+    assert.equal(report.byAgentType.some(row => row.label === absent), false, absent)
+  }
+
+  const byType = Object.fromEntries(report.byAgentType.map(row => [row.label, row]))
+  assert.deepEqual(
+    Object.fromEntries(report.byAgentType.map(row => [row.label, [row.roleSource, row.calls, row.totalTokens, row.unreported]])),
+    {
+      'councillor-alpha': ['derived', 1, 8, 0],
+      explorer: ['derived', 1, 5, 0],
+      fixer: ['registered', 1, 30, 0],
+      main: ['registered', 1, 15, 0],
+      oracle: ['derived', 1, 4, 0],
+      other: ['unknown', 4, 11, 1],
+    },
+  )
+  assert.deepEqual(Object.keys(byType.other), ['label', ...BUCKET_KEYS, 'efforts', 'unreported', 'roleSource'])
+  assert.equal(byType.other.inputTokens, 7)
+  assert.equal(byType.other.outputTokens, 4)
+  assert.equal(byType.other.promptTokens, 7)
+
+  // Legacy byAgent keeps its instance/display-name labels and old gap behavior.
+  assert.deepEqual(report.byAgent.map(row => row.label), [
+    'councillor-alpha', 'custom-role', 'explorer-abcd1234', 'fixer',
+    'main', 'oracle', 'reviewer', 'scout', 'subagent',
+  ])
+
+  // Every additive counter sums to totals, and every row's efforts sum to it.
+  for (const key of ADDITIVE_KEYS) {
+    assert.equal(sumRows(report.byAgentType)[key], report.totals[key], key)
+  }
+  for (const row of report.byAgentType) {
+    assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'efforts', 'unreported', 'roleSource'])
+    const efforts = sumRows(row.efforts)
+    for (const key of ADDITIVE_KEYS) {
+      assert.equal(efforts[key], row[key], `${row.label}:efforts:${key}`)
+    }
+    for (const effort of row.efforts) {
+      assert.deepEqual(Object.keys(effort), ['label', ...BUCKET_KEYS])
+    }
+  }
+  assert.equal(report.totals.totalTokens, 73)
+  assert.equal(report.totals.calls, 9)
+  tracker.dispose()
+
+  // A zero-call `other` row survives solely because of its assistant gap.
+  const gapHost = makeHost({
+    cold: [
+      coldRecord(header('root-gap-only'), [
+        requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+        assistantMessage(1, { inputTokens: 1, outputTokens: 1 }),
+        catalog(2, 'gap-only', 'mystery'),
+      ]),
+      coldRecord(
+        header('gap-only', { origin: 'subagent', parentSession: 'root-gap-only' }),
+        [missingUsage(0)],
+      ),
+    ],
+  })
+  const gapReport = await createUsageTracker(gapHost.ctx, { now: () => T0 }).report('root-gap-only')
+  assert.deepEqual(gapReport.byAgentType.map(row => row.label), ['main', 'other'])
+  const gapOther = gapReport.byAgentType[1]
+  assert.equal(gapOther.calls, 0)
+  assert.equal(gapOther.totalTokens, 0)
+  assert.equal(gapOther.unreported, 1)
+  assert.equal(gapOther.roleSource, 'unknown')
+  assert.deepEqual(gapOther.efforts, [])
+  assert.equal(gapReport.totals.totalTokens, 2)
+})
+
+test('dataVersion is a stable canonical digest over semantic report fields only', async () => {
+  const canonicalJson = value => {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value)
+    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+    const keys = Object.keys(value).sort()
+    return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+  }
+  const expectedDataVersion = report => createHash('sha256').update(canonicalJson(
+    Object.fromEntries(Object.entries(report).filter(([key]) => (
+      key !== 'sessionId' && key !== 'generatedAt' && key !== 'dataVersion'
+    ))),
+  )).digest('hex')
+
+  const build = async ({
+    rootId = 'root-data', now = T0, register = false, judge = false,
+    invalid = false, unreadable = false,
+  } = {}) => {
+    const childId = 'data-child'
+    const rootEvents = [
+      requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      assistantMessage(1, { inputTokens: 5, outputTokens: 5 }),
+      catalog(2, childId, 'explorer'),
+    ]
+    if (invalid) rootEvents.push(assistantMessage(3, { inputTokens: 1 }))
+    const host = makeHost({
+      cold: [
+        coldRecord(header(rootId), rootEvents),
+        coldRecord(header(childId, { origin: 'subagent', parentSession: rootId }), [
+          requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
+          assistantMessage(1, { inputTokens: 3, outputTokens: 2 }),
+        ]),
+      ],
+    })
+    if (unreadable) {
+      const readSession = host.ctx.sessionQuery.readSession
+      host.ctx.sessionQuery.readSession = async id => {
+        if (id === childId) {
+          const error = new Error('corrupt dataVersion fixture')
+          error.code = 'SESSION_QUERY_CORRUPT_SESSION'
+          throw error
+        }
+        return readSession(id)
+      }
+    }
+    const tracker = createUsageTracker(host.ctx, { now: () => now })
+    if (register) tracker.onRole({ childId, role: 'explorer', parentId: rootId })
+    if (judge) {
+      tracker.onJudge({
+        sessionId: rootId,
+        provider: 'judge-p',
+        model: 'judge-m',
+        usage: { inputTokens: 1, outputTokens: 1 },
+      })
+    }
+    return tracker.report(rootId)
+  }
+
+  const base = await build()
+  assert.match(base.dataVersion, /^[0-9a-f]{64}$/)
+  assert.equal(base.generatedAt, T0)
+  assert.equal(base.dataVersion, expectedDataVersion(base))
+  // Object key insertion order never changes the canonical digest.
+  const reordered = Object.fromEntries(Object.entries(base).reverse().map(([key, value]) => [
+    key,
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).reverse())
+      : value,
+  ]))
+  assert.equal(expectedDataVersion(reordered), base.dataVersion)
+
+  // generatedAt and sessionId are excluded; semantic changes are all included.
+  const later = await build({ now: T0 + 5_000 })
+  assert.notEqual(later.generatedAt, base.generatedAt)
+  assert.equal(later.dataVersion, base.dataVersion)
+  const renamed = await build({ rootId: 'root-data-other' })
+  assert.equal(renamed.sessionId, 'root-data-other')
+  assert.equal(renamed.dataVersion, base.dataVersion)
+
+  const registered = await build({ register: true })
+  const judged = await build({ judge: true })
+  const invalid = await build({ invalid: true })
+  const unavailable = await build({ unreadable: true })
+  assert.equal(registered.byAgentType.find(row => row.label === 'explorer').roleSource, 'registered')
+  assert.notEqual(registered.byAgentType.find(row => row.label === 'explorer').roleSource, 'derived')
+  assert.equal(judged.judges.length, 1)
+  assert.ok(invalid.range.invalidUsageCalls > 0)
+  assert.notDeepEqual(invalid.warnings, base.warnings)
+  assert.equal(unavailable.unavailable.length, 1)
+  assert.notDeepEqual(unavailable.warnings, base.warnings)
+  const versions = [base, registered, judged, invalid, unavailable].map(report => report.dataVersion)
+  assert.equal(new Set(versions).size, versions.length)
+  for (const report of [registered, judged, invalid, unavailable]) {
+    assert.equal(report.dataVersion, expectedDataVersion(report))
+  }
 })
 
 test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as unrelated sessions grow', async () => {
@@ -599,10 +1059,10 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
   const large = build(5000)
 
   // No traversal work happens before the report is requested.
-  const smallTracker = createUsageTracker(small.host.ctx)
+  const smallTracker = createUsageTracker(small.host.ctx, { now: () => T0 })
   assert.equal(small.descendants.listDescendants, 0)
   const smallReport = await smallTracker.report('flat-root')
-  const largeTracker = createUsageTracker(large.host.ctx)
+  const largeTracker = createUsageTracker(large.host.ctx, { now: () => T0 })
   assert.equal(large.descendants.listDescendants, 0)
   const largeReport = await largeTracker.report('flat-root')
 
@@ -650,14 +1110,14 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
 test('descendant listing preserves 470 + 402 = 872, exclusions, retries, cold reads and judge separation', async () => {
   const expectedFixture = mainFixture()
   const expectedHost = makeHost({ live: [expectedFixture.root], cold: expectedFixture.cold })
-  const expectedTracker = createUsageTracker(expectedHost.ctx)
+  const expectedTracker = createUsageTracker(expectedHost.ctx, { now: () => T0 })
   registerMainCallbacks(expectedTracker)
   const expected = await expectedTracker.report('root-1')
 
   const actualFixture = mainFixture()
   const actualHost = makeHost({ live: [actualFixture.root], cold: actualFixture.cold })
   const descendants = attachDescendantLister(actualHost)
-  const actualTracker = createUsageTracker(actualHost.ctx)
+  const actualTracker = createUsageTracker(actualHost.ctx, { now: () => T0 })
   registerMainCallbacks(actualTracker)
   const actual = await actualTracker.report('root-1')
 
@@ -812,7 +1272,7 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
     ],
     cold,
   })
-  const tracker = createUsageTracker(host.ctx)
+  const tracker = createUsageTracker(host.ctx, { now: () => T0 })
   // Detached callbacks (no `this`) must work.
   const { onRole, onJudge, report, dispose } = tracker
 
@@ -850,6 +1310,16 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
   assert.deepEqual(full.byModel.map(row => [row.label, row.totalTokens]), [['p/m', 200]])
   assert.equal(sumRows(full.byAgent).totalTokens, 200)
   assert.equal(full.byAgent.some(row => /council(?!lor)/.test(row.label) || row.label === 'synth'), false)
+  assert.deepEqual(full.byAgentType.map(row => [row.label, row.roleSource, row.totalTokens]), [
+    ['councillor-alpha', 'derived', 60],
+    ['explorer', 'derived', 70],
+    ['main', 'registered', 20],
+    ['other', 'unknown', 50],
+  ])
+  assert.equal(
+    full.byAgentType.some(row => row.label === 'unknown' || row.label === 'reviewer' || row.label === 'councillor-beta'),
+    false,
+  )
 
   assert.deepEqual(full.judges.map(row => [row.label, row.totalTokens, row.unreported]), [
     ['judge/small', 20, 0],
@@ -969,6 +1439,14 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
     ['main', 25],
     ['subagent', 2],
   ])
+  assert.deepEqual(report.byAgentType.map(row => [row.label, row.roleSource, row.totalTokens, row.calls, row.unreported]), [
+    ['main', 'registered', 25, 3, 1],
+    ['other', 'unknown', 2, 1, 0],
+  ])
+  assert.equal(report.byAgentType.some(row => row.label === 'unknown'), false)
+  assert.equal(report.range.assistantWithoutUsage, 1)
+  assert.equal(report.range.unattributedUsageCalls, 3)
+  assert.equal(report.range.invalidUsageCalls, 2)
 
   assert.deepEqual(report.judges, [{
     label: 'jp/jm',
@@ -983,6 +1461,9 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
     totalTokens: 0,
     cacheHitRate: null,
     calls: 0,
+    promptTokens: 0,
+    cacheHitRateComplete: false,
+    reasoningComplete: false,
     unreported: 1,
   }])
   assert.deepEqual(report.warnings, [
@@ -1010,28 +1491,37 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
   // A genuinely empty session reports zero buckets and no rows.
   const empty = makeHost({ live: [liveSession(header('empty'), [])] })
   const emptyReport = await createUsageTracker(empty.ctx).report('empty')
-  assert.deepEqual(emptyReport, {
+  const { schemaVersion, sessionId, generatedAt, dataVersion, ...emptyBody } = emptyReport
+  assert.equal(schemaVersion, 2)
+  assert.equal(sessionId, 'empty')
+  assert.equal(typeof generatedAt, 'number')
+  assert.match(dataVersion, /^[0-9a-f]{64}$/)
+  assert.deepEqual(emptyBody, {
     totals: {
       inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
       reasoningTokens: 0, reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0,
       totalTokens: 0, cacheHitRate: null, calls: 0,
+      promptTokens: 0, cacheHitRateComplete: false, reasoningComplete: false,
     },
     rootTotals: {
       inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
       reasoningTokens: 0, reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0,
       totalTokens: 0, cacheHitRate: null, calls: 0,
+      promptTokens: 0, cacheHitRateComplete: false, reasoningComplete: false,
     },
     subagentTotals: {
       inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0,
       reasoningTokens: 0, reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0,
       totalTokens: 0, cacheHitRate: null, calls: 0,
+      promptTokens: 0, cacheHitRateComplete: false, reasoningComplete: false,
     },
     byModel: [],
     byEffort: [],
     byAgent: [],
+    byAgentType: [],
     council: [],
     judges: [],
     unavailable: [],
@@ -1047,6 +1537,8 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
       compactionCalls: 0,
       otherCalls: 0,
       assistantWithoutUsage: 0,
+      unattributedUsageCalls: 0,
+      invalidUsageCalls: 0,
     },
     warnings: [],
   })

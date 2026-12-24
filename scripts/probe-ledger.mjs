@@ -61,14 +61,23 @@ function validAt(value) {
 }
 
 function readPersisted(home, taskId) {
-  const path = join(home, 'storages', `${DOMAIN}.json`)
+  // The production ledger uses the host's per-record JSON layout. Read the
+  // record document for this safe probe key first; keep the old whole-unit
+  // file only as a compatibility fallback for older profiles.
+  const recordPath = join(home, 'storages', DOMAIN, TABLE, `${taskId}.json`)
+  const legacyPath = join(home, 'storages', `${DOMAIN}.json`)
+  const perRecord = existsSync(recordPath)
+  const path = perRecord ? recordPath : legacyPath
   if (!existsSync(path)) return { exists: false, path, text: undefined, record: undefined }
   try {
     const text = readFileSync(path, 'utf8')
     const document = JSON.parse(text)
-    return { exists: true, path, text, record: document?.tables?.[TABLE]?.[taskId] }
+    const record = perRecord
+      ? document?.record
+      : (document?.tables?.[TABLE]?.[taskId] ?? document?.record)
+    return { exists: true, path, layout: perRecord ? 'per-record' : 'single', text, record }
   } catch (error) {
-    return { exists: true, path, text: undefined, record: undefined, error: errorMessage(error) }
+    return { exists: true, path, layout: perRecord ? 'per-record' : 'single', text: undefined, record: undefined, error: errorMessage(error) }
   }
 }
 

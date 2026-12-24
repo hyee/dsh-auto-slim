@@ -463,7 +463,7 @@ test('roleRoutes resolves inherited and fixed primary routes with raw effort pol
   )
 })
 
-test('roleRoutes appends up to three valid provider+model-unique fallbacks and skips invalid entries', () => {
+test('roleRoutes allows same provider+model at different effort and skips only exact duplicates', () => {
   const config = configFor('oracle', {
     model: { provider: 'p0', model: 'm0' },
     effort: 'high',
@@ -481,7 +481,18 @@ test('roleRoutes appends up to three valid provider+model-unique fallbacks and s
   })
   assert.deepEqual(roleRoutes(config, 'oracle', PARENT), [
     { provider: 'p0', model: 'm0', effort: 'high' },
+    { provider: 'p0', model: 'm0', effort: 'low' },
     { provider: 'p1', model: 'm1', effort: 'low' },
+    { provider: 'p1', model: 'm1', effort: 'high' },
+  ])
+
+  const normalized = configFor('oracle', {
+    model: { provider: 'p0', model: 'm0' },
+    effort: 'high',
+    fallbacks: [{ provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3', effort: 'inherit' }],
+  })
+  assert.deepEqual(roleRoutes(normalized, 'oracle', PARENT), [
+    { provider: 'p0', model: 'm0', effort: 'high' },
     { provider: 'p2', model: 'm2', effort: 'default' },
     { provider: 'p3', model: 'm3', effort: 'inherit' },
   ])

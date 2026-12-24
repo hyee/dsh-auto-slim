@@ -50,6 +50,8 @@ function createParent({
   id = 'parent-1',
   cwd = CWD,
   route = { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
+  steer,
+  followup,
 } = {}) {
   return {
     session: {
@@ -57,6 +59,8 @@ function createParent({
       header: { cwd },
     },
     model: { current: () => route },
+    ...(typeof steer === 'function' ? { steer } : {}),
+    ...(typeof followup === 'function' ? { followup } : {}),
   }
 }
 
@@ -297,14 +301,118 @@ function settledActivation(childId, text, stopReason = 'completed') {
   }
 }
 
+/**
+ * Fake live child Agent for running-child steer tests. `send` performs the
+ * host's low-level inbox append for `next-step` without waking the driver.
+ */
+function createLiveChildAgent(childId, {
+  parentId = 'parent-1',
+  status = 'running',
+  origin = 'subagent',
+  cwd = CWD,
+  header,
+  sessionId = childId,
+  sendError,
+} = {}) {
+  const sent = []
+  const removeCalls = []
+  const removed = []
+  let currentStatus = status
+  const inbox = {
+    nextStep: [],
+    nextTurn: [],
+    remove(messageId) {
+      removeCalls.push(messageId)
+      let queue = this.nextStep
+      let index = queue.findIndex(message => message !== null && typeof message === 'object' && message.id === messageId)
+      if (index < 0) {
+        queue = this.nextTurn
+        index = queue.findIndex(message => message !== null && typeof message === 'object' && message.id === messageId)
+      }
+      if (index < 0) return false
+      queue.splice(index, 1)
+      removed.push(messageId)
+      return true
+    },
+  }
+  const child = {
+    id: sessionId,
+    session: {
+      id: sessionId,
+      header: header ?? {
+        cwd,
+        parentSession: parentId,
+        ...(origin === undefined ? {} : { origin }),
+      },
+    },
+    get status() {
+      return currentStatus
+    },
+    inbox,
+    send(message, target, wakeup) {
+      sent.push({ message, target, wakeup })
+      if (sendError !== undefined) throw sendError
+      if (target === 'next-step') inbox.nextStep.push(message)
+    },
+  }
+  return {
+    child,
+    inbox,
+    sent,
+    removeCalls,
+    removed,
+    setStatus(next) {
+      currentStatus = next
+    },
+  }
+}
+
+function createAgentsService() {
+  const live = new Map()
+  const getCalls = []
+  return {
+    live,
+    getCalls,
+    get(childId) {
+      getCalls.push(childId)
+      return live.get(childId)
+    },
+    add(child) {
+      const id = child?.session?.id ?? child?.id
+      live.set(id, child)
+      return child
+    },
+    remove(childId) {
+      live.delete(childId)
+    },
+  }
+}
+
+function gatedActivationHost(gate) {
+  return {
+    start(spec) {
+      return {
+        childId: spec.childId,
+        name: spec.childId,
+        result: gate.promise,
+        async dispose() {
+          gate.resolve({ output: [], stopReason: 'aborted' })
+        },
+      }
+    },
+  }
+}
+
 function environment({
   config,
   configs,
   parent,
   llm = {},
   host = {},
+  agents,
   registry: registryOptions,
   onJudge,
+  onRole,
   store: providedStore,
   ledger,
   recordEvent,
@@ -333,9 +441,11 @@ function environment({
     on: (name, listener) => events.on(name, listener),
     subagents: subagents.api,
     llm: llmService,
+    ...(agents === undefined ? {} : { agents }),
   }
   const dispatcher = createDispatcher(ctx, store, registry, {
     onJudge,
+    ...(onRole === undefined ? {} : { onRole }),
     ...(ledger === undefined ? {} : { ledger }),
     ...(recordEvent === undefined ? {} : { recordEvent }),
     ...(mainTasks === undefined ? {} : { mainTasks }),
@@ -412,6 +522,28 @@ function createRecordingLedger(t, { recordEvent, beginAttempt, observe } = {}) {
 const EXEC_INFO = Object.freeze({
   spawn: (callId, rootCallId = 'root-call-1') => ({ callId, rootCallId }),
 })
+
+/** Internal-only background first-dispatch execution info for these tests. */
+function backgroundExec(callId, backgroundWaitMs) {
+  return { ...EXEC_INFO.spawn(callId), background: true, backgroundWaitMs }
+}
+
+/** Model-facing text of one plugin-delivered subagent-settled notice. */
+function noticeText(message) {
+  if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) return ''
+  return message.content
+    .filter(block => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+}
+
+async function waitFor(predicate, label, milliseconds = 2000) {
+  const deadline = Date.now() + milliseconds
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`${label}: condition not reached within ${milliseconds} ms`)
+    await new Promise(resolve => setTimeout(resolve, 2))
+  }
+}
 
 function createSessionStore(globalConfig, overrides = new Map()) {
   const calls = []
@@ -497,13 +629,161 @@ test('first dispatch pre-claims the generated child, forwards the role prompt, a
   assert.equal(spec.parent, env.parent)
   assert.deepEqual(spec.prompt, [{ type: 'text', text: rolePrompt('explorer', 'Inspect the parser.') }])
   assert.equal(spec.prompt[0].text.includes('parser recon'), false)
-  assert.equal(spec.label, 'parser recon')
+  assert.equal(spec.label, 'explorer: parser recon')
   assert.deepEqual(spec.agentOptions, result.selection)
   assert.equal(spec.delivery, 'caller')
   assert.equal(spec.maxDepth, 1)
   assert.ok(spec.signal instanceof AbortSignal)
   assert.equal(env.store.reads, 1)
   assert.equal(env.events.total(), 0)
+})
+
+test('child labels prefix ordinary specialists with role and stay safe without changing identity', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const cases = [
+    { role: 'fixer', description: '修复xxx', expected: 'fixer: 修复xxx' },
+    { role: 'explorer', description: '  parser recon  ', expected: 'explorer: parser recon' },
+    { role: 'explorer', description: 'explorer: parser recon', expected: 'explorer: parser recon' },
+    { role: 'fixer', description: 'fixer：修复xxx', expected: 'fixer：修复xxx' },
+    { role: 'fixer', description: 'Fixer: 修复xxx', expected: 'Fixer: 修复xxx' },
+    { role: 'explorer', description: 'explorer:parser recon', expected: 'explorer:parser recon' },
+    { role: 'explorer', description: 'fixer: parser recon', expected: 'explorer: fixer: parser recon' },
+    { role: 'explorer', description: undefined, expected: 'explorer' },
+    { role: 'explorer', description: ' \t\n ', expected: 'explorer' },
+    {
+      role: 'explorer',
+      description: '  parse\tinspect\nnow\u0000\u001f\u007f\u0085\u202e ',
+      expected: 'explorer: parse inspect now',
+    },
+  ]
+
+  for (const [index, entry] of cases.entries()) {
+    const result = await env.dispatcher.execute(env.parent, {
+      role: entry.role,
+      prompt: `Label probe ${index}`,
+      ...(entry.description === undefined ? {} : { description: entry.description }),
+    })
+    assert.equal(result.status, 'completed', `case ${index}`)
+    const spec = env.host.starts.at(-1)
+    assert.equal(spec.label, entry.expected, `case ${index}`)
+    assert.match(spec.label, /^[^\u0000-\u001f\u007f-\u009f]*$/, `case ${index}`)
+    assert.equal(result.role, entry.role, `case ${index}`)
+    assert.equal(spec.childId, result.childId, `case ${index}`)
+    assert.match(spec.name, new RegExp(`^${entry.role}-[0-9a-f]{8}$`), `case ${index}`)
+    assert.equal(spec.delivery, 'caller', `case ${index}`)
+  }
+  assert.equal(env.host.starts.length, cases.length)
+  assert.equal(new Set(env.host.starts.map(spec => spec.childId)).size, cases.length)
+  assert.equal(new Set(env.host.starts.map(spec => spec.name)).size, cases.length)
+})
+
+test('onRole announces only a real established child and failures cannot change the dispatch', async () => {
+  const roles = []
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    onRole: info => { roles.push(info) },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Announce the real child.',
+    description: 'recon',
+  })
+  assert.equal(first.status, 'completed')
+  assert.deepEqual(roles, [{ childId: first.childId, role: 'explorer', parentId: 'parent-1' }])
+
+  // Rejecting or throwing attribution sinks are contained and never alter the
+  // completed dispatch result.
+  const rejected = []
+  const rejecting = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    onRole: info => {
+      rejected.push(info)
+      return Promise.reject(new Error('role sink down'))
+    },
+  })
+  const second = await rejecting.dispatcher.execute(rejecting.parent, {
+    role: 'explorer',
+    prompt: 'Reject the role callback.',
+    description: 'recon',
+  })
+  assert.equal(second.status, 'completed')
+  assert.deepEqual(rejected, [{ childId: second.childId, role: 'explorer', parentId: 'parent-1' }])
+
+  let thrown = 0
+  const throwing = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    onRole() {
+      thrown += 1
+      throw new Error('role sink exploded')
+    },
+  })
+  const third = await throwing.dispatcher.execute(throwing.parent, {
+    role: 'explorer',
+    prompt: 'Throw from the role callback.',
+    description: 'recon',
+  })
+  assert.equal(third.status, 'completed')
+  assert.equal(thrown, 1)
+
+  // A start that was never established must not register a role.
+  const failedRoles = []
+  const failed = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start() {
+        throw new Error('host refused to start')
+      },
+    },
+    onRole: info => { failedRoles.push(info) },
+  })
+  const failure = await failed.dispatcher.execute(failed.parent, {
+    role: 'explorer',
+    prompt: 'Fail before a child exists.',
+    description: 'recon',
+  })
+  assert.equal(failure.status, 'failed')
+  assert.deepEqual(failedRoles, [])
+
+  // A rejection after a real subagent/start still attributes the dispatched
+  // child even though the unreconciled outcome is reported as failed.
+  const startedRoles = []
+  const startedThenRejected = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    host: {
+      start(_spec, tools) {
+        tools.startEvent()
+        throw new Error('rejected after real start')
+      },
+    },
+    onRole: info => { startedRoles.push(info) },
+  })
+  const unreconciled = await startedThenRejected.dispatcher.execute(startedThenRejected.parent, {
+    role: 'explorer',
+    prompt: 'Start, then reject.',
+    description: 'recon',
+  })
+  assert.equal(unreconciled.status, 'failed')
+  assert.equal(unreconciled.code, 'TASK_UNRECONCILED')
+  assert.deepEqual(startedRoles, [{
+    childId: unreconciled.childId,
+    role: 'explorer',
+    parentId: 'parent-1',
+  }])
 })
 
 test('a role with model inherit uses the parent current route', async () => {
@@ -1267,7 +1547,7 @@ test('dispose aborts active work, waits for it to settle, and rejects later exec
   assert.equal(after.code, 'DISPATCHER_DISPOSED')
 })
 
-test('requires ctx.on and accepts only a function onJudge', () => {
+test('requires ctx.on and accepts only function onJudge/onRole callbacks', () => {
   const env = environment()
   assert.throws(
     () => createDispatcher({ subagents: env.host.api, llm: env.llm }, env.store, env.registry),
@@ -1277,8 +1557,15 @@ test('requires ctx.on and accepts only a function onJudge', () => {
     () => createDispatcher(env.ctx, env.store, env.registry, { onJudge: 'not a function' }),
     /onJudge/,
   )
+  assert.throws(
+    () => createDispatcher(env.ctx, env.store, env.registry, { onRole: 'not a function' }),
+    /onRole/,
+  )
   assert.doesNotThrow(
     () => createDispatcher(env.ctx, env.store, env.registry, { onJudge: () => {} }),
+  )
+  assert.doesNotThrow(
+    () => createDispatcher(env.ctx, env.store, env.registry, { onRole: () => {} }),
   )
 })
 
@@ -5733,4 +6020,1496 @@ test('dispatcher: missing stopReason with unconfirmed disposal retains the lock;
       assert.equal(env.events.total(), 0)
     }
   }
+})
+
+test('background dispatch returns the real completed result inside the wait budget and sends no notice', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'A fast background child settles inside the budget.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-bg-fast', 500))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'ok')
+  assert.equal(result.background, undefined)
+  assert.equal(typeof result.childId, 'string')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === result.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'completed' }])
+  assert.equal(env.registry.inner.activeTaskIdOf(result.childId), undefined)
+  assert.equal(env.events.total(), 0)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(notices, [], 'a child that completed inside the budget must not post a completion notice')
+})
+
+test('a slow background dispatch returns accepted after its budget, keeps its lock, later settles and posts one notice after finishing', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const gate = deferred()
+  const notices = []
+  let env
+  const parent = createParent({
+    steer(message) {
+      notices.push({
+        message,
+        finishes: env.registry.calls.finish.length,
+        activeTaskId: env.registry.inner.activeTaskIdOf(message.source.senderSessionId),
+      })
+    },
+  })
+  env = environment({
+    parent,
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const startedAt = Date.now()
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'A slow background child exceeds its wait budget.',
+    description: 'slow background',
+  }, undefined, backgroundExec('call-bg-slow', 20))
+  const elapsed = Date.now() - startedAt
+
+  assert.equal(result.status, 'accepted')
+  assert.equal(result.background, true)
+  assert.equal(result.role, 'explorer')
+  assert.equal(result.childId, env.host.starts[0].childId)
+  assert.equal(typeof result.taskId, 'string')
+  assert.equal(typeof result.attemptId, 'string')
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'low' })
+  assert.equal(Object.hasOwn(result, 'text'), false)
+  assert.equal(Object.hasOwn(result, 'stopReason'), false)
+  assert.match(result.message, /background/i)
+  assert.ok(elapsed >= 15, `accepted must respect the wait budget (observed ${elapsed} ms)`)
+
+  // The real child is still running: its single activation was started with
+  // caller delivery, its task lock is held, and the ledger is at `running`.
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(result.childId), 'string')
+  assert.deepEqual(env.registry.calls.finish, [])
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === result.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+  // The configured fallback route was never started for the background call.
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+  assert.deepEqual(notices, [], 'no notice may be sent before the accepted job finishes and releases its lock')
+
+  gate.resolve({ output: [{ type: 'text', text: 'slow background result' }], stopReason: 'completed' })
+  await waitFor(
+    () => env.registry.calls.finish.length === 1
+      && env.registry.inner.activeTaskIdOf(result.childId) === undefined
+      && notices.length === 1,
+    'background completion and one notice',
+  )
+
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === result.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'completed' }])
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.events.total(), 0)
+
+  const { message, finishes, activeTaskId } = notices[0]
+  assert.equal(finishes, 1, 'the notice is delivered only after task finish and lock release')
+  assert.equal(activeTaskId, undefined)
+  assert.equal(typeof message.id, 'string')
+  assert.match(message.id, /^[0-9a-f-]{36}$/)
+  assert.equal(message.role, 'user')
+  assert.deepEqual(message.source, {
+    kind: 'subagent-settled',
+    form: 'notice',
+    summary: 'Background subagent explorer finished.',
+    stopReason: 'completed',
+    senderSessionId: result.childId,
+  })
+  const text = noticeText(message)
+  assert.match(text, /^Background delegation completed\./)
+  assert.match(text, /Status: completed/)
+  assert.match(text, /Role: explorer/)
+  assert.match(text, new RegExp(`Child: ${result.childId}`))
+  assert.match(text, new RegExp(`Task: ${result.taskId}`))
+  assert.match(text, /Route: p\/m1 \(effort: low\)/)
+  assert.match(text, /Final text:\nslow background result/)
+  assert.doesNotMatch(text, /continuation/i)
+
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.registry.calls.finish.length, 1, 'the background job must finish the task only once')
+  assert.equal(notices.length, 1, 'exactly one completion notice must be delivered')
+})
+
+test('a zero background wait budget still waits until the real child start is recorded', async () => {
+  const releaseStart = deferred()
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    host: {
+      async start(spec) {
+        await releaseStart.promise
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const pending = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Zero budget still needs the real start.',
+  }, undefined, backgroundExec('call-bg-zero', 0))
+  let settled = false
+  void pending.then(() => { settled = true })
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  assert.equal(settled, false, 'execute must not return accepted before the child is established')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+
+  releaseStart.resolve()
+  const result = await withTimeout(pending, 'zero budget background start')
+  assert.equal(result.status, 'accepted')
+  assert.equal(result.background, true)
+  assert.equal(result.childId, env.registry.calls.claim[0].childId)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(result.childId), 'string')
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(notices, [])
+
+  gate.resolve({ output: [{ type: 'text', text: 'zero budget done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1 && notices.length === 1, 'zero budget completion')
+  assert.equal(env.registry.calls.finish[0].status, 'completed')
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.stopReason, 'completed')
+  assert.match(noticeText(notices[0]), /zero budget done/)
+})
+
+test('an abort before the wait budget expires returns the real aborted result, never accepted', async () => {
+  const gate = deferred()
+  let disposeCalls = 0
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            disposeCalls += 1
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const controller = new AbortController()
+  const pending = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Abort a slow background dispatch.',
+  }, controller.signal, backgroundExec('call-bg-abort', 5000))
+  await waitFor(
+    () => env.host.starts.length === 1 && typeof env.registry.inner.activeTaskIdOf(env.registry.calls.claim[0].childId) === 'string',
+    'background start before abort',
+  )
+  assert.equal(env.host.starts[0].delivery, 'caller')
+
+  controller.abort(new Error('user cancelled'))
+  const result = await withTimeout(pending, 'background abort')
+  assert.equal(result.status, 'aborted')
+  assert.notEqual(result.status, 'accepted')
+  assert.equal(disposeCalls, 1)
+  assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'aborted' }])
+  assert.equal(env.registry.inner.activeTaskIdOf(env.registry.calls.claim[0].childId), undefined)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(notices, [], 'no completion notice may be sent when accepted was never returned')
+})
+
+test('after accepted the tool signal is detached: aborting it does not cancel the background child, which still settles normally', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const gate = deferred()
+  let disposeCalls = 0
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            disposeCalls += 1
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const controller = new AbortController()
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'An accepted background child outlives its tool signal.',
+  }, controller.signal, backgroundExec('call-bg-detach', 10))
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.background, true)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(notices, [])
+
+  // The tool call has returned and detached its signal. Aborting that signal
+  // afterwards must not dispose or cancel the still-running background child.
+  controller.abort(new Error('tool call already returned'))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(disposeCalls, 0)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(accepted.childId), 'string')
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+
+  gate.resolve({ output: [{ type: 'text', text: 'settled after detach' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1 && notices.length === 1, 'detached background completion')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'completed' }])
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.stopReason, 'completed')
+  assert.match(noticeText(notices[0]), /settled after detach/)
+})
+
+test('a background child that ends in error or aborted is finalized with one honest task status', async (t) => {
+  for (const scenario of [
+    { label: 'error', stopReason: 'error', state: 'failed', finish: 'failed', reason: 'child-error' },
+    { label: 'aborted', stopReason: 'aborted', state: 'cancelled', finish: 'aborted', reason: 'aborted' },
+  ]) {
+    const ledger = createRecordingLedger(t)
+    const gate = deferred()
+    const notices = []
+    const parent = createParent({ steer: message => notices.push(message) })
+    const env = environment({
+      parent,
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      ledger,
+      host: {
+        start(spec) {
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: gate.promise,
+            async dispose() {
+              gate.resolve({ output: [], stopReason: 'aborted' })
+            },
+          }
+        },
+      },
+    })
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Background child ends with ${scenario.stopReason}.`,
+    }, undefined, backgroundExec(`call-bg-${scenario.label}`, 10))
+    assert.equal(accepted.status, 'accepted', scenario.label)
+    assert.equal(env.registry.calls.finish.length, 0, scenario.label)
+    assert.equal(env.host.starts.length, 1, scenario.label)
+    assert.equal(env.host.starts[0].delivery, 'caller', scenario.label)
+    assert.deepEqual(notices, [], scenario.label)
+
+    gate.resolve({ output: [], stopReason: scenario.stopReason })
+    await waitFor(
+      () => env.registry.calls.finish.length === 1 && notices.length === 1,
+      `background ${scenario.label} finish`,
+    )
+    assert.equal(env.registry.calls.finish[0].status, scenario.finish, scenario.label)
+    assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined, scenario.label)
+    assert.ok(env.registry.inner.lookup(accepted.childId), scenario.label)
+    // Once the background child was running, a runtime failure must never
+    // start the configured fallback route.
+    assert.equal(env.host.starts.length, 1, `${scenario.label}: no fallback after the child was running`)
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0, scenario.label)
+    const observes = ledger.observes.filter(entry => entry.attemptId === accepted.attemptId)
+    assert.deepEqual(observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', scenario.state], scenario.label)
+    assert.equal(observes.at(-1).reason, scenario.reason, scenario.label)
+    assert.equal(observes.at(-1).childId, accepted.childId, scenario.label)
+    const notice = notices[0]
+    const expectedStop = scenario.stopReason === 'error' ? 'error' : 'aborted'
+    assert.equal(notice.role, 'user', scenario.label)
+    assert.equal(notice.source.kind, 'subagent-settled', scenario.label)
+    assert.equal(notice.source.form, 'notice', scenario.label)
+    assert.equal(notice.source.stopReason, expectedStop, scenario.label)
+    assert.equal(notice.source.senderSessionId, accepted.childId, scenario.label)
+    const text = noticeText(notice)
+    if (scenario.stopReason === 'error') {
+      assert.match(text, /^Background delegation failed\./, scenario.label)
+      assert.match(text, /Status: failed/, scenario.label)
+      assert.match(text, /Code: CHILD_ERROR/, scenario.label)
+      assert.match(text, /Message: child ended with stopReason error/, scenario.label)
+      assert.equal(notice.source.summary, 'Background subagent explorer failed before it finished.', scenario.label)
+    } else {
+      assert.match(text, /^Background delegation was aborted\./, scenario.label)
+      assert.match(text, /Status: aborted/, scenario.label)
+      assert.equal(notice.source.summary, 'Background subagent explorer was stopped before it finished.', scenario.label)
+    }
+    assert.match(text, new RegExp(`Role: explorer`), scenario.label)
+    assert.match(text, new RegExp(`Task: ${accepted.taskId}`), scenario.label)
+    assert.match(text, /Route: p\/m1 \(effort: low\)/, scenario.label)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(env.registry.calls.finish.length, 1, `${scenario.label}: finish must not repeat`)
+    assert.equal(notices.length, 1, `${scenario.label}: exactly one notice`)
+  }
+})
+
+test('dispatcher dispose aborts and awaits a slow accepted background child, releasing its lock exactly once', async (t) => {
+  const unhandled = []
+  const onUnhandled = reason => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const ledger = createRecordingLedger(t)
+    const gate = deferred()
+    let disposeCalls = 0
+    const notices = []
+    let env
+    const parent = createParent({
+      steer(message) {
+        notices.push({
+          message,
+          finishes: env.registry.calls.finish.length,
+          activeTaskId: env.registry.inner.activeTaskIdOf(message.source.senderSessionId),
+        })
+      },
+    })
+    env = environment({
+      parent,
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+      host: {
+        start(spec) {
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: gate.promise,
+            async dispose() {
+              disposeCalls += 1
+              gate.resolve({ output: [], stopReason: 'aborted' })
+            },
+          }
+        },
+      },
+    })
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'A slow accepted background child to dispose.',
+    }, undefined, backgroundExec('call-bg-dispose', 10))
+    assert.equal(accepted.status, 'accepted')
+    assert.equal(accepted.background, true)
+    assert.equal(env.registry.calls.finish.length, 0)
+    assert.deepEqual(notices, [])
+
+    const shutdown = env.dispatcher.dispose()
+    assert.equal(env.dispatcher.dispose(), shutdown)
+    await withTimeout(shutdown, 'background dispose')
+
+    assert.equal(disposeCalls, 1)
+    assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'aborted' }])
+    assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined)
+    const observes = ledger.observes.filter(entry => entry.attemptId === accepted.attemptId)
+    assert.deepEqual(observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'cancelled'])
+    assert.equal(observes.at(-1).reason, 'aborted')
+    assert.equal(observes.at(-1).childId, accepted.childId)
+    assert.equal(env.events.total(), 0)
+    assert.equal(notices.length, 1, 'the accepted background job posts one aborted notice')
+    assert.equal(notices[0].finishes, 1, 'the notice follows task finish and lock release')
+    assert.equal(notices[0].activeTaskId, undefined)
+    assert.equal(notices[0].message.role, 'user')
+    assert.equal(notices[0].message.source.kind, 'subagent-settled')
+    assert.equal(notices[0].message.source.stopReason, 'aborted')
+    assert.equal(notices[0].message.source.senderSessionId, accepted.childId)
+    assert.match(noticeText(notices[0].message), /^Background delegation was aborted\./)
+    assert.match(noticeText(notices[0].message), /Status: aborted/)
+
+    await env.dispatcher.dispose()
+    assert.equal(env.registry.calls.finish.length, 1, 'dispose must not finish the background task twice')
+    assert.equal(notices.length, 1, 'dispose must not post a second notice')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('background flags are ignored for pipelines and childId continuations', async () => {
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+  })
+  const pipeline = await env.dispatcher.execute(env.parent, {
+    pipeline: [{ role: 'explorer', prompt: 'Pipeline stage one.' }],
+  }, undefined, backgroundExec('call-bg-pipeline', 0))
+  assert.equal(pipeline.status, 'completed')
+  assert.equal(pipeline.background, undefined)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.equal(env.registry.calls.finish.at(-1).status, 'completed')
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'First foreground dispatch before a flagged continuation.',
+  }, undefined, EXEC_INFO.spawn('call-bg-continue-first'))
+  assert.equal(first.status, 'completed')
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: first.childId,
+    prompt: 'Increment with background flags that must be ignored.',
+  }, undefined, backgroundExec('call-bg-continue', 0))
+  assert.equal(continued.status, 'accepted')
+  assert.equal(continued.background, undefined)
+  assert.equal(typeof continued.messageId, 'string')
+  await env.dispatcher.dispose()
+})
+
+test('background mode lets configured fallbacks handle clean preflight failures before any child is running', async () => {
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'bad' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'good', effort: 'high' }],
+      }),
+    }),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background preflight failure may use the configured fallback.',
+  }, undefined, backgroundExec('call-bg-preflight-fallback', 100))
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.selection, { provider: 'p', model: 'good', reasoningEffort: 'high' })
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].agentOptions.model, 'good')
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 2)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(notices, [], 'a fallback child that completes inside the budget sends no notice')
+})
+
+test('background mode lets configured fallbacks handle a clean start rejection before any child is running', async () => {
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec) {
+        if (spec.agentOptions.model === 'm1') throw new Error('first route refused to start')
+        return settledActivation(spec.childId, 'fallback started')
+      },
+    },
+  })
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background clean start rejection may use the configured fallback.',
+  }, undefined, backgroundExec('call-bg-start-fallback', 100))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fallback started')
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm2', reasoningEffort: 'high' })
+  assert.equal(env.host.starts.length, 2)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.equal(env.host.starts[1].agentOptions.model, 'm2')
+  assert.equal(env.host.starts[1].delivery, 'caller')
+  assert.equal(env.registry.calls.claim.length, 2)
+  assert.equal(env.registry.calls.forget.length, 1)
+  // Mirrors the foreground clean start-rejection fallback: the failed
+  // reservation is released without a finish; only the started child finishes.
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(notices, [], 'a fallback child that completes inside the budget sends no notice')
+})
+
+test('a background child that starts then fails at runtime never falls back to the next configured route', async () => {
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Runtime failure after the background child is running.',
+  }, undefined, backgroundExec('call-bg-started-error-no-fallback', 10))
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(notices, [])
+
+  gate.resolve({ output: [], stopReason: 'error' })
+  await waitFor(() => env.registry.calls.finish.length === 1 && notices.length === 1, 'started runtime error notice')
+  assert.equal(env.host.starts.length, 1, 'no fallback route may start after the child was running')
+  assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.stopReason, 'error')
+  assert.match(noticeText(notices[0]), /Code: CHILD_ERROR/)
+})
+
+test('the wait budget starts only after running: a slow startup may exceed it, and accepted still needs the real child', async () => {
+  const releaseStart = deferred()
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    host: {
+      async start(spec) {
+        await releaseStart.promise
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const pending = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Slow startup with a short wait budget.',
+  }, undefined, backgroundExec('call-bg-slow-start', 10))
+  let settled = false
+  void pending.then(() => { settled = true })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(settled, false, 'startup is not covered by the wait budget; accepted needs a running child')
+  assert.equal(env.host.starts.length, 1)
+  assert.deepEqual(notices, [])
+
+  releaseStart.resolve()
+  const accepted = await withTimeout(pending, 'slow startup background')
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.background, true)
+  assert.equal(accepted.childId, env.host.starts[0].childId)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(notices, [])
+
+  gate.resolve({ output: [{ type: 'text', text: 'slow startup done' }], stopReason: 'completed' })
+  await waitFor(() => notices.length === 1, 'slow startup completion notice')
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.stopReason, 'completed')
+  assert.match(noticeText(notices[0]), /slow startup done/)
+})
+
+test('a throwing parent.steer never fails the finished background job, blocks lock release, or leaves an unhandled rejection', async (t) => {
+  const unhandled = []
+  const onUnhandled = reason => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    for (const mode of ['throws-no-followup', 'throws-with-followup', 'missing-steer-with-followup']) {
+      const ledger = createRecordingLedger(t)
+      const gate = deferred()
+      const followups = []
+      let steerCalls = 0
+      const parent = createParent({
+        ...(mode === 'missing-steer-with-followup'
+          ? {}
+          : {
+            steer() {
+              steerCalls += 1
+              throw new Error('steer exploded')
+            },
+          }),
+        ...(mode === 'throws-no-followup' ? {} : { followup: message => followups.push(message) }),
+      })
+      const env = environment({
+        parent,
+        config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+        ledger,
+        host: {
+          start(spec) {
+            return {
+              childId: spec.childId,
+              name: spec.childId,
+              result: gate.promise,
+              async dispose() {
+                gate.resolve({ output: [], stopReason: 'aborted' })
+              },
+            }
+          },
+        },
+      })
+      const accepted = await env.dispatcher.execute(env.parent, {
+        role: 'explorer',
+        prompt: `Notice delivery mode ${mode}.`,
+      }, undefined, backgroundExec(`call-bg-notice-${mode}`, 10))
+      assert.equal(accepted.status, 'accepted', mode)
+      assert.equal(env.host.starts[0].delivery, 'caller', mode)
+      gate.resolve({ output: [{ type: 'text', text: 'finished anyway' }], stopReason: 'completed' })
+      await waitFor(
+        () => env.registry.calls.finish.length === 1 && env.registry.inner.activeTaskIdOf(accepted.childId) === undefined,
+        `notice failure completion ${mode}`,
+      )
+      assert.equal(env.registry.calls.finish[0].status, 'completed', mode)
+      assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined, mode)
+      assert.deepEqual(
+        ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
+        ['admitted', 'dispatched', 'running', 'succeeded'],
+        mode,
+      )
+      await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(steerCalls, mode === 'missing-steer-with-followup' ? 0 : 1, mode)
+      if (mode === 'throws-no-followup') {
+        assert.equal(followups.length, 0, mode)
+      } else {
+        assert.equal(followups.length, 1, mode)
+        assert.match(noticeText(followups[0]), /finished anyway/, mode)
+      }
+      assert.equal(env.registry.calls.finish.length, 1, mode)
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('an accepted background completion notice summarizes scope audit findings without dumping raw objects', async (t) => {
+  const root = makeAuditWorkspace(t)
+  mkdirSync(join(root, 'src'), { recursive: true })
+  mkdirSync(join(root, 'outside'), { recursive: true })
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ cwd: root, steer: message => notices.push(message) })
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: {
+      start(spec, tools) {
+        tools.toolCall('write', 'call-outside-1', JSON.stringify({ file_path: join('outside', 'escape.js') }))
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const accepted = await env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Edit only src.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-bg-audit', 10))
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.background, true)
+  assert.equal(env.host.starts[0].delivery, 'caller')
+  assert.deepEqual(notices, [])
+
+  gate.resolve({ output: [{ type: 'text', text: 'Finished src edits.' }], stopReason: 'completed' })
+  await waitFor(() => notices.length === 1, 'background scope audit notice')
+  const message = notices[0]
+  const text = noticeText(message)
+  assert.equal(message.source.kind, 'subagent-settled')
+  assert.equal(message.source.form, 'notice')
+  assert.equal(message.source.stopReason, 'completed')
+  assert.equal(message.source.senderSessionId, accepted.childId)
+  assert.match(text, /^Background delegation completed\./)
+  assert.match(text, /Status: completed/)
+  assert.match(text, /Role: fixer/)
+  assert.match(text, new RegExp(`Child: ${accepted.childId}`))
+  assert.match(text, new RegExp(`Task: ${accepted.taskId}`))
+  assert.match(text, /Route: p\/m1 \(effort: low\)/)
+  assert.match(text, /Final text:\nFinished src edits\./)
+  assert.match(
+    text,
+    /Scope audit \(advisory, non-blocking\): out-of-scope write targets: .*outside.*escape\.js\. Review touched artifacts if needed\./,
+  )
+  assert.doesNotMatch(text, /"outOfScopePaths"/)
+  assert.doesNotMatch(text, /"ambiguousWriteTools"/)
+})
+
+test('a childId request while the child task is active and its live Agent is running queues a next-step steer without a new attempt or lock', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Long background task for steering.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-steer-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const lockId = env.registry.inner.activeTaskIdOf(childId)
+  assert.equal(typeof lockId, 'string')
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+
+  const before = {
+    starts: env.host.starts.length,
+    sends: env.host.sends.length,
+    selects: env.host.selects.length,
+    claims: env.registry.calls.claim.length,
+    reserves: env.registry.calls.reserve.length,
+    resumes: env.registry.calls.resume.length,
+    finishes: env.registry.calls.finish.length,
+    begins: ledger.begins.length,
+    observes: ledger.observes.length,
+    catalog: env.llm.catalogCalls.length,
+    configCalls: env.llm.configCalls.length,
+    storeReads: env.store.reads,
+    events: env.events.total(),
+  }
+  assert.equal(before.finishes, 0)
+  assert.equal(before.sends, 0)
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Also inspect the lexer path before you finish.',
+  }, undefined, EXEC_INFO.spawn('call-steer-1'))
+
+  assert.equal(result.status, 'accepted')
+  assert.equal(result.delivery, 'steer')
+  assert.equal(result.role, 'explorer')
+  assert.equal(result.childId, childId)
+  assert.equal(result.taskId, initial.taskId)
+  assert.equal(typeof result.messageId, 'string')
+  assert.match(result.messageId, /^[0-9a-f-]{36}$/)
+  assert.equal(Object.hasOwn(result, 'attemptId'), false)
+  assert.equal(Object.hasOwn(result, 'selection'), false)
+  assert.equal(Object.hasOwn(result, 'text'), false)
+  assert.equal(Object.hasOwn(result, 'stopReason'), false)
+  assert.match(result.message, /next[- ]step/i)
+  assert.match(result.message, /next-step steer/i)
+  assert.match(result.message, /not a new task/i)
+  assert.match(result.message, /not a completion/i)
+  assert.match(result.message, /withdraw/i)
+  assert.match(result.message, /resend/i)
+
+  // Exactly one low-level next-step enqueue, no waking call, no new work.
+  assert.equal(live.sent.length, 1)
+  const enqueue = live.sent[0]
+  assert.equal(enqueue.target, 'next-step')
+  assert.equal(enqueue.wakeup, false)
+  assert.equal(enqueue.message.id, result.messageId)
+  assert.equal(enqueue.message.role, 'user')
+  assert.deepEqual(enqueue.message.source, {
+    kind: 'agent-message',
+    form: 'relay',
+    senderSessionId: 'parent-1',
+  })
+  assert.equal(Array.isArray(enqueue.message.content), true)
+  assert.equal(enqueue.message.content.length, 1)
+  assert.equal(enqueue.message.content[0].type, 'text')
+  assert.match(enqueue.message.content[0].text, /parent orchestrator/i)
+  assert.match(enqueue.message.content[0].text, /running/i)
+  assert.match(enqueue.message.content[0].text, /not a new task/i)
+  assert.match(enqueue.message.content[0].text, /Also inspect the lexer path/)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [result.messageId])
+
+  assert.equal(env.host.starts.length, before.starts)
+  assert.equal(env.host.sends.length, before.sends)
+  assert.equal(env.host.selects.length, before.selects)
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.reserve.length, before.reserves)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(env.registry.calls.finish.length, before.finishes)
+  assert.equal(ledger.begins.length, before.begins)
+  assert.equal(ledger.observes.length, before.observes)
+  assert.equal(env.llm.catalogCalls.length, before.catalog)
+  assert.equal(env.llm.configCalls.length, before.configCalls)
+  assert.equal(env.store.reads, before.storeReads)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
+  assert.equal(env.registry.inner.lookup(childId).taskId, lockId)
+  assert.equal(
+    env.events.total(),
+    before.events + 1,
+    'only the agent/status withdrawal listener was added',
+  )
+
+  // The original background job is still the one active attempt and settles once.
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'initial background completion after steer')
+  assert.deepEqual(env.registry.calls.finish, [{ id: env.registry.calls.claim[0].taskId, status: 'completed' }])
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(ledger.observes.length, before.observes + 1)
+  assert.equal(ledger.observes.at(-1).state, 'succeeded')
+  await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0)
+})
+
+test('consecutive running-child steers are accepted in order and all still-pending updates are withdrawn together on idle', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Long background task for multiple steers.',
+  }, undefined, backgroundExec('call-steer-multi-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  const eventsBefore = env.events.total()
+  const beginsBefore = ledger.begins.length
+  const claimsBefore = env.registry.calls.claim.length
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'First running update.',
+  })
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Second running update.',
+  })
+  assert.equal(first.status, 'accepted')
+  assert.equal(first.delivery, 'steer')
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.delivery, 'steer')
+  assert.notEqual(first.messageId, second.messageId)
+  assert.equal(first.taskId, initial.taskId)
+  assert.equal(second.taskId, initial.taskId)
+
+  assert.equal(live.sent.length, 2)
+  assert.deepEqual(live.sent.map(entry => [entry.target, entry.wakeup]), [['next-step', false], ['next-step', false]])
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [first.messageId, second.messageId])
+  assert.match(live.sent[0].message.content[0].text, /First running update\./)
+  assert.match(live.sent[1].message.content[0].text, /Second running update\./)
+  assert.equal(ledger.begins.length, beginsBefore)
+  assert.equal(env.registry.calls.claim.length, claimsBefore)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  assert.equal(env.events.total(), eventsBefore + 1, 'two steers share one withdrawal listener')
+
+  // A running transition changes nothing; turning idle withdraws both queued
+  // messages in order and removes the withdrawal listener.
+  env.events.emit('agent/status', { agent: live.child, status: 'running' })
+  assert.deepEqual(live.removeCalls, [])
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [first.messageId, second.messageId])
+  assert.deepEqual(live.removed, [first.messageId, second.messageId])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(env.events.total(), eventsBefore)
+
+  // No duplicate withdrawal or stale record when idle is observed again.
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [first.messageId, second.messageId])
+  assert.equal(env.events.total(), eventsBefore)
+
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'multi-steer background completion')
+  assert.equal(env.events.total(), 0)
+  await env.dispatcher.dispose()
+})
+
+test('idle calls inbox.remove for every pending steer; a consumed message returns false and only clears its record', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger: createRecordingLedger(t),
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before consumed steer.',
+  }, undefined, backgroundExec('call-steer-consumed-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  const eventsBefore = env.events.total()
+
+  const consumed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This update is consumed by the running step.',
+  })
+  const pending = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This update is still queued when the run ends.',
+  })
+  assert.equal(consumed.status, 'accepted')
+  assert.equal(pending.status, 'accepted')
+  // Simulate the host consuming the first message at its next step boundary.
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== consumed.messageId)
+  assert.equal(live.inbox.nextStep.some(message => message.id === consumed.messageId), false)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [pending.messageId])
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(
+    live.removeCalls,
+    [consumed.messageId, pending.messageId],
+    'idle attempts inbox.remove for every tracked record, including consumed ones',
+  )
+  assert.deepEqual(live.removed, [pending.messageId], 'a consumed message returns false and is not removed')
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(env.events.total(), eventsBefore)
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [consumed.messageId, pending.messageId])
+
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'consumed steer background completion')
+  await env.dispatcher.dispose()
+})
+
+test('idle withdraws a pending steer that an interrupted-step claim returned to nextTurn', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger: createRecordingLedger(t),
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before a returned claim steer.',
+  }, undefined, backgroundExec('call-steer-returned-claim-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  const eventsBefore = env.events.total()
+
+  const steer = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This update returns to nextTurn when the claimed step rolls back.',
+  })
+  assert.equal(steer.status, 'accepted')
+  assert.equal(steer.delivery, 'steer')
+
+  // Host claim takes the message out of nextStep; returnClaims puts it back
+  // into nextTurn. nextStep no longer contains this id, so a nextStep-only
+  // check would miss it.
+  const claimed = live.inbox.nextStep.shift()
+  assert.equal(claimed.id, steer.messageId)
+  live.inbox.nextTurn.push(claimed)
+  assert.equal(live.inbox.nextStep.some(message => message.id === steer.messageId), false)
+  assert.deepEqual(live.inbox.nextTurn.map(message => message.id), [steer.messageId])
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [steer.messageId], 'idle must attempt inbox.remove without checking nextStep')
+  assert.deepEqual(live.removed, [steer.messageId])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.deepEqual(live.inbox.nextTurn, [])
+  assert.equal(env.events.total(), eventsBefore, 'the record and withdrawal listener are cleared')
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [steer.messageId])
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'returned-claim background completion')
+  await env.dispatcher.dispose()
+})
+
+test('a throwing inbox.remove on idle keeps the pending steer and its listener for a later idle retry', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger: createRecordingLedger(t),
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before a throwing idle withdrawal.',
+  }, undefined, backgroundExec('call-steer-remove-throw-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  const eventsBefore = env.events.total()
+
+  const steer = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This steer survives a failing first withdrawal attempt.',
+  })
+  assert.equal(steer.status, 'accepted')
+  assert.equal(env.events.total(), eventsBefore + 1)
+
+  let attempts = 0
+  let failNext = true
+  live.inbox.remove = function remove(messageId) {
+    attempts += 1
+    live.removeCalls.push(messageId)
+    if (failNext) {
+      failNext = false
+      throw new Error('inbox busy')
+    }
+    const index = this.nextStep.findIndex(message => message !== null && typeof message === 'object' && message.id === messageId)
+    if (index < 0) return false
+    this.nextStep.splice(index, 1)
+    live.removed.push(messageId)
+    return true
+  }
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(attempts, 1)
+  assert.deepEqual(live.removeCalls, [steer.messageId])
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [steer.messageId], 'failed removal leaves the message queued')
+  assert.equal(env.events.total(), eventsBefore + 1, 'failed removal keeps both the record and the listener')
+
+  // The next idle transition retries the same message id and succeeds.
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(attempts, 2)
+  assert.deepEqual(live.removeCalls, [steer.messageId, steer.messageId])
+  assert.deepEqual(live.removed, [steer.messageId])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(env.events.total(), eventsBefore, 'successful retry clears the record and removes the listener')
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(attempts, 2)
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'throwing remove background completion')
+  await env.dispatcher.dispose()
+})
+
+test('an active childId steer fails closed without waking or starting anything when no verified live running Agent is available', async (t) => {
+  const variants = [
+    { label: 'no agents service', useAgents: false, addLive: false, code: 'CHILD_TASK_ACTIVE', reason: 'agent-unavailable' },
+    { label: 'no live Agent', useAgents: true, addLive: false, code: 'CHILD_TASK_ACTIVE', reason: 'agent-unavailable' },
+    { label: 'idle Agent', useAgents: true, addLive: true, liveOptions: { status: 'idle' }, code: 'CHILD_TASK_ACTIVE', reason: 'agent-not-running' },
+    { label: 'wrong parent header', useAgents: true, addLive: true, liveOptions: { parentId: 'other-parent' }, code: 'CHILD_PARENT_MISMATCH', reason: 'agent-identity-mismatch' },
+    { label: 'non-subagent origin', useAgents: true, addLive: true, liveOptions: { origin: 'side' }, code: 'CHILD_PARENT_MISMATCH', reason: 'agent-identity-mismatch' },
+    { label: 'missing subagent origin', useAgents: true, addLive: true, liveOptions: { header: { cwd: '/repo', parentSession: 'parent-1' } }, code: 'CHILD_PARENT_MISMATCH', reason: 'agent-identity-mismatch' },
+    { label: 'session id mismatch', useAgents: true, addLive: true, liveOptions: { sessionId: 'other-session' }, mapKey: 'claimed', code: 'CHILD_ID_MISMATCH', reason: 'agent-identity-mismatch' },
+  ]
+  for (const variant of variants) {
+    const ledger = createRecordingLedger(t)
+    const gate = deferred()
+    const agents = createAgentsService()
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+      agents: variant.useAgents ? agents : undefined,
+      host: gatedActivationHost(gate),
+    })
+    const initial = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Active child for ${variant.label}.`,
+    }, undefined, backgroundExec(`call-steer-fail-${variant.label.replace(/\s+/g, '-')}`, 10))
+    assert.equal(initial.status, 'accepted', variant.label)
+    const childId = initial.childId
+    const lockId = env.registry.inner.activeTaskIdOf(childId)
+    assert.equal(typeof lockId, 'string', variant.label)
+    let live
+    if (variant.addLive) {
+      live = createLiveChildAgent(childId, variant.liveOptions)
+      if (variant.mapKey === 'claimed') agents.live.set(childId, live.child)
+      else agents.add(live.child)
+    }
+    const before = {
+      starts: env.host.starts.length,
+      sends: env.host.sends.length,
+      resumes: env.registry.calls.resume.length,
+      claims: env.registry.calls.claim.length,
+      finishes: env.registry.calls.finish.length,
+      begins: ledger.begins.length,
+      observes: ledger.observes.length,
+      events: env.events.total(),
+    }
+
+    const blocked = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      childId,
+      prompt: 'Try to steer an unavailable Agent.',
+    })
+    assert.equal(blocked.status, 'failed', variant.label)
+    assert.equal(blocked.code, variant.code, variant.label)
+    assert.equal(blocked.reason, variant.reason, variant.label)
+    assert.equal(blocked.role, 'explorer', variant.label)
+    assert.equal(blocked.childId, childId, variant.label)
+    assert.equal(blocked.taskId, initial.taskId, variant.label)
+    assert.equal(Object.hasOwn(blocked, 'delivery'), false, variant.label)
+    if (live !== undefined) assert.deepEqual(live.sent, [], variant.label)
+    assert.equal(env.host.sends.length, before.sends, `${variant.label}: never uses waking sendMessage`)
+    assert.equal(env.host.starts.length, before.starts, variant.label)
+    assert.equal(env.registry.calls.resume.length, before.resumes, variant.label)
+    assert.equal(env.registry.calls.claim.length, before.claims, variant.label)
+    assert.equal(env.registry.calls.finish.length, before.finishes, variant.label)
+    assert.equal(ledger.begins.length, before.begins, variant.label)
+    assert.equal(ledger.observes.length, before.observes, variant.label)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId, variant.label)
+    assert.equal(env.events.total(), before.events, `${variant.label}: no withdrawal listener leaked`)
+    await env.dispatcher.dispose()
+  }
+})
+
+test('a non-empty scope on an active running-child steer is refused with SCOPE_ESCALATION and nothing is queued', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Scoped background task before a scope-escalating steer.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-steer-scope-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const lockId = env.registry.inner.activeTaskIdOf(childId)
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  const before = {
+    claims: env.registry.calls.claim.length,
+    resumes: env.registry.calls.resume.length,
+    begins: ledger.begins.length,
+    observes: ledger.observes.length,
+    events: env.events.total(),
+  }
+
+  const rejected = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Widen the scope while running.',
+    scope: ['src', 'other'],
+  })
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.code, 'SCOPE_ESCALATION')
+  assert.equal(rejected.reason, 'scope-escalation')
+  assert.equal(rejected.role, 'explorer')
+  assert.equal(rejected.childId, childId)
+  assert.equal(rejected.taskId, initial.taskId)
+  assert.equal(agents.getCalls.length, 0, 'the scope check refuses before resolving any Agent')
+  assert.deepEqual(live.sent, [])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.equal(env.registry.calls.claim.length, before.claims)
+  assert.equal(env.registry.calls.resume.length, before.resumes)
+  assert.equal(ledger.begins.length, before.begins)
+  assert.equal(ledger.observes.length, before.observes)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId)
+  assert.equal(env.events.total(), before.events)
+
+  // Even the child's original scope is rejected as a non-empty scope on a
+  // running steer; a scope-less retry is accepted.
+  const sameScope = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Repeat the original scope while running.',
+    scope: ['src'],
+  })
+  assert.equal(sameScope.code, 'SCOPE_ESCALATION')
+  assert.deepEqual(live.sent, [])
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Keep working within the original scope.',
+    scope: [],
+  })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.delivery, 'steer')
+  assert.equal(live.sent.length, 1)
+  assert.equal(ledger.begins.length, before.begins)
+  await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0)
+})
+
+test('after the active task finishes, childId keeps the ordinary continuation path even with a live Agent present', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task that will finish before continuation.',
+  }, undefined, backgroundExec('call-steer-then-continue-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+
+  gate.resolve({ output: [{ type: 'text', text: 'first done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'background finish before continuation')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Increment after the child finished.',
+  })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(continued.delivery, undefined)
+  assert.equal(continued.messageId, 'message-1')
+  assert.equal(continued.background, undefined)
+  assert.equal(continued.childId, childId)
+  assert.equal(env.registry.calls.resume.length, 1)
+  assert.equal(env.registry.calls.finish.length, 1)
+  assert.equal(env.host.sends.length, 1, 'the continuation uses subagents.sendMessage')
+  assert.equal(live.sent.length, 0, 'no running-child steer was queued after finish')
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', 'continuation registered its own execution lock')
+  await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0)
+})
+
+test('dispatcher dispose withdraws pending steers from nextStep and nextTurn, then removes records and its listener', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger: createRecordingLedger(t),
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before dispose of pending steer.',
+  }, undefined, backgroundExec('call-steer-dispose-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Pending nextStep steer before dispatcher dispose.',
+  })
+  const second = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Pending steer returned to nextTurn before dispatcher dispose.',
+  })
+  assert.equal(first.status, 'accepted')
+  assert.equal(first.delivery, 'steer')
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.delivery, 'steer')
+  // Simulate the host claim/returnClaims path moving the second queued
+  // message into nextTurn before dispose.
+  const claimed = live.inbox.nextStep.find(message => message.id === second.messageId)
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== second.messageId)
+  live.inbox.nextTurn.push(claimed)
+  assert.equal(env.events.total() > 0, true)
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [first.messageId])
+  assert.deepEqual(live.inbox.nextTurn.map(message => message.id), [second.messageId])
+
+  await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0, 'dispose removed the withdrawal listener and background observation')
+  assert.deepEqual(
+    live.removeCalls,
+    [first.messageId, second.messageId],
+    'dispose withdraws pending steers from both queues by unique id',
+  )
+  assert.deepEqual(live.removed, [first.messageId, second.messageId])
+  assert.deepEqual(live.inbox.nextStep, [])
+  assert.deepEqual(live.inbox.nextTurn, [])
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(
+    live.removeCalls,
+    [first.messageId, second.messageId],
+    'no stale listener acts after dispose',
+  )
+  const afterDispose = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'Steer after dispose.',
+  })
+  assert.equal(afterDispose.status, 'failed')
+  assert.equal(afterDispose.code, 'DISPATCHER_DISPOSED')
+})
+
+test('dispatcher dispose contains inbox.remove failures and consumed-message false results while still clearing records and listeners', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger: createRecordingLedger(t),
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before dispose withdrawal failures.',
+  }, undefined, backgroundExec('call-steer-dispose-failure-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+
+  const throwing = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This pending steer will hit a throwing inbox.remove on dispose.',
+  })
+  const consumed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This steer is already consumed before dispose.',
+  })
+  assert.equal(throwing.status, 'accepted')
+  assert.equal(consumed.status, 'accepted')
+  // The second message was consumed, so inbox.remove returns false.
+  live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== consumed.messageId)
+  const originalRemove = live.inbox.remove
+  live.inbox.remove = function remove(messageId) {
+    if (messageId === throwing.messageId) {
+      live.removeCalls.push(messageId)
+      throw new Error('inbox removal unavailable')
+    }
+    return originalRemove.call(this, messageId)
+  }
+
+  const shutdown = env.dispatcher.dispose()
+  await withTimeout(shutdown, 'dispose with steer removal failures')
+  assert.deepEqual(live.removeCalls, [throwing.messageId, consumed.messageId])
+  assert.deepEqual(live.removed, [], 'the throwing removal withdrew nothing and the consumed message was absent')
+  assert.deepEqual(live.inbox.nextStep.map(message => message.id), [throwing.messageId])
+  assert.equal(env.events.total(), 0, 'dispose clears records and its listener despite removal failures')
+
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.deepEqual(live.removeCalls, [throwing.messageId, consumed.messageId], 'no listener acts after dispose')
+  await env.dispatcher.dispose()
+})
+
+test('a live Agent send failure fails the steer cleanly, removes its withdrawal listener, and leaves the active task unchanged', async (t) => {
+  const gate = deferred()
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    host: gatedActivationHost(gate),
+  })
+  const initial = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Background task before failing steer send.',
+  }, undefined, backgroundExec('call-steer-send-fail-initial', 10))
+  assert.equal(initial.status, 'accepted')
+  const childId = initial.childId
+  const eventsBefore = env.events.total()
+  const live = createLiveChildAgent(childId, { sendError: new Error('inbox write refused') })
+  agents.add(live.child)
+
+  const failed = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId,
+    prompt: 'This send will be rejected by the fake Agent.',
+  })
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.code, 'CHILD_STEER_FAILED')
+  assert.equal(failed.reason, 'steer-send-failed')
+  assert.equal(live.sent.length, 1)
+  assert.equal(env.events.total(), eventsBefore, 'the listener installed for this steer was removed after the send failure')
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  await env.dispatcher.dispose()
+  assert.equal(env.events.total(), 0)
 })

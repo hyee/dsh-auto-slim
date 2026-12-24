@@ -10,6 +10,7 @@ import test from 'node:test'
 import {
   CHILD_DENY_TOOLS,
   COUNCIL_TOOL_NAME,
+  DEFAULT_BACKGROUND_WAIT_MS,
   LIBRARIAN_READ_TOOLS,
   ORCHESTRATOR_TOOL_NAME,
   SPAWN_MASK_TOOLS,
@@ -445,6 +446,22 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.description, /not a completion report for an accepted continuation/i)
   assert.match(definition.description, /does NOT block file-writing or Shell\/terminal tools at runtime/i)
   assert.match(definition.description, /Host permissions remain authoritative/i)
+  assert.match(definition.description, /A new first dispatch waits for its child to start and be recorded running/i)
+  assert.match(definition.description, /startup itself may take longer than the wait budget/i)
+  assert.match(definition.description, /Once the child is running, the call waits at most that budget/i)
+  assert.match(definition.description, /child still running when the wait budget ends returns accepted with its childId and taskId and keeps running in the background/i)
+  assert.match(definition.description, /accepted is not a result and is only returned after a real child is running/i)
+  assert.match(definition.description, /plugin posts one `subagent-settled` completion notice to the parent inbox after the job has finished/i)
+  assert.match(definition.description, /do not report accepted as finished/i)
+  assert.match(definition.description, /next-step steer update for that running child/i)
+  assert.match(definition.description, /delivery 'steer' and a messageId/i)
+  assert.match(definition.description, /no new child, attempt, execution lock, route\/judge preflight, or model\/effort change/i)
+  assert.match(definition.description, /refuses a non-empty `scope` with `SCOPE_ESCALATION`/i)
+  assert.match(definition.description, /attempts to withdraw the update on idle \(best effort; inbox removal may fail\)/i)
+  assert.match(definition.description, /plugin attempts to withdraw the queued update on idle \(best effort\)/i)
+  assert.match(definition.description, /active child without a live running Agent fails closed with `CHILD_TASK_ACTIVE`/i)
+  assert.match(definition.description, /no active task keeps the ordinary continuation semantics/i)
+  assert.equal(DEFAULT_BACKGROUND_WAIT_MS, 10000)
   const scopeDescription = definition.parameters.scope.description
   assert.match(scopeDescription, /prevents parallel active write tasks with overlapping paths/i)
   assert.match(scopeDescription, /SCOPE_CONFLICT/)
@@ -458,6 +475,10 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(scopeDescription, /omitted or empty scope registers no overlap check/i)
   assert.match(scopeDescription, /never expands host permissions/i)
   assert.match(scopeDescription, /childId continuation keeps the original scope and may only narrow it/i)
+  assert.match(scopeDescription, /running-child steer.*refuses a non-empty `scope` with `SCOPE_ESCALATION`/i)
+  assert.match(definition.parameters.childId.description, /next-step steer update/i)
+  assert.match(definition.parameters.childId.description, /CHILD_TASK_ACTIVE/)
+  assert.match(definition.parameters.childId.description, /withdrawal attempted on idle/i)
   assert.equal(definition.parameters.pipeline.type, 'array')
   assert.equal(definition.parameters.pipeline.items.properties.role.required, true)
   assert.equal(definition.parameters.pipeline.items.properties.prompt.required, true)
@@ -518,8 +539,16 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
   assert.equal(h.dispatcherCalls[0].parent, root.agent)
   assert.equal(h.dispatcherCalls[0].args, args)
   assert.equal(h.dispatcherCalls[0].signal, signal)
-  assert.deepEqual(h.dispatcherCalls[0].call, { callId: 'call-1', rootCallId: 'root-call-1' })
-  assert.deepEqual(Object.keys(h.dispatcherCalls[0].call).sort(), ['callId', 'rootCallId'])
+  assert.deepEqual(h.dispatcherCalls[0].call, {
+    callId: 'call-1',
+    rootCallId: 'root-call-1',
+    background: true,
+    backgroundWaitMs: DEFAULT_BACKGROUND_WAIT_MS,
+  })
+  assert.deepEqual(
+    Object.keys(h.dispatcherCalls[0].call).sort(),
+    ['background', 'backgroundWaitMs', 'callId', 'rootCallId'],
+  )
   assert.deepEqual(returned, result)
 
   await assert.rejects(
@@ -550,6 +579,30 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
   assert.equal(h.dispatcherCalls[1].args.childId, 'slim-1')
   assert.equal(h.dispatcherCalls[1].signal, signal)
   assert.deepEqual(h.dispatcherCalls[1].call, { callId: 'call-2', rootCallId: 'root-call-1' })
+  assert.deepEqual(Object.keys(h.dispatcherCalls[1].call).sort(), ['callId', 'rootCallId'])
+
+  // A pipeline also keeps the original foreground call shape: no background
+  // fields are forwarded even though this is not a childId continuation.
+  const pipeline = {
+    pipeline: [
+      { role: 'explorer', prompt: 'Pipeline stage one.' },
+      { role: 'fixer', prompt: 'Pipeline stage two.' },
+    ],
+    description: 'ordered pipeline',
+  }
+  const pipelined = await tool.execute(pipeline, {
+    agent: root.agent,
+    signal,
+    callId: 'call-3',
+    rootCallId: 'root-call-1',
+  })
+  assert.deepEqual(pipelined, result)
+  assert.equal(h.dispatcherCalls.length, 3)
+  assert.equal(h.dispatcherCalls[2].parent, root.agent)
+  assert.equal(h.dispatcherCalls[2].args, pipeline)
+  assert.equal(h.dispatcherCalls[2].signal, signal)
+  assert.deepEqual(h.dispatcherCalls[2].call, { callId: 'call-3', rootCallId: 'root-call-1' })
+  assert.deepEqual(Object.keys(h.dispatcherCalls[2].call).sort(), ['callId', 'rootCallId'])
 
   const ordinaryChild = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
   await assert.rejects(
@@ -572,7 +625,7 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
     () => tool.execute(args, { agent: root.agent, signal }),
     /specialist delegation is unavailable/i,
   )
-  assert.equal(h.dispatcherCalls.length, 2)
+  assert.equal(h.dispatcherCalls.length, 3)
 })
 
 test('render keeps completed, failed, aborted and accepted results distinct', () => {
@@ -624,6 +677,61 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(accepted, /Increment queued\./)
   assert.match(accepted, /messageId/)
   assert.doesNotMatch(accepted, /Delegation completed\./)
+  assert.doesNotMatch(accepted, /background/i)
+
+  // An accepted background first dispatch is not a continuation receipt: it
+  // identifies the still-running child/task and points at the single
+  // subagent-settled completion notice the plugin sends later, without ever
+  // reading as a completed result.
+  const backgroundAccepted = render({
+    status: 'accepted',
+    background: true,
+    role: 'fixer',
+    childId: 'slim-bg',
+    taskId: 'task-bg',
+    attemptId: 'a1',
+    selection: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
+    message: 'the child is still running in the background; its final result arrives later as one subagent-settled notice in the parent inbox, so this accepted receipt is not the child\'s result',
+  })
+  assert.match(backgroundAccepted, /Delegation accepted; the child is still running in the background\./)
+  assert.match(backgroundAccepted, /Role: fixer/)
+  assert.match(backgroundAccepted, /Child: slim-bg/)
+  assert.match(backgroundAccepted, /Task: task-bg/)
+  assert.match(backgroundAccepted, /Route: provider-a\/model-a \(effort: high\)/)
+  assert.match(backgroundAccepted, /The child is still running in the background\./)
+  assert.match(backgroundAccepted, /use childId and taskId to track it, wait for the subagent-settled completion notice/)
+  assert.match(backgroundAccepted, /do not report it as finished/)
+  assert.match(backgroundAccepted, /"background": true/)
+  assert.doesNotMatch(backgroundAccepted, /continuation/i)
+  assert.doesNotMatch(backgroundAccepted, /completed/i)
+  assert.doesNotMatch(backgroundAccepted, /has not finished yet/)
+
+  // An accepted running-child steer has its own honest wording: a queued
+  // next-step update for the current run, never a new task or a finished child.
+  const steerAccepted = render({
+    status: 'accepted',
+    delivery: 'steer',
+    role: 'fixer',
+    childId: 'slim-steer',
+    taskId: 'task-steer',
+    messageId: 'steer-message-1',
+    message: 'queued as a next-step steer update for the currently running child; this is not a new task, attempt, execution lock, or model change, and it is not a completion. The update is delivered only if the current run consumes it before ending: if the run ends first, the plugin attempts to withdraw the queued update (best effort; withdrawal can fail if the host inbox rejects removal), so do not rely on it remaining queued. Wait for the subagent-settled completion notice and resend only if still needed.',
+  })
+  assert.match(steerAccepted, /Steer accepted; queued for the next step of the running child\./)
+  assert.match(steerAccepted, /Role: fixer/)
+  assert.match(steerAccepted, /Child: slim-steer/)
+  assert.match(steerAccepted, /Task: task-steer/)
+  assert.match(steerAccepted, /This running-child steer is not a new task, new attempt, execution lock, or model change, and is not a completion\./)
+  assert.match(steerAccepted, /only guaranteed if the running step consumes it/)
+  assert.match(steerAccepted, /plugin attempts to withdraw the queued update on idle \(best effort; if the host inbox rejects removal the update may remain queued\)/)
+  assert.equal(/will not be applied/.test(steerAccepted), false, 'withdrawal is best effort, not an absolute guarantee')
+  assert.match(steerAccepted, /Wait for the subagent-settled completion notice and resend only if still needed/)
+  assert.match(steerAccepted, /"delivery": "steer"/)
+  assert.match(steerAccepted, /"messageId": "steer-message-1"/)
+  assert.equal(/completed/i.test(steerAccepted), false, 'steer accepted must not claim any completed state')
+  assert.doesNotMatch(steerAccepted, /Delegation completed\./)
+  assert.doesNotMatch(steerAccepted, /Delegation accepted/)
+  assert.doesNotMatch(steerAccepted, /has not finished yet/)
 
   const stages = render({
     status: 'completed',
@@ -2149,6 +2257,49 @@ test('aggressive delegation gate blocks self-work until a completed orchestrator
   // A later user turn requires its own delegation.
   h.emit('session/event', root.agent.session, policyUserEvent('再处理下一个问题'))
   assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  h.dispose()
+})
+
+test('an accepted running-child steer also satisfies the aggressive delegation gate and renders without finished wording', async () => {
+  const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }) })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  const tool = orchestratorTool(h, root)
+  h.emit('session/event', root.agent.session, policyUserEvent('继续推进正在运行的修复任务'))
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+
+  const steerResult = {
+    status: 'accepted',
+    delivery: 'steer',
+    role: 'fixer',
+    childId: 'slim-steer-gate',
+    taskId: 'task-steer-gate',
+    messageId: 'steer-msg-gate',
+    message: 'queued for the next step of the currently running child.',
+  }
+  h.setDispatcherResult(steerResult)
+  const args = {
+    role: 'fixer',
+    childId: 'slim-steer-gate',
+    prompt: 'Also add the regression test before finishing.',
+  }
+  const returned = await tool.execute(args, {
+    agent: root.agent,
+    signal: new AbortController().signal,
+    callId: 'call-steer-gate',
+    rootCallId: 'root-call-gate',
+  })
+  assert.equal(returned, steerResult)
+  assert.equal(h.dispatcherCalls.length, 1)
+  assert.deepEqual(h.dispatcherCalls[0].args, args)
+  assert.equal(h.dispatcherCalls[0].args.scope, undefined)
+  assert.deepEqual(h.dispatcherCalls[0].call, { callId: 'call-steer-gate', rootCallId: 'root-call-gate' })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'accepted steer satisfies the delegation gate')
+  assert.equal(guard({ agent: root.agent, name: 'edit' }), undefined)
+
+  const rendered = tool.output.render(args, returned)[0].text
+  assert.match(rendered, /Steer accepted; queued for the next step of the running child\./)
+  assert.equal(/completed/i.test(rendered), false)
   h.dispose()
 })
 
