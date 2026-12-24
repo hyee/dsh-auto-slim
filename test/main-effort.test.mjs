@@ -129,7 +129,7 @@ function createSessionStore(initial = {}, { manualFollow = true } = {}) {
       if (patch.mainEffort !== undefined || patch.enabled === true) manualSessions.delete(sessionId)
       const effective = store.effectiveConfig(sessionId)
       for (const fn of [...subscribers]) {
-        fn(sessionId, { enabled: effective.enabled, mainEffort: effective.mainEffort })
+        fn(sessionId, { enabled: effective.enabled, mainEffort: effective.mainEffort }, { ...patch })
       }
     },
     setGlobal(patch) {
@@ -1340,6 +1340,50 @@ test('session manual takeover survives tuning and global defaults until this ses
   await until(() => fixture.delivered.length === 3, 'this session toggle did not restore Auto')
   assert.equal(resolver.calls.at(-1).route.effort, 'dynamic')
   dispose()
+})
+
+test('an effort picked while globally disabled resumes only that manually stopped session', async (t) => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const base = createStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const a = createAgent(host, { sessionId: 'session-a' })
+  const b = createAgent(host, { sessionId: 'session-b' })
+  const resolver = createResolver(options => selectionFromRoute(options, options.route.effort))
+  t.after(mount(host, settings, { resolveEffort: resolver }))
+
+  const manual = { provider: 'provider-a', model: 'model-a', reasoningEffort: 'low' }
+  for (const { agent } of [a, b]) {
+    host.emit('agent/created', { agent, source: 'startup' })
+    agent.model.select(manual)
+    assert.deepEqual(settings.getSession(agent.id), { enabled: true, mainEffort: 'follow' })
+  }
+
+  base.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  const beforeChoice = userMessage('disabled before choice')
+  a.agent.followup(beforeChoice)
+  assert.deepEqual(settings.setSession(a.agent.id, { mainEffort: 'max' }), { enabled: false, mainEffort: 'max' })
+  const afterChoice = userMessage('disabled after choice')
+  a.agent.followup(afterChoice)
+  assert.deepEqual(a.delivered.map(event => event.message), [beforeChoice, afterChoice])
+  assert.equal(resolver.calls.length, 0)
+  assert.deepEqual(a.selections, [manual])
+
+  base.set({ enabled: true })
+  host.emit('loader/volatile-update', [['enabled']])
+  assert.deepEqual(settings.getSession(a.agent.id), { enabled: true, mainEffort: 'max' })
+  assert.deepEqual(settings.getSession(b.agent.id), { enabled: true, mainEffort: 'follow' })
+  const resumed = userMessage('use the chosen effort')
+  const stillManual = userMessage('keep the other session manual')
+  a.agent.followup(resumed)
+  b.agent.followup(stillManual)
+  await until(() => a.delivered.length === 3 && b.delivered.length === 1)
+  assert.deepEqual(resolver.calls.map(call => [call.sessionId, call.route.effort]), [['session-a', 'max']])
+  assert.deepEqual(a.selections, [manual, { ...manual, reasoningEffort: 'max' }])
+  assert.deepEqual(a.delivered.map(event => event.message), [beforeChoice, afterChoice, resumed])
+  assert.deepEqual(b.selections, [manual])
+  assert.equal(b.delivered[0].message, stillManual)
 })
 
 test('loader/volatile-update without held work does not read configuration', async () => {

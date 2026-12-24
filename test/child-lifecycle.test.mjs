@@ -1,10 +1,13 @@
 // Unit tests for lib/child-lifecycle.js shared cancellation helpers.
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   awaitActivation,
+  confirmedNotStartedCode,
+  createRetainedChildWatch,
   discardActivation,
-  startObservationAfterRejection,
+  observeChildLifecycle,
   stopActivation,
 } from '../lib/child-lifecycle.js'
 
@@ -187,8 +190,8 @@ test('stopActivation and discardActivation are bounded when disposal hangs and s
 })
 
 test('stopActivation reports confirmed, sync throw, async rejection, and timeout outcomes', async () => {
-  assert.deepEqual(await stopActivation(null), { confirmed: true, timedOut: false })
-  assert.deepEqual(await stopActivation({ childId: 'child-1' }), { confirmed: true, timedOut: false })
+  assert.deepEqual(await stopActivation(null), { confirmed: false, timedOut: false })
+  assert.deepEqual(await stopActivation({ childId: 'child-1' }), { confirmed: false, timedOut: false })
 
   let calls = 0
   const confirmed = await stopActivation({
@@ -239,7 +242,7 @@ test('stopActivation reports confirmed, sync throw, async rejection, and timeout
 })
 
 test('discardActivation returns the structured stop result and still silences result rejection', async () => {
-  assert.deepEqual(await discardActivation(null), { confirmed: true, timedOut: false })
+  assert.deepEqual(await discardActivation(null), { confirmed: false, timedOut: false })
 
   let calls = 0
   const confirmed = await discardActivation({
@@ -278,10 +281,58 @@ test('discardActivation returns the structured stop result and still silences re
   await new Promise(resolve => setImmediate(resolve))
 })
 
-test('startObservationAfterRejection yields one turn and sees a late real start', async () => {
-  const observation = { starts: [] }
-  setTimeout(() => observation.starts.push({ runId: 'late', parentSessionId: 'parent-1', order: 1 }), 0)
-  assert.equal(await startObservationAfterRejection(observation), true)
-  const quiet = { starts: [] }
-  assert.equal(await startObservationAfterRejection(quiet), false)
+test('only rc.4 structured pre-publication codes prove that Spawn never started', () => {
+  const controller = new AbortController()
+  function hostError(code) { return Object.assign(new Error('not started'), { name: 'SubagentError', code }) }
+  assert.equal(confirmedNotStartedCode(hostError('MODEL_UNAVAILABLE'), controller.signal), 'MODEL_UNAVAILABLE')
+  assert.equal(confirmedNotStartedCode(hostError('PROVIDER_CHANGED'), controller.signal), 'PROVIDER_CHANGED')
+  for (const error of [hostError('DRAINING'), hostError('ACTIVATION_CLOSING'), hostError('START_FAILED'),
+    new Error('provider changed before dispatch'), { code: 'MODEL_UNAVAILABLE' }, undefined]) {
+    assert.equal(confirmedNotStartedCode(error, controller.signal), undefined)
+  }
+  const reason = hostError('MODEL_UNAVAILABLE')
+  controller.abort(reason)
+  assert.equal(confirmedNotStartedCode(reason, controller.signal), undefined)
+})
+
+test('retained watcher requires an ordered exact native terminal pair and observes arbitrary later ticks', async () => {
+  const emitter = new EventEmitter()
+  const ctx = { on(name, listener) {
+    emitter.on(name, listener)
+    return () => emitter.off(name, listener)
+  } }
+  const observation = observeChildLifecycle(ctx, 'child-1')
+  const identity = { id: 'child-1', parentSessionId: 'parent-1', runId: 'run-1' }
+  const seen = []
+  const end = (stopReason, overrides) => emitter.emit('subagent/end', { ...identity, stopReason, ...overrides })
+  end('completed') // A pre-start end is not retroactively matched.
+  const watch = createRetainedChildWatch(observation, 'parent-1', reason => {
+    seen.push(reason)
+    observation.dispose()
+  }, () => seen.push('started'))
+  watch.checkExisting()
+  for (let tick = 0; tick < 3; tick += 1) await new Promise(resolve => setImmediate(resolve))
+  emitter.emit('subagent/start', { ...identity, parentSessionId: 'wrong-parent' })
+  end('completed')
+  assert.deepEqual(seen, [])
+  emitter.emit('subagent/start', identity)
+  end('completed', { id: 'wrong-child' })
+  end('completed', { parentSessionId: 'wrong-parent' })
+  end('completed', { runId: 'wrong-run' })
+  end('running')
+  end(undefined)
+  assert.deepEqual(seen, ['started'])
+  end('max-tokens')
+  end('completed')
+  watch.dispose()
+  assert.deepEqual(seen, ['started', 'max-tokens'])
+  assert.deepEqual(emitter.eventNames(), [])
+})
+
+test('a rejected disposal with no rejection detail is still unconfirmed', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  const outcome = await awaitActivation({ result: Promise.resolve({ stopReason: 'aborted' }),
+    dispose: () => Promise.reject(undefined) }, controller.signal)
+  assert.equal(outcome.unconfirmed, true)
 })

@@ -849,10 +849,9 @@ test('a blank seat completion is an explicit failure that retries once', async (
   }
 })
 
-test('INVALID_ACTIVATION is never reported as success and leaves no phantom child or task lock', async () => {
+test('invalid council receipts refuse synthesis and retain uncertain reservations until teardown', async () => {
   for (const useMain of [true, false]) {
     for (const variant of ['missing-dispose', 'bad-child-id']) {
-      let invalid = true
       let disposed = 0
       const env = environment({
         config: councilSnapshot({
@@ -864,7 +863,7 @@ test('INVALID_ACTIVATION is never reported as success and leaves no phantom chil
           start(spec, tools) {
             const text = spec.prompt[0].text
             if (!text.includes('Council seat ')) return settledActivation(spec.childId, 'SYNTHESIS SHOULD NOT RUN')
-            if (invalid && text.includes('Council seat alpha')) {
+            if (text.includes('Council seat alpha')) {
               tools.manual()
               if (variant === 'missing-dispose') {
                 return {
@@ -901,10 +900,9 @@ test('INVALID_ACTIVATION is never reported as success and leaves no phantom chil
       assert.equal(result.text, undefined, label)
       const alpha = result.seats.find(entry => entry.id === 'alpha')
       assert.equal(alpha.status, 'unverified', label)
-      assert.equal(alpha.started, true, label)
+      assert.equal(alpha.started, false, label)
       assert.equal(alpha.verifiedTerminal, false, label)
       assert.equal(alpha.code, 'INVALID_ACTIVATION', label)
-      assert.equal(alpha.childId, undefined, label)
       assert.equal(alpha.attempts, 1, label)
       assert.equal(result.seats.find(entry => entry.id === 'beta').status, 'completed', label)
       assert.equal(
@@ -914,29 +912,16 @@ test('INVALID_ACTIVATION is never reported as success and leaves no phantom chil
       )
       assert.equal(disposed, variant === 'bad-child-id' ? 1 : 0, label)
 
-      // The reserved id from the failed start is forgotten: it cannot be
-      // looked up or continued as a phantom child, while the real completed
-      // sibling keeps its identity.
       const alphaClaim = env.registry.calls.claim.find(entry => entry.role === 'councillor-alpha')
       const betaClaim = env.registry.calls.claim.find(entry => entry.role === 'councillor-beta')
+      assert.equal(alpha.childId, alphaClaim.childId, label)
+      assert.ok(env.registry.inner.activeTaskIdOf(alphaClaim.childId), label)
+      assert.ok(env.events.total() > 0, label)
+      assert.equal(env.registry.calls.forget.includes(alphaClaim.childId), false, label)
+      await env.council.dispose()
       assert.equal(env.registry.calls.forget.includes(alphaClaim.childId), true, label)
       assert.equal(env.registry.inner.lookup(alphaClaim.childId), undefined, label)
-      assert.throws(
-        () => env.registry.inner.resume(alphaClaim.childId, {
-          parentId: env.parent.session.id,
-          role: 'councillor-alpha',
-          prompt: 'continue the phantom child',
-        }),
-        error => error.code === 'CHILD_NOT_FOUND',
-        label,
-      )
       assert.equal(env.registry.inner.lookup(betaClaim.childId)?.role, 'councillor-beta', label)
-
-      // No active task lock remains from the failed attempt: the same council
-      // question runs again to a real terminal state.
-      invalid = false
-      const second = await env.council.execute(env.parent, { question: `phantom ${label}` })
-      assert.equal(second.status, useMain ? 'ready_for_main' : 'completed', label)
       assert.equal(env.events.total(), 0, label)
     }
   }
@@ -1767,7 +1752,6 @@ test('council: a rejected start after a real start retains the task lock until m
           childId = spec.childId
           captured = tools
           if (variant === 'sync-end') tools.startEvent()
-          else setTimeout(() => tools.startEvent(), 0)
           const error = new Error('start rejected after a real start')
           error.code = 'START_REJECTED'
           throw error
@@ -1779,7 +1763,7 @@ test('council: a rejected start after a real start retains the task lock until m
     assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', variant)
     const alpha = result.seats.find(entry => entry.id === 'alpha')
     assert.equal(alpha.status, 'unverified', variant)
-    assert.equal(alpha.started, true, variant)
+    assert.equal(alpha.started, variant === 'sync-end', variant)
     assert.equal(alpha.code, 'START_REJECTED_UNRECONCILED', variant)
     assert.equal(alpha.childId, childId, variant)
     assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length, 1, variant)
@@ -1787,6 +1771,13 @@ test('council: a rejected start after a real start retains the task lock until m
     assert.ok(env.registry.inner.lookup(childId), variant)
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', variant)
     if (variant.endsWith('end')) {
+      if (variant === 'late-end') {
+        captured.endEvent('completed')
+        for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+        captured.startEvent()
+        captured.endEvent('running')
+        assert.ok(env.registry.inner.activeTaskIdOf(childId))
+      }
       env.events.emit('subagent/end', {
         runId: captured.runId,
         provider: 'spawn',
@@ -1801,10 +1792,10 @@ test('council: a rejected start after a real start retains the task lock until m
     } else {
       await withTimeout(env.council.dispose(), `${variant} dispose`)
       assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, variant)
-      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), variant)
+      assert.equal(env.registry.inner.lookup(childId), undefined, variant)
       assert.equal(env.events.total(), 0, variant)
     }
-    assert.ok(env.registry.inner.lookup(childId), variant)
+    if (variant.endsWith('end')) assert.ok(env.registry.inner.lookup(childId), variant)
   }
 })
 
@@ -1934,11 +1925,8 @@ test('council: unconfirmed cancellation returns bounded, keeps the real child lo
   }
 })
 
-test('council: invalid activation waits one turn for a late start before deciding to release', async () => {
-  for (const [label, schedule] of [
-    ['timeout', fn => setTimeout(fn, 0)],
-    ['immediate', fn => setImmediate(fn)],
-  ]) {
+test('council: invalid activation with a missing disposer retains the reservation until a late ordered pair', async () => {
+  for (const label of ['matching-end', 'teardown']) {
     let captured
     let childId
     const env = environment({
@@ -1954,7 +1942,6 @@ test('council: invalid activation waits one turn for a late start before decidin
           tools.manual()
           childId = spec.childId
           captured = tools
-          schedule(() => tools.startEvent())
           return {
             childId: spec.childId,
             result: Promise.resolve({ output: [], stopReason: 'completed' }),
@@ -1971,12 +1958,22 @@ test('council: invalid activation waits one turn for a late start before decidin
     assert.equal(alpha.status, 'unverified', label)
     assert.equal(alpha.code, 'INVALID_ACTIVATION', label)
     assert.equal(alpha.childId, childId, label)
-    assert.equal(alpha.started, true, label)
+    assert.equal(alpha.started, false, label)
     assert.equal(alpha.verifiedTerminal, false, label)
     assert.equal(env.registry.calls.forget.includes(childId), false, label)
     assert.ok(env.registry.inner.lookup(childId), label)
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
     assert.ok(env.events.total() > 0, label)
+    captured.endEvent('completed')
+    for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.ok(env.registry.inner.activeTaskIdOf(childId))
+    if (label === 'teardown') {
+      await env.council.dispose()
+      assert.equal(env.registry.inner.lookup(childId), undefined)
+      assert.equal(env.events.total(), 0)
+      continue
+    }
+    captured.startEvent()
     env.events.emit('subagent/end', {
       runId: `${captured.runId}-wrong`,
       provider: 'spawn',
@@ -2037,7 +2034,7 @@ test('council: invalid activation whose discard is unconfirmed retains the reser
     assert.equal(alpha.code, 'INVALID_ACTIVATION', releaseMode)
     assert.equal(alpha.reason, 'stop-unconfirmed', releaseMode)
     assert.equal(alpha.childId, childId, releaseMode)
-    assert.equal(alpha.started, true, releaseMode)
+    assert.equal(alpha.started, false, releaseMode)
     assert.equal(alpha.verifiedTerminal, false, releaseMode)
     assert.equal(env.registry.calls.forget.includes(childId), false, releaseMode)
     assert.ok(env.registry.inner.lookup(childId), releaseMode)
@@ -2066,10 +2063,9 @@ test('council: invalid activation whose discard is unconfirmed retains the reser
     } else {
       await withTimeout(env.council.dispose(), `invalid unconfirmed council dispose ${releaseMode}`)
       assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
-      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
       assert.equal(env.events.total(), 0, releaseMode)
+      assert.equal(env.registry.inner.lookup(childId), undefined, releaseMode)
     }
-    assert.ok(env.registry.inner.lookup(childId), releaseMode)
   }
 })
 

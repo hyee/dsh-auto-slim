@@ -182,7 +182,7 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
       const gate = gateQueue[0]
       if (gate !== undefined && options?.sessionId !== gate.skipSessionId) {
         gateQueue.shift()
-        gate.markEntered(options?.sessionId)
+        gate.markEntered(options?.sessionId, options?.signal)
         await gate.awaitRelease
       }
       if (options?.signal?.aborted) {
@@ -221,6 +221,7 @@ export async function probeSpawn(ctx, hostRequire) {
   const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false }
   let orchestratorToolAvailable = false
   let cancellation = null
+  let orchestratorCancellation = null
   let continuation = null
   let progress = null
   let parentHandle
@@ -629,15 +630,21 @@ export async function probeSpawn(ctx, hostRequire) {
       const gate = {
         skipSessionId: parentSessionId,
         sessionId: undefined,
+        streamSignal: undefined,
         entered: entered.promise,
         awaitRelease: release.promise,
-        markEntered(sessionId) { gate.sessionId = sessionId; entered.resolve() },
+        markEntered(sessionId, signal) {
+          gate.sessionId = sessionId
+          gate.streamSignal = signal
+          entered.resolve()
+        },
         release: release.resolve,
       }
       gates.push(gate)
       gateQueue.push(gate)
       const lifecycleMark = rawLifecycle.length
       const evidenceMark = evidence.length
+      const adapterMark = calls.length
       const executePromise = parentTools.execute({
         calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
         signal: controller.signal,
@@ -660,6 +667,7 @@ export async function probeSpawn(ctx, hostRequire) {
           selection: result?.selection === undefined ? null : (projectRoute(result.selection) ?? null),
           error: outcome?.error === undefined ? null : errorMessage(outcome.error),
           toolError: toolResult?.isError === true ? (toolResult.error?.message ?? 'unknown tool error') : null,
+          toolErrorCode: toolResult?.isError === true ? toolResult.error?.info?.code ?? null : null,
         }
       }
       const earlyFailure = executePromise.then(outcome => {
@@ -747,7 +755,25 @@ export async function probeSpawn(ctx, hostRequire) {
           && scopeConflict.adapterCalls === 0,
         `${label}: an overlapping write scope was not rejected by the active reservation (${JSON.stringify(scopeConflict)})`)
       }
-      gate.release()
+      let streamAbortedWhilePaused = null
+      try {
+        if (options.abortAfterStart === true) {
+          // The mock cannot finish while gated. Wait for host cancellation to
+          // reach that stream before allowing its generator to return.
+          if (runStart === undefined || child === undefined || gate.streamSignal?.aborted !== false) {
+            throw new Error(`${label}: no live, unaborted host child stream to cancel`)
+          }
+          controller.abort()
+          streamAbortedWhilePaused = await waitFor(
+            () => gate.streamSignal?.aborted === true ? true : undefined,
+            TURN_TIMEOUT_MS, `${label} host child stream abort`,
+          )
+        }
+      } catch (error) {
+        failures.push(`${label}: ${errorMessage(error)}`)
+      } finally {
+        gate.release()
+      }
       let outcome
       try {
         outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} tool execute`)
@@ -766,8 +792,9 @@ export async function probeSpawn(ctx, hostRequire) {
         } catch (error) {
           failures.push(`${label}: ${errorMessage(error)}`)
         }
-        expect(runEnd?.stopReason === 'completed',
-          `${label}: raw subagent/end stopReason ${JSON.stringify(runEnd?.stopReason)}`)
+        const expectedStopReason = options.abortAfterStart === true ? 'aborted' : 'completed'
+        expect(runEnd?.stopReason === expectedStopReason,
+          `${label}: raw subagent/end stopReason ${JSON.stringify(runEnd?.stopReason)}, expected ${expectedStopReason}`)
         try {
           const pluginStart = await waitFor(
             () => pluginEventsFor(childId, 'subagent/start').find(item => item.runId === runStart.runId),
@@ -789,15 +816,25 @@ export async function probeSpawn(ctx, hostRequire) {
       }
       try {
         await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, `${label} parent idle`)
+        if (options.abortAfterStart === true) {
+          await waitFor(() => evidence.slice(evidenceMark).find(item => item.type === 'attempt.terminal' && item.childId === childId),
+            TURN_TIMEOUT_MS, `${label} plugin cancellation terminal`)
+        }
       } catch (error) {
         failures.push(`${label}: ${errorMessage(error)}`)
       }
+      const cancellationEvidence = options.abortAfterStart === true ? {
+        streamAbortedWhilePaused,
+        lifecycleForParent: rawLifecycle.slice(lifecycleMark).filter(item => item.parentSessionId === parentSessionId),
+        adapterCallsSinceStart: calls.slice(adapterMark).map(call => ({ sessionId: call.sessionId, model: call.model })),
+      } : undefined
       return {
         label,
         gateEntered: true,
         childId,
         runId: runStart?.runId ?? null,
         endStopReason: runEnd?.stopReason ?? null,
+        ...(cancellationEvidence === undefined ? {} : { cancellationEvidence }),
         guard: guardMatrix,
         scopeConflict,
         outcome: outcomeFor(outcome),
@@ -1380,6 +1417,43 @@ export async function probeSpawn(ctx, hostRequire) {
       waitsMs: { signal: SIGNAL_WAIT_MS, late: LATE_WAIT_MS },
     }
 
+    const primary = await setAssignment(ROLE, {
+      model: { provider: MOCK_PROVIDER, model: MODEL_B }, effort: 'max',
+      fallbacks: [{ provider: MOCK_PROVIDER, model: MODEL_A, effort: 'low' }],
+    })
+    expect(primary.fallbacks.some(route => route.provider === MOCK_PROVIDER && route.model === MODEL_A),
+      'orchestrator cancel: distinct fallback route was not configured')
+    orchestratorCancellation = await runOrchestratorRound('orchestrator cancel', {
+      role: ROLE,
+      prompt: 'Observe the cancellation of this isolated probe.',
+      description: 'spawn-probe-orchestrator-cancel',
+    }, { abortAfterStart: true, expectedRoute: routeB })
+    const cancelDetails = orchestratorCancellation.cancellationEvidence
+    const lifecycle = cancelDetails?.lifecycleForParent ?? []
+    const adapterCalls = cancelDetails?.adapterCallsSinceStart ?? []
+    // rc.4 can surface caller abort in the host tool envelope before the
+    // dispatcher emits its terminal evidence. Require both layers, matching
+    // the terminal event to the dispatched child and attempt.
+    const outcome = orchestratorCancellation.outcome
+    const observed = orchestratorCancellation.pluginEvidence ?? []
+    const dispatches = observed.filter(item => item.type === 'child.started')
+    const terminals = observed.filter(item => item.type === 'attempt.terminal')
+    const terminalCancelled = dispatches.length === 1 && terminals.length === 1
+      && terminals[0].state === 'cancelled' && terminals[0].reason === 'aborted'
+      && terminals[0].childId === orchestratorCancellation.childId
+      && terminals[0].taskId === dispatches[0].taskId && terminals[0].attemptId === dispatches[0].attemptId
+    expect((outcome?.status === 'aborted' && outcome.childId === orchestratorCancellation.childId)
+      || (outcome?.status === null && outcome.toolErrorCode === 'ABORTED'),
+    'orchestrator cancel: mounted tool did not report cancellation')
+    expect(terminalCancelled, 'orchestrator cancel: no matching plugin attempt ended cancelled')
+    expect(cancelDetails?.streamAbortedWhilePaused === true
+      && lifecycle.length === 2 && lifecycle[0].event === 'subagent/start' && lifecycle[1].event === 'subagent/end'
+      && lifecycle.every(item => item.childId === orchestratorCancellation.childId && item.runId === orchestratorCancellation.runId
+        && item.provider === 'spawn' && item.local === true)
+      && lifecycle[1].stopReason === 'aborted'
+      && adapterCalls.length === 1 && adapterCalls[0].sessionId === orchestratorCancellation.childId
+      && adapterCalls[0].model === MODEL_B, 'orchestrator cancel: unexpected raw lifecycle or additional/fallback adapter request')
+
     let guardCheckBlocked = false
     try {
       for await (const chunk of llm.stream({ provider: GUARD_PROVIDER, model: GUARD_MODEL, messages: [] })) {
@@ -1427,6 +1501,7 @@ export async function probeSpawn(ctx, hostRequire) {
     children,
     orchestrator: { toolAvailable: orchestratorToolAvailable, executions: orchestratorExecutions },
     cancellation,
+    orchestratorCancellation,
     continuation,
     progress,
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },

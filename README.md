@@ -55,22 +55,37 @@
 
 ## 验证
 
-在包目录运行（`DSH_ROOT` 为本地 DSH 安装目录，按所用 shell 设置环境变量）。
+在包目录运行（`DSH_ROOT` 为本地 DSH 安装目录，按所用 shell 设置环境变量）。客户端仍以 `client.js` 作为宿主 Classic 入口；修改草稿源模块后用 `npm run build:client` 更新其生成区。`node scripts/build-client.mjs --check` 只校验，不改文件。
 
 ```sh
+node scripts/build-client.mjs --check
 npm test
 npm run test:regression
 npm run test:perf
-npm run test:host -- --host "$DSH_ROOT"
-DSH_HOST_ROOT="$DSH_ROOT" npm run test:host
+npm run test:host -- --require-host --host "$DSH_ROOT"
+npm run test:host:migration -- --host "$DSH_ROOT"
 npm run check
 ```
 
-- `test:perf` 只验证配置读取次数与失效/规范化语义，不是时延或费用基准。
-- `test:host` 与 `check` 的宿主门控只接受 `--host` 或 `DSH_HOST_ROOT`；未配置时输出 SKIP，给出无效宿主或失败时以非零退出。
-- 宿主验证在临时隔离 profile 与临时目录中运行真实 DSH，使用本地内存模型 adapter 和真实子代理；其中 `probe-ptc.mjs` 会把官方 `PtcToolRegistry` 挂到共享祖先作用域，验证只读子代理经插件适配后只暴露 `read`/`glob`/`grep` 并能真正执行 `read`，`orchestrator` 返回 completed。测试默认离线，不调用真实外部模型，不构成费用或性能承诺。
-- 不得使用未授权路由、账号或代理调用真实模型；确需真实调用时只使用明确批准的廉价路由（例如 OpenCode Go 明确标注的廉价模型或 DeepSeek Flash），并在测试记录中注明。
-- 主模型合成的五类本地反例用于验证公开交接、权限、失败尝试与核验指引，不构成实际模型会遵守的保证。
+- `test:perf` 验证配置读取次数与失效／规范化语义，不是时延或费用基准。
+- 本地可选门禁：`npm run test:host` 或 `npm run check` 在无 `--host` 且无 `DSH_HOST_ROOT` 时打印 `SKIP` 并返回 0，不能当宿主通过。发布 CI 先跑 `npm test`，再跑 `npm run test:host -- --require-host --host "$DSH_ROOT"`（也可设置 `DSH_HOST_ROOT` 后仅传 `--require-host`）与独立迁移探针；未配置宿主、版本不符或探针失败均返回非零。`--keep` 保留隔离临时 profile 供取证，不应上传成含用户数据的发布产物。
+- 宿主烟测使用临时隔离 profile、本地内存模型 adapter 和真实子代理。`probe-ptc.mjs` 是烟测的必需源文件：它验证官方 PTC 根下只读子代理只得到 `read`／`glob`／`grep` 并实际执行 `read`。浏览器探针另行手动使用，不属于 CI，不会被烟测自动连接到运行中的 Web 实例。
+- 不得使用未授权路由、账号或代理调用真实模型；真实调用必须有独立明确授权。本地探针不承诺外部模型行为、费用或线上时延。
+- 主模型合成反例验证公开交接、权限、失败尝试与核验指引，不证明任意外部模型一定遵守。
+
+### rc.4 JSON 旧任务账本迁移
+
+只针对宿主的 JSON `single` 快照（`dsh_auto_slim_tasks.json`，版本 1），不是任意存储后端的迁移。**先停止使用该存储的全部 DSH 实例及其它写入者**，确认从当前 profile 的实际 JSON 配置找到存储根（默认是 `DSH_HOME/storages`），并另存完整存储与配置备份。不要在运行中的 profile 上执行写入。还没有任务目录的旧 JSON 账本会拒绝开启，产生 `ledger.open.failed`／`ledger-migration-required`；不会让 rc.4 把未验证的旧键直接展开。
+
+```sh
+node scripts/migrate-task-ledger.mjs --storage-root "$STORAGE_ROOT"
+node scripts/migrate-task-ledger.mjs --storage-root "$STORAGE_ROOT" --apply --offline
+```
+
+- 第一条只读预检记录数、格式和目标键冲突。第二条先保留原版快照及日志，将经过校验的逐记录文件在同卷目录暂存并校验读回，再发布新目录；原单文件不改。使用规范键保存旧的非安全 taskId，记录仍保留原 ID。目标目录或迁移锁存在时拒绝，不自动合并既有树，也不自动清理现场。若工具报告异常，请保留锁、备份、日志和暂存目录先核对，不盲目重跑。
+- 已有 `tasks/` 逐记录树以现有树为准。用过旧版自动迁移且怀疑不全时，**不要**覆盖或重新导入旧快照；应在独立副本比较记录并对账。自定义非 JSON 后端先按其布局/导出契约另外验证，不使用这个 JSON 工具。
+- 回滚：停机，保全已经迁移的整树和迁移日志，使用隔离副本把原样备份恢复到旧版存储根，再用旧布局核对原记录数与历史。确认旧版可读才切回。此步骤回到**升级前**快照；升级期间写入新树的记录不会自动合并到旧数据。
+- 遗留 `judge-pending` 代表前次判断是否实际调用仍未知。重启、等待超时或迁移不会自动腾出该预算，避免为同一任务重复发起调用；也不当作判定成功。
 
 ## 兼容、许可与回滚
 

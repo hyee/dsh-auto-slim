@@ -381,6 +381,291 @@ test('concurrent reports for overlapping trees serialize each shared session rea
   assert.deepEqual(shared.reads, [[0, 2]])
 })
 
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+const reachTurn = () => new Promise(resolve => setImmediate(resolve))
+
+test('aborting a queued report settles before the active report, without letting another report overtake it', { timeout: 5000 }, async () => {
+  const root = liveSession(header('root-queued-abort'), [])
+  const release = deferred()
+  const host = makeHost({ live: [root], walkerEntries: async () => {
+    if (host.calls.listDescendants === 1) await release.promise
+    return []
+  } })
+  const tracker = createUsageTracker(host.ctx)
+  const first = tracker.report(root.id)
+  await reachTurn()
+  const started = host.calls.listDescendants
+  const controller = new AbortController()
+  let cancelledBeforeRelease = false
+  const cancelled = tracker.report(root.id, { signal: controller.signal }).catch(error => {
+    cancelledBeforeRelease = true
+    return error
+  })
+  controller.abort()
+  const third = tracker.report(root.id)
+  await reachTurn()
+  const before = { cancelledBeforeRelease, traversals: host.calls.listDescendants }
+  release.resolve()
+  const [firstReport, error, thirdReport] = await Promise.all([first, cancelled, third])
+  assert.equal(started, 1)
+  assert.deepEqual(before, { cancelledBeforeRelease: true, traversals: 1 })
+  assert.equal(error.name, 'AbortError')
+  assert.equal(firstReport.dataVersion, thirdReport.dataVersion)
+  assert.equal(host.calls.listDescendants, 2)
+})
+
+test('abandoned legacy cold reads retain real tracker capacity and the session lock until they settle', { timeout: 5000 }, async () => {
+  const cap = 8
+  const roots = Array.from({ length: cap + 1 }, (_, index) => coldRecord(header(`legacy-${index}`), [
+    requestHeader(0, { provider: 'p', model: 'm' }),
+    assistantMessage(1, { inputTokens: 1, outputTokens: 1 }),
+  ]))
+  // Reporting the child directly must share the same lock as a parent report.
+  const parent = liveSession(header('legacy-parent'), [catalog(0, 'legacy-0', 'fixer')])
+  Object.assign(roots[0].header, { origin: 'subagent', parentSession: parent.id })
+  const host = makeHost({ live: [parent], cold: roots, walkerEntries: [] })
+  const original = host.ctx.sessionQuery.readSession
+  const release = deferred()
+  const activeById = new Map()
+  let active = 0
+  let peak = 0
+  let sharedPeak = 0
+  let extraArgs = false
+  host.ctx.sessionQuery.readSession = async function (id) {
+    extraArgs ||= arguments.length !== 1
+    active += 1
+    peak = Math.max(peak, active)
+    const sessionsReads = (activeById.get(id) ?? 0) + 1
+    activeById.set(id, sessionsReads)
+    if (id === 'legacy-0') sharedPeak = Math.max(sharedPeak, sessionsReads)
+    try {
+      const snapshot = await original(id)
+      await release.promise
+      return snapshot
+    } finally {
+      active -= 1
+      activeById.set(id, sessionsReads - 1)
+    }
+  }
+
+  const tracker = createUsageTracker(host.ctx)
+  const controllers = roots.slice(0, cap).map(() => new AbortController())
+  let cancelled = 0
+  const abandoned = controllers.map((controller, index) => tracker.report(roots[index].header.id, { signal: controller.signal }).catch(error => {
+    cancelled += 1
+    return error
+  }))
+  await reachTurn()
+  const started = active
+  const queuedOther = tracker.report(roots[cap].header.id)
+  for (const controller of controllers) controller.abort()
+  roots[0].events = [roots[0].events[0], assistantMessage(1, { inputTokens: 7, outputTokens: 1 })]
+  const sharedLater = tracker.report(parent.id)
+  await reachTurn()
+  const before = { cancelled, active, calls: host.calls.readSession }
+  release.resolve()
+  const [errors, otherReport, sharedReport] = await Promise.all([Promise.all(abandoned), queuedOther, sharedLater])
+  assert.equal(started, cap)
+  assert.deepEqual(before, { cancelled: cap, active: cap, calls: cap })
+  assert.equal(peak, cap)
+  assert.equal(sharedPeak, 1)
+  assert.equal(extraArgs, false)
+  for (const error of errors) assert.equal(error.name, 'AbortError')
+  assert.equal(otherReport.totals.totalTokens, 2)
+  assert.equal(sharedReport.totals.totalTokens, 8)
+  assert.equal(host.readCounts.get('legacy-0'), 2)
+})
+
+test('cold observations receive request cancellation, omit projections and dispose even after a late return', { timeout: 5000 }, async () => {
+  const cold = coldRecord(header('cold-observe-abort'), [
+    requestHeader(0, { provider: 'p', model: 'm' }),
+    assistantMessage(1, { inputTokens: 2, outputTokens: 1 }),
+  ])
+  const host = makeHost({ cold: [cold], walkerEntries: [] })
+  const calls = []
+  const late = deferred()
+  const disposals = []
+  host.ctx.sessionQuery.observeSession = async (id, options) => {
+    calls.push({ id, options })
+    const attempt = calls.length
+    const snapshot = {
+      header: cold.header,
+      inheritedEventCount: cold.inheritedEventCount,
+      events: cold.events,
+      dispose() { disposals.push(attempt) },
+    }
+    if (attempt === 1) {
+      // The host makes a lease available shortly after the abort. It must
+      // still be released without folding/committing the abandoned snapshot.
+      await late.promise
+    }
+    return snapshot
+  }
+  const tracker = createUsageTracker(host.ctx)
+  const controller = new AbortController()
+  let cancelledBeforeDisposal = false
+  const pending = tracker.report(cold.header.id, { signal: controller.signal }).catch(error => {
+    cancelledBeforeDisposal = disposals.length === 0
+    return error
+  })
+  await reachTurn()
+  const started = [...calls]
+  controller.abort()
+  cold.events = [cold.events[0], assistantMessage(1, { inputTokens: 9, outputTokens: 1 })]
+  const later = tracker.report(cold.header.id)
+  await reachTurn()
+  const before = { cancelledBeforeDisposal, attempts: calls.length }
+  late.resolve()
+  const [error, report] = await Promise.all([pending, later])
+  assert.deepEqual(started, [{ id: cold.header.id, options: { projectionMode: 'none', signal: controller.signal } }])
+  assert.deepEqual(before, { cancelledBeforeDisposal: true, attempts: 1 })
+  assert.equal(error.name, 'AbortError')
+  assert.equal(report.totals.totalTokens, 10)
+  assert.equal(host.calls.readSession, 0)
+  assert.deepEqual(disposals, [1, 2])
+})
+
+test('a signal-aware cold observer stops on abort and later refresh can load normally', { timeout: 5000 }, async () => {
+  const cold = coldRecord(header('cold-observe-signal'), [])
+  const host = makeHost({ cold: [cold], walkerEntries: [] })
+  const observing = deferred()
+  let hostCancelled = false
+  host.ctx.sessionQuery.observeSession = async (id, { signal }) => {
+    if (signal === undefined) return { header: cold.header, events: cold.events, dispose() {} }
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        hostCancelled = true
+        reject(signal.reason)
+      }, { once: true })
+      observing.resolve()
+    })
+  }
+  const tracker = createUsageTracker(host.ctx)
+  const controller = new AbortController()
+  const pending = tracker.report(cold.header.id, { signal: controller.signal })
+  const rejection = assert.rejects(pending, { name: 'AbortError' })
+  await observing.promise
+  controller.abort()
+  await rejection
+  assert.equal(hostCancelled, true)
+  assert.equal((await tracker.report(cold.header.id, { refresh: true })).range.sessionCount, 1)
+  assert.equal(host.calls.readSession, 0)
+})
+
+test('a late observation releases its lease and cannot repopulate a disposed tracker', { timeout: 5000 }, async () => {
+  const cold = coldRecord(header('cold-disposed'), [
+    requestHeader(0, { provider: 'p', model: 'm' }),
+    assistantMessage(1, { inputTokens: 3, outputTokens: 1 }),
+  ])
+  const host = makeHost({ cold: [cold], walkerEntries: [] })
+  const late = deferred()
+  let attempts = 0
+  let disposals = 0
+  host.ctx.sessionQuery.observeSession = async () => {
+    attempts += 1
+    const events = cold.events
+    if (attempts === 1) await late.promise
+    return { header: cold.header, events, dispose() { disposals += 1 } }
+  }
+  const tracker = createUsageTracker(host.ctx)
+  const pending = tracker.report(cold.header.id)
+  await reachTurn()
+  const started = attempts
+  tracker.dispose()
+  late.resolve()
+  const first = await pending
+  cold.events = [cold.events[0], assistantMessage(1, { inputTokens: 5, outputTokens: 1 })]
+  const second = await tracker.report(cold.header.id)
+  assert.equal(started, 1)
+  assert.equal(first.totals.totalTokens, 4)
+  assert.equal(second.totals.totalTokens, 6)
+  assert.equal(attempts, 2)
+  assert.equal(disposals, 2)
+})
+
+test('parallel reads merge in walk order and never open unverified or blocked descendants', { timeout: 5000 }, async () => {
+  const build = () => {
+    const root = liveSession(header('bounded-root'), [])
+    const walkerEntries = []
+    const add = (id, parentId, inputTokens = 0) => {
+      walkerEntries.push({ kind: 'child', id, parentId, name: 'fixer', mode: 'continuable' })
+      return coldRecord(header(id, { origin: 'subagent', parentSession: parentId }), [
+        requestHeader(0, { provider: 'p', model: 'm' }),
+        assistantMessage(1, { inputTokens, outputTokens: 0 }),
+      ])
+    }
+    // A different merge order changes the numerical sum despite equal calls.
+    const siblings = Array.from({ length: 10 }, (_, i) => add(`sibling-${i}`, root.id, i === 0 ? 2 ** 53 : i < 3 ? 1 : 0))
+    const wronglyOpened = add('mismatch', root.id)
+    const neverBelowMismatch = add('under-mismatch', 'mismatch')
+    const trustedParent = add('trusted-parent', root.id)
+    const trustedGrand = add('trusted-grand', 'trusted-parent')
+    const untrusted = add('untrusted-stat', root.id)
+    const side = add('side', root.id)
+    side.header.origin = 'side'
+    const host = makeHost({ live: [root], walkerEntries, cold: [
+      ...siblings, wronglyOpened, neverBelowMismatch, trustedParent, trustedGrand, untrusted, side,
+    ] })
+    const read = host.ctx.sessionQuery.readSession
+    host.ctx.sessionQuery.readSession = async id => {
+      const snapshot = await read(id)
+      if (id === 'mismatch') return { ...snapshot, session: { ...snapshot.session, origin: 'side' } }
+      return snapshot
+    }
+    const stat = host.ctx.sessionPersistence.stat
+    const statIds = []
+    host.ctx.sessionPersistence.stat = async id => {
+      statIds.push(id)
+      if (id === 'untrusted-stat') throw new Error('stat not trusted')
+      return stat(id)
+    }
+    return { root, host, statIds }
+  }
+
+  const reference = build()
+  const first = await createUsageTracker(reference.host.ctx, { now: () => T0 }).report(reference.root.id)
+  const { root, host, statIds } = build()
+  const gates = Array.from({ length: 8 }, deferred)
+  const parentGate = deferred()
+  const read = host.ctx.sessionQuery.readSession
+  const readIds = []
+  const finished = []
+  host.ctx.sessionQuery.readSession = async id => {
+    readIds.push(id)
+    const snapshot = await read(id)
+    if (id.startsWith('sibling-')) await gates[Number(id.slice(8))]?.promise
+    if (id === 'trusted-parent') await parentGate.promise
+    finished.push(id)
+    return snapshot
+  }
+  const pending = createUsageTracker(host.ctx, { now: () => T0 }).report(root.id)
+  await reachTurn()
+  const firstStarts = [...readIds]
+  for (let i = gates.length - 1; i >= 0; i -= 1) {
+    gates[i].resolve()
+    await reachTurn()
+  }
+  const grandBlocked = readIds.includes('trusted-parent') && !statIds.includes('trusted-grand')
+  parentGate.resolve()
+  const concurrent = await pending
+  assert.deepEqual(firstStarts, gates.map((_, i) => `sibling-${i}`))
+  assert.deepEqual(finished.slice(0, gates.length), [...firstStarts].reverse())
+  assert.equal(grandBlocked, true)
+  assert.deepEqual(concurrent, first)
+  assert.equal(concurrent.totals.inputTokens, 2 ** 53)
+  assert.equal(concurrent.range.sessionCount, 13)
+  assert.equal(concurrent.range.excludedNonSubagentCount, 2)
+  assert.deepEqual(concurrent.unavailable.map(row => [row.sessionId, row.reason]), [['untrusted-stat', 'unreadable']])
+  for (const id of ['side', 'untrusted-stat', 'under-mismatch']) assert.equal(readIds.includes(id), false, id)
+  assert.equal(statIds.includes('under-mismatch'), false)
+  assert.equal(readIds.includes('trusted-grand'), true)
+})
+
 test('an aborted live read does not advance the cursor or pollute totals', async () => {
   const root = liveSession(header('root-abort'), [
     requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),

@@ -1,11 +1,11 @@
-// Host-side composition for dsh-auto-slim.
+// Foundational observation layer for dsh-auto-slim. The package's host
+// entry is lib/host-entry.js, which composes this layer with delegation,
+// effort control, the council, and the session APIs.
 //
-// This entry is still observation-only. It forwards already-redacted
-// subagent/request evidence as `auto-slim/evidence`, exposes the internal
-// config store, and re-exports selectRoute for explicit callers. It installs no
-// `agent/request` listener, writes no Agent or request state, registers no
-// tools, and does not take over role routing: selecting a role route stays an
-// explicit caller decision (none is wired here).
+// This layer forwards redacted subagent/request evidence as
+// `auto-slim/evidence`, exposes the internal configuration store, and
+// re-exports selectRoute for explicit callers. It never installs an
+// `agent/request` interceptor or registers tools on its own.
 //
 // The config store is created lazily and registers only its invalidation
 // listener during apply(); apply() never reads config. `getConfigStore(ctx)`

@@ -269,6 +269,25 @@ async function waitFor(check, label) {
   assert.fail(`timed out waiting for ${label}`)
 }
 
+function mockRetentionTimers(t) {
+  const pending = new Map()
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    const handle = { unref() {} }
+    pending.set(handle, { callback, delay })
+    return handle
+  })
+  t.mock.method(globalThis, 'clearTimeout', handle => pending.delete(handle))
+  return {
+    delays: () => [...pending.values()].map(timer => timer.delay),
+    fireOne() {
+      assert.equal(pending.size, 1, 'the ledger must hold exactly one retry timer')
+      const [handle, { callback }] = pending.entries().next().value
+      pending.delete(handle)
+      callback()
+    },
+  }
+}
+
 test('stableTaskId hashes JSON.stringify(parts) as lowercase sha256 hex', () => {
   const expected = createHash('sha256').update(JSON.stringify(['fix', 3, 'session'])).digest('hex')
   assert.equal(stableTaskId('fix', 3, 'session'), expected)
@@ -411,26 +430,54 @@ test('concurrent judgeOnce calls coalesce into one invocation and one durable pe
   await ledger.close()
 })
 
-test('a persisted pending judgement from a previous process is never re-judged', async () => {
+test('recovered pending claims keep their budget and are counted under retention pressure', async (t) => {
   const medium = createMedium()
-  seed(medium, 'task-orphan', {
-    schema: 1,
-    taskId: 'task-orphan',
-    attemptSeq: 0,
-    attempts: [],
-    judgement: { status: 'pending', revision: 4, sessionId: 'session-orphan' },
-  })
+  for (const taskId of ['task-orphan', 'task-other-orphan']) {
+    seed(medium, taskId, {
+      schema: 1, taskId, attemptSeq: 0, attempts: [],
+      judgement: { status: 'pending', revision: 4, sessionId: 'private-session' },
+    })
+  }
   const storage = createStorage(medium)
-  const ledger = createTaskLedger(ctxFor(storage))
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  t.after(async () => {
+    gate.resolve()
+    await ledger.close()
+  })
+  assert.equal(ledger.getRetentionStats().recoveredPendingJudgements, null, 'opening stays lazy')
+  assert.deepEqual(storage.control.opens, [])
   let calls = 0
-  const result = await ledger.judgeOnce({ taskId: 'task-orphan', revision: 5 }, async () => {
+  const checkOrphan = taskId => ledger.judgeOnce({ taskId, revision: 5 }, () => {
     calls += 1
     return { ok: true, effort: 'max' }
   })
-  assert.deepEqual(result, { ok: false, reason: 'judge-pending' })
+  assert.deepEqual(await checkOrphan('task-orphan'), { ok: false, reason: 'judge-pending' })
+  const recovered = ledger.getRetentionStats()
+  assert.equal(recovered.pendingJudgements, 2)
+  assert.equal(recovered.recoveredPendingJudgements, 2)
+
+  const live = ledger.judgeOnce({ taskId: 'task-live' }, async () => {
+    entered.resolve()
+    await gate.promise
+    return { ok: true, effort: 'high' }
+  })
+  await entered.promise
+  assert.equal(ledger.getRetentionStats().pendingJudgements, 3)
+  await retentionJudge(ledger, 'task-old-finished')
+  await retentionJudge(ledger, 'task-new-finished')
+  assert.deepEqual(storage.control.deleteCalls, ['task-old-finished'])
+  assert.equal(recordOf(storage, 'task-live').judgement.status, 'pending')
+  gate.resolve()
+  assert.deepEqual(await live, { ok: true, effort: 'high' })
+  assert.equal(ledger.getRetentionStats().pendingJudgements, 2)
+  assert.equal(ledger.getRetentionStats().recoveredPendingJudgements, 2)
+  for (const taskId of ['task-orphan', 'task-other-orphan']) {
+    assert.deepEqual(await checkOrphan(taskId), { ok: false, reason: 'judge-pending' })
+    assert.equal(recordOf(storage, taskId).judgement.status, 'pending')
+  }
   assert.equal(calls, 0)
-  assert.equal(recordOf(storage, 'task-orphan').judgement.status, 'pending')
-  await ledger.close()
 })
 
 test('judgeOnce validates judge output, caches a negative judgement, and never persists raw values', async () => {
@@ -660,6 +707,7 @@ test('a transient put failure after judging leaves the pending claim and never r
   assert.equal(calls, 1)
   assert.equal(recordOf(storage, 'task-result-transient').judgement.status, 'pending')
   assert.equal(ledger.failed, false)
+  assert.equal(ledger.getRetentionStats().pendingJudgements, 1)
 
   // The ledger stays usable for unrelated work once the fault stops.
   assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-result-other', revision: 1 }, async () => ({
@@ -667,6 +715,7 @@ test('a transient put failure after judging leaves the pending claim and never r
     reason: 'timeout',
   })), { ok: false, reason: 'timeout' })
   assert.equal(recordOf(storage, 'task-result-other').judgement.status, 'done')
+  assert.equal(ledger.getRetentionStats().pendingJudgements, 1)
 
   // The unconfirmed result is never re-judged: the durable pending claim still fences it.
   assert.deepEqual(await ledger.judgeOnce({ taskId: 'task-result-transient', revision: 2 }, async () => {
@@ -2170,7 +2219,8 @@ test('missing table delete leaves retention best-effort without breaking primary
   await ledger.close()
 })
 
-test('delete failures never falsify a successful observe and unknown-state or closed still classify conservatively', async () => {
+test('delete failures never falsify a successful observe and unknown-state or closed still classify conservatively', async (t) => {
+  const timers = mockRetentionTimers(t)
   // Ordinary/transient delete failure: observe remains true and ledger stays usable.
   const storage = createStorage()
   const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
@@ -2192,10 +2242,15 @@ test('delete failures never falsify a successful observe and unknown-state or cl
   assert.deepEqual(storage.control.deleteCalls, ['del-1'])
 
   storage.control.failDeleteWith = null
+  assert.deepEqual(timers.delays(), [100])
+  timers.fireOne()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(recordOf(storage, 'del-1'), undefined, 'retry recovers without any new primary request')
+  assert.deepEqual(storage.control.deleteCalls, ['del-1', 'del-1'])
+  assert.deepEqual(timers.delays(), [])
   assert.deepEqual(await ledger.judgeOnce({ taskId: 'del-3', revision: 1 }, async () => ({
     ok: true, effort: 'high',
   })), { ok: true, effort: 'high' })
-  assert.equal(recordOf(storage, 'del-1'), undefined, 'transient failure candidate is retried on a later tick')
   assert.equal(recordOf(storage, 'del-2'), undefined)
   assert.notEqual(recordOf(storage, 'del-3'), undefined)
   assert.deepEqual(storage.control.deleteCalls, ['del-1', 'del-1', 'del-2'])
@@ -2216,6 +2271,7 @@ test('delete failures never falsify a successful observe and unknown-state or cl
     ok: true, effort: 'high',
   })), { ok: true, effort: 'high' })
   assert.equal(unknownLedger.failed, true)
+  assert.deepEqual(timers.delays(), [], 'unknown durable state is never retried')
   assert.notEqual(recordOf(unknownStorage, 'unkdel-1'), undefined)
   assert.equal(recordOf(unknownStorage, 'unkdel-2').judgement.status, 'done')
   unknownStorage.control.failDeleteWith = null
@@ -2242,6 +2298,7 @@ test('delete failures never falsify a successful observe and unknown-state or cl
     code: 'closed',
   })
   assert.equal(await closedLedger.observe({ taskId: 'clsdel-2', attemptId: 'a1', state: 'succeeded' }), true)
+  assert.deepEqual(timers.delays(), [], 'a closed domain is never retried')
   assert.equal(closedStorage.control.deleteCalls.length, 1)
   assert.equal(recordOf(closedStorage, 'clsdel-2').attempts[0].state, 'succeeded')
   closedStorage.control.failDeleteWith = null
@@ -2250,6 +2307,119 @@ test('delete failures never falsify a successful observe and unknown-state or cl
   })), { ok: false, reason: 'closed' })
   assert.equal(closedStorage.control.deleteCalls.length, 1)
   await closedLedger.close()
+})
+
+const retentionJudge = (ledger, taskId) => ledger.judgeOnce({ taskId }, () => ({ ok: true, effort: 'high' }))
+
+test('retention coalesces bounded retries with backoff without leaking storage errors', async (t) => {
+  const timers = mockRetentionTimers(t)
+  const storage = createStorage()
+  const events = []
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1, recordEvent: event => events.push(event) })
+  t.after(() => ledger.close())
+  await retentionJudge(ledger, 'stalled-old')
+  storage.control.failDeleteWith = Object.assign(new Error('private prompt and D:/private/store'), { code: 'EIO' })
+  assert.deepEqual(await retentionJudge(ledger, 'stalled-new'), { ok: true, effort: 'high' })
+  assert.deepEqual(await retentionJudge(ledger, 'stalled-latest'), { ok: true, effort: 'high' })
+  assert.deepEqual(storage.control.deleteCalls, ['stalled-old'], 'new work must not bypass the pending retry')
+
+  for (const delay of [100, 200, 400]) {
+    assert.deepEqual(timers.delays(), [delay])
+    timers.fireOne()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.deepEqual(timers.delays(), [])
+  assert.deepEqual(storage.control.deleteCalls, Array(4).fill('stalled-old'))
+  assert.equal(ledger.failed, false)
+  const stats = ledger.getRetentionStats()
+  assert.equal(Object.isFrozen(stats), true)
+  assert.deepEqual(stats, {
+    queuedCompletions: 3, excessCompletions: 2, pendingJudgements: 0, recoveredPendingJudgements: 0,
+    deleteAttempts: 4, deleteFailures: 4, retryScheduled: false, stalledReason: 'retry-exhausted',
+  })
+  const stalls = events.filter(event => event.type.startsWith('ledger.retention.'))
+  assert.equal(stalls.length, 1)
+  assert.deepEqual(stalls[0], { type: 'ledger.retention.stalled', at: stalls[0].at, reason: 'retry-exhausted' })
+  storage.control.failDeleteWith = null
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'stalled-unrelated' }), { ok: true, attemptId: 'a1' })
+  assert.deepEqual(storage.control.deleteCalls, Array(4).fill('stalled-old'), 'primary calls must not reset an exhausted budget')
+  assert.deepEqual(timers.delays(), [])
+})
+
+test('closing cancels a scheduled retry without starting a delete', async (t) => {
+  const timers = mockRetentionTimers(t)
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  t.after(() => ledger.close())
+  await retentionJudge(ledger, 'close-old')
+  storage.control.failDeleteWith = new Error('temporary delete failure')
+  await retentionJudge(ledger, 'close-new')
+  assert.deepEqual(timers.delays(), [100])
+  assert.equal(ledger.getRetentionStats().retryScheduled, true)
+  await ledger.close()
+  assert.deepEqual(timers.delays(), [])
+  assert.equal(ledger.getRetentionStats().retryScheduled, false)
+  assert.deepEqual(storage.control.deleteCalls, ['close-old'])
+})
+
+test('closing waits for a real retry delete and its retirement fences overlapping work', async (t) => {
+  const timers = mockRetentionTimers(t)
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  t.after(async () => {
+    gate.resolve()
+    await ledger.close()
+  })
+  await retentionJudge(ledger, 'deleting-old')
+  storage.control.failDeleteWith = new Error('temporary delete failure')
+  await retentionJudge(ledger, 'deleting-new')
+  storage.control.failDeleteWith = null
+  storage.control.beforeDelete = () => {
+    entered.resolve()
+    return gate.promise
+  }
+  timers.fireOne()
+  await entered.promise
+  let paid = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'deleting-old' }, () => {
+    paid += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'persistence' })
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'deleting-old' }), { ok: false, reason: 'persistence' })
+  assert.equal(paid, 0)
+  let closed = false
+  const closing = ledger.close().then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false)
+  assert.notEqual(storage.facility.get(DOMAIN), undefined)
+  gate.resolve()
+  await closing
+  assert.deepEqual(timers.delays(), [])
+  assert.equal(storage.facility.get(DOMAIN), undefined)
+  assert.equal(storage.medium.tables.get(TABLE).has('deleting-old'), false)
+  assert.deepEqual(storage.control.deleteCalls, ['deleting-old', 'deleting-old'])
+})
+
+test('startup retention cannot retire a cached judgement requested during open', async (t) => {
+  const medium = createMedium()
+  for (const [taskId, effort] of [['cached-old', 'low'], ['cached-new', 'high']]) {
+    seed(medium, taskId, {
+      schema: 1, taskId, attemptSeq: 0, attempts: [],
+      judgement: { status: 'done', outcome: { ok: true, effort } },
+    })
+  }
+  const storage = createStorage(medium)
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  t.after(() => ledger.close())
+  let paid = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId: 'cached-old' }, () => {
+    paid += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: true, effort: 'low' })
+  assert.equal(paid, 0)
+  assert.deepEqual(storage.control.deleteCalls, ['cached-old'], 'capacity applies after releasing the read guard')
 })
 
 test('a queued cleanup cannot delete a task while beginAttempt is starting a new attempt', async () => {

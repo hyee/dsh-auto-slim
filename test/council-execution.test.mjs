@@ -1407,7 +1407,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
             tools.manual()
             alphaTools = tools
             if (variant === 'sync-start') tools.startEvent()
-            else setTimeout(() => tools.startEvent(), 0)
             const error = new Error('start rejected after a real start')
             error.code = 'START_REJECTED'
             throw error
@@ -1431,10 +1430,10 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       const alpha = first.seats.find(entry => entry.id === 'alpha')
       const beta = first.seats.find(entry => entry.id === 'beta')
       assert.equal(alpha.status, 'unverified', variant)
-      assert.equal(alpha.started, true, variant)
+      assert.equal(alpha.started, variant === 'sync-start', variant)
       assert.equal(alpha.verifiedTerminal, false, variant)
       assert.equal(alpha.code, 'START_REJECTED_UNRECONCILED', variant)
-      assert.equal(alpha.reason, 'started-before-reject', variant)
+      assert.equal(alpha.reason, variant === 'sync-start' ? 'started-before-reject' : 'start-unconfirmed', variant)
       assert.equal(alpha.attempts, 1, variant)
       assert.equal(alpha.attemptHistory.length, 1, variant)
       assert.equal(alpha.attemptHistory[0].status, 'unverified', variant)
@@ -1453,17 +1452,18 @@ test('a start rejection after a real start is unreconciled, never retried and ne
         variant,
       )
 
-      // The real ledger persisted admission, the real dispatch and the
-      // unreconciled terminal state, in that order.
+      // Admission blocks replay without asserting durable startup before real evidence.
       const alphaObserves = records.observes.filter(entry => entry.taskId === alpha.taskId)
       assert.deepEqual(
         alphaObserves.map(entry => entry.state),
-        ['admitted', 'dispatched', 'unreconciled'],
+        variant === 'sync-start' ? ['admitted', 'dispatched', 'unreconciled'] : ['admitted'],
         variant,
       )
-      assert.equal(alphaObserves[1].childId, alpha.childId, variant)
-      assert.equal(alphaObserves[2].childId, alpha.childId, variant)
-      assert.equal(alphaObserves[2].reason, 'started-before-reject', variant)
+      if (variant === 'sync-start') {
+        assert.equal(alphaObserves[1].childId, alpha.childId, variant)
+        assert.equal(alphaObserves[2].childId, alpha.childId, variant)
+        assert.equal(alphaObserves[2].reason, 'started-before-reject', variant)
+      }
       assert.equal(records.begins.filter(entry => entry.taskId === alpha.taskId).length, 1, variant)
 
       // No terminal child evidence was fabricated, and the started child keeps
@@ -1475,7 +1475,7 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       )
       assert.equal(
         env.diagnostics.filter(event => event.type === 'child.started' && event.taskId === alpha.taskId).length,
-        1,
+        variant === 'sync-start' ? 1 : 0,
         variant,
       )
       assert.equal(env.registry.calls.forget.includes(alpha.childId), false, variant)
@@ -1484,7 +1484,7 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       assert.equal(typeof activeTaskId, 'string', variant)
       assert.equal(env.registry.inner.lookup(alpha.childId).taskId, activeTaskId, variant)
 
-      // The same callId is refused on replay because the attempt stays unreconciled.
+      // The durable admission/reconciliation state refuses the same callId on replay.
       const replay = await env.council.execute(
         env.parent,
         { question: `start reject ${variant}` },
@@ -1504,20 +1504,31 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       // dispose.
       const label = `${variant}/${release}`
       if (release === 'matching-end') {
+        if (variant === 'late-start') {
+          alphaTools.endEvent('completed')
+          for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+          alphaTools.startEvent()
+          alphaTools.endEvent('completed', { parentSessionId: 'wrong-parent' })
+          alphaTools.endEvent('completed', { runId: 'wrong-run' })
+          alphaTools.endEvent('running')
+          assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), activeTaskId, label)
+        }
         alphaTools.endEvent('completed')
-      } else {
-        await env.council.dispose()
       }
+      await env.council.dispose()
       assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), undefined, label)
-      assert.equal(env.registry.calls.forget.includes(alpha.childId), false, label)
-      assert.ok(env.registry.inner.lookup(alpha.childId), label)
+      const forgotten = variant === 'late-start' && release === 'dispose'
+      assert.equal(env.registry.calls.forget.includes(alpha.childId), forgotten, label)
+      assert.equal(env.registry.inner.lookup(alpha.childId) === undefined, forgotten, label)
       const finishes = env.registry.calls.finish.filter(entry => entry.id === activeTaskId)
-      assert.equal(finishes.length, 1, label)
-      assert.equal(
-        finishes[0].status,
-        release === 'matching-end' ? 'completed' : 'aborted',
-        label,
-      )
+      assert.deepEqual(finishes.map(entry => entry.status), forgotten ? [] : [release === 'matching-end' ? 'completed' : 'aborted'], label)
+      const after = records.observes.filter(entry => entry.taskId === alpha.taskId)
+      assert.deepEqual(after.map(entry => entry.state), forgotten ? ['admitted', 'unreconciled']
+        : ['admitted', 'dispatched', 'unreconciled', ...(release === 'matching-end' ? ['succeeded'] : [])], label)
+      if (forgotten) assert.equal(after.at(-1).childId, undefined, label)
+      if (release === 'matching-end') {
+        assert.ok(env.diagnostics.some(event => event.type === 'attempt.terminal' && event.childId === alpha.childId))
+      }
       assert.equal(env.events.total(), 0, label)
     } finally {
       await env.ledger.close()

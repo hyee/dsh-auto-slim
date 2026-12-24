@@ -212,6 +212,77 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.calls, 0)
 })
 
+test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
+  const seed = defaultConfig()
+  const freeze = value => {
+    if (value && typeof value === 'object') {
+      Object.freeze(value)
+      Object.values(value).forEach(freeze)
+    }
+    return value
+  }
+  const input = freeze({ ...seed, schemes: Array.from({ length: 64 }, (_, i) => ({
+    ...structuredClone(seed.schemes[0]), id: i ? `preset-${i}` : 'default', name: `Preset ${i}`,
+  })) })
+  const counts = { wholeStringify: 0, wholeParse: 0 }
+  const whole = value => Array.isArray(value?.schemes) && !!value?.auto && !!value?.council
+  const host = fixture(t, input, { JSON: {
+    stringify(value, ...args) {
+      if (whole(value)) counts.wholeStringify++
+      return JSON.stringify(value, ...args)
+    },
+    parse(...args) {
+      const value = JSON.parse(...args)
+      if (whole(value)) counts.wholeParse++
+      return value
+    },
+  } })
+  host.render()
+  host.expand(0)
+  host.render()
+  await setImmediate()
+  const base = host.page().config
+  for (let i = 1; i <= 200; i++) host.prompt('explorer', `prompt ${i}`)
+  const edited = host.page().config
+  const active = edited.schemes[0], original = base.schemes[0]
+  assert.equal(active.specialists.explorer.prompt, 'prompt 200')
+  assert.deepEqual(counts, { wholeStringify: 0, wholeParse: 0 })
+  assert.notEqual(active, original)
+  assert.equal(edited.schemes[1], base.schemes[1])
+  assert.equal(edited.auto, base.auto)
+  assert.equal(edited.council, base.council)
+  assert.equal(active.specialists.oracle, original.specialists.oracle)
+  assert.equal(active.specialists.explorer.fallbacks, original.specialists.explorer.fallbacks)
+  assert.equal(original.specialists.explorer.prompt, '', 'projected default remains untouched')
+  assert.equal(input.schemes[0].specialists.explorer.prompt, undefined, 'no implicit default is written to the host snapshot')
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['schemes']])
+  assert.equal(host.snapshot.value.schemes[0].specialists.explorer.prompt, 'prompt 200')
+})
+
+test('reverting one field preserves other pending edits and fully reverting clears dirty', async t => {
+  const host = fixture(t)
+  host.render()
+  host.click('Enable delegation')
+  host.render()
+  host.change('Strategy', 'aggressive')
+  host.click('Enable delegation')
+  host.render()
+  await host.click('Save changes')
+  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['delegationStrategy'], value: 'aggressive' }], revision: 0 }])
+  host.render()
+  host.expand(0)
+  host.render()
+  const base = host.page().config
+  host.prompt('explorer', 'an unsaved prompt')
+  host.prompt('explorer', base.schemes[0].specialists.explorer.prompt)
+  assert.equal(host.page().dirty, false)
+  assert.equal(host.page().config, base)
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  assert.equal(host.writes.length, 1)
+})
+
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
@@ -1381,6 +1452,7 @@ test('progress explains allowed reasons without echoing exceptions, unsupported 
     ['failed', 'ADMISSION_TIMEOUT', '等待名额超时'], ['failed', 'no-capacity', '没有可用名额'],
     ['failed', 'start-failed', '未能启动'], ['failed', 'UNKNOWN_MODEL', '模型不可用'],
     ['unreconciled', 'TASK_LEDGER_UNAVAILABLE', '无法核实任务记录'],
+    ['unreconciled', 'start-unconfirmed', '无法核实任务结果'], ['unreconciled', 'stop-unconfirmed', '未能确认取消'],
     ['cancelled', 'CHILD_ABORTED', '任务已中止'], ['failed', 'SEAT_FAILED', '席位未能完成任务'],
     ['failed', 'failed-before-dispatch', '派发前失败'], ['cancelled', 'cancelled-before-dispatch', '派发前取消'],
   ]
@@ -1541,6 +1613,78 @@ test('progress limits idle rechecks even on errors; focus wakes them and visibil
   host.closeDock()
   assert.equal(timers.size, 0)
   assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
+})
+
+test('progress probes a quiet running parent and detects a later delegation without focus', async t => {
+  const clock = fakeClock()
+  const window = new EventTarget()
+  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => true })
+  const host = fixture(t, undefined, { ...clock, document, window })
+  const view = () => host.progress('A', { running: true })
+  const reply = async stage => {
+    host.requests.at(-1).reply({ sessionId: 'A', items: stage ? [{ id: '1', role: 'oracle', stage }] : [] })
+    await setImmediate()
+  }
+  assert.equal(view(), null)
+  await reply()
+  for (let read = 1; read <= 5; read++) {
+    clock.advance(11999)
+    assert.equal(host.requests.length, read, 'quiet does not poll at the 1800 ms live cadence')
+    clock.advance(1)
+    assert.equal(host.requests.length, read + 1, 'a quiet parent wakes within 12 seconds')
+    await reply()
+  }
+  assert.equal(view(), null, 'the parent has been running for a minute without delegation')
+  clock.advance(12000)
+  await reply('waiting')
+  assert.match(textOf(view()), /Oracle · Waiting/)
+  clock.advance(1799)
+  assert.equal(host.requests.length, 7)
+  clock.advance(1)
+  assert.equal(host.requests.length, 8, 'confirmed work resumes 1800 ms polling')
+  await reply('completed')
+  assert.match(textOf(view()), /Oracle · Completed/)
+  clock.advance(1800)
+  assert.equal(host.requests.length, 8, 'a terminal result alone does not resume fast polling')
+  document.hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+  clock.advance(120000)
+  assert.equal(clock.timers.size, 0)
+  assert.equal(host.requests.length, 8)
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(host.requests.length, 9, 'becoming visible reads immediately')
+  host.closeDock()
+  assert.equal(clock.timers.size, 0)
+  assert.ok(host.requests[8].init.signal.aborted)
+  clock.advance(120000)
+  assert.equal(host.requests.length, 9)
+})
+
+test('progress preserves bounded unreconciled checks before returning to quiet probes', async t => {
+  const { clock, timers, advance } = progressClock()
+  const host = fixture(t, undefined, clock)
+  const view = () => host.progress('A', { running: true })
+  const unresolved = async () => {
+    host.requests.at(-1).reply({ sessionId: 'A', items: [{ id: '1', role: 'oracle', stage: 'unreconciled' }] })
+    await setImmediate()
+    assert.match(textOf(view()), /Oracle · Unreconciled/)
+  }
+  view()
+  await unresolved()
+  for (const delay of [2000, 5000, 10000]) {
+    assert.equal(advance(), delay)
+    await unresolved()
+  }
+  assert.equal(advance(), 12000, 'uncertainty does not keep a parent on the short recheck schedule')
+  await unresolved()
+  assert.equal(advance(), 12000, 'the same unresolved snapshot does not reset the recheck budget')
+  assert.equal(advance(), 9000)
+  assert.ok(host.requests.at(-1).init.signal.aborted)
+  assert.equal(view(), null, 'a timed out check clears the last snapshot')
+  assert.equal(advance(), 12000, 'timeout does not lose bounded discovery within the same parent turn')
+  host.closeDock()
+  assert.equal(timers.size, 0)
 })
 
 test('progress never publishes contradictory or unidentified tasks as running', async t => {

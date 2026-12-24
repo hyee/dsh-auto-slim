@@ -1,4 +1,4 @@
-// Classic DSH Web module. No build step, Node imports or network assets.
+// Classic DSH Web module, served as-is. The marked settings block is generated.
 window.__ModuleLoader__.load({
   id: 'dsh-auto-slim',
   factory(require) {
@@ -397,62 +397,163 @@ window.__ModuleLoader__.load({
       document.head.appendChild(style)
     }
 
-    const copy = value => JSON.parse(JSON.stringify(value))
     const list = value => Array.isArray(value) ? value : []
-    const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
     const schemeOf = config => config.schemes.find(s => s.id === config.activeScheme)
     const title = (s, t) => s.name || (s.id === 'default' ? t('factory') : s.id)
-    const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-    // Only project editable fields. Older snapshots can omit the newer groups.
-    function draftOf(raw) {
-      const schemes = copy(list(raw.schemes))
-      if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
-      for (const s of schemes) {
-        s.specialists ??= {}
-        for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
-      }
-      const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copy(raw.auto ?? {}) }
-      const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, useMain: false, mainEffort: 'inherit', ...copy(raw.council ?? {}) }
-      council.seats ??= {}
-      for (const [i, id] of seats.entries()) {
-        council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
-      }
-      council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
-      return {
-        enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
-        delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
-        activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
-        externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
-        mainEffort: raw.mainEffort ?? 'dynamic', auto, council,
-      }
-    }
+    // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)
+    // Standalone, browser-safe settings draft logic. The Classic build embeds this
+    // self-contained factory; do not add imports or depend on its outer scope.
+    function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs }) {
+      const list = value => Array.isArray(value) ? value : []
+      const copyJson = value => JSON.parse(JSON.stringify(value))
+      const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
+      const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-    function operations(base, draft, stored) {
-      const changes = []
-      for (const field of Object.keys(base)) {
-        if (JSON.stringify(base[field]) === JSON.stringify(draft[field])) continue
-        let value = copy(draft[field])
-        // Do not materialize an implicit opt-out when editing another Auto setting on older hosts.
-        if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) delete value.taskCard
-        if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
-        if (field === 'schemes') for (const scheme of value) {
-          // Keep untouched legacy assignments as stored, including omitted fields.
-          // A missing specialist (e.g. Librarian in a five-role preset) gets its
-          // own defaults on the next preset write, never on page load.
-          const original = list(stored.schemes).find(s => s.id === scheme.id)?.specialists
-          const before = base.schemes.find(s => s.id === scheme.id)?.specialists
-          for (const role of roles) {
-            const a = scheme.specialists[role]
-            if (original?.[role] && JSON.stringify(a) === JSON.stringify(before?.[role])) {
-              scheme.specialists[role] = copy(original[role])
-            } else if (a.externalTools !== 'all') a.externalTools = cleanIds(a.externalTools)
-          }
+      // Only project editable fields. Older snapshots can omit the newer groups.
+      function draftOf(raw) {
+        const schemes = copyJson(list(raw.schemes))
+        if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
+        for (const s of schemes) {
+          s.specialists ??= {}
+          for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
         }
-        changes.push({ op: 'set', path: [field], value })
+        const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copyJson(raw.auto ?? {}) }
+        const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
+        council.seats ??= {}
+        for (const [i, id] of seats.entries()) {
+          council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
+        }
+        council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
+        return {
+          enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
+          delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
+          activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
+          externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
+          mainEffort: raw.mainEffort ?? 'dynamic', auto, council,
+        }
       }
-      return changes
+
+      function isContainer(value) {
+        if (value === null || typeof value !== 'object') return false
+        const proto = Object.getPrototypeOf(value)
+        if (Array.isArray(value)) return Array.isArray(proto)
+        // Plain records may come from the host or an isolated client realm.
+        return proto === null || (Object.getPrototypeOf(proto) === null &&
+          Object.getOwnPropertyDescriptor(proto, 'constructor')?.value?.name === 'Object')
+      }
+
+      function sameValue(a, b) {
+        if (a === b) return true
+        if (!isContainer(a) || !isContainer(b) || Array.isArray(a) !== Array.isArray(b)) return false
+        if (Array.isArray(a) && a.length !== b.length) return false
+        const keys = Object.keys(a), others = Object.keys(b)
+        return keys.length === others.length && keys.every((key, i) => key === others[i] && sameValue(a[key], b[key]))
+      }
+
+      // Updaters are pure. Copy one parent per path segment, and only compare
+      // the replaced value or ancestors on the way back to an unmodified branch.
+      function replaceAt(current, base, path, offset, update) {
+        if (offset === path.length) {
+          const next = typeof update === 'function' ? update(current) : update
+          if (current === next || sameValue(current, next)) return current
+          return sameValue(base, next) ? base : next
+        }
+        const key = path[offset]
+        if (!isContainer(current)) return current
+        const array = Array.isArray(current), owns = Object.hasOwn(current, key)
+        // A legacy record can lack a leaf (e.g. a preset name), but never
+        // synthesize missing parent branches or sparse array entries.
+        if (!owns && (array || offset + 1 !== path.length)) return current
+        const previous = owns ? current[key] : undefined
+        const original = isContainer(base) && Object.hasOwn(base, key) ? base[key] : undefined
+        const child = replaceAt(previous, original, path, offset + 1, update)
+        if (child === previous) return current
+        const next = array ? current.slice() : { ...current, [key]: child }
+        if (array) next[key] = child
+        return child === original && sameValue(base, next) ? base : next
+      }
+
+      function updateDraft(base, current, dirty, changes) {
+        let value = current
+        const fields = new Set(dirty)
+        for (const [path, update] of changes) {
+          const [field] = path
+          if (!Object.hasOwn(base, field)) continue
+          const next = replaceAt(value[field], base[field], path, 1, update)
+          if (next === value[field]) continue
+          if (value === current) value = { ...current }
+          value[field] = next
+          if (next === base[field]) fields.delete(field)
+          else fields.add(field)
+        }
+        return { value: fields.size ? value : base, dirty: fields }
+      }
+
+      function assertJson(value, ancestors = new Set()) {
+        if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return
+        const invalid = () => { throw new TypeError('Settings operation must be plain JSON') }
+        if (!isContainer(value) || ancestors.has(value)) invalid()
+        ancestors.add(value)
+        const keys = Object.keys(value)
+        if (Array.isArray(value) && (keys.length !== value.length || keys.some((key, i) => key !== String(i)))) invalid()
+        for (const key of keys) {
+          const field = Object.getOwnPropertyDescriptor(value, key)
+          if (!Object.hasOwn(field, 'value')) invalid()
+          assertJson(field.value, ancestors)
+        }
+        ancestors.delete(value)
+      }
+
+      function schemesForSave(base, schemes, stored) {
+        const byId = values => {
+          const index = new Map()
+          for (const scheme of values) if (!index.has(scheme.id)) index.set(scheme.id, scheme)
+          return index
+        }
+        const baseline = byId(base.schemes), originals = byId(list(stored.schemes))
+        return schemes.map(scheme => {
+          const original = originals.get(scheme.id)?.specialists
+          const before = baseline.get(scheme.id)?.specialists
+          let { specialists } = scheme
+          for (const role of roles) {
+            const assignment = specialists[role]
+            // Preserve untouched legacy roles as stored, including omitted fields.
+            // Missing roles get defaults on the next schemes write, not on load.
+            const next = original?.[role] && sameValue(assignment, before?.[role]) ? original[role] :
+              assignment.externalTools === 'all' ? assignment : { ...assignment, externalTools: cleanIds(assignment.externalTools) }
+            if (assignment === next) continue
+            if (specialists === scheme.specialists) specialists = { ...specialists }
+            specialists[role] = next
+          }
+          return specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+        })
+      }
+
+      function operations(base, draft, dirty, stored) {
+        const changes = []
+        // Keep the existing top-level operation order and payload shape.
+        for (const field of Object.keys(base)) {
+          if (!dirty.has(field)) continue
+          let value = draft[field]
+          // Do not materialize an implicit opt-out when editing another Auto setting on older hosts.
+          if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) {
+            const { taskCard, ...withoutTaskCard } = value
+            value = withoutTaskCard
+          }
+          if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
+          if (field === 'schemes') value = schemesForSave(base, value, stored)
+          assertJson(value)
+          // ConfigForm.mutate owns a copy when it queues these operations.
+          changes.push({ op: 'set', path: [field], value })
+        }
+        return changes
+      }
+
+      return { fresh, cleanIds, draftOf, updateDraft, operations }
     }
+    const { fresh, cleanIds, draftOf, updateDraft, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs })
+    // END GENERATED settings-draft
 
     // Never render arbitrary input, even strings inside recognized fields. Only
     // counts, boolean switches and known enum values leave this local preview.
@@ -569,13 +670,18 @@ window.__ModuleLoader__.load({
       const idle = () => ({ status: 'idle', groups: [], levels: [] })
       let catalog = idle(), epoch = 0, request = 0, mounted = 0, wanted = false
       let snapshot, base, draft, revision, saving = false, notice, waiting = false, disposed = false
+      let dirtyFields = new Set(), projectedHost, projection
 
       function publish() {
         if (disposed) return
         const host = form.getSnapshot()
         const ready = !waiting && host.status === 'ready' && host.value && Number.isInteger(host.revision)
         const conflict = !!(draft && ready && revision !== host.revision && !saving)
-        const config = draft ?? (ready ? draftOf(host.value) : null)
+        if (!draft && ready && projectedHost !== host) {
+          projection = draftOf(host.value)
+          projectedHost = host
+        }
+        const config = draft ?? (ready ? projection : null)
         snapshot = {
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
@@ -607,18 +713,22 @@ window.__ModuleLoader__.load({
         }
         publish()
       }
-      function clear() { draft = base = revision = notice = undefined }
-      function edit(view, change) {
+      function clear() {
+        draft = base = revision = notice = undefined
+        dirtyFields.clear()
+      }
+      function edit(view, changesFor) {
         if (view.epoch !== epoch || saving || !snapshot.writable || snapshot.conflict || disposed) return
-        if (!draft) {
-          base = view.config
-          revision = view.revision
-        }
-        const next = copy(draft ?? base)
-        change(next, schemeOf(next))
+        const original = base ?? view.config
+        const current = draft ?? original
+        const next = updateDraft(original, current, dirtyFields, changesFor(current))
         notice = undefined
-        draft = next
-        if (JSON.stringify(base) === JSON.stringify(next)) clear()
+        if (next.dirty.size) {
+          base = original
+          revision ??= view.revision
+          draft = next.value
+          dirtyFields = next.dirty
+        } else clear()
         publish()
       }
       async function save() {
@@ -629,7 +739,7 @@ window.__ModuleLoader__.load({
         saving = true
         publish()
         let ok = false
-        try { ok = await form.mutate(operations(base, draft, form.getSnapshot().value), revision) } catch { /* redacted */ }
+        try { ok = await form.mutate(operations(base, draft, dirtyFields, form.getSnapshot().value), revision) } catch { /* redacted */ }
         if (generation !== epoch || disposed) return
         saving = false
         if (ok) clear()
@@ -641,6 +751,7 @@ window.__ModuleLoader__.load({
         ++request
         saving = wanted = false
         waiting = true // the settings provider reloads this namespace on connection/reset
+        projectedHost = projection = undefined
         clear()
         notice = 'reset'
         catalog = idle()
@@ -708,32 +819,33 @@ window.__ModuleLoader__.load({
           Object.entries(summary).map(([k, v]) => h('p', { key: k }, t(k), ' · ', k === 'strategy' ? t(v) : String(v))))))
     }
 
-    function Schemes({ t, config, scheme, edit }) {
+    function Schemes({ t, config, scheme, edit, editScheme, editMany }) {
       const [deleting, setDeleting] = React.useState(false)
       function add(clone) {
-        edit(c => {
-          let index = c.schemes.length
-          while (c.schemes.some(s => s.id === `preset-${index}`)) index++
-          const next = clone ? copy(scheme) : { specialists: Object.fromEntries(roles.map(id => [id, fresh()])) }
+        editMany(current => {
+          let index = current.schemes.length
+          while (current.schemes.some(s => s.id === `preset-${index}`)) index++
+          // A duplicate can share immutable assignments until either preset is edited.
+          const source = schemeOf(current)
+          const next = clone ? { ...source } : { specialists: Object.fromEntries(roles.map(id => [id, fresh()])) }
           next.id = `preset-${index}`
-          next.name = `${clone ? title(scheme, t) : t('scheme')} · ${index}`
-          c.schemes.push(next)
-          c.activeScheme = next.id
+          next.name = `${clone ? title(source, t) : t('scheme')} · ${index}`
+          return [[['schemes'], [...current.schemes, next]], [['activeScheme'], next.id]]
         })
       }
       return h('div', { className: 'panel stack' },
-        row(select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(c => { c.activeScheme = id }), false, describe(t('helpScheme'))),
+        row(select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false, describe(t('helpScheme'))),
           button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
         note(t('presetScope')),
         scheme.id !== 'default' && row(h('label', { className: 'grow' }, t('name'), h('input', {
-          ...describe(t('helpName')), value: scheme.name, onChange: e => edit((_, s) => { s.name = e.target.value }),
+          ...describe(t('helpName')), value: scheme.name, onChange: e => editScheme(['name'], e.target.value),
         })), deleting && button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))),
         button(t(deleting ? 'confirm' : 'remove'), () => {
           if (!deleting) return setDeleting(true)
-          edit(c => {
-            c.schemes = c.schemes.filter(s => s.id !== scheme.id)
-            c.activeScheme = 'default'
-          })
+          editMany(current => [
+            [['schemes'], current.schemes.filter(s => s.id !== scheme.id)],
+            [['activeScheme'], 'default'],
+          ])
         }, { className: 'danger', ...describe(t(deleting ? 'helpConfirm' : 'helpRemove')) })))
     }
 
@@ -743,7 +855,7 @@ window.__ModuleLoader__.load({
         h('textarea', {
           ...describe(disabledHint || t('helpPrompt')), className: 'prompt', 'aria-label': `${context} · ${t('prompt')}`, rows: 3, maxLength: maxPrompt,
           value: text, disabled, spellCheck: false,
-          onChange: disabled ? undefined : e => update(a => { a.prompt = e.target.value }),
+          onChange: disabled ? undefined : e => update(['prompt'], e.target.value),
         }), h('small', null, t('promptHint')))
     }
     const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
@@ -759,33 +871,33 @@ window.__ModuleLoader__.load({
         ...describe(disabledHint || (blocked ? t(key === 'model' ? 'helpPickProvider' : 'helpCatalog') : helpFor(t, key))),
         ...context && { 'aria-label': `${context} · ${t(key)}` },
       })
-      function patch(change) {
-        update(target => {
-          if (fallback) Object.assign(target.fallbacks[index], change)
-          else target.model = { ...target.model, ...change }
-        })
-      }
+      const routePath = fallback ? ['fallbacks', index] : ['model']
+      const patch = change => update(routePath, current => ({ ...current, ...change }))
       return h('div', { className: fallback ? 'stack backup' : 'stack' },
         fallback && row(h('strong', { className: 'grow' }, t('fallback'), ` ${index + 1}`),
-          index > 0 && button(t('up'), () => update(x => {
-            x.fallbacks.splice(index - 1, 0, ...x.fallbacks.splice(index, 1))
-          }), describe(t('helpUp'))), button(t('remove'), () => update(x => x.fallbacks.splice(index, 1)), describe(t('helpDeleteFallback')))),
+          index > 0 && button(t('up'), () => update(['fallbacks'], current => {
+            if (index >= current.length) return current
+            const next = current.slice()
+            next.splice(index - 1, 0, ...next.splice(index, 1))
+            return next
+          }), describe(t('helpUp'))),
+          button(t('remove'), () => update(['fallbacks'], current => current.filter((_, i) => i !== index)), describe(t('helpDeleteFallback')))),
         h('div', { className: 'grid' },
           !fallback && field('route', fixed ? 'fixed' : 'follow', [['follow', t('follow'), t('helpParent')], ['fixed', t('fixed'), t('helpFixed')]],
-            mode => update(x => { x.model = mode === 'fixed' ? { provider: '', model: '' } : 'inherit' })),
+            mode => update(['model'], mode === 'fixed' ? { provider: '', model: '' } : 'inherit')),
           fixed && field('provider', route?.provider || '', options(t, catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
           fixed && field('model', route?.model || '', options(t, group?.models), model => patch({ model }), !group),
           !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id), helpFor(t, id)]),
             ...settingLevels(t, available),
-          ], value => update(x => { (fallback ? x.fallbacks[index] : x).effort = value }))),
+          ], value => update(fallback ? [...routePath, 'effort'] : ['effort'], value))),
         problem && h('p', { className: 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
         !fallback && h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint }))
     }
 
-    function Role({ t, catalog, role, assignment: a, edit, expanded, expand }) {
-      const update = change => edit((_, s) => change(s.specialists[role]))
+    function Role({ t, catalog, role, assignment: a, editScheme, expanded, expand }) {
+      const update = (path, value) => editScheme(['specialists', role, ...path], value)
       const route = a.model === 'inherit' ? t('follow') : `${a.model.provider} / ${a.model.model}`
       const summary = a.enabled ? `${route} · ${effortModes.includes(a.effort) ? t(a.effort) : a.effort}` : t('off')
       const purpose = t(`role${role[0].toUpperCase()}${role.slice(1)}`)
@@ -797,7 +909,7 @@ window.__ModuleLoader__.load({
           h('span', null, h('strong', null, t(role)), ' ', h('span', { className: 'meta' }, role),
             h('small', null, summary, !!a.fallbacks.length && ` +${a.fallbacks.length}`))),
         expand, { className: 'grow quiet reveal', 'aria-expanded': expanded, ...describe(example) }),
-        toggle(`${t(role)} · ${role}`, a.enabled, () => update(x => { x.enabled = !x.enabled }), false, t('helpRole'))),
+        toggle(`${t(role)} · ${role}`, a.enabled, () => update(['enabled'], enabled => !enabled), false, t('helpRole'))),
         h('p', { className: 'purpose', ...describe(example) }, purpose),
         expanded && h('div', { className: 'stack body' },
           h('div', { className: 'guide' }, note(role === 'librarian' ? t('librarianHelp') : example),
@@ -805,44 +917,48 @@ window.__ModuleLoader__.load({
           h(Route, { t, catalog, a, context: role, update }),
           note(t('continueRoute')),
           a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
-          button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(x => {
-            if (x.fallbacks.length < cap) x.fallbacks.push({ provider: '', model: '', effort: 'default' })
-          }), { disabled: a.fallbacks.length >= cap, ...describe(t(a.fallbacks.length >= cap ? 'helpAtLimit' : 'helpAdd')) }),
+          button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(['fallbacks'], current => current.length < cap ?
+            [...current, { provider: '', model: '', effort: 'default' }] : current),
+          { disabled: a.fallbacks.length >= cap, ...describe(t(a.fallbacks.length >= cap ? 'helpAtLimit' : 'helpAdd')) }),
           h('div', { className: 'guide' }, note(t('retryRoute')), note(t(write ? 'retryWrite' : 'retryRead'))),
           select(t('tools'), all ? 'all' : 'selected', [['all', t('all'), t(write ? 'helpWriteTools' : 'helpAll')],
             ['selected', t('selected'), t(write ? 'helpWriteTools' : 'helpSelected')]],
-            mode => update(x => { x.externalTools = mode === 'all' ? 'all' : [] }), false, describe(t(write ? 'helpWriteTools' : 'helpTools'))),
+            mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, describe(t(write ? 'helpWriteTools' : 'helpTools'))),
           note(t(write ? 'toolsWrite' : 'toolsRead')),
-          !all && ids(t, a.externalTools, value => update(x => { x.externalTools = value }), t(write ? 'helpWriteTools' : 'helpIds'))))
+          !all && ids(t, a.externalTools, value => update(['externalTools'], value), t(write ? 'helpWriteTools' : 'helpIds'))))
     }
 
+    function inputNumber(text) {
+      const value = Number(text)
+      return text === '' || !Number.isFinite(value) ? '' : value
+    }
     function EffortSettings({ t, catalog, config, edit, load }) {
       const { auto, mainEffort } = config
       const judge = auto.judgeModel
       const fixed = judge !== 'model'
       const problem = auto.mode === 'model' && fixed && routeError(catalog, judge, 'default')
       const group = fixed && providerOf(catalog, judge)
-      const set = changes => edit(c => Object.assign(c.auto, changes))
+      const set = (field, value) => edit(['auto', field], value)
       const cardHint = t(auto.mode === 'model' ? 'helpTaskCard' : 'helpLocalCard')
       return h('div', { className: 'panel stack' },
         select(t('mainEffort'), mainEffort, [
           ['follow', t('unchanged'), t('helpHost')], ['default', t('default'), t('helpDefault')],
           ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
-        ], value => edit(c => { c.mainEffort = value }), false, { onFocus: load, ...describe(t('helpMainEffort')) }),
+        ], value => edit(['mainEffort'], value), false, { onFocus: load, ...describe(t('helpMainEffort')) }),
         note(t('manualHint')),
         catalog.status === 'ready' && !catalog.levels.length && note(t('noManual')),
         h('details', { className: 'subsection' }, h('summary', describe(t('helpAutomation')), t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge'),
           caption(t(auto.mode === 'local' ? 'autoLocal' : 'autoModel'))),
           h('div', { className: 'stack' }, note(t('autoHint')),
             select(t('source'), auto.mode, [['local', t('local'), t('helpLocal')], ['model', t('judge'), t('helpAutomation')]],
-              mode => set({ mode }), false, describe(t('helpSource'))),
+              mode => set('mode', mode), false, describe(t('helpSource'))),
             auto.mode === 'model' && h(React.Fragment, null,
               h('div', { className: 'grid' },
                 select(t('judge'), fixed ? 'fixed' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
-                  value => set({ judgeModel: value === 'model' ? 'model' : { provider: '', model: '' } }), false, describe(t('helpJudge'))),
-                fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set({ judgeModel: { provider, model: '' } }),
+                  value => set('judgeModel', value === 'model' ? 'model' : { provider: '', model: '' }), false, describe(t('helpJudge'))),
+                fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set('judgeModel', { provider, model: '' }),
                   !catalog.groups.length, describe(t('helpJudgeProvider'))),
-                fixed && select(t('model'), judge.model, options(t, group?.models), model => set({ judgeModel: { ...judge, model } }),
+                fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', current => ({ ...current, model })),
                   !group, describe(t('helpJudgeModel')))),
               h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
                 `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
@@ -850,36 +966,36 @@ window.__ModuleLoader__.load({
             h('div', { className: 'grid' },
               h('label', null, t('timeout'), h('input', { type: 'number', min: 100, max: 60000, step: 1,
                 ...describe(t(auto.mode === 'model' ? 'helpTimeout' : 'helpLocalTimeout')),
-                disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set({ timeoutMs: e.target.value === '' ? '' : Number(e.target.value) }) })),
+                disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set('timeoutMs', inputNumber(e.target.value)) })),
               select(t('failure'), auto.failure, [['local', t('local'), t('helpLocal')], ['default', t('default'), t('helpDefault')]],
-                failure => set({ failure }), auto.mode !== 'model', describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')))),
+                failure => set('failure', failure), auto.mode !== 'model', describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')))),
             h('div', null, h('label', { className: 'check' }, h('input', {
               type: 'checkbox', 'aria-label': t('taskCard'), ...describe(cardHint), title: cardHint,
               checked: auto.taskCard === true, disabled: auto.mode !== 'model',
-              onChange: auto.mode === 'model' ? e => set({ taskCard: e.target.checked }) : undefined,
+              onChange: auto.mode === 'model' ? e => set('taskCard', e.target.checked) : undefined,
             }), t('taskCard')), auto.mode === 'model'
               ? h('div', { className: 'guide' }, note(t('taskCardNote')), note(t('cardCost')))
               : note(t('helpLocalCard'))))))
     }
 
-    function Council({ t, catalog, council, edit, load }) {
+    function Council({ t, catalog, council, edit, editMany, load }) {
       const { enabled, useMain, synthesizer } = council
       const active = enabledSeats(council)
-      const changeSeat = id => change => edit(c => change(c.council.seats[id]))
+      const changeSeat = id => (path, value) => edit(['council', 'seats', id, ...path], value)
       const disabledHint = !enabled && t('helpCouncilOff')
       const synthHint = disabledHint || (useMain && t('helpMainUsed'))
       return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
         h('summary', describe(t('helpCouncil')), t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`,
           caption(t('councilWhen'))),
         h('div', { className: 'stack' },
-          toggle(t('councilEnable'), enabled, () => edit(c => { c.council.enabled = !enabled }), true, t('helpCouncilEnable')),
+          toggle(t('councilEnable'), enabled, () => edit(['council', 'enabled'], !enabled), true, t('helpCouncilEnable')),
           h('div', { className: 'guide' }, note(t('meetingGate')), note(t('meeting')), note(t('meetingSeats'))),
           h('fieldset', { className: 'stack', disabled: !enabled },
             h('label', null, t('admissionWait'), h('input', {
               type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1,
               'aria-label': t('admissionWait'), ...describe(disabledHint || t('helpAdmissionWait')),
               value: council.admissionWaitMs,
-              onChange: e => edit(c => { c.council.admissionWaitMs = e.target.value === '' ? '' : Number(e.target.value) }),
+              onChange: e => edit(['council', 'admissionWaitMs'], inputNumber(e.target.value)),
             })),
             h('div', { className: 'guide' }, note(t('admissionWaitHint')), note(t('meetingStop')), note(t('meetingResult'))),
             active.length < 2 && h('p', { className: 'error' }, t('seatCount')),
@@ -887,24 +1003,24 @@ window.__ModuleLoader__.load({
               const seat = council.seats[id]
               const label = `${t('seat')} · ${id}`
               return h('div', { key: id, className: 'stack subsection' },
-                toggle(label, seat.enabled, () => changeSeat(id)(target => { target.enabled = !target.enabled }), true, disabledHint || t('helpSeat')),
+                toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), true, disabledHint || t('helpSeat')),
                 seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }))
             }),
             h('div', { className: 'subsection' }, note(t('meetingMode')),
               h('label', { className: 'check' }, h('input', {
                 type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || t('helpUseMain')),
-                onChange: e => edit(c => { c.council.useMain = e.target.checked }),
+                onChange: e => edit(['council', 'useMain'], e.target.checked),
               }), t('useMain'))),
             useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')),
               select(t('synthesisEffort'), council.mainEffort, [
                 ['inherit', t('useCurrent'), t('helpInherit')], ['default', t('default'), t('helpDefault')],
                 ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
-              ], value => edit(c => { c.council.mainEffort = value }), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
+              ], value => edit(['council', 'mainEffort'], value), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
               note(t('synthesisReset')), note(t('verify'))),
             h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
               h('h3', { className: useMain ? 'muted' : undefined, ...describe(synthHint || t('helpSynthesizer')) }, t('synthesizer')),
               h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, disabledHint: synthHint, hideEffort: useMain,
-                update: change => edit(c => { if (!c.council.useMain) change(c.council.synthesizer) }) })))))
+                update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })))))
     }
 
     // The help line, validation errors and translated buttons may wrap independently.
@@ -923,7 +1039,11 @@ window.__ModuleLoader__.load({
       const scheme = schemeOf(config)
       const enabledCount = roles.filter(id => scheme.specialists[id].enabled).length
       const entryHint = !config.enabled ? 'masterOff' : !enabledCount ? 'noRole' : config.specialistsFirst ? 'firstOn' : 'firstOff'
-      const edit = change => actions.edit(page, change)
+      const editMany = changesFor => actions.edit(page, changesFor)
+      const edit = (path, value) => editMany(() => [[path, value]])
+      const editScheme = (path, value) => editMany(current => [[
+        ['schemes', current.schemes.findIndex(s => s.id === current.activeScheme), ...path], value,
+      ]])
       const { auto, mainEffort, council } = config
       const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && auto.judgeModel !== 'model') ||
         (council.enabled && (enabledSeats(council).some(id => needsLevels(council.seats[id])) ||
@@ -943,16 +1063,16 @@ window.__ModuleLoader__.load({
         h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
           h('div', { className: 'panel stack lead' },
             row(h('div', { className: 'grow' }, h('h2', null, t('nav')), h('span', { className: 'meta' }, `AUTO SLIM  /  r${page.revision}`)),
-              toggle(t('enabled'), config.enabled, () => edit(c => { c.enabled = !c.enabled }), false, t('helpEnabled'))),
+              toggle(t('enabled'), config.enabled, () => edit(['enabled'], enabled => !enabled), false, t('helpEnabled'))),
             note(t('timing')),
-            h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(c => { c.specialistsFirst = !c.specialistsFirst }), true, t('helpFirst')),
+            h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(['specialistsFirst'], enabled => !enabled), true, t('helpFirst')),
               select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k), helpFor(t, k)]),
-                value => edit(c => { c.delegationStrategy = value }), false, describe(t('helpStrategy')))),
+                value => edit(['delegationStrategy'], value), false, describe(t('helpStrategy')))),
             h('div', { className: 'guide' }, note(t(entryHint)),
               config.enabled && enabledCount > 0 && note(helpFor(t, config.delegationStrategy)),
               note(t('modelPriority')))),
           h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
-          h(Schemes, { key: scheme.id, t, scheme, config, edit })),
+          h(Schemes, { key: scheme.id, t, scheme, config, edit, editScheme, editMany })),
         row(h('h3', { className: 'grow' }, t('roles'), ` · ${enabledCount}/${roles.length}`),
           button(t('refresh'), actions.load, { className: 'quiet', ...describe(t('helpRefresh')) })),
         note(t('dispatch')),
@@ -961,12 +1081,12 @@ window.__ModuleLoader__.load({
         catalog.status === 'ready' && !catalog.groups.length && note(t('empty')),
         catalog.partial && note(t('partial')),
         h('fieldset', { className: 'panel roles', disabled: !writable || saving || conflict, 'aria-label': t('roles') },
-          roles.map(role => h(Role, { key: role, t, catalog, role, assignment: scheme.specialists[role], edit,
+          roles.map(role => h(Role, { key: role, t, catalog, role, assignment: scheme.specialists[role], editScheme,
             expanded: open === role, expand: () => setOpen(open === role ? null : role) }))),
-        h('fieldset', { disabled: !writable || saving || conflict }, h(Council, { t, catalog, council, edit, load: actions.ensureCatalog })),
+        h('fieldset', { disabled: !writable || saving || conflict }, h(Council, { t, catalog, council, edit, editMany, load: actions.ensureCatalog })),
         h('details', { className: 'panel' }, h('summary', describe(t('helpPolicy')), t('policy'), caption(t('policyScope'))),
           h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
-            ids(t, config.externalToolPolicies, value => edit(c => { c.externalToolPolicies = value }), t('helpTrusted')))),
+            ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
         h(Preview, { t }),
         h('footer', { className: 'stack', ref: measureFooter },
           h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, 'aria-hidden': true }, hint || t('helpIdle')),
@@ -1148,7 +1268,7 @@ window.__ModuleLoader__.load({
       whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT',
       whyJudge: 'EFFORT_JUDGE_TIMEOUT',
       whyAborted: 'aborted cancelled CHILD_ABORTED COUNCIL_ABORTED DISPATCH_ABORTED EFFORT_ABORTED',
-      whyCancel: 'cancel-unconfirmed ABORT_UNVERIFIED CANCEL_CONFIRMATION_FAILED',
+      whyCancel: 'cancel-unconfirmed stop-unconfirmed ABORT_UNVERIFIED CANCEL_CONFIRMATION_FAILED',
       whyStart: 'activation-rejected start-failed ACTIVATION_RESULT_REJECTED ACTIVATION_START_FAILED COUNCIL_SEATS_NOT_STARTED SEAT_NOT_STARTED',
       whyStartUnknown: 'started-before-reject START_REJECTED_UNRECONCILED ACTIVATION_RESULT_UNVERIFIED',
       whyModel: 'NO_ADAPTER UNKNOWN_MODEL ROLE_ROUTE_UNAVAILABLE COUNCIL_PARENT_ROUTE_UNAVAILABLE',
@@ -1156,7 +1276,7 @@ window.__ModuleLoader__.load({
       whyEffort: 'CHILD_EFFORT_CHANGE_FAILED CHILD_EFFORT_CHANGE_UNAVAILABLE EFFORT_NOT_APPLIED EFFORT_PREFLIGHT_FAILED UNSUPPORTED_REASONING_EFFORT',
       whyLedger: 'ledger-error registry-claim-failed storage-unavailable COUNCIL_LEDGER_REFUSED LEDGER_REFUSED REGISTRY_CLAIM_FAILED REGISTRY_FORGET_FAILED REGISTRY_INVALID REGISTRY_RESERVE_FAILED REGISTRY_TASK_LOST TASK_LEDGER_CLOSED TASK_LEDGER_UNAVAILABLE CHILD_LOOKUP_FAILED CHILD_NOT_FOUND USAGE_SESSION_UNREADABLE',
       whySave: 'persistence PERSISTENCE_UNCONFIRMED TASK_LEDGER_PERSISTENCE',
-      whyResult: 'completion-unverified observation-unavailable unreconciled COMPLETION_UNVERIFIED COUNCIL_SEAT_UNVERIFIED COUNCIL_SYNTHESIS_UNVERIFIED EVENT_OBSERVATION_UNAVAILABLE RESULT_UNVERIFIED SIDE_EFFECTS_OBSERVED SIDE_EFFECTS_UNVERIFIED TASK_UNRECONCILED TERMINAL_UNVERIFIED',
+      whyResult: 'completion-unverified observation-unavailable start-unconfirmed unreconciled COMPLETION_UNVERIFIED COUNCIL_SEAT_UNVERIFIED COUNCIL_SYNTHESIS_UNVERIFIED EVENT_OBSERVATION_UNAVAILABLE RESULT_UNVERIFIED SIDE_EFFECTS_OBSERVED SIDE_EFFECTS_UNVERIFIED TASK_UNRECONCILED TERMINAL_UNVERIFIED',
       whyDuplicate: 'duplicate CHILD_ALREADY_CLAIMED COUNCIL_DUPLICATE_REQUEST TASK_ALREADY_CLAIMED TASK_DUPLICATE',
       whyBusy: 'attempt-active CHILD_TASK_ACTIVE TASK_IN_PROGRESS',
       whyRetry: 'retry-denied TASK_RETRY_DENIED',
@@ -1200,12 +1320,20 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!eligible) { setSnapshot({}); return }
         const page = typeof document !== 'undefined' ? document : null
-        const interval = 1800
+        const interval = 1800, quietInterval = 12000
         const checkDelays = [2000, 5000, 10000]
         let pending, timer, failures = 0, checks = 0
+        // After a confirmed quiet result, errors use slow backoff as well.
+        let quiet = false
+        const schedule = delay => { timer = setTimeout(read, delay) }
         // A late settlement can correct an unknown outcome. Recheck briefly, never mark it live.
         function recheck() {
-          if (checks < checkDelays.length) timer = setTimeout(read, checkDelays[checks++])
+          if (checks === checkDelays.length) return false
+          schedule(checkDelays[checks++])
+          return true
+        }
+        function discover() {
+          if (running) schedule(quietInterval)
         }
         function stop() {
           clearTimeout(timer)
@@ -1215,9 +1343,12 @@ window.__ModuleLoader__.load({
         function failed() {
           stop()
           setSnapshot({}) // Never leave a stale Running label on screen.
-          if (checks) return recheck()
+          if (checks) {
+            if (!recheck()) discover()
+            return
+          }
           failures++
-          if (running || failures <= 3) timer = setTimeout(read, Math.min(30000, interval * 2 ** failures))
+          if (running || failures <= 3) schedule(Math.min(30000, (quiet ? quietInterval : interval) * 2 ** failures))
         }
         async function read() {
           if (page?.hidden || page?.visibilityState === 'hidden') {
@@ -1245,10 +1376,17 @@ window.__ModuleLoader__.load({
             pending = null
             failures = 0
             setSnapshot({ sessionId, epoch, items })
-            if (running || items.some(live)) {
+            quiet = !items.some(live)
+            if (!quiet) {
               checks = 0
-              timer = setTimeout(read, interval)
-            } else if (items.some(item => item.stage === 'unreconciled')) recheck()
+              schedule(interval)
+            } else if (items.some(item => item.stage === 'unreconciled')) {
+              if (!recheck()) discover()
+            } else {
+              checks = 0
+              // A later delegation can appear during the same parent turn without a focus event.
+              discover()
+            }
           } catch {
             if (pending === request) failed()
           }

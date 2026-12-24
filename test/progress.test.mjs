@@ -7,7 +7,8 @@
 // boot a host or touch real session data.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createProgressTracker, getProgressTracker } from '../lib/progress.js'
+import { SAFE_REASON_CODES, createProgressTracker, getProgressTracker } from '../lib/progress.js'
+import { RUNTIME_REASONS, SAFE_REASON_CODES as SHARED_SAFE_REASON_CODES } from '../lib/runtime-contract.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 
 function createHostContext() {
@@ -589,6 +590,43 @@ test('unvalidated raw task ids are never echoed, and unsafe extra fields are dro
   assert.doesNotThrow(() => tracker.onLedgerEvent(hostile))
   assert.doesNotThrow(() => tracker.onProgress(null))
   assert.equal(tracker.snapshot('s1').items.length, 3)
+  tracker.dispose()
+})
+
+test('progress projects fixed execution reasons, but not diagnostic-only or raw reasons', () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  assert.strictEqual(SAFE_REASON_CODES, SHARED_SAFE_REASON_CODES)
+  for (const [stage, ledgerState, reason] of [
+    ['unreconciled', 'unreconciled', RUNTIME_REASONS.START_UNCONFIRMED],
+    ['unreconciled', 'unreconciled', RUNTIME_REASONS.STOP_UNCONFIRMED],
+    ['failed', 'failed', RUNTIME_REASONS.SEND_FAILED],
+  ]) {
+    const taskId = digest(`fixed-${reason}`)
+    tracker.onLedgerEvent(begin(taskId))
+    tracker.onLedgerEvent(state(taskId, { state: ledgerState, reason }))
+    assert.deepEqual(itemOf(tracker, 's1', taskId), {
+      id: taskId, role: 'fixer', stage, attempt: 1, reasonCode: reason,
+    })
+  }
+
+  for (const reason of [
+    RUNTIME_REASONS.JUDGE_PENDING, RUNTIME_REASONS.LEDGER_MIGRATION_REQUIRED,
+    'UNLISTED_FAILURE', 'raw failure text',
+  ]) {
+    const fromProgress = digest(`signal-${reason}`)
+    tracker.onProgress({
+      parentId: 's1', taskId: fromProgress, role: 'fixer', stage: 'failed', reasonCode: reason,
+    })
+    assert.deepEqual(itemOf(tracker, 's1', fromProgress), { id: fromProgress, role: 'fixer', stage: 'failed' })
+
+    const fromLedger = digest(`ledger-${reason}`)
+    tracker.onLedgerEvent(begin(fromLedger))
+    tracker.onLedgerEvent(state(fromLedger, { state: 'failed', reason }))
+    assert.deepEqual(itemOf(tracker, 's1', fromLedger), {
+      id: fromLedger, role: 'fixer', stage: 'failed', attempt: 1,
+    })
+  }
   tracker.dispose()
 })
 

@@ -902,7 +902,7 @@ test('all routes failing preflight returns failed with attempts and finishes the
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'failed'])
 })
 
-test('a rejected startActivation releases the claim/task and the fallback claims a fresh task', async () => {
+test('a confirmed pre-publication startup failure releases the claim/task and falls back', async () => {
   let failedChildId
   const env = environment({
     config: makeConfig({
@@ -916,9 +916,9 @@ test('a rejected startActivation releases the claim/task and the fallback claims
       start(spec) {
         if (spec.agentOptions.model === 'm1') {
           failedChildId = spec.childId
-          const error = new Error('start failed')
-          error.code = 'START_FAILED'
-          throw error
+          throw Object.assign(new Error('host startup rejected C:/private/model.yaml'), {
+            name: 'SubagentError', code: 'MODEL_UNAVAILABLE',
+          })
         }
         return settledActivation(spec.childId, 'ok')
       },
@@ -973,7 +973,8 @@ test('a child id that differs from the reserved id fails and disposes the wrong 
 
   assert.equal(result.status, 'failed')
   assert.equal(result.code, 'CHILD_ID_MISMATCH')
-  assert.equal(result.childId, actualChildId)
+  assert.equal(result.childId, claimedChildId)
+  assert.ok(!result.message.includes(actualChildId))
   assert.equal(disposed, 1)
   assert.deepEqual(env.registry.calls.forget, [claimedChildId])
   assert.equal(env.registry.inner.lookup(claimedChildId), undefined)
@@ -2761,17 +2762,19 @@ test('B01: audit exceptions do not hide unsafe observed calls from retry safety'
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
 })
 
-test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or continuable child identity', async () => {
+test('T01: invalid receipts fail without fake completion and retain ambiguous claims only until teardown', async () => {
   const variants = [
     {
       label: 'null activation',
       build: () => null,
       disposeCalls: 0,
+      pending: true,
     },
     {
       label: 'activation without result or dispose',
       build: spec => ({ childId: spec.childId }),
       disposeCalls: 0,
+      pending: true,
     },
     {
       label: 'activation with a non-thenable result',
@@ -2786,6 +2789,7 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
         dispose: onDispose,
       }),
       disposeCalls: 1,
+      pending: true,
     },
     {
       label: 'invalid activation whose dispose throws',
@@ -2798,7 +2802,7 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
         },
       }),
       disposeCalls: 1,
-      unconfirmedDispose: true,
+      pending: true,
     },
     {
       label: 'invalid activation after completed-looking events',
@@ -2842,10 +2846,8 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
     assert.equal(env.host.starts.length, 1, variant.label)
     assert.equal(disposeCalls, variant.disposeCalls, variant.label)
     const claimedId = env.registry.calls.claim[0].childId
-    if (variant.unconfirmedDispose === true) {
-      // A throwing disposal is not a confirmed stop. Even without a start
-      // event the invalid handle's claim and task/scope lock are retained so
-      // a late child cannot race an ordinary release or fallback.
+    if (variant.pending === true) {
+      // No exact teardown receipt or matching lifecycle: retain the scope.
       assert.equal(result.code, 'TASK_UNRECONCILED', variant.label)
       assert.equal(result.reason, 'stop-unconfirmed', variant.label)
       assert.equal(result.childId, claimedId, variant.label)
@@ -2873,8 +2875,8 @@ test('T01: INVALID_ACTIVATION fails without fake completion, scope lock, or cont
       await env.dispatcher.dispose()
       assert.equal(env.events.total(), 0, variant.label)
       assert.equal(env.registry.inner.activeTaskIdOf(claimedId), undefined, variant.label)
-      assert.ok(env.registry.inner.lookup(claimedId), variant.label)
-      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), variant.label)
+      assert.equal(env.registry.inner.lookup(claimedId), undefined, variant.label)
+      assert.ok(env.registry.calls.forget.includes(claimedId), variant.label)
       continue
     }
     assert.equal(result.code, 'INVALID_ACTIVATION', variant.label)
@@ -3656,7 +3658,7 @@ test('ledger: a write-capable failure with observed side effects records failure
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
 })
 
-test('ledger: a startActivation rejection before any start is retried as the same logical task after the failure is recorded', async (t) => {
+test('ledger: a confirmed pre-publication rejection is retried only after the failure is recorded', async (t) => {
   const ledger = createRecordingLedger(t)
   const env = environment({
     config: makeConfig({
@@ -3669,9 +3671,9 @@ test('ledger: a startActivation rejection before any start is retried as the sam
     host: {
       start(spec) {
         if (spec.agentOptions.model === 'm1') {
-          const error = new Error('start rejected before a child was established')
-          error.code = 'START_REJECTED'
-          throw error
+          throw Object.assign(new Error('start rejected before a child was established'), {
+            name: 'SubagentError', code: 'MODEL_UNAVAILABLE',
+          })
         }
         return settledActivation(spec.childId, 'fallback ok')
       },
@@ -5260,11 +5262,9 @@ test('onProgress failures and rejections cannot change dispatcher results or dia
   assert.deepEqual(progressDiagnostics(rejectedDiagnostics), progressDiagnostics(expectedDiagnostics))
 })
 
-test('dispatcher: a start rejection followed by a next-tick real start retains the lock and starts no fallback', async () => {
-  for (const [label, schedule] of [
-    ['timeout', fn => setTimeout(fn, 0)],
-    ['immediate', fn => setImmediate(fn)],
-  ]) {
+test('dispatcher retains untyped and cancelled startup rejections across multiple ticks', async () => {
+  for (const label of ['untyped', 'cancelled']) {
+    const controller = new AbortController()
     let captured
     let childId
     const env = environment({
@@ -5280,9 +5280,8 @@ test('dispatcher: a start rejection followed by a next-tick real start retains t
           tools.manual()
           childId = spec.childId
           captured = tools
-          schedule(() => tools.startEvent())
-          const error = new Error('start rejected before the real start event arrived')
-          error.code = 'START_REJECTED'
+          const error = new Error('START_FAILED C:/private/prompt.txt')
+          if (label === 'cancelled') controller.abort(error)
           throw error
         },
       },
@@ -5292,16 +5291,23 @@ test('dispatcher: a start rejection followed by a next-tick real start retains t
       prompt: 'task',
       description: 'd',
       scope: ['src'],
-    })
+    }, controller.signal)
     assert.equal(result.status, 'failed', label)
     assert.equal(result.code, 'TASK_UNRECONCILED', label)
-    assert.equal(result.reason, 'started-before-reject', label)
+    assert.equal(result.reason, 'start-unconfirmed', label)
+    assert.doesNotMatch(JSON.stringify(result), /C:\/private|START_FAILED/)
     assert.equal(result.childId, childId, label)
     assert.equal(env.host.starts.length, 1, `${label}: fallback must not start after a late real start`)
     assert.equal(env.registry.calls.claim.length, 1, label)
     assert.deepEqual(env.registry.calls.forget, [], label)
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
     expectScopeConflict(env.registry, ['src'], `late start ${label}`)
+    captured.endEvent('completed') // Isolated end before the real start.
+    for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.host.starts.length, 1, label)
+    captured.startEvent()
+    captured.endEvent('running')
+    captured.endEvent(undefined)
     emitRun(env, 'subagent/end', { runId: `${captured.runId}-wrong`, childId, stopReason: 'completed' })
     emitRun(env, 'subagent/end', { runId: captured.runId, childId, parentId: 'other-parent', stopReason: 'completed' })
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
@@ -5620,11 +5626,8 @@ test('dispatcher dispose aborts an accepted continuation, finishes it once, and 
   assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
 })
 
-test('dispatcher: invalid activation waits one turn for a late start before deciding to release', async () => {
-  for (const [label, schedule] of [
-    ['timeout', fn => setTimeout(fn, 0)],
-    ['immediate', fn => setImmediate(fn)],
-  ]) {
+test('dispatcher: an absent activation retains its reservation until a late exact start and end', async () => {
+  for (const label of ['null', 'missing']) {
     let captured
     let childId
     const env = environment({
@@ -5640,8 +5643,7 @@ test('dispatcher: invalid activation waits one turn for a late start before deci
           tools.manual()
           childId = spec.childId
           captured = tools
-          schedule(() => tools.startEvent())
-          return null
+          return label === 'null' ? null : undefined
         },
       },
     })
@@ -5652,7 +5654,8 @@ test('dispatcher: invalid activation waits one turn for a late start before deci
       scope: ['src'],
     })
     assert.equal(result.status, 'failed', label)
-    assert.equal(result.code, 'INVALID_ACTIVATION', label)
+    assert.equal(result.code, 'TASK_UNRECONCILED', label)
+    assert.equal(result.causeCode, 'INVALID_ACTIVATION', label)
     assert.equal(result.childId, childId, label)
     assert.equal(env.host.starts.length, 1, label)
     assert.equal(env.registry.calls.claim.length, 1, label)
@@ -5660,6 +5663,10 @@ test('dispatcher: invalid activation waits one turn for a late start before deci
     assert.ok(env.registry.inner.lookup(childId), label)
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
     expectScopeConflict(env.registry, ['src'], `invalid late start ${label}`)
+    captured.endEvent('completed')
+    for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+    expectScopeConflict(env.registry, ['src'], `invalid without evidence ${label}`)
+    captured.startEvent()
     emitRun(env, 'subagent/end', { runId: `${captured.runId}-wrong`, childId, stopReason: 'completed' })
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', label)
     emitRun(env, 'subagent/end', { runId: captured.runId, childId, stopReason: 'completed' })
@@ -5727,10 +5734,9 @@ test('dispatcher: invalid activation whose discard is unconfirmed retains the re
     } else {
       await withTimeout(env.dispatcher.dispose(), `invalid unconfirmed dispose ${releaseMode}`)
       assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, releaseMode)
-      assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'), releaseMode)
       assert.equal(env.events.total(), 0, releaseMode)
+      assert.equal(env.registry.inner.lookup(childId), undefined, releaseMode)
     }
-    assert.ok(env.registry.inner.lookup(childId), releaseMode)
   }
 })
 
@@ -5850,6 +5856,7 @@ test('dispatcher: unconfirmed disposal after a ledger dispatched/running refusal
 })
 
 test('dispatcher: child id mismatch with an unconfirmed stop retains the reserved claim and lock', async () => {
+  let captured
   let actualChildId
   let reservedChildId
   const env = environment({
@@ -5865,7 +5872,8 @@ test('dispatcher: child id mismatch with an unconfirmed stop retains the reserve
       start(spec, tools) {
         tools.manual()
         reservedChildId = spec.childId
-        actualChildId = `${spec.childId}-other`
+        captured = tools
+        actualChildId = 'C:/private/wrong-receipt-id'
         return {
           childId: actualChildId,
           result: Promise.resolve({ output: [], stopReason: 'completed' }),
@@ -5886,15 +5894,22 @@ test('dispatcher: child id mismatch with an unconfirmed stop retains the reserve
   assert.equal(result.code, 'TASK_UNRECONCILED')
   assert.equal(result.reason, 'stop-unconfirmed')
   assert.equal(result.causeCode, 'CHILD_ID_MISMATCH')
-  assert.equal(result.childId, actualChildId)
+  assert.equal(result.childId, reservedChildId)
+  assert.ok(!JSON.stringify(result).includes(actualChildId))
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.registry.calls.claim.length, 1)
   assert.deepEqual(env.registry.calls.forget, [])
   assert.ok(env.registry.inner.lookup(reservedChildId))
   assert.equal(typeof env.registry.inner.activeTaskIdOf(reservedChildId), 'string')
   expectScopeConflict(env.registry, ['src'], 'mismatch unconfirmed')
+  captured.startEvent({ id: actualChildId })
+  captured.endEvent('completed', { id: actualChildId })
+  captured.startEvent()
+  captured.endEvent('completed')
+  expectScopeConflict(env.registry, ['src'], 'neither ambiguous run can release the lock')
   await env.dispatcher.dispose()
   assert.equal(env.registry.inner.activeTaskIdOf(reservedChildId), undefined)
+  assert.equal(env.registry.inner.lookup(reservedChildId), undefined)
   assert.equal(env.events.total(), 0)
 })
 
@@ -6559,7 +6574,9 @@ test('background mode lets configured fallbacks handle a clean start rejection b
     }),
     host: {
       start(spec) {
-        if (spec.agentOptions.model === 'm1') throw new Error('first route refused to start')
+        if (spec.agentOptions.model === 'm1') {
+           throw Object.assign(new Error('first route refused to start'), { name: 'SubagentError', code: 'MODEL_UNAVAILABLE' })
+         }
         return settledActivation(spec.childId, 'fallback started')
       },
     },

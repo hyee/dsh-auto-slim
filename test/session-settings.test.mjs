@@ -201,6 +201,28 @@ test('subscribeSession reports only session writes, isolates failures, and stops
   assert.throws(() => settings.subscribeSession(null), TypeError)
 })
 
+test('session notifications distinguish an effort choice from an explicit disable', () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const settings = createSessionSettings(base)
+  const seen = []
+  settings.subscribeSession((id, view, patch) => seen.push([id, view, patch]))
+
+  settings.setManual('A')
+  settings.setManual('B')
+  base.update({ enabled: false })
+  assert.deepEqual(seen, [])
+
+  settings.setSession('A', { mainEffort: 'max' })
+  settings.setSession('B', { enabled: false })
+  base.update({ enabled: true })
+  assert.deepEqual(seen, [
+    ['A', { enabled: false, mainEffort: 'max' }, { mainEffort: 'max' }],
+    ['B', { enabled: false, mainEffort: 'follow' }, { enabled: false }],
+  ])
+  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'max' })
+  assert.deepEqual(settings.getSession('B'), { enabled: false, mainEffort: 'follow' })
+})
+
 test('manual takeover survives tuning and global defaults until this session explicitly reselects', () => {
   const base = createBaseStore({
     enabled: true,

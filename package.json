@@ -3,7 +3,7 @@
   "version": "0.1.0-alpha.6",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness P0.5 observation, config snapshot, and route protection; independent derivative of dsh-opencode-slim 1.1.5 (MIT).",
+  "description": "DeepSeek Harness plugin for specialist delegation, council review, adaptive reasoning effort, and session Token accounting (MIT).",
   "license": "MIT",
   "main": "./lib/host-entry.js",
   "exports": {
@@ -20,11 +20,13 @@
     "NOTICE"
   ],
   "scripts": {
+    "build:client": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.mjs",
     "test:host": "node scripts/run-host-test.mjs",
+    "test:host:migration": "node scripts/probe-ledger-migration.mjs",
     "test:regression": "node --test test/select-route.test.mjs test/config-snapshot.test.mjs test/config-store.test.mjs test/entry.test.mjs test/subagent-events.test.mjs",
     "test:perf": "node --test test/config-snapshot.test.mjs test/config-store.test.mjs test/normalize-config.test.mjs",
-    "check": "node --test test/*.test.mjs && node scripts/run-host-test.mjs"
+    "check": "node scripts/build-client.mjs --check && node --test test/*.test.mjs && node scripts/run-host-test.mjs"
   },
   "dsh": {
     "bundle": {

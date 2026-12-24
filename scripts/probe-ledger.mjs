@@ -61,24 +61,14 @@ function validAt(value) {
 }
 
 function readPersisted(home, taskId) {
-  // The production ledger uses the host's per-record JSON layout. Read the
-  // record document for this safe probe key first; keep the old whole-unit
-  // file only as a compatibility fallback for older profiles.
-  const recordPath = join(home, 'storages', DOMAIN, TABLE, `${taskId}.json`)
-  const legacyPath = join(home, 'storages', `${DOMAIN}.json`)
-  const perRecord = existsSync(recordPath)
-  const path = perRecord ? recordPath : legacyPath
-  if (!existsSync(path)) return { exists: false, path, text: undefined, record: undefined }
-  try {
-    const text = readFileSync(path, 'utf8')
-    const document = JSON.parse(text)
-    const record = perRecord
-      ? document?.record
-      : (document?.tables?.[TABLE]?.[taskId] ?? document?.record)
-    return { exists: true, path, layout: perRecord ? 'per-record' : 'single', text, record }
-  } catch (error) {
-    return { exists: true, path, layout: perRecord ? 'per-record' : 'single', text: undefined, record: undefined, error: errorMessage(error) }
-  }
+  // A legacy unit is migration input, not proof that a new write reached disk.
+  const path = join(home, 'storages', DOMAIN, TABLE, `${taskId}.json`)
+  if (!existsSync(path)) return { exists: false }
+  const text = readFileSync(path, 'utf8')
+  const document = JSON.parse(text)
+  assert.equal(document?.version, 1, 'per-record ledger document version mismatch')
+  assert.equal(document?.record?.taskId, taskId, 'persisted ledger record identity mismatch')
+  return { exists: true, text, record: document.record }
 }
 
 function lookup(ctx, name) {
@@ -124,7 +114,7 @@ export async function probeLedger(ctx, hostRequire) {
     const profileContext = lookup(ctx, 'profileContext')
     const home = profileContext?.home ?? process.env.DSH_HOME
     assert.ok(typeof home === 'string' && home.length > 0, 'cannot locate the DSH home for on-disk persistence evidence')
-    report.storage = { domain: DOMAIN, backend: 'json', home }
+    report.storage = { domain: DOMAIN, backend: 'json', availableBackends: backendNames, home }
 
     const profileDir = profileContext?.dir
     const loadedPackageName = entry.options?.name
@@ -238,9 +228,10 @@ export async function probeLedger(ctx, hostRequire) {
     const closedDisk = readPersisted(home, TASK_ID)
     checks.closedDiskRecord = closedDisk.record?.judgement?.status === 'done'
       && closedDisk.record?.judgement?.outcome?.effort === 'high'
-    checks.diskRedacted = closedDisk.exists === true
-      && typeof closedDisk.text === 'string'
-      && !closedDisk.text.includes(RAW_SECRET)
+    const invalidDisk = readPersisted(home, INVALID_TASK_ID)
+    checks.diskRedacted = invalidDisk.exists === true
+      && invalidDisk.record?.judgement?.failure === 'judge-invalid'
+      && !invalidDisk.text.includes(RAW_SECRET)
 
     rebuilt = createLedger(ctx, { recordEvent: sink })
     checks.rebuiltNewInstance = rebuilt !== ledger

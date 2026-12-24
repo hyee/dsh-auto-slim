@@ -1323,6 +1323,43 @@ test('host gate skips explicitly when neither --host nor DSH_HOST_ROOT is config
   }
 })
 
+test('the isolated host smoke ships all of its local probe sources', () => {
+  const script = join(ROOT, 'scripts', 'smoke-host.mjs')
+  const probes = importSpecifiers(readFileSync(script, 'utf8')).filter(specifier => specifier.startsWith('./'))
+  assert.ok(probes.includes('./probe-ptc.mjs'), 'PTC compatibility is required for host smoke')
+  assert.ok(probes.includes('./probe-ledger.mjs'), 'durable ledger verification is required for host smoke')
+  for (const specifier of probes) {
+    assert.ok(existsSync(resolve(dirname(script), specifier)), `${specifier} must be included with the host smoke source`)
+  }
+})
+
+test('strict host gate requires a host and validates explicit host options', () => {
+  const missingInstallation = join(ROOT, 'test')
+  for (const hostRoot of [undefined, '', '   ']) {
+    const result = runHostGate({ args: ['--require-host'], hostRoot })
+    assert.ifError(result.error)
+    assert.equal(result.signal, null)
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /FAILED.*--require-host.*--host.*DSH_HOST_ROOT/)
+    assert.doesNotMatch(result.stdout, /SKIP|PASS/)
+  }
+  const explicitEmpty = runHostGate({ args: ['--require-host', '--host', '  '], hostRoot: missingInstallation })
+  assert.ifError(explicitEmpty.error)
+  assert.equal(explicitEmpty.status, 1, explicitEmpty.stderr)
+  assert.match(explicitEmpty.stderr, /--host needs a directory/)
+  for (const options of [
+    { args: ['--require-host', '--host', missingInstallation] },
+    { args: ['--require-host'], hostRoot: missingInstallation },
+  ]) {
+    const result = runHostGate(options)
+    assert.ifError(result.error)
+    assert.equal(result.signal, null)
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /DSH host manifest not found/)
+    assert.doesNotMatch(result.stdout, /SKIP|PASS/)
+  }
+})
+
 test('host gate fails for explicit invalid configuration instead of skipping', () => {
   const missing = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-no-host-'))
   try {
