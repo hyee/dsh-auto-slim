@@ -2065,6 +2065,7 @@ test('explicit council request locks the root to slim_council until it is invoke
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
   h.emit('session/event', root.agent.session, policyUserEvent('启动议会，从性能、重构和缺陷三方面分析这个工作区的代码'))
+  assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined, 'PTC outer transport must not deadlock the council-first lock')
   const deniedRead = guard({ agent: root.agent, name: 'read' })
   assert.equal(typeof deniedRead, 'string')
   assert.match(deniedRead, /slim_council/)

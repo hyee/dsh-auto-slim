@@ -25,7 +25,7 @@
 
 ## 委派边界
 
-- 委派由显式 `orchestrator` 入口触发，不保证识别纯自然语言中的委派意图。`delegationStrategy: 'aggressive'` 在 orchestrator 工具与角色已注册时启用运行时门控：每个真实用户轮次中，主会话在第一次尝试自己执行 `edit`/`write`/`apply_patch`/`bash`/`pwsh`/`powershell`/`cua_run_code` 等自执行工具（或宿主原生 `subagent`/`subagent_fork`/`workflow`）时会被 ToolGuard 拒绝，并提示先调用 `orchestrator`；一次 `completed` 或 `accepted` 的 orchestrator 执行结果解除该轮门控，失败/中止不算。`read`/`glob`/`grep` 等只读查询仍允许用于框定任务与核验。`balanced`/`conservative` 仍只做提示；插件或会话关闭、orchestrator 未注册时门控不生效。
+- 委派由显式 `orchestrator` 入口触发，不保证识别纯自然语言中的委派意图。`delegationStrategy: 'aggressive'` 在 orchestrator 工具与角色已注册时启用运行时门控：每个真实用户轮次中，主会话在第一次尝试自己执行 `edit`/`write`/`apply_patch`/`bash`/`pwsh`/`powershell`/`cua_run_code` 等自执行工具（或宿主原生 `subagent`/`subagent_fork`/`workflow`）时会被 ToolGuard 拒绝，并提示先调用 `orchestrator`；一次 `completed` 或 `accepted` 的 orchestrator 执行结果解除该轮门控，失败/中止不算。`read`/`glob`/`grep` 等只读查询仍允许用于框定任务与核验。PTC-only 根（表层只暴露一个 `run_code`）的 `run_code` 是外层传输，会被放行；程序内的 SDK 绑定（`tools.edit`/`tools.bash`/`tools.orchestrator` 等）以真实工具名逐个重新经过同一个 ToolGuard。`balanced`/`conservative` 仍只做提示；插件或会话关闭、orchestrator 未注册时门控不生效。
 - 委派时声明的 `scope` 用于**并行派发防冲突与限定条件下的完成后提醒**：同一时间两个活跃写任务的 `scope` 重叠会被拒绝（`SCOPE_CONFLICT`）；同一父会话续派时沿用首派工作目录和声明范围，可显式收窄，扩大须重新授权。相同输入只在任务活跃时去重；账本另行拒绝已记录的同一请求回放。
 - 运行期**不再**按 `scope` 硬拦文件写入或封禁父子 Shell/终端工具，使 `fixer`/`designer` 可以在同一委派内完成改代码、写测试和跑检查，减少把低难度验证交回主模型。只有写能力角色在**首派**（或流水线中已完成阶段）声明了**非空** `scope`，且该次运行以 `completed` 结束时，结果才可能附带只读的 `scopeAudit`：它只基于该次运行观察到的工具调用，提示越界写入目标、目标不明的写工具或 Shell/终端调用，**不证明文件实际变更**（Shell 路径未检查），不适用于空 `scope`、只读角色、失败/中止的运行或 `accepted` 续派回执，也不是 `accepted` 续派的完成报告。它仅作事后提示，不是 OS 沙箱，最终权限由宿主控制。只读角色、议会席位禁写/禁命令、禁子代理再委派、禁绕过 `orchestrator` 直接发 `send_message` 以及 `parentSession` 一致性校验均保持不变。
 - `childId` 为随机 ID。仅强度变化时可在同一空闲子会话改档续派；供应商或模型变化、子会话失效时须显式重建并取得新 ID，不能静默复用旧结果。
@@ -44,7 +44,7 @@
 
 ## 议会与 Token
 
-- `/council` 是系统指引中的显式请求写法，不表示已注册 slash 指令。对于明确的议会请求（含 `/council` 请求，或以“启动/召开/使用…议会”“start/convene a council”等祈使句开头的消息；“为什么没启动议会？”这类提问不算），根会话在 `slim_council` 调用前会被运行时 ToolGuard 锁定：调用其他任何工具都会被拒绝，并提示立即先调用 `slim_council`。席位有各自的只读工具（read/glob/grep），主模型不需要先做侦察或准备完整证据包。议会或插件关闭、`slim_council` 未注册时不锁定。
+- `/council` 是系统指引中的显式请求写法，不表示已注册 slash 指令。对于明确的议会请求（含 `/council` 请求，或以“启动/召开/使用…议会”“start/convene a council”等祈使句开头的消息；“为什么没启动议会？”这类提问不算），根会话在 `slim_council` 调用前会被运行时 ToolGuard 锁定：调用其他任何工具都会被拒绝，并提示立即先调用 `slim_council`。席位有各自的只读工具（read/glob/grep），主模型不需要先做侦察或准备完整证据包。PTC-only 根的表层 `run_code` 会被放行，`tools.slim_council(...)` 内部绑定再经过同一守卫；其他被包裹的 `tools.*` 调用仍会被拒绝。议会或插件关闭、`slim_council` 未注册时不锁定。
 - 议会默认使用独立合成器；独立合成器是无工具角色，只能依据席位原文与失败状态综合。可选的“由主模型合成”模式下，主会话须等全部选定席位真实启动且全部终态或明确失败，收到 `ready_for_main` 后读取全席原文与失败状态，核验共识、分歧和关键主张（含全票一致），证据优先、不盲从多数；此后仅根主模型可按需通过 `orchestrator` 委派**已启用**专家：`fixer` 做已授权的复现/测试，`oracle` 做只读风险分析，`designer` 做界面检查。修复必须已有用户原本授权，席位文字本身不构成授权，不得因议员文字自动执行；主模型须等子任务终态、评估可信证据并负责最终裁决，不重跑已证实例行工作；不得跳过席位或直接合成。权限不足或不可验证时显式标待证。
 - “由主模型合成”时，独立供应商与合成模型仍禁用、独立配置保留；思考等级可选，使用单独的 `council.mainEffort`（默认 `inherit`），合成时真实生效，结束后恢复原等级，不覆盖用户手动选择。
 - 议会席位是只读角色；权限无法落实时应拒绝，不得扩大权限。宿主以 PTC 根提供子代理工具时，插件只对认领的只读/零工具子代理，在其自身作用域把经角色策略过滤后的已解析 bindings 暴露为原生工具，不暴露可执行任意代码的 `run_code` 入口，也不改动原 PTC 根、写角色或其他会话。宿主以原生根提供工具但可见面含 own-layer 额外工具（例如 `dsh-cua` 的 `cua_run_code`）时，插件同样安装只暴露角色策略允许项的子作用域原生根；这些额外工具不会穿过该根，原生 ToolGuard 继续拒绝它们。PTC bindings 无法读取或子作用域原生根无法安装时仍拒绝创建子代理。

@@ -66,6 +66,7 @@ test('delegation gate resets per turn and only accepts completed or accepted del
   assert.equal(gate.check(exec('bash')), undefined, 'no gate without an observed user turn')
 
   gate.observeUserMessage(session, '先处理 top 5，并自动更新插件和 commit')
+  assert.equal(gate.check(exec('run_code')), undefined, 'a PTC root still reaches its inner bindings')
   assert.match(gate.check(exec('bash')), /orchestrator/)
   assert.match(gate.check(exec('edit')), /orchestrator/)
   assert.equal(gate.check(exec('read')), undefined)
@@ -95,7 +96,9 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   })
   const exec = (name) => ({ agent: { session }, name })
   gate.observeUserMessage(session, '启动议会，分析这个工作区')
+  assert.equal(gate.check(exec('run_code')), undefined, 'the PTC outer transport must stay reachable')
   assert.match(gate.check(exec('bash')), /slim_council/)
+  assert.match(gate.check(exec('read')), /slim_council/)
   assert.match(gate.check(exec('read')), /slim_council/)
   assert.equal(gate.check(exec('slim_council')), undefined)
   gate.noteCouncilStarted(session)
