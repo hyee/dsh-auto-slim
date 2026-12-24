@@ -91,6 +91,14 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
         t: key => dictionaries[language][key], usePage: selector => selector(injected.hooks.page.getSnapshot()) })
     },
     closeDock() { for (const hook of hooks.splice(200)) hook?.cleanup?.() },
+    unmountUsage() {
+      for (const hook of hooks) {
+        if (typeof hook?.cleanup !== 'function') continue
+        const cleanup = hook.cleanup
+        hook.cleanup = undefined
+        cleanup()
+      }
+    },
     usage(sessionId, language = 'en') {
       nodes = []
       cursor = 0
@@ -769,12 +777,16 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
   assert.equal(host.page().issues.length, 0)
+  // Same provider and model as the primary at a different effort is a distinct retry route.
   host.change('Provider', 'p', 3)
   host.change('Model', 'b', 3)
+  assert.equal(host.page().issues.length, 0)
+  host.change('Reasoning effort', 'low', 3)
   assert.equal(host.page().issues[0].reason, 'duplicateFallback')
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.change('Provider', 'q', 3)
   host.change('Model', 'c', 3)
+  host.change('Reasoning effort', 'default', 3)
   await host.click('Save changes')
   const [original, edited] = host.snapshot.value.schemes
   assert.equal(original.specialists.explorer.model, 'inherit')
@@ -1073,11 +1085,15 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
   assert.equal(host.page().issues.length, 0)
+  // Same provider and model as the primary at a different effort stays a distinct fallback.
   host.change('Provider', 'p', 3)
   host.change('Model', 'b', 3)
+  assert.equal(host.page().issues.length, 0)
+  host.change('Reasoning effort', 'low', 3)
   assert.equal(host.page().issues.some(issue => issue.reason === 'duplicateFallback'), true)
   host.change('Provider', 'q', 3)
   host.change('Model', 'c', 3)
+  host.change('Reasoning effort', 'default', 3)
   assert.equal(host.page().issues.length, 0)
   await host.click('Save changes')
   assert.deepEqual(host.writes[0].ops.map(op => op.path), [['schemes']])
@@ -1551,6 +1567,164 @@ function usageReport(label = 'Model A') {
   }
 }
 
+function fakeClock() {
+  let now = 0, nextId = 0
+  const timers = new Map()
+  const setTimeout = (fn, ms = 0) => {
+    const id = ++nextId
+    timers.set(id, { fn, at: now + Math.max(0, Number(ms) || 0) })
+    return id
+  }
+  const clearTimeout = id => { timers.delete(id) }
+  function advance(ms) {
+    const until = now + ms
+    for (;;) {
+      let nextKey, next
+      for (const [key, timer] of timers) {
+        if (timer.at <= until && (!next || timer.at < next.at)) { nextKey = key; next = timer }
+      }
+      if (!next) break
+      timers.delete(nextKey)
+      now = next.at
+      next.fn()
+    }
+    now = until
+  }
+  return { setTimeout, clearTimeout, advance, timers }
+}
+
+function quietDom() {
+  const events = []
+  const listen = name => ({
+    addEventListener(type, fn) { events.push({ name, type, fn }) },
+    removeEventListener(type, fn) {
+      const index = events.findIndex(event => event.name === name && event.type === type && event.fn === fn)
+      if (index >= 0) events.splice(index, 1)
+    },
+  })
+  const document = { ...listen('document'), visibilityState: 'visible', querySelector: () => ({}) }
+  const window = listen('window')
+  return { document, window, events }
+}
+
+function fireDom(dom, target, type) {
+  for (const event of [...dom.events]) if (event.name === target && event.type === type) event.fn({ type })
+}
+
+function walkNodes(node, visit) {
+  if (!node || typeof node !== 'object') return
+  visit(node)
+  for (const child of node.children ?? []) walkNodes(child, visit)
+}
+function findAllNodes(root, predicate) {
+  const found = []
+  walkNodes(root, node => { if (predicate(node)) found.push(node) })
+  return found
+}
+function findNode(root, predicate, message = 'missing node') {
+  let found = null
+  walkNodes(root, node => { if (!found && predicate(node)) found = node })
+  if (!found) throw new Error(message)
+  return found
+}
+const hasClass = (node, name) => typeof node?.className === 'string' && node.className.split(/\s+/).includes(name)
+function tableOf(root, source) {
+  return findNode(root, node => node.tag === 'table' && node['data-source'] === source, `missing table ${source}`)
+}
+function parentRows(root, source) {
+  return findAllNodes(tableOf(root, source), node => node.tag === 'tr' && node['data-label'] !== undefined)
+}
+function parentLabels(root, source) { return parentRows(root, source).map(row => row['data-label']) }
+function rowOf(root, source, label) {
+  return findNode(tableOf(root, source), node => node.tag === 'tr' && node['data-label'] === label, `missing row ${source}:${label}`)
+}
+function cellsOf(row) { return findAllNodes(row, node => node.tag === 'td') }
+function metricsOf(row) {
+  return Object.fromEntries(cellsOf(row).filter(cell => cell['data-metric'] !== undefined)
+    .map(cell => [cell['data-metric'], textOf(cell)]))
+}
+function effortRowsOf(root, source, label) {
+  return findAllNodes(tableOf(root, source), node => node.tag === 'tr' && node['data-kind'] === 'effort' && node['data-parent'] === label)
+}
+function effortLabels(root, source, label) { return effortRowsOf(root, source, label).map(row => row['data-effort']) }
+function overviewOf(root) {
+  return findNode(root, node => node.tag === 'section' && hasClass(node, 'overview'), 'missing overview')
+}
+function heroText(root) { return textOf(findNode(overviewOf(root), node => hasClass(node, 'hero'))) }
+function statsOf(root) {
+  const stats = findAllNodes(root, node => node.tag === 'dl' && hasClass(node, 'stats'))[0]
+  return stats ? Object.fromEntries(findAllNodes(stats, node => node['data-stat'] !== undefined)
+    .map(node => [node['data-stat'], textOf(node.children.find(child => child.tag === 'dd'))])) : {}
+}
+function overviewMetrics(root) {
+  return findNode(overviewOf(root), node => node.tag === 'dl' && hasClass(node, 'metrics'), 'missing overview metrics')
+}
+function metricsText(root) { return textOf(overviewMetrics(root)) }
+function searchInput(root) { return findNode(root, node => node.tag === 'input' && node.type === 'search', 'missing search') }
+function rowTitleOf(row) { return textOf(findNode(row, node => hasClass(node, 'row-title'), 'missing row title')) }
+function rowMetaOf(row) { return findAllNodes(row, node => hasClass(node, 'row-meta')).map(textOf) }
+function rowToggleOf(row) { return findNode(row, node => node.tag === 'button' && hasClass(node, 'row-toggle'), 'missing row toggle') }
+function headerOf(root) { return findNode(root, node => hasClass(node, 'usage-head'), 'missing usage header') }
+function refreshButton(root) {
+  return findNode(root, node => node.tag === 'button' && node.children?.[0] === 'Refresh usage' || node.tag === 'button' && node.children?.[0] === '刷新用量', 'missing refresh button')
+}
+const stampOptions = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }
+const stampOf = (ms, tag = 'en-US') => new Intl.DateTimeFormat(tag, stampOptions).format(new Date(ms))
+
+function typed({ input, read, write, output, reasoning = 0, calls, rCalls = 0, readCalls = 0, writeCalls = 0 }) {
+  const promptTokens = input + read + write
+  return {
+    inputTokens: input, cacheRead: read, cacheWrite: write, outputTokens: output,
+    reasoningTokens: reasoning, reasoningReportedCalls: rCalls,
+    cacheReadReportedCalls: readCalls, cacheWriteReportedCalls: writeCalls,
+    totalTokens: promptTokens + output, cacheHitRate: promptTokens > 0 ? read / promptTokens : null, calls,
+    promptTokens, cacheHitRateComplete: calls > 0 && readCalls === calls && writeCalls === calls && promptTokens > 0,
+    reasoningComplete: calls > 0 && rCalls === calls,
+  }
+}
+function mergeTyped(...parts) {
+  const sum = key => parts.reduce((total, part) => total + part[key], 0)
+  return typed({
+    input: sum('inputTokens'), read: sum('cacheRead'), write: sum('cacheWrite'), output: sum('outputTokens'),
+    reasoning: sum('reasoningTokens'), calls: sum('calls'), rCalls: sum('reasoningReportedCalls'),
+    readCalls: sum('cacheReadReportedCalls'), writeCalls: sum('cacheWriteReportedCalls'),
+  })
+}
+function typedUsageReport() {
+  const mainDefault = typed({ input: 100, read: 0, write: 0, output: 40, reasoning: 10, calls: 1, rCalls: 1, readCalls: 1, writeCalls: 1 })
+  const mainHigh = typed({ input: 400, read: 400, write: 100, output: 160, reasoning: 60, calls: 3, rCalls: 2, readCalls: 3, writeCalls: 3 })
+  const main = mergeTyped(mainDefault, mainHigh)
+  const fixerLow = typed({ input: 200, read: 0, write: 0, output: 60, calls: 2 })
+  const otherMedium = typed({ input: 50, read: 0, write: 0, output: 20, reasoning: 5, calls: 1, rCalls: 1, writeCalls: 1 })
+  const judge = typed({ input: 100, read: 0, write: 0, output: 20, reasoning: 5, calls: 2, rCalls: 2, readCalls: 2, writeCalls: 2 })
+  return {
+    schemaVersion: 2, sessionId: 'S', generatedAt: 1766560000000, dataVersion: 'hash-v1',
+    totals: mergeTyped(main, fixerLow, otherMedium), rootTotals: main, subagentTotals: mergeTyped(fixerLow, otherMedium),
+    byModel: [
+      { label: 'q/beta', ...fixerLow, efforts: [{ label: 'low', ...fixerLow }] },
+      { label: 'p/alpha', ...main, efforts: [{ label: 'default', ...mainDefault }, { label: 'high', ...mainHigh }] },
+      { label: 'r/gamma', ...otherMedium, efforts: [{ label: 'medium', ...otherMedium }] },
+    ],
+    byEffort: [
+      { label: 'medium', ...otherMedium },
+      { label: 'default', ...mainDefault },
+      { label: 'low', ...fixerLow },
+      { label: 'high', ...mainHigh, efforts: [{ label: 'bogus', ...mainHigh }] },
+    ],
+    byAgent: [{ label: 'root', ...main, efforts: [] }, { label: 'native-child-7', ...otherMedium, efforts: [] }],
+    byAgentType: [
+      { label: 'fixer', ...fixerLow, efforts: [{ label: 'low', ...fixerLow }], unreported: 0, roleSource: 'registered' },
+      { label: 'other', ...otherMedium, efforts: [{ label: 'medium', ...otherMedium }], unreported: 2, roleSource: 'unknown' },
+      { label: 'main', ...main, efforts: [{ label: 'default', ...mainDefault }, { label: 'high', ...mainHigh }], unreported: 0, roleSource: 'registered' },
+    ],
+    council: [],
+    judges: [{ label: 'Judge R', ...judge, unreported: 0 }],
+    unavailable: [], warnings: [],
+    range: { sessionCount: 3, subagentCount: 2, activeSessionCount: 2, idleSessionCount: 1,
+      excludedNonSubagentCount: 0, assistantWithoutUsage: 2 },
+  }
+}
+
 test('usage view fetches on demand, rejects stale responses, refreshes only on request and retains data on failure', async t => {
   const host = fixture(t)
   host.menu()
@@ -1618,15 +1792,35 @@ test('usage shows only reported cache values and withholds rates without complet
   data.judges = [{ label: 'Judge', ...full, cacheReadReportedCalls: 0 }]
   host.requests[0].reply(data)
   await setImmediate()
-  const view = textOf(host.usage('A'))
-  const metrics = i => textOf(host.find('dl', null, i))
-  assert.match(view, /Total tokens8/)
-  assert.match(metrics(0), /Cache readNot reportedCache writeNot reportedCache hit rate—/)
-  assert.match(metrics(1), /Cache readNot reportedCache writeNot reportedCache hit rate—/)
-  assert.match(metrics(2), /Cache read0Cache write0Cache hit rate0%/)
-  assert.match(metrics(3), /Cache read0Cache write0Cache hit rate—/)
-  assert.match(metrics(4), /Cache read0Cache writeNot reportedCache hit rate—/)
-  assert.match(metrics(5), /Cache readNot reportedCache write0Cache hit rate—/)
+  const root = host.usage('A')
+  assert.equal(heroText(root), 'Total tokens8Main session470Subagents402')
+  assert.deepEqual(statsOf(root), {
+    inputTotal: '8Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—Read 0 / 2 · Write 0 / 2',
+    outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.equal(metricsText(root),
+    'Uncached input8Output0Cache readNot reportedCache writeNot reportedCache hit rate—Reported calls2ReasoningNot reportedReasoning reported—')
+
+  assert.deepEqual(parentLabels(root, 'byModel'), ['Legacy report', 'No prompt', 'No write field', 'Reported zero'])
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Legacy report')), {
+    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Reported zero')), {
+    calls: '2', totalTokens: '8', inputTotal: '8', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'No prompt')), {
+    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—No input tokens', outputTokens: '8', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'No write field')), {
+    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: '0',
+    cacheHitRate: '—Read 2 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'judges', 'Judge')), {
+    calls: '2', totalTokens: '8', inputTotal: '8Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 2 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.equal(host.requests.length, 1)
 })
 
 test('usage marks partial cache reporting per field, also within a confirmed council seat', async t => {
@@ -1637,14 +1831,29 @@ test('usage marks partial cache reporting per field, also within a confirmed cou
   data.council = [{ ...data.subagentTotals, label: 'councillor-alpha', cacheWriteReportedCalls: 1, cacheWrite: 0 }]
   host.requests[0].reply(data)
   await setImmediate()
-  const initial = textOf(host.usage('A'))
-  assert.match(initial, /Total tokens872/)
-  assert.match(textOf(host.find('dl')), /Cache read400 · Partial: 3 \/ 5Cache write100Cache hit rate—/)
-  host.click('Agent')
-  host.usage('A')
+  let root = host.usage('A')
+  assert.equal(heroText(root), 'Total tokens872Main session470Subagents402')
+  assert.deepEqual(statsOf(root), {
+    inputTotal: '800Partial coverage', cacheHit: '400Coverage 3 / 5', cacheHitRate: '—Read 3 / 5 · Write 5 / 5',
+    outputTokens: '72', reasoningTokens: 'Not reported',
+  })
+  assert.equal(metricsText(root),
+    'Uncached input300Output72Cache read400 · Partial: 3 / 5Cache write100Cache hit rate—Reported calls5ReasoningNot reportedReasoning reported—')
+
+  host.click('Agent instances (legacy)')
+  root = host.usage('A')
+  assert.equal(tableOf(root, 'byAgent')['data-dimension'], 'byAgentType')
+  assert.match(textOf(findNode(root, n => n['data-legacy-agent'] !== undefined)), /has no Agent type data/)
+  assert.deepEqual(parentLabels(root, 'byAgent'), ['root', 'council-alpha'])
   host.find('label').children[0].onChange({ target: { checked: true } })
-  const view = textOf(host.usage('A', 'zh'))
-  assert.match(view, /席位 alpha.*缓存读取400缓存写入0 · 部分上报：1 \/ 5缓存命中率—/)
+  root = host.usage('A', 'zh')
+  assert.equal(tableOf(root, 'council')['data-source'], 'council')
+  const seat = rowOf(root, 'council', 'councillor-alpha')
+  assert.equal(rowTitleOf(seat), '席位 alpha')
+  assert.deepEqual(metricsOf(seat), {
+    calls: '5', totalTokens: '402', inputTotal: '700部分覆盖', cacheHit: '400',
+    cacheHitRate: '—读 5 / 5 · 写 1 / 5', outputTokens: '72', reasoningTokens: '未上报',
+  })
   assert.equal(host.requests.length, 1)
 })
 
@@ -1659,21 +1868,37 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
     judges: [{ ...zero, label: 'Judge Zero', unreported: 3 }, { ...absent, label: 'Judge Missing', unreported: 2 }] }
   host.requests[0].reply(data)
   await setImmediate()
-  const view = textOf(host.usage('A'))
-  assert.match(view, /Total tokens0Main session0SubagentsNot reported/)
-  assert.match(textOf(host.find('dl')), /Cache hit rate—/)
-  assert.match(textOf(host.find('dl')), /Reasoning tokens0Reasoning reported1 \/ 2/)
-  assert.match(textOf(host.find('dl', null, 1)), /Reasoning tokensNot reported/)
-  const judge = host.find('summary', null, 1)
-  assert.equal(textOf(judge.children[0]), 'Judge Zero · Not reported × 3')
-  assert.equal(textOf(judge.children[1]), '0')
-  assert.match(view, /Judge MissingNot reported × 2$/)
+  let root = host.usage('A')
+  assert.equal(heroText(root), 'Total tokens0Main session0SubagentsNo reported calls yet')
+  assert.deepEqual(statsOf(root), {
+    inputTotal: '0Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—Read 0 / 2 · Write 0 / 2',
+    outputTokens: '0', reasoningTokens: '0Coverage 1 / 2',
+  })
+  assert.equal(metricsText(root),
+    'Uncached input0Output0Cache readNot reportedCache writeNot reportedCache hit rate—Reported calls2Reasoning0 · Coverage 1 / 2Reasoning reported1 / 2')
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'Reported model')), {
+    calls: '2', totalTokens: '0', inputTotal: '0Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(parentLabels(root, 'judges'), ['Judge Missing', 'Judge Zero'])
+  const missingJudge = rowOf(root, 'judges', 'Judge Missing')
+  assert.equal(textOf(missingJudge), 'Judge MissingNot reported × 2No reported calls yet')
+  assert.equal(cellsOf(missingJudge).length, 1)
+  assert.equal(cellsOf(missingJudge)[0].colSpan, 7)
+  assert.deepEqual(metricsOf(missingJudge), {})
+  const zeroJudge = rowOf(root, 'judges', 'Judge Zero')
+  assert.equal(textOf(findNode(zeroJudge, n => n.tag === 'th')), 'Judge ZeroNot reported × 3')
+  assert.deepEqual(metricsOf(zeroJudge), {
+    calls: '2', totalTokens: '0', inputTotal: '0Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '0', reasoningTokens: '0Coverage 1 / 2',
+  })
+
   const refresh = host.click('Refresh usage')
   host.requests[1].reply({ ...data, totals: absent, rootTotals: absent, byModel: [], judges: [] })
   await refresh
   const missing = textOf(host.usage('A', 'zh'))
-  assert.match(missing, /总用量未上报主会话未上报子代理未上报/)
-  assert.doesNotMatch(missing, /输入0|输出0|推理0|命中率0%/)
+  assert.match(missing, /总用量暂无已上报调用主会话暂无已上报调用子代理暂无已上报调用/)
+  assert.doesNotMatch(missing, /输入0|输出0|推理0|命中率0%|未上报/)
 })
 
 test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
@@ -1702,7 +1927,7 @@ test('usage reports the observed range and separates missing reasons without exp
 
 test('usage group filters and council drill-down are local; unreported judge usage is not zero', async t => {
   const host = fixture(t)
-  const view = language => JSON.stringify(host.usage('S', language))
+  const view = language => host.usage('S', language)
   view()
   const data = usageReport()
   const zero = { calls: 1, totalTokens: 0, reasoningReportedCalls: 0, reasoningTokens: 0 }
@@ -1714,51 +1939,870 @@ test('usage group filters and council drill-down are local; unreported judge usa
   ]
   host.requests[0].reply(data)
   await setImmediate()
-  const initial = view()
-  assert.match(initial, /Total tokens.*872.*470.*402/)
-  assert.match(initial, /50%/)
-  assert.match(initial, /Judge R.*99.*Judge U.*Not reported × 2/)
-  assert.doesNotMatch(initial, /Judge U.*"0"/)
-  assert.match(view('zh'), /未上报/)
-  view()
-  host.click('Effort')
-  assert.match(view(), /high/)
-  host.click('Agent')
-  assert.match(view(), /root.*council-alpha/)
+  let root = view()
+  assert.equal(heroText(root), 'Total tokens872Main session470Subagents402')
+  assert.match(textOf(findNode(root, n => n.tag === 'dl' && hasClass(n, 'stats'))), /50%/)
+  assert.deepEqual(parentLabels(root, 'judges'), ['Judge R', 'Judge U'])
+  assert.deepEqual(metricsOf(rowOf(root, 'judges', 'Judge R')), {
+    calls: '5', totalTokens: '99', inputTotal: '800', cacheHit: '400', cacheHitRate: '50%', outputTokens: '72', reasoningTokens: 'Not reported',
+  })
+  const judgeU = rowOf(root, 'judges', 'Judge U')
+  assert.equal(textOf(judgeU), 'Judge UNot reported × 2No reported calls yet')
+  assert.deepEqual(metricsOf(judgeU), {})
+  assert.doesNotMatch(textOf(judgeU), /0/)
+  assert.match(textOf(view('zh')), /未上报/)
+  root = view()
+
+  host.click('By effort')
+  root = view()
+  assert.equal(tableOf(root, 'byEffort')['data-dimension'], 'byEffort')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['high'])
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'high')), 'high')
+  assert.deepEqual(findAllNodes(tableOf(root, 'byEffort'), n => n.tag === 'button'), [])
+
+  host.click('Agent instances (legacy)')
+  root = view()
+  assert.equal(tableOf(root, 'byAgent')['data-source'], 'byAgent')
+  assert.deepEqual(parentLabels(root, 'byAgent'), ['root', 'council-alpha'])
+  assert.equal(rowTitleOf(rowOf(root, 'byAgent', 'root')), 'root')
   host.find('label').children[0].onChange({ target: { checked: true } })
-  assert.doesNotMatch(view(), /"root"|"council-alpha"|private/)
-  assert.match(view(), /872.*Seat alpha.*Not reported × 1.*402/)
-  assert.match(view(), /Seat beta.*Not reported × 2.*Council synthesis.*"0"/)
-  assert.match(view('zh'), /席位 alpha.*席位 beta.*议会合成/)
-  host.find('input', '筛选分组').onChange({ target: { value: 'alpha' } })
-  assert.doesNotMatch(view(), /Seat beta|Council synthesis/)
-  assert.match(view(), /872.*Seat alpha.*Judge R/)
+  root = view()
+  assert.doesNotMatch(JSON.stringify(root), /"root"|"council-alpha"|"private"/)
+  assert.equal(tableOf(root, 'council')['data-source'], 'council')
+  const seat = rowOf(root, 'council', 'councillor-alpha')
+  assert.equal(rowTitleOf(seat), 'Seat alpha')
+  assert.match(textOf(seat), /^Seat alphaNot reported × 1.*402/)
+  const beta = rowOf(root, 'council', 'councillor-beta')
+  assert.equal(rowTitleOf(beta), 'Seat beta')
+  assert.equal(textOf(beta), 'Seat betaNot reported × 2No reported calls yet')
+  const synthesis = rowOf(root, 'council', 'council')
+  assert.equal(rowTitleOf(synthesis), 'Council synthesis')
+  assert.equal(textOf(synthesis), 'Council synthesis10—Partial coverage——Read 0 / 1 · Write 0 / 1—Not reported')
+  assert.deepEqual(metricsOf(synthesis), {
+    calls: '1', totalTokens: '0', inputTotal: '—Partial coverage', cacheHit: '—',
+    cacheHitRate: '—Read 0 / 1 · Write 0 / 1', outputTokens: '—', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(findAllNodes(tableOf(root, 'council'), n => n.tag === 'button'), [])
+
+  const zh = view('zh')
+  assert.match(textOf(rowOf(zh, 'council', 'councillor-alpha')), /^席位 alpha未上报 × 1.*402/)
+  assert.equal(rowTitleOf(rowOf(zh, 'council', 'councillor-beta')), '席位 beta')
+  assert.equal(rowTitleOf(rowOf(zh, 'council', 'council')), '议会合成')
+
+  root = view('en')
+  host.find('input', 'Filter groups').onChange({ target: { value: 'alpha' } })
+  root = view('en')
+  assert.deepEqual(parentLabels(root, 'council'), ['councillor-alpha'])
+  assert.match(JSON.stringify(root), /Judge R/)
   host.find('input', 'Filter groups').onChange({ target: { value: 'absent' } })
-  assert.match(view(), /No matching groups/)
+  root = view()
+  assert.equal(findAllNodes(root, n => n.tag === 'table' && n['data-source'] === 'council').length, 0)
+  assert.match(textOf(root), /No matching groups/)
   assert.equal(host.requests.length, 1)
   assert.equal(host.writes.length, 0)
 })
 
 test('usage council-only filters never fall back to ordinary agents on refresh', async t => {
   const host = fixture(t)
-  const view = () => textOf(host.usage('A'))
+  const view = () => host.usage('A')
   view()
   const data = usageReport()
   host.requests[0].reply({ ...data, council: [{ ...data.subagentTotals, label: 'councillor-alpha', unreported: 0 }] })
   await setImmediate()
   view()
-  host.click('Agent')
+  host.click('Agent instances (legacy)')
   view()
-  host.find('input', null, 1).onChange({ target: { checked: true } })
-  assert.match(view(), /Seat alpha/)
+  host.find('label').children[0].onChange({ target: { checked: true } })
+  assert.match(textOf(view()), /Seat alpha/)
   const refresh = host.click('Refresh usage')
   host.requests[1].reply({ ...data, council: [] })
   await refresh
   const empty = view()
-  assert.doesNotMatch(empty, /council-alpha|root/)
-  assert.match(empty, /No matching groups/)
-  host.find('input', null, 1).onChange({ target: { checked: false } })
-  assert.match(view(), /council-alpha/)
+  assert.doesNotMatch(JSON.stringify(empty), /councillor-alpha|"root"/)
+  assert.match(textOf(empty), /No matching groups\./)
+  assert.equal(findAllNodes(empty, n => n.tag === 'table' && n['data-source'] !== 'judges').length, 0)
+  host.find('label').children[0].onChange({ target: { checked: false } })
+  const ordinary = view()
+  assert.match(JSON.stringify(ordinary), /"root"/)
+  assert.match(JSON.stringify(ordinary), /"council-alpha"/)
   assert.throws(() => host.find('label'), /missing label/, 'a council-like name does not enable the council filter')
   assert.equal(host.requests.length, 2)
+})
+
+test('usage renders model, agent type and effort tables with five metrics, sorted effort rows and locale formatting', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  host.requests[0].reply(typedUsageReport())
+  await setImmediate()
+  const view = (language = 'en') => host.usage('S', language)
+  let root = view()
+  assert.match(textOf(root), /Loaded once when this view opens or the session changes.*never automatically/)
+  assert.doesNotMatch(textOf(root), /Auto updating|Paused|自动更新中|已暂停|Loading usage|Refreshed/)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.requests[0].url, 'api/dsh-auto-slim/usage?sessionId=S')
+  assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], 1766560000000)
+  assert.equal(textOf(findNode(root, n => hasClass(n, 'usage-meta'))), `Last generated ${stampOf(1766560000000)}`)
+
+  assert.equal(heroText(root), 'Total tokens1,530Main session1,200Subagents330')
+  assert.deepEqual(statsOf(root), {
+    inputTotal: '1,250Partial coverage', cacheHit: '400Coverage 4 / 7',
+    cacheHitRate: '—Read 4 / 7 · Write 5 / 7', outputTokens: '280', reasoningTokens: '75Coverage 4 / 7',
+  })
+  assert.equal(metricsText(root),
+    'Uncached input750Output280Cache read400 · Partial: 4 / 7Cache write100 · Partial: 5 / 7Cache hit rate—Reported calls7Reasoning75 · Coverage 4 / 7Reasoning reported4 / 7')
+
+  let table = tableOf(root, 'byModel')
+  assert.equal(table['data-dimension'], 'byModel')
+  assert.equal(table['data-source'], 'byModel')
+  assert.equal(table['aria-label'], 'By model')
+  const region = findNode(root, n => n.role === 'region' && n.tag === 'div')
+  assert.equal(region.tabIndex, 0)
+  assert.equal(region['aria-label'], 'By model usage table')
+  assert.deepEqual(findAllNodes(table, n => n.tag === 'th' && n.scope === 'col').map(textOf),
+    ['Dimension', 'Calls', 'Total tokens', 'Input total', 'Cache hits', 'Cache hit rate', 'Output', 'ReasoningIncluded in output'])
+  assert.deepEqual(findAllNodes(table, n => n.tag === 'tr' && n['data-label'] !== undefined).map(n => n['data-label']),
+    ['p/alpha', 'q/beta', 'r/gamma'])
+  assert.ok(findAllNodes(table, n => n.tag === 'th' && n.scope === 'row').length >= 3)
+
+  const alpha = rowOf(root, 'byModel', 'p/alpha')
+  assert.deepEqual(metricsOf(alpha), {
+    calls: '4', totalTokens: '1,200', inputTotal: '1,000', cacheHit: '400', cacheHitRate: '40%',
+    outputTokens: '200', reasoningTokens: '70Coverage 3 / 4',
+  })
+  assert.equal(rowToggleOf(alpha)['aria-expanded'], true)
+  assert.equal(effortLabels(root, 'byModel', 'p/alpha').length, 2)
+  assert.deepEqual(effortLabels(root, 'byModel', 'p/alpha'), ['high', 'default'])
+  assert.ok(findNode(table, n => n.id === rowToggleOf(alpha)['aria-controls']).tag === 'tbody')
+  assert.deepEqual(metricsOf(effortRowsOf(root, 'byModel', 'p/alpha')[0]), {
+    calls: '3', totalTokens: '1,060', inputTotal: '900', cacheHit: '400', cacheHitRate: '44.4%',
+    outputTokens: '160', reasoningTokens: '60Coverage 2 / 3',
+  })
+  assert.equal(rowTitleOf(effortRowsOf(root, 'byModel', 'p/alpha')[0]), 'high')
+  assert.deepEqual(metricsOf(effortRowsOf(root, 'byModel', 'p/alpha')[1]), {
+    calls: '1', totalTokens: '140', inputTotal: '100', cacheHit: '0', cacheHitRate: '0%',
+    outputTokens: '40', reasoningTokens: '10',
+  })
+  assert.equal(rowTitleOf(effortRowsOf(root, 'byModel', 'p/alpha')[1]), 'Default / not recorded')
+  const beta = rowOf(root, 'byModel', 'q/beta')
+  assert.equal(rowToggleOf(beta)['aria-expanded'], false)
+  assert.equal(effortLabels(root, 'byModel', 'q/beta').length, 0)
+  const betaCells = {
+    calls: '2', totalTokens: '260', inputTotal: '200Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '60', reasoningTokens: 'Not reported',
+  }
+  assert.deepEqual(metricsOf(beta), betaCells)
+  assert.deepEqual(metricsOf(rowOf(root, 'byModel', 'r/gamma')), {
+    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+  })
+  rowToggleOf(beta).onClick()
+  root = view()
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'q/beta'))['aria-expanded'], true)
+  assert.deepEqual(effortLabels(root, 'byModel', 'q/beta'), ['low'])
+  assert.deepEqual(metricsOf(effortRowsOf(root, 'byModel', 'q/beta')[0]), betaCells)
+  rowToggleOf(rowOf(root, 'byModel', 'p/alpha')).onClick()
+  root = view()
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], false)
+  assert.deepEqual(effortLabels(root, 'byModel', 'p/alpha'), [])
+  assert.deepEqual(effortLabels(root, 'byModel', 'q/beta'), ['low'])
+  rowToggleOf(rowOf(root, 'byModel', 'p/alpha')).onClick()
+  root = view()
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], true)
+
+  host.click('By agent type')
+  root = view()
+  assert.equal(findNode(root, n => n.tag === 'button' && n.children?.[0] === 'By agent type')['aria-pressed'], true)
+  assert.equal(findNode(root, n => n.tag === 'button' && n.children?.[0] === 'By model')['aria-pressed'], false)
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main', 'fixer', 'other'])
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'main')), 'Main model')
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'fixer')), 'Fixer')
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'other')), 'Other')
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'main')), ['Role source: Registered at creation'])
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'other')), ['Not reported × 2', 'Role source: Source unknown'])
+  assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'main')), metricsOf(alpha))
+  assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'fixer')), betaCells)
+  assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'other')), {
+    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+  })
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'main'), ['high', 'default'])
+  assert.equal(effortLabels(root, 'byAgentType', 'fixer').length, 0)
+  assert.equal(effortLabels(root, 'byAgentType', 'other').length, 0)
+  assert.equal(findAllNodes(root, n => n['data-label'] === 'root' || n['data-label'] === 'native-child-7').length, 0, 'byAgent instances never feed the type view')
+  rowToggleOf(rowOf(root, 'byAgentType', 'fixer')).onClick()
+  root = view()
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'fixer'), ['low'])
+  for (const row of effortRowsOf(root, 'byAgentType', 'fixer')) {
+    assert.deepEqual(Object.keys(metricsOf(row)).sort(),
+      ['cacheHit', 'cacheHitRate', 'calls', 'inputTotal', 'outputTokens', 'reasoningTokens', 'totalTokens'])
+  }
+  rowToggleOf(rowOf(root, 'byAgentType', 'other')).onClick()
+  root = view()
+  const otherEffort = effortRowsOf(root, 'byAgentType', 'other')[0]
+  assert.equal(otherEffort['data-effort'], 'medium')
+  assert.equal(rowTitleOf(otherEffort), 'medium')
+  assert.deepEqual(metricsOf(otherEffort), metricsOf(rowOf(root, 'byAgentType', 'other')))
+
+  root = view('zh')
+  assert.match(textOf(root), /不会自动更新/)
+  assert.equal(findNode(root, n => n.tag === 'button' && n.children?.[0] === '按 Agent 类型')['aria-pressed'], true)
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'main')), '主模型')
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'fixer')), '实现')
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'other')), '其他')
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'main')), ['角色来源：创建时登记'])
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'other')), ['未上报 × 2', '角色来源：来源未知'])
+  assert.deepEqual(statsOf(root), {
+    inputTotal: '1,250部分覆盖', cacheHit: '400覆盖 4 / 7', cacheHitRate: '—读 4 / 7 · 写 5 / 7',
+    outputTokens: '280', reasoningTokens: '75覆盖 4 / 7',
+  })
+  assert.equal(findNode(root, n => n.tag === 'section' && hasClass(n, 'overview'))['aria-label'], '用量总览')
+  assert.match(textOf(root), /输出已包含推理，推理单独列出，不重复计入。/)
+  assert.deepEqual(findAllNodes(tableOf(root, 'byAgentType'), n => n.tag === 'th' && n.scope === 'col').map(textOf),
+    ['维度', '调用', '总 Token', '输入合计', '缓存命中', '缓存命中率', '输出', '推理已含于输出'])
+
+  root = view('en')
+  host.click('By effort')
+  root = view()
+  table = tableOf(root, 'byEffort')
+  assert.equal(table['data-dimension'], 'byEffort')
+  assert.equal(table['data-source'], 'byEffort')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['high', 'low', 'default', 'medium'])
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'high')), 'high')
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'low')), 'low')
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'default')), 'Default / not recorded')
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'medium')), 'medium')
+  assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'high')), {
+    calls: '3', totalTokens: '1,060', inputTotal: '900', cacheHit: '400', cacheHitRate: '44.4%',
+    outputTokens: '160', reasoningTokens: '60Coverage 2 / 3',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'default')), {
+    calls: '1', totalTokens: '140', inputTotal: '100', cacheHit: '0', cacheHitRate: '0%',
+    outputTokens: '40', reasoningTokens: '10',
+  })
+  assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'low')), betaCells)
+  assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'medium')), {
+    calls: '1', totalTokens: '70', inputTotal: '50Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 1 · Write 1 / 1', outputTokens: '20', reasoningTokens: '5',
+  })
+  assert.deepEqual(findAllNodes(table, n => n.tag === 'button'), [], 'effort rows never nest another effort table')
+  assert.equal(findAllNodes(table, n => n.tag === 'tr' && n['data-kind'] === 'effort').length, 0)
+  assert.doesNotMatch(JSON.stringify(root), /bogus/)
+
+  const judgeRow = rowOf(root, 'judges', 'Judge R')
+  assert.deepEqual(metricsOf(judgeRow), {
+    calls: '2', totalTokens: '120', inputTotal: '100', cacheHit: '0', cacheHitRate: '0%', outputTokens: '20', reasoningTokens: '5',
+  })
+  assert.equal(findAllNodes(tableOf(root, 'judges'), n => n.tag === 'button').length, 0)
+  assert.equal(host.requests.length, 1)
+})
+
+test('usage rejects malformed reports, efforts, agent types and council rows instead of rendering untrusted data', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  const badEffortLabel = typedUsageReport()
+  badEffortLabel.byModel[1].efforts = [{ label: 5 }]
+  host.requests[0].reply(badEffortLabel)
+  await setImmediate()
+  let failed = JSON.stringify(host.usage('S'))
+  assert.match(failed, /Could not load usage/)
+  assert.doesNotMatch(failed, /p\/alpha/)
+
+  let retry = host.click('Refresh usage')
+  const nonArray = typedUsageReport()
+  nonArray.byAgentType[0].efforts = 'not-an-array'
+  host.requests[1].reply(nonArray)
+  await retry
+  failed = JSON.stringify(host.usage('S'))
+  assert.match(failed, /Could not load usage/)
+  assert.doesNotMatch(failed, /Fixer|not-an-array/)
+  assert.equal(host.requests.length, 2)
+
+  retry = host.click('Refresh usage')
+  const badCouncil = typedUsageReport()
+  badCouncil.council = [{ label: 'councillor-alpha', efforts: [null] }]
+  host.requests[2].reply(badCouncil)
+  await retry
+  failed = JSON.stringify(host.usage('S'))
+  assert.match(failed, /Could not load usage/)
+  assert.doesNotMatch(failed, /Seat alpha/)
+
+  retry = host.click('Refresh usage')
+  const badTypes = typedUsageReport()
+  badTypes.byAgentType = 'other'
+  host.requests[3].reply(badTypes)
+  await retry
+  assert.match(JSON.stringify(host.usage('S')), /Could not load usage/)
+
+  retry = host.click('Refresh usage')
+  const badSession = typedUsageReport()
+  badSession.sessionId = 7
+  host.requests[4].reply(badSession)
+  await retry
+  assert.match(JSON.stringify(host.usage('S')), /Could not load usage/)
+  assert.equal(host.requests.length, 5)
+})
+
+test('usage agent type view maps canonical roles, unifies other and unknown, and labels legacy instance fallback', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  const report = typedUsageReport()
+  const high = report.byModel[1].efforts[1]
+  const other = report.byModel[2].efforts[0]
+  report.byAgentType = [
+    { ...report.rootTotals, label: 'main', efforts: [{ label: 'high', ...high }], unreported: 0, roleSource: 'registered' },
+    { ...report.byModel[2], label: 'unknown', efforts: [{ label: 'default', ...other }], unreported: 1, roleSource: 'unknown' },
+    { ...report.byModel[2], label: 'other', efforts: [{ label: 'medium', ...other }], unreported: 1, roleSource: 'unknown' },
+    { ...report.totals, label: 'councillor-alpha', efforts: [{ label: 'high', ...high }], unreported: 0, roleSource: 'derived' },
+    { ...report.totals, label: 'council', efforts: [], unreported: 0, roleSource: 'derived' },
+    { ...report.totals, label: 'mystery', efforts: [], unreported: 0, roleSource: 'unknown' },
+    { ...report.totals, label: 'explorer', efforts: [], unreported: 0, roleSource: 'registered' },
+  ]
+  host.requests[0].reply(report)
+  await setImmediate()
+  host.usage('S')
+  host.click('By agent type')
+  let root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'),
+    ['council', 'councillor-alpha', 'explorer', 'mystery', 'main', 'other', 'unknown'])
+  const titles = Object.fromEntries(parentLabels(root, 'byAgentType').map(label => [label, rowTitleOf(rowOf(root, 'byAgentType', label))]))
+  assert.deepEqual(titles, {
+    council: 'Council synthesis', 'councillor-alpha': 'Seat alpha', explorer: 'Explorer', mystery: 'Other',
+    main: 'Main model', other: 'Other', unknown: 'Other',
+  })
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'councillor-alpha')), ['Role source: Derived from role name'])
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'explorer')), ['Role source: Registered at creation'])
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'mystery')), ['Role source: Source unknown'])
+  assert.deepEqual(rowMetaOf(rowOf(root, 'byAgentType', 'unknown')), ['Not reported × 1', 'Role source: Source unknown'])
+
+  host.find('input', null, 0).onChange({ target: { value: 'unknown' } })
+  root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['mystery', 'other', 'unknown'])
+  assert.deepEqual(parentLabels(root, 'byAgentType').map(label => rowTitleOf(rowOf(root, 'byAgentType', label))),
+    ['Other', 'Other', 'Other'])
+  host.find('input', null, 0).onChange({ target: { value: 'other' } })
+  root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['mystery', 'other', 'unknown'])
+  assert.equal(host.requests.length, 1)
+
+  const legacy = fixture(t)
+  legacy.usage('L')
+  legacy.requests[0].reply(usageReport('Legacy model'))
+  await setImmediate()
+  let oldRoot = legacy.usage('L')
+  assert.deepEqual(parentLabels(oldRoot, 'byModel'), ['Legacy model'])
+  assert.match(textOf(oldRoot), /By modelAgent instances \(legacy\)By effort/)
+  legacy.click('Agent instances (legacy)')
+  oldRoot = legacy.usage('L')
+  assert.equal(tableOf(oldRoot, 'byAgent')['data-dimension'], 'byAgentType')
+  assert.equal(tableOf(oldRoot, 'byAgent')['data-source'], 'byAgent')
+  assert.match(textOf(findNode(oldRoot, n => n['data-legacy-agent'] !== undefined)), /has no Agent type data.*not by agent type/)
+  assert.deepEqual(parentLabels(oldRoot, 'byAgent'), ['root', 'council-alpha'])
+  assert.equal(rowTitleOf(rowOf(oldRoot, 'byAgent', 'root')), 'root')
+  assert.equal(rowTitleOf(rowOf(oldRoot, 'byAgent', 'council-alpha')), 'council-alpha')
+  assert.equal(findAllNodes(oldRoot, n => n.tag === 'tr' && n['data-kind'] === 'effort').length, 0)
+  legacy.click('By model')
+  oldRoot = legacy.usage('L')
+  assert.deepEqual(parentLabels(oldRoot, 'byModel'), ['Legacy model'])
+  assert.equal(legacy.requests.length, 1)
+})
+
+test('usage search matches labels, localized roles and effort names, and switching dimensions clears it', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  host.requests[0].reply(typedUsageReport())
+  await setImmediate()
+  const search = value => host.find('input', null, 0).onChange({ target: { value } })
+  const view = (language = 'en') => host.usage('S', language)
+  let root = view()
+  search('high')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byModel'), ['p/alpha'])
+  assert.deepEqual(effortLabels(root, 'byModel', 'p/alpha'), ['high', 'default'])
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], true)
+  search('gamma')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byModel'), ['r/gamma'])
+  assert.equal(effortLabels(root, 'byModel', 'r/gamma').length, 0)
+  search('low')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byModel'), ['q/beta'])
+  assert.deepEqual(effortLabels(root, 'byModel', 'q/beta'), ['low'])
+  search('zzz')
+  root = view()
+  assert.equal(findAllNodes(root, n => n.tag === 'table' && ['byModel', 'byAgentType', 'byEffort'].includes(n['data-source'])).length, 0)
+  const emptyNote = findNode(root, n => n.role === 'status' && hasClass(n, 'empty-note'))
+  assert.equal(textOf(emptyNote), 'No matching groups.')
+  assert.match(JSON.stringify(root), /Judge R/)
+
+  host.click('By agent type')
+  root = view()
+  assert.equal(searchInput(root).value, '')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main', 'fixer', 'other'])
+  search('main model')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main'])
+  search('fixer')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'])
+  search('high')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main'])
+  assert.ok(effortLabels(root, 'byAgentType', 'main').includes('high'))
+  search('default / not recorded')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main'])
+  search('default')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main'])
+  search('其他')
+  root = view('zh')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['other'])
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'other')), '其他')
+  search('other')
+  root = view('zh')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['other'])
+  assert.equal(rowTitleOf(rowOf(root, 'byAgentType', 'other')), '其他')
+
+  host.click('按思考强度')
+  root = view('zh')
+  assert.equal(searchInput(root).value, '')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['high', 'low', 'default', 'medium'])
+  search('默认')
+  root = view('zh')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['default'])
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'default')), '默认/未记录')
+  search('未记录')
+  root = view('zh')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['default'])
+  search('medium')
+  root = view('zh')
+  assert.deepEqual(parentLabels(root, 'byEffort'), ['medium'])
+  assert.equal(rowTitleOf(rowOf(root, 'byEffort', 'medium')), 'medium')
+  host.click('按模型')
+  root = view('zh')
+  assert.equal(searchInput(root).value, '')
+  assert.deepEqual(parentLabels(root, 'byModel'), ['p/alpha', 'q/beta', 'r/gamma'])
+
+  root = view('en')
+  search('high')
+  root = view()
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], true)
+  rowToggleOf(rowOf(root, 'byModel', 'p/alpha')).onClick()
+  root = view()
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], false)
+  assert.deepEqual(effortLabels(root, 'byModel', 'p/alpha'), [])
+  search('')
+  root = view()
+  assert.deepEqual(parentLabels(root, 'byModel'), ['p/alpha', 'q/beta', 'r/gamma'])
+  assert.equal(rowToggleOf(rowOf(root, 'byModel', 'p/alpha'))['aria-expanded'], false)
+  assert.equal(host.requests.length, 1)
+})
+
+test('usage refresh is manual and single-flight; the same dataVersion keeps stats, expansion, search and dimension', async t => {
+  const clock = fakeClock(), dom = quietDom()
+  const host = fixture(t, defaultConfig(), {
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, document: dom.document, window: dom.window,
+  })
+  const v1 = typedUsageReport()
+  const v2 = structuredClone(v1)
+  v2.generatedAt = v1.generatedAt + 120000
+  v2.dataVersion = 'hash-v2'
+  v2.totals = { ...v2.totals, totalTokens: 9999, outputTokens: 999 }
+  v2.byAgentType = v2.byAgentType.map(row => row.label === 'fixer'
+    ? { ...row, outputTokens: 66, totalTokens: 333, efforts: row.efforts.map(effort => ({ ...effort, outputTokens: 66, totalTokens: 333 })) }
+    : row)
+  host.usage('S')
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.requests[0].url, 'api/dsh-auto-slim/usage?sessionId=S')
+  assert.equal(clock.timers.size, 1, 'only the bounded request timeout is scheduled')
+  host.requests[0].reply(v1)
+  await setImmediate()
+  assert.equal(clock.timers.size, 0, 'a settled request clears its timeout')
+  assert.equal(dom.events.filter(event => ['visibilitychange', 'focus', 'blur', 'pageshow', 'online'].includes(event.type)).length, 0)
+  clock.advance(10 * 60 * 1000)
+  for (const [target, type] of [['document', 'visibilitychange'], ['window', 'focus'], ['document', 'focus'], ['window', 'blur']]) {
+    fireDom(dom, target, type)
+  }
+  let root = host.usage('S')
+  assert.equal(host.requests.length, 1, 'nothing polls or reloads usage on its own')
+  assert.equal(clock.timers.size, 0)
+  assert.match(textOf(headerOf(root)), /never automatically/)
+  assert.doesNotMatch(textOf(root), /Auto updating|Paused|Loading usage|Refreshed/)
+
+  host.click('By agent type')
+  root = host.usage('S')
+  rowToggleOf(rowOf(root, 'byAgentType', 'main')).onClick()
+  root = host.usage('S')
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'main'), [])
+  rowToggleOf(rowOf(root, 'byAgentType', 'fixer')).onClick()
+  root = host.usage('S')
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'fixer'), ['low'])
+  host.find('input', null, 0).onChange({ target: { value: 'fixer' } })
+  root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'])
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'fixer'), ['low'])
+
+  const pending = host.click('Refresh usage')
+  assert.equal(host.requests.length, 2)
+  assert.equal(host.requests[1].url, 'api/dsh-auto-slim/usage?sessionId=S&refresh=1')
+  assert.equal(host.requests[1].init.method, 'GET')
+  assert.equal(clock.timers.size, 1)
+  root = host.usage('S')
+  assert.equal(root['aria-busy'], true)
+  assert.equal(refreshButton(root).disabled, true)
+  assert.equal(textOf(findNode(root, n => n.role === 'status')), 'Loading usage…')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'], 'old data stays visible while refreshing')
+  refreshButton(root).onClick()
+  assert.equal(host.requests.length, 2, 'no stacked request while refreshing')
+
+  const same = structuredClone(v2)
+  same.dataVersion = v1.dataVersion
+  same.generatedAt = v1.generatedAt + 60000
+  host.requests[1].reply(same)
+  await pending
+  assert.equal(clock.timers.size, 0)
+  root = host.usage('S')
+  assert.equal(root['aria-busy'], false)
+  assert.equal(refreshButton(root).disabled, false)
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.equal(textOf(findNode(root, n => hasClass(n, 'usage-meta'))),
+    `Last generated ${stampOf(same.generatedAt)}Refreshed · no changes`)
+  assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], same.generatedAt)
+  assert.equal(findNode(root, n => n.role === 'status')['data-outcome'], 'unchanged')
+  assert.equal(searchInput(root).value, 'fixer')
+  assert.equal(findNode(root, n => n.tag === 'button' && n.children?.[0] === 'By agent type')['aria-pressed'], true)
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'])
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'fixer'), ['low'])
+  assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'fixer'))['outputTokens'], '60')
+  assert.equal(statsOf(root)['outputTokens'], '280')
+  assert.doesNotMatch(textOf(root), /9,999|999/)
+
+  const again = host.click('Refresh usage')
+  assert.equal(host.requests.length, 3)
+  assert.equal(host.requests[2].url, 'api/dsh-auto-slim/usage?sessionId=S&refresh=1')
+  host.requests[2].reply(v2)
+  await again
+  root = host.usage('S')
+  assert.equal(textOf(findNode(root, n => hasClass(n, 'usage-meta'))), `Last generated ${stampOf(v2.generatedAt)}Refreshed`)
+  assert.equal(findNode(root, n => n.role === 'status')['data-outcome'], 'updated')
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.equal(searchInput(root).value, 'fixer')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['fixer'])
+  assert.equal(rowToggleOf(rowOf(root, 'byAgentType', 'fixer'))['aria-expanded'], true)
+  assert.deepEqual(metricsOf(rowOf(root, 'byAgentType', 'fixer')), {
+    calls: '2', totalTokens: '333', inputTotal: '200Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '66', reasoningTokens: 'Not reported',
+  })
+  assert.equal(metricsOf(effortRowsOf(root, 'byAgentType', 'fixer')[0])['outputTokens'], '66')
+  host.find('input', null, 0).onChange({ target: { value: '' } })
+  root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main', 'fixer', 'other'])
+  assert.equal(rowToggleOf(rowOf(root, 'byAgentType', 'main'))['aria-expanded'], false, 'collapsed rows stay collapsed after data updates')
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'main'), [])
+  assert.equal(rowToggleOf(rowOf(root, 'byAgentType', 'fixer'))['aria-expanded'], true, 'expanded rows stay expanded after data updates')
+  assert.deepEqual(effortLabels(root, 'byAgentType', 'fixer'), ['low'])
+  assert.equal(host.requests.length, 3)
+})
+
+test('usage refresh timeout aborts, retains the last good data and ignores the late response', async t => {
+  const clock = fakeClock()
+  const host = fixture(t, defaultConfig(), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const first = typedUsageReport()
+  host.usage('S')
+  host.requests[0].reply(first)
+  await setImmediate()
+  let root = host.usage('S')
+  assert.equal(clock.timers.size, 0)
+  const pending = host.click('Refresh usage')
+  assert.equal(host.requests.length, 2)
+  assert.equal(clock.timers.size, 1)
+  root = host.usage('S')
+  assert.equal(root['aria-busy'], true)
+  assert.match(heroText(root), /Total tokens1,530/)
+  clock.advance(12999)
+  root = host.usage('S')
+  assert.equal(root['aria-busy'], true, 'the timeout has not fired yet')
+  assert.equal(host.requests[1].init.signal.aborted, false)
+  clock.advance(1)
+  root = host.usage('S')
+  assert.equal(host.requests[1].init.signal.aborted, true)
+  assert.equal(clock.timers.size, 0)
+  assert.equal(root['aria-busy'], false)
+  assert.equal(refreshButton(root).disabled, false)
+  const staleMessage = `Refresh failed. Showing data from ${stampOf(first.generatedAt)}.`
+  assert.equal(textOf(findNode(root, n => n.role === 'alert')), staleMessage)
+  assert.match(heroText(root), /Total tokens1,530/)
+  assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], first.generatedAt)
+  assert.equal(findAllNodes(root, n => n.role === 'status').length, 0)
+
+  const late = structuredClone(first)
+  late.generatedAt += 5000
+  late.dataVersion = 'late'
+  late.totals = { ...late.totals, totalTokens: 424242 }
+  host.requests[1].reply(late)
+  await pending
+  root = host.usage('S')
+  assert.equal(heroText(root), 'Total tokens1,530Main session1,200Subagents330')
+  assert.equal(textOf(findNode(root, n => n.role === 'alert')), staleMessage)
+  assert.doesNotMatch(textOf(root), /424,242/)
+
+  const retry = host.click('Refresh usage')
+  assert.equal(host.requests.length, 3)
+  const fixed = structuredClone(first)
+  fixed.generatedAt += 90000
+  fixed.dataVersion = 'hash-fixed'
+  fixed.totals = { ...fixed.totals, totalTokens: 2048 }
+  host.requests[2].reply(fixed)
+  await retry
+  root = host.usage('S')
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.match(heroText(root), /Total tokens2,048/)
+  assert.equal(findNode(root, n => n.role === 'status')['data-outcome'], 'updated')
+  assert.equal(host.requests.length, 3)
+})
+
+test('usage first-load failures clear pending without data and recover on manual refresh', async t => {
+  const clock = fakeClock()
+  const host = fixture(t, defaultConfig(), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  let root = host.usage('A')
+  assert.equal(root['aria-busy'], true)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.requests[0].url, 'api/dsh-auto-slim/usage?sessionId=A')
+  assert.equal(textOf(findNode(root, n => n.role === 'status')), 'Loading usage…')
+  clock.advance(13000)
+  root = host.usage('A')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  assert.equal(root['aria-busy'], false)
+  assert.equal(textOf(findNode(root, n => n.role === 'alert')), 'Could not load usage. Try again.')
+  assert.doesNotMatch(textOf(root), /Refresh failed|No reported calls/)
+  assert.equal(refreshButton(root).disabled, false)
+
+  const retry = host.click('Refresh usage')
+  assert.equal(host.requests.length, 2)
+  assert.equal(host.requests[1].url, 'api/dsh-auto-slim/usage?sessionId=A&refresh=1')
+  root = host.usage('A')
+  assert.equal(root['aria-busy'], true)
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0, 'the previous error clears while retrying')
+  const report = typedUsageReport()
+  report.sessionId = 'A'
+  host.requests[1].reply(report)
+  await retry
+  root = host.usage('A')
+  assert.equal(root['aria-busy'], false)
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.match(heroText(root), /Total tokens1,530/)
+
+  const second = fixture(t)
+  second.usage('B')
+  second.requests[0].fail()
+  await setImmediate()
+  root = second.usage('B')
+  assert.equal(root['aria-busy'], false)
+  assert.equal(textOf(findNode(root, n => n.role === 'alert')), 'Could not load usage. Try again.')
+  assert.equal(second.requests.length, 1)
+})
+
+test('usage switching session, epoch or unmounting aborts old requests and discards mismatched or stale responses', async t => {
+  const labelled = (sessionId, name, version, generatedAt) => {
+    const report = typedUsageReport()
+    report.sessionId = sessionId
+    report.dataVersion = version
+    report.generatedAt = generatedAt
+    report.byModel = report.byModel.map(row => ({ ...row, label: `${name}/${row.label}` }))
+    return report
+  }
+  const clock = fakeClock()
+  const host = fixture(t, defaultConfig(), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  host.usage('A')
+  host.usage('B')
+  assert.equal(host.requests.length, 2)
+  assert.equal(host.requests[0].url, 'api/dsh-auto-slim/usage?sessionId=A')
+  assert.equal(host.requests[1].url, 'api/dsh-auto-slim/usage?sessionId=B')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  assert.equal(clock.timers.size, 1)
+  host.requests[1].reply(labelled('B', 'B', 'vb1', 2000000000000))
+  await setImmediate()
+  let root = host.usage('B')
+  assert.deepEqual(parentLabels(root, 'byModel'), ['B/p/alpha', 'B/q/beta', 'B/r/gamma'])
+  assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], 2000000000000)
+
+  host.requests[0].reply(labelled('A', 'A', 'va1', 1000000000000))
+  await setImmediate()
+  root = host.usage('B')
+  assert.deepEqual(parentLabels(root, 'byModel'), ['B/p/alpha', 'B/q/beta', 'B/r/gamma'])
+  assert.doesNotMatch(JSON.stringify(root), /A\/p\/alpha/)
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], 2000000000000)
+
+  const refresh = host.click('Refresh usage')
+  assert.equal(host.requests[2].url, 'api/dsh-auto-slim/usage?sessionId=B&refresh=1')
+  const wrong = labelled('A', 'Wrong', 'vbad', 3000000000000)
+  wrong.totals = { ...wrong.totals, totalTokens: 777777 }
+  host.requests[2].reply(wrong)
+  await refresh
+  root = host.usage('B')
+  assert.deepEqual(parentLabels(root, 'byModel'), ['B/p/alpha', 'B/q/beta', 'B/r/gamma'])
+  assert.doesNotMatch(JSON.stringify(root), /Wrong|777,777/)
+  assert.equal(textOf(findNode(root, n => n.role === 'alert')), `Refresh failed. Showing data from ${stampOf(2000000000000)}.`)
+  assert.equal(refreshButton(root).disabled, false)
+
+  const legacyRefresh = host.click('Refresh usage')
+  assert.equal(host.requests[3].url, 'api/dsh-auto-slim/usage?sessionId=B&refresh=1')
+  host.requests[3].reply(usageReport('Legacy accepted'))
+  await legacyRefresh
+  root = host.usage('B')
+  assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
+  assert.deepEqual(parentLabels(root, 'byModel'), ['Legacy accepted'])
+  assert.equal(host.requests.length, 4)
+
+  const clock2 = fakeClock()
+  const host2 = fixture(t, defaultConfig(), { setTimeout: clock2.setTimeout, clearTimeout: clock2.clearTimeout })
+  host2.usage('E')
+  host2.requests[0].reply(labelled('E', 'First', 'e1', 4000000000000))
+  await setImmediate()
+  let root2 = host2.usage('E')
+  assert.deepEqual(parentLabels(root2, 'byModel'), ['First/p/alpha', 'First/q/beta', 'First/r/gamma'])
+  const pending = host2.click('Refresh usage')
+  assert.equal(host2.requests.length, 2)
+  assert.equal(clock2.timers.size, 1)
+  host2.events.get('connection/reset')()
+  root2 = host2.usage('E')
+  assert.equal(host2.requests.length, 3)
+  assert.equal(host2.requests[1].init.signal.aborted, true)
+  assert.equal(host2.requests[2].url, 'api/dsh-auto-slim/usage?sessionId=E')
+  assert.equal(clock2.timers.size, 1)
+  host2.requests[1].reply(labelled('E', 'StaleEpoch', 'stale', 4100000000000))
+  await pending
+  root2 = host2.usage('E')
+  assert.equal(root2['aria-busy'], true)
+  assert.doesNotMatch(JSON.stringify(root2), /StaleEpoch|First\//)
+  host2.requests[2].reply(labelled('E', 'NewEpoch', 'e2', 4200000000000))
+  await setImmediate()
+  root2 = host2.usage('E')
+  assert.deepEqual(parentLabels(root2, 'byModel'), ['NewEpoch/p/alpha', 'NewEpoch/q/beta', 'NewEpoch/r/gamma'])
+  assert.doesNotMatch(JSON.stringify(root2), /StaleEpoch|First\//)
+  assert.equal(clock2.timers.size, 0)
+
+  const pendingUnmount = host2.click('Refresh usage')
+  assert.equal(host2.requests.length, 4)
+  assert.equal(clock2.timers.size, 1)
+  host2.unmountUsage()
+  assert.equal(host2.requests[3].init.signal.aborted, true)
+  assert.equal(clock2.timers.size, 0)
+  host2.requests[3].reply(labelled('E', 'AfterUnmount', 'u1', 4300000000000))
+  await pendingUnmount
+  assert.equal(host2.requests.length, 4)
+})
+
+test('usage follows completeness flags, sums available input parts and shows explicit zeros', async t => {
+  const host = fixture(t)
+  const missingRead = { calls: 3, inputTokens: 100, cacheWrite: 50, outputTokens: 30, reasoningTokens: 5, reasoningReportedCalls: 3,
+    cacheReadReportedCalls: 0, cacheWriteReportedCalls: 3, totalTokens: 180, promptTokens: 999, cacheHitRate: 0,
+    cacheHitRateComplete: false, reasoningComplete: true }
+  const noInput = { calls: 2, inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 8, reasoningTokens: 0, reasoningReportedCalls: 2,
+    cacheReadReportedCalls: 2, cacheWriteReportedCalls: 2, totalTokens: 8, promptTokens: 0, cacheHitRate: null,
+    cacheHitRateComplete: false, reasoningComplete: true }
+  const explicitZero = { calls: 1, inputTokens: 10, cacheRead: 0, cacheWrite: 0, outputTokens: 0, reasoningTokens: 0, reasoningReportedCalls: 1,
+    cacheReadReportedCalls: 1, cacheWriteReportedCalls: 1, totalTokens: 10, promptTokens: 10, cacheHitRate: 0,
+    cacheHitRateComplete: true, reasoningComplete: true }
+  const unreported = { calls: 2, inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 10, reasoningTokens: 0, reasoningReportedCalls: 0,
+    cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 30, promptTokens: 20, cacheHitRate: 0,
+    cacheHitRateComplete: false, reasoningComplete: false }
+  const partialReasoning = { calls: 4, inputTokens: 40, cacheRead: 40, cacheWrite: 0, outputTokens: 20, reasoningTokens: 0, reasoningReportedCalls: 1,
+    cacheReadReportedCalls: 4, cacheWriteReportedCalls: 4, totalTokens: 100, promptTokens: 80, cacheHitRate: 0.5,
+    cacheHitRateComplete: true, reasoningComplete: false }
+  const flagIncomplete = { calls: 1, inputTokens: 10, cacheRead: 10, cacheWrite: 0, outputTokens: 5, reasoningTokens: 2, reasoningReportedCalls: 1,
+    cacheReadReportedCalls: 1, cacheWriteReportedCalls: 1, totalTokens: 25, promptTokens: 20, cacheHitRate: 0.5,
+    cacheHitRateComplete: false, reasoningComplete: true }
+  const rows = [
+    ['Missing read', missingRead], ['No input', noInput], ['Explicit zero', explicitZero],
+    ['Unreported', unreported], ['Partial reasoning', partialReasoning], ['Flag incomplete', flagIncomplete],
+  ]
+  const report = typedUsageReport()
+  report.byModel = rows.map(([label, fields]) => ({ label, ...fields, efforts: [] }))
+  report.byAgentType = []
+  report.byEffort = rows.map(([label, fields]) => ({ label, ...fields }))
+  report.totals = explicitZero
+  report.rootTotals = explicitZero
+  report.subagentTotals = { calls: 0, totalTokens: 0 }
+  report.judges = []
+  host.usage('S')
+  host.requests[0].reply(report)
+  await setImmediate()
+  let root = host.usage('S')
+  assert.equal(heroText(root), 'Total tokens10Main session10SubagentsNo reported calls yet')
+  assert.deepEqual(statsOf(root), { inputTotal: '10', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: '0' })
+  const cells = label => metricsOf(rowOf(root, 'byModel', label))
+  assert.deepEqual(cells('Missing read'), {
+    calls: '3', totalTokens: '180', inputTotal: '150Partial coverage', cacheHit: '—',
+    cacheHitRate: '—Read 0 / 3 · Write 3 / 3', outputTokens: '30', reasoningTokens: '5',
+  })
+  assert.deepEqual(cells('No input'), {
+    calls: '2', totalTokens: '8', inputTotal: '0', cacheHit: '0', cacheHitRate: '—No input tokens',
+    outputTokens: '8', reasoningTokens: '0',
+  })
+  assert.deepEqual(cells('Explicit zero'), {
+    calls: '1', totalTokens: '10', inputTotal: '10', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: '0',
+  })
+  assert.deepEqual(cells('Unreported'), {
+    calls: '2', totalTokens: '30', inputTotal: '20Partial coverage', cacheHit: 'Not reported',
+    cacheHitRate: '—Read 0 / 2 · Write 0 / 2', outputTokens: '10', reasoningTokens: 'Not reported',
+  })
+  assert.deepEqual(cells('Partial reasoning'), {
+    calls: '4', totalTokens: '100', inputTotal: '80', cacheHit: '40', cacheHitRate: '50%',
+    outputTokens: '20', reasoningTokens: '0Coverage 1 / 4',
+  })
+  assert.deepEqual(cells('Flag incomplete'), {
+    calls: '1', totalTokens: '25', inputTotal: '20', cacheHit: '10', cacheHitRate: '—Read 1 / 1 · Write 1 / 1',
+    outputTokens: '5', reasoningTokens: '2',
+  })
+  const noInputCells = metricsOf(rowOf(root, 'byModel', 'No input'))
+  host.click('By effort')
+  root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byEffort'),
+    ['Missing read', 'Partial reasoning', 'Unreported', 'Flag incomplete', 'Explicit zero', 'No input'])
+  assert.deepEqual(metricsOf(rowOf(root, 'byEffort', 'No input')), noInputCells)
+  assert.equal(host.requests.length, 1)
+})
+
+test('usage typed council drilldown renders confirmed seats with effort splits and hides unrecognized rows', async t => {
+  const host = fixture(t)
+  const report = typedUsageReport()
+  const high = report.byModel[1].efforts[1]
+  report.council = [
+    { ...high, label: 'councillor-alpha', efforts: [{ ...high, label: 'high' }], unreported: 1 },
+    { label: 'councillor-beta', calls: 0, totalTokens: 0, efforts: [], unreported: 2 },
+    { ...high, label: 'private', efforts: [{ ...high, label: 'high' }], unreported: 0 },
+  ]
+  host.usage('S')
+  host.requests[0].reply(report)
+  await setImmediate()
+  host.usage('S')
+  host.click('By agent type')
+  let root = host.usage('S')
+  assert.deepEqual(parentLabels(root, 'byAgentType'), ['main', 'fixer', 'other'])
+  assert.match(textOf(findNode(root, n => hasClass(n, 'council-filter'))), /Council only/)
+  host.find('label').children[0].onChange({ target: { checked: true } })
+  root = host.usage('S')
+  assert.equal(tableOf(root, 'council')['data-dimension'], 'byAgentType')
+  assert.equal(tableOf(root, 'council')['data-source'], 'council')
+  assert.deepEqual(parentLabels(root, 'council'), ['councillor-alpha', 'councillor-beta'])
+  assert.doesNotMatch(JSON.stringify(root), /private/)
+  const seat = rowOf(root, 'council', 'councillor-alpha')
+  assert.equal(rowTitleOf(seat), 'Seat alpha')
+  assert.deepEqual(rowMetaOf(seat), ['Not reported × 1'])
+  assert.equal(rowToggleOf(seat)['aria-expanded'], true)
+  assert.deepEqual(effortLabels(root, 'council', 'councillor-alpha'), ['high'])
+  const effort = effortRowsOf(root, 'council', 'councillor-alpha')[0]
+  assert.equal(rowTitleOf(effort), 'high')
+  assert.deepEqual(metricsOf(effort), metricsOf(seat))
+  assert.equal(metricsOf(seat)['reasoningTokens'], '60Coverage 2 / 3')
+  const beta = rowOf(root, 'council', 'councillor-beta')
+  assert.equal(textOf(beta), 'Seat betaNot reported × 2No reported calls yet')
+  assert.deepEqual(metricsOf(beta), {})
+  root = host.usage('S', 'zh')
+  assert.equal(rowTitleOf(rowOf(root, 'council', 'councillor-alpha')), '席位 alpha')
+  assert.equal(rowTitleOf(effortRowsOf(root, 'council', 'councillor-alpha')[0]), 'high')
+  assert.ok(findNode(root, n => n.tag === 'h3' && textOf(n) === '议会明细'))
+  assert.equal(host.requests.length, 1)
 })
