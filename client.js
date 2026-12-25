@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
       helpIds: ['每行填写一个允许的服务 ID。留空禁用外部服务，不改变宿主权限。', 'One allowed service ID per line. An empty list disables external services. Host limits still apply.'],
       helpCouncil: ['只在用户明确要求时才考虑召开。开会时固定席位、模型和合成设置，中途修改不影响本场。议会综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'Only an explicit request can start a council. Seats, models and synthesis settings are fixed at the start. Council synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       helpCouncilEnable: ['允许主会话按请求召开下一场议会。仅勾选不会开会，关闭也不会中断已开始的会议。', 'Allow the next meeting on request. This switch neither starts a meeting nor stops one in progress.'],
-      helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs}）。超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs}). A timeout never stops active seats.`],
+      helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs} 即 30 秒）。仅影响下一场；超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} or 30 s). Next meeting only; a timeout never stops active seats.`],
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
@@ -185,7 +185,6 @@ window.__ModuleLoader__.load({
       timeout: ['判断超时（毫秒）', 'Timeout (ms)'], timeoutError: ['请输入 100 至 60000 之间的整数毫秒数。', 'Enter a whole number from 100 to 60000 ms.'],
       failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
       admissionWait: ['席位等待上限（毫秒）', 'Seat wait limit (ms)'],
-      admissionWaitHint: [`默认 ${defaultAdmissionWaitMs}（30 秒），范围 1–${maxAdmissionWaitMs}。仅影响下一场；超时只结束等待，不停止进行中的席位。`, `Default ${defaultAdmissionWaitMs} (30 s), range 1–${maxAdmissionWaitMs}. Next meeting only; timeout ends waiting, not active seats.`],
       admissionWaitError: [`请输入 1 至 ${maxAdmissionWaitMs} 之间的整数毫秒数。`, `Enter a whole number from 1 to ${maxAdmissionWaitMs} ms.`],
       duplicateFallback: ['同一供应商、模型和强度已存在。', 'Duplicate provider, model and effort route.'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
@@ -255,7 +254,7 @@ window.__ModuleLoader__.load({
       modelCheckTitle: ['模型可用性测试', 'Model availability check'],
       modelCheckStart: ['测试模型', 'Test models'], modelCheckCancel: ['取消测试', 'Cancel test'],
       modelCheckHelp: ['测试当前设置（包括未保存的改动）中的主模型、当前方案启用的专家与备选，以及启用的议会席位与合成器。不保存设置。', 'Checks the main model, enabled specialists and fallbacks in the active preset, and enabled council routes using the current settings, including unsaved edits. Does not save changes.'],
-      modelCheckCost: ['测试会向供应商发送简短的示例请求，可能产生用量。继承模型使用 DSH 默认模型，不使用任何会话内容或会话覆盖。', 'Sends short sample requests to providers and may incur usage. Inherited routes use the DSH default model, not conversation content or session overrides.'],
+      modelCheckCost: ['测试会向供应商发送最多两次简短的模型示例请求，可能产生用量。继承模型使用 DSH 默认模型，不使用任何会话内容或会话覆盖。', 'Sends up to two short model probes per configuration and may incur usage. Inherited routes use the DSH default model, not conversation content or session overrides.'],
       modelCheckRunning: ['正在测试模型…', 'Testing models…'], modelCheckCancelled: ['测试已取消。', 'Test cancelled.'],
       modelCheckFailed: ['无法完成模型测试，请检查宿主连接后再试。', 'Could not complete the model test. Check the host connection and try again.'],
       modelCheckBusy: ['宿主正在执行另一项模型测试，请待其结束。', 'The host is already running a model test. Wait for it to finish.'],
@@ -263,6 +262,9 @@ window.__ModuleLoader__.load({
       modelCheckSummary: ['通过 {0} · 失败 {1} · 未测试 {2}', 'Passed {0} · Failed {1} · Not tested {2}'],
       modelCheckMain: ['主模型（DSH 默认）', 'Main model (DSH default)'], modelCheckMainSynthesis: ['主模型合成', 'Main-model synthesis'],
       modelCheckModel: ['模型响应', 'Model response'], modelCheckJudge: ['Auto Level 选档', 'Auto Level judgement'],
+      modelCheckTarget: ['测试项', 'Check'], modelCheckLatency: ['平均延迟', 'Avg. latency'],
+      modelCheckLatencyValue: ['{0} 毫秒', '{0} ms'], modelCheckSamples: ['{0} 次', '{0} sample(s)'],
+      modelCheckLatencyHint: ['同一配置最多测试两次。延迟从发起模型请求计到完成，仅平均成功样本，不含 Auto Level 判定；只有一次成功时显示单次值。', 'Up to two requests per configuration. Latency runs from request start to completion and averages successful samples only, excluding Auto Level. One successful sample is shown as-is.'],
       modelCheckNoJudge: ['当前没有配置为动态 Auto 的测试项。', 'None of the tested settings use Dynamic Auto.'],
       modelCheckPassed: ['通过', 'Passed'], modelCheckFailedStatus: ['失败', 'Failed'], modelCheckSkipped: ['未测试', 'Not tested'],
       modelCheck_localRules: ['使用本地规则，无需判断模型', 'Local rules: no judge model needed'],
@@ -396,12 +398,20 @@ window.__ModuleLoader__.load({
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
 @container (max-width:550px){.das .help{min-height:calc(4.5em + 12px)}}@container (max-width:395px){.das .help{min-height:calc(6em + 12px)}}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
-.das .council-synthesis-controls{align-items:end;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+.das .preset-select{display:inline-grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px;flex:0 1 15rem;max-width:100%}.das .preset-select select{margin-top:0;text-overflow:ellipsis}
+.das .delegation-controls{gap:4px 16px}.das .delegation-strategy{display:inline-grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px;flex:1 1 12rem;max-width:min(17rem,100%);white-space:nowrap}.das .delegation-strategy select{margin-top:0}
+.das :is(.council-admission-controls,.council-synthesis-controls){gap:4px 16px}.das .council-synthesis-controls{margin-top:6px}
+.das .council-wait{display:inline-grid;grid-template-columns:max-content 6rem;align-items:center;gap:8px;flex:none}.das .council-wait span{white-space:nowrap}.das .council-wait input{margin-top:0}.das .council-admission-wait{grid-template-columns:max-content 7.5rem}
 .das .request-fields{align-items:end;grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,1fr))}.das .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
 .das .proxy-field{font-size:12px;color:var(--muted)}.das .proxy-status{display:flex;align-items:center;min-height:34px;margin-top:4px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--base);font-size:13px}
 @container (min-width:600px){.das .judge-fields{grid-template-columns:repeat(4,minmax(0,1fr))}}
-.das .model-check-results{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
-.das .model-check-results li{padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}.das .model-check-results li .row{font-size:13px}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
+.das .model-check-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:10px}
+.das .model-check-table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:27rem;font-size:12px}
+.das .model-check-table :is(th,td){padding:7px 8px;text-align:start;vertical-align:top;border-bottom:1px solid var(--line)}
+.das .model-check-table thead th{background:var(--soft);color:var(--muted);font-weight:600}.das .model-check-table tbody th{font-weight:550}.das .model-check-table tbody tr:last-child>*{border-bottom:0}
+.das .model-check-table tbody tr:hover{background:var(--soft)}.das .model-check-table small{display:block;line-height:1.35;margin-top:2px}
+.das .model-check-table .model-check-latency{text-align:end;font-variant-numeric:tabular-nums}.das .model-check-status{display:inline-block;padding:1px 5px;border-radius:5px;background:var(--soft)}
+.das .model-check [data-check-status=passed]{color:var(--dsw-alias-state-success-primary,#258778)}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 .das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
@@ -791,9 +801,14 @@ window.__ModuleLoader__.load({
     }
 
     function validModelChecks(report, plan) {
-      const valid = result => result?.status === 'passed'
-        ? result.effort === undefined || typeof result.effort === 'string'
-        : ['failed', 'skipped'].includes(result?.status) && checkCodes.has(result.code)
+      const valid = result => {
+        if (!result) return false
+        const hasLatency = result.averageLatencyMs !== undefined || result.latencySamples !== undefined
+        if (result.status === 'passed') return (result.effort === undefined || typeof result.effort === 'string')
+          && (!hasLatency || Number.isSafeInteger(result.averageLatencyMs) && result.averageLatencyMs >= 0
+            && [1, 2].includes(result.latencySamples))
+        return !hasLatency && ['failed', 'skipped'].includes(result.status) && checkCodes.has(result.code)
+      }
       return typeof report?.interrupted === 'boolean' && Array.isArray(report.rows) && report.rows.length === plan.targets.length
         && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck)
           && (plan.targets[index].effort === 'dynamic' || (row.id === 'main' && plan.auto !== null
@@ -978,9 +993,9 @@ window.__ModuleLoader__.load({
     const toggle = (name, checked, onClick, show, hint) => button(
       h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), onClick,
       { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked, ...describe(hint) })
-    function select(label, value, choices, change, disabled = false, { retained = value, ...props } = {}) {
+    function select(label, value, choices, change, disabled = false, { retained = value, labelClass = 'grow', ...props } = {}) {
       const unknown = !choices.some(([id]) => id === value)
-      return h('label', { className: 'grow' }, label,
+      return h('label', { className: labelClass }, label,
         h('select', { value, disabled, onChange: disabled ? undefined : e => change(e.target.value), ...props },
           unknown && h('option', { value, disabled: true, title: props['aria-description'] }, retained),
           choices.map(([id, text, title = props['aria-description']]) => h('option', { key: id, value: id, disabled: id === '', title }, text))))
@@ -1018,7 +1033,9 @@ window.__ModuleLoader__.load({
         })
       }
       return h('div', { className: 'panel stack' },
-        row(select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false, describe(t('helpScheme'))),
+        h('div', { className: 'row preset-controls' },
+          select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false,
+            { labelClass: 'preset-select', ...describe(t('helpScheme')) }),
           button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
         note(t('presetScope')),
         scheme.id !== 'default' && row(h('label', { className: 'grow' }, t('name'), h('input', {
@@ -1188,35 +1205,35 @@ window.__ModuleLoader__.load({
       const active = enabledSeats(council)
       const changeSeat = id => (path, value) => edit(['council', 'seats', id, ...path], value)
       const disabledHint = !enabled && t('helpCouncilOff')
+      const help = (...keys) => keys.map(t).join(' ')
       return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
-        h('summary', describe(t('helpCouncil')), t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`,
+        h('summary', describe(help('helpCouncil', 'meeting')), t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`,
           caption(t('councilWhen'))),
         h('div', { className: 'stack' },
-          toggle(t('councilEnable'), enabled, () => edit(['council', 'enabled'], !enabled), true, t('helpCouncilEnable')),
-          h('div', { className: 'guide' }, note(t('meetingGate')), note(t('meeting')), note(t('meetingSeats'))),
-          h('fieldset', { className: 'stack', disabled: !enabled },
-            h('label', null, t('admissionWait'), h('input', {
-              type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1,
-              'aria-label': t('admissionWait'), ...describe(disabledHint || t('helpAdmissionWait')),
+          h('div', { className: 'row council-admission-controls' },
+            toggle(t('councilEnable'), enabled, () => edit(['council', 'enabled'], !enabled), true, help('helpCouncilEnable', 'meetingGate')),
+            h('label', { className: 'council-wait council-admission-wait' }, h('span', null, t('admissionWait')), h('input', {
+              type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1, disabled: !enabled,
+              'aria-label': t('admissionWait'), ...describe(disabledHint || help('helpAdmissionWait', 'meetingStop')),
               value: council.admissionWaitMs,
               onChange: e => edit(['council', 'admissionWaitMs'], inputNumber(e.target.value)),
-            })),
-            h('div', { className: 'guide' }, note(t('admissionWaitHint')), note(t('meetingStop')), note(t('meetingResult'))),
+            }))),
+          h('fieldset', { className: 'stack', disabled: !enabled },
             active.length < 2 && h('p', { className: 'error' }, t('seatCount')),
             seats.map(id => {
               const seat = council.seats[id]
               const label = `${t('seat')} · ${id}`
               return h('div', { key: id, className: 'stack subsection' },
-                toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), true, disabledHint || t('helpSeat')),
+                toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), true, disabledHint || help('helpSeat', 'meetingSeats')),
                 seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }))
             }),
             h('div', { className: 'subsection' }, note(t('meetingMode')),
-              h('div', { className: 'grid council-synthesis-controls' },
+              h('div', { className: 'row council-synthesis-controls' },
                 h('label', { className: 'check' }, h('input', {
-                  type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || t('helpUseMain')),
+                  type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || help('helpUseMain', 'meetingResult')),
                   onChange: e => edit(['council', 'useMain'], e.target.checked),
                 }), t('useMain')),
-                h('label', null, t('councilWait'), h('input', {
+                h('label', { className: 'council-wait' }, h('span', null, t('councilWait')), h('input', {
                   type: 'number', min: 1, max: councilWaitMinutes, step: 1,
                   'aria-label': t('councilWait'), ...describe(disabledHint || t('councilWaitHelp')),
                   value: council.maxWaitMinutes, onChange: e => edit(['council', 'maxWaitMinutes'], inputNumber(e.target.value)),
@@ -1228,7 +1245,7 @@ window.__ModuleLoader__.load({
               ], value => edit(['council', 'mainEffort'], value), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
               note(t('synthesisReset')), note(t('verify'))),
             !useMain && h('fieldset', { disabled: !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
-              h('h3', describe(disabledHint || t('helpSynthesizer')), t('synthesizer')),
+              h('h3', { tabIndex: 0, ...describe(disabledHint || help('helpSynthesizer', 'meetingResult')) }, t('synthesizer')),
               note(t('synthesizerLimits')),
               h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
                 update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })))))
@@ -1255,13 +1272,20 @@ window.__ModuleLoader__.load({
         const [role, fallback] = id.split('-')
         return fallback ? `${t(role)} · ${t('fallback')} ${fallback}` : t(role)
       }
-      function result(label, check, showRoute = false) {
+      const routeName = item => item.provider && item.model ? `${item.provider} / ${item.model}` : null
+      function result(check, showRoute = false) {
+        if (!check) return h('span', { className: 'muted' }, '—')
         const status = check.status === 'passed' ? 'modelCheckPassed' : check.status === 'failed' ? 'modelCheckFailedStatus' : 'modelCheckSkipped'
-        return h('div', { 'data-check-status': check.status }, t(label), ' · ', h('strong', null, t(status)),
-          showRoute && check.provider && check.model && ` · ${check.provider} / ${check.model}`,
-          check.status === 'passed' && check.effort !== undefined && ` · ${check.effort}`,
-          check.code && ` · ${t(`modelCheck_${check.code}`)}`)
+        return h(React.Fragment, null,
+          h('span', { className: 'model-check-status', 'data-check-status': check.status }, t(status)),
+          check.effort !== undefined && h('small', null, check.effort),
+          showRoute && routeName(check) && h('small', null, routeName(check)),
+          check.code && h('small', null, t(`modelCheck_${check.code}`)))
       }
+      const formatLatency = formatsFor(t).number
+      const latency = result => result.averageLatencyMs === undefined ? h('span', { className: 'muted' }, '—') : h(React.Fragment, null,
+        fill(t('modelCheckLatencyValue'), formatLatency.format(result.averageLatencyMs)),
+        h('small', null, fill(t('modelCheckSamples'), result.latencySamples)))
       const checks = report?.rows.flatMap(row => row.judge ? [row.modelCheck, row.judge] : [row.modelCheck]) ?? []
       const count = status => checks.filter(item => item.status === status).length
       const status = running ? t('modelCheckRunning') : check?.state === 'cancelled' ? t('modelCheckCancelled')
@@ -1277,9 +1301,18 @@ window.__ModuleLoader__.load({
         status && h('p', { role: 'status' }, status),
         report?.interrupted && note(t('modelCheckDeadline')),
         report && !report.rows.some(item => item.judge) && note(t('modelCheckNoJudge')),
-        report && h('ul', { className: 'model-check-results' }, report.rows.map(item => h('li', { key: item.id },
-          h('div', { className: 'row' }, h('strong', null, checkLabel(item.id)), item.provider && item.model && h('small', null, `${item.provider} / ${item.model}`)),
-          result('modelCheckModel', item.modelCheck), item.judge && result('modelCheckJudge', item.judge, true)))),
+        report && h('div', { className: 'model-check-table-wrap', role: 'region', tabIndex: 0, 'aria-label': t('modelCheckTitle') },
+          h('table', { className: 'model-check-table', 'aria-label': t('modelCheckTitle') },
+            h('colgroup', null, [17, 25, 15, 25, 18].map((width, i) => h('col', { key: i, style: { width: `${width}%` } }))),
+            h('thead', null, h('tr', null, ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckJudge', 'modelCheckLatency'].map(key =>
+              h('th', { key, scope: 'col', ...(key === 'modelCheckLatency' && { className: 'model-check-latency',
+                title: t('modelCheckLatencyHint'), ...describe(t('modelCheckLatencyHint')) }) }, t(key))))),
+            h('tbody', null, report.rows.map(item => h('tr', { key: item.id },
+              h('th', { scope: 'row' }, checkLabel(item.id)),
+              h('td', null, routeName(item) || '—'),
+              h('td', null, result(item.modelCheck)),
+              h('td', null, result(item.judge, true)),
+              h('td', { className: 'model-check-latency' }, latency(item.modelCheck))))))),
       )
     }
     function Delegation({ t, page, actions, hint }) {
@@ -1315,12 +1348,15 @@ window.__ModuleLoader__.load({
             row(h('div', { className: 'grow' }, h('h2', null, t('nav')), h('span', { className: 'meta' }, `AUTO SLIM  /  r${page.revision}`)),
               toggle(t('enabled'), config.enabled, () => edit(['enabled'], enabled => !enabled), false, t('helpEnabled'))),
             note(t('timing')),
-            h('div', { className: 'grid' }, toggle(t('first'), config.specialistsFirst, () => edit(['specialistsFirst'], enabled => !enabled), true, t('helpFirst')),
+            h('div', { className: 'row delegation-controls' },
+              toggle(t('first'), config.specialistsFirst, () => edit(['specialistsFirst'], enabled => !enabled), true, t('helpFirst')),
               select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k), helpFor(t, k)]),
-                value => edit(['delegationStrategy'], value), false, describe(t('helpStrategy')))),
+                value => edit(['delegationStrategy'], value), false, { labelClass: 'delegation-strategy', ...describe(t('helpStrategy')) })),
             h('div', { className: 'guide' }, note(t(entryHint)),
               config.enabled && enabledCount > 0 && note(helpFor(t, config.delegationStrategy)),
-              note(t('modelPriority')))),
+              note(t('modelPriority'))))),
+        h(ModelCheck, { t, page, actions }),
+        h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
           h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
           h(Schemes, { key: scheme.id, t, scheme, config, edit, editScheme, editMany })),
         row(h('h3', { className: 'grow' }, t('roles'), ` · ${enabledCount}/${roles.length}`),
@@ -1337,7 +1373,6 @@ window.__ModuleLoader__.load({
         h('details', { className: 'panel' }, h('summary', describe(t('helpPolicy')), t('policy'), caption(t('policyScope'))),
           h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
             ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
-        h(ModelCheck, { t, page, actions }),
         h(Preview, { t }),
         h('footer', { className: 'stack', ref: measureFooter },
           h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, 'aria-hidden': true }, hint || t('helpIdle')),

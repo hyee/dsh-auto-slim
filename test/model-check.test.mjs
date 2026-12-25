@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createModelCheckHandler, MODEL_CHECK_PATH } from '../lib/model-check.js'
+import { createModelCheckHandler, MODEL_CHECK_PATH, runModelChecks } from '../lib/model-check.js'
 
 const route = model => ({ provider: 'test-provider', model })
 const main = { id: 'main', route: 'inherit', effort: 'dynamic' }
@@ -41,13 +41,39 @@ test('streams only synthetic inputs and deduplicates identical model and judge c
   const report = await response.json()
   assert.deepEqual(report.rows.map(row => [row.id, row.modelCheck.status, row.judge.status, row.judge.effort]),
     [['main', 'passed', 'passed', 'high'], ['oracle', 'passed', 'passed', 'high']])
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 3)
+  assert.equal(report.rows[0].modelCheck.latencySamples, 2)
+  assert.ok(Number.isSafeInteger(report.rows[0].modelCheck.averageLatencyMs))
+  assert.deepEqual(report.rows[0].modelCheck, report.rows[1].modelCheck)
+  assert.equal(report.rows[0].judge.averageLatencyMs, undefined)
   assert.deepEqual(attempts.filter(item => item.model === 'judge').map(item => item.reasoningEffort), ['off', undefined])
   for (const call of calls) {
     assert.deepEqual(call.tools, [])
     assert.equal(call.sessionId, undefined)
     assert.equal(call.messages.length, 1)
     assert.equal(call.messages[0].content[0].text, call.system ? 'Fix a typo in a status message.' : 'Reply with the word OK.')
+  }
+})
+
+test('mean latency excludes failed probes and does not erase a successful check', async () => {
+  const input = { targets: [{ ...main, effort: 'default' }], auto: null }
+  for (const sample2Fails of [false, true]) {
+    const { ctx } = fixture()
+    let sample = 0, clock = 0
+    ctx.llm.prepareCall = async config => ({ config, async *stream() {
+      const first = ++sample === 1
+      clock += first ? 35 : 105
+      if (!first && sample2Fails) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH' } } }
+        return
+      }
+      yield { type: 'text-delta', text: 'OK' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } })
+    const result = await runModelChecks({ llm: ctx.llm, defaultSelection: route('main'), plan: input,
+      signal: new AbortController().signal, now: () => clock })
+    assert.deepEqual(result.rows[0].modelCheck, { status: 'passed',
+      averageLatencyMs: sample2Fails ? 35 : 70, latencySamples: sample2Fails ? 1 : 2 })
   }
 })
 
@@ -59,7 +85,7 @@ test('invalid judge output is a failure even when local rules could choose a tie
   assert.equal(row.modelCheck.status, 'passed')
   assert.deepEqual(row.judge, { status: 'failed', code: 'invalidJudgement', ...route('main') })
   assert.doesNotMatch(text, /secret trace/)
-  assert.deepEqual(calls.map(call => call.model), ['main', 'main'])
+  assert.deepEqual(calls.map(call => call.model), ['main', 'main', 'main'])
 })
 
 test('local rules and models without declared efforts do not send judge calls', async () => {
@@ -68,7 +94,7 @@ test('local rules and models without declared efforts do not send judge calls', 
     const { rows: [row] } = await (await handle(request(input))).json()
     assert.equal(row.judge.status, 'skipped')
     assert.equal(row.judge.code, code)
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
   }
 })
 

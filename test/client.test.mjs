@@ -203,6 +203,11 @@ test('classic module loads without DOM, only saves changed fields with revision 
   const host = fixture(t)
   host.render()
   assert.equal(host.calls, 0)
+  const [prefer, strategy] = host.group('delegation-controls')
+  assert.equal(prefer, host.find('button', 'Prefer specialists'))
+  assert.equal(strategy, host.find('label', 'Strategy'))
+  assert.equal(strategy.className, 'delegation-strategy')
+  assert.equal(strategy.children[1].tag, 'select')
   host.click('Prefer specialists')
   host.render()
   assert.equal(host.snapshot.value.specialistsFirst, true)
@@ -217,9 +222,12 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.calls, 0)
 })
 
-test('model check tests unsaved settings and keeps judge failures separate', async t => {
+test('model check follows the Delegation card and tests unsaved settings', async t => {
   const host = fixture(t)
-  host.render()
+  const view = host.render()
+  const parent = findNode(view, node => node.children?.some(child => hasClass(child, 'model-check')))
+  const index = parent.children.findIndex(child => hasClass(child, 'model-check'))
+  assert.ok(parent.children[index - 1]?.children?.some(child => hasClass(child, 'lead')))
   assert.equal(host.requests.length, 0)
   host.change('Decision method', 'model')
   const pending = host.click('Test models')
@@ -229,12 +237,21 @@ test('model check tests unsaved settings and keeps judge failures separate', asy
   const input = JSON.parse(init.body)
   assert.deepEqual(input.auto, { judgeModel: 'model', timeoutMs: 5000 })
   assert.deepEqual(input.targets[0], { id: 'main', route: 'inherit', effort: 'dynamic' })
-  const rows = input.targets.map(target => ({ id: target.id, modelCheck: { status: 'passed' },
-    ...(target.effort === 'dynamic' ? { judge: { status: 'failed', code: 'invalidJudgement' } } : {}),
+  const rows = input.targets.map(target => ({ id: target.id, provider: 'p', model: 'a',
+    modelCheck: { status: 'passed', ...(target.id === 'main' ? { effort: 'high', averageLatencyMs: 1250, latencySamples: 2 } : {}) },
+    ...(target.effort === 'dynamic' ? { judge: { status: 'failed', code: 'invalidJudgement', provider: 'p', model: 'judge' } } : {}),
   }))
   reply({ interrupted: false, rows })
   await pending
-  host.render()
+  const reportTree = host.render()
+  const table = findNode(reportTree, node => node.tag === 'table' && hasClass(node, 'model-check-table'))
+  assert.deepEqual(findAllNodes(table, node => node.scope === 'col').map(textOf),
+    ['Check', 'Model', 'Model response', 'Auto Level judgement', 'Avg. latency'])
+  const [firstRow, secondRow] = findNode(table, node => node.tag === 'tbody').children
+  assert.deepEqual(firstRow.children.slice(0, 3).map(textOf), ['Main model (DSH default)', 'p / a', 'Passedhigh'])
+  assert.match(textOf(firstRow.children[3]), /Failed.*p \/ judge.*valid effort/)
+  assert.equal(textOf(firstRow.children[4]), '1,250 ms2 sample(s)')
+  assert.equal(textOf(secondRow.children[4]), '—')
   assert.equal(host.page().modelCheck.report.rows[0].judge.code, 'invalidJudgement')
   assert.equal(host.page().dirty, true)
   assert.deepEqual(host.writes, [])
@@ -716,9 +733,9 @@ test('council explains the request before opening, then separates seating, outco
     const council = host.find('details', null, 1)
     assert.match(readingView(root), intro)
     assert.ok(!readingView(root).includes('slim_council'), 'implementation details stay in the disclosure')
-    assert.match(textOf(council), request)
-    assert.match(textOf(council), seats)
-    assert.match(textOf(council), outcomes)
+    assert.match(council.children[0]['aria-description'], request)
+    assert.match(host.find('button', lang === 'zh' ? '只读席位 · alpha' : 'Read-only seat · alpha')['aria-description'], seats)
+    assert.match(host.find('h3', lang === 'zh' ? '独立合成模型' : 'Independent synthesizer')['aria-description'], outcomes)
     assert.match(textOf(council), synthesis)
   }
   assert.equal(host.calls, 0)
@@ -730,13 +747,15 @@ test('council clarifies independent permissions, startup failures and which sett
   host.render()
   const report = language => { host.render(language); return textOf(host.find('details', null, 1)) }
   const zh = report('zh')
-  assert.match(zh, /总开关.*议会.*不依赖.*专家/)
-  assert.match(zh, /默认.*全部已启用.*MCP/)
-  assert.match(zh, /未启动.*无法核实.*不合成/)
+  assert.doesNotMatch(zh, /须同时开启总开关|默认使用全部已启用席位|等待超时、有席位未启动/)
+  assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
+  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*MCP/)
+  assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
   assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*只能用宿主的 read、grep、glob 查找并核对引用来源/)
   const en = report('en')
-  assert.match(en, /both.*switch.*council.*specialist/i)
-  assert.match(en, /never starts.*unverified.*no synthesis/i)
+  assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
+  assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
+  assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
   assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools to find and check cited sources/i)
   const limits = [
     ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
@@ -879,6 +898,11 @@ test('refusal and transport failure retain draft; external revision prevents ove
 test('preset copy, fixed model, effort revalidation, fallback limit and tool scope', async t => {
   const host = fixture(t)
   host.render()
+  const [preset, create, copy] = host.group('preset-controls')
+  assert.equal(preset, host.find('label', 'Active preset'))
+  assert.equal(preset.className, 'preset-select')
+  assert.equal(create, host.find('button', 'New'))
+  assert.equal(copy, host.find('button', 'Duplicate'))
   host.click('Duplicate')
   host.render()
   host.change('Preset name', 'Build')
@@ -1063,22 +1087,45 @@ test('council accepts 2–5 active seats and checks each selected model and effo
 
 test('council admissionWaitMs defaults cleanly, rejects invalid values and saves valid ms', async t => {
   const host = fixture(t)
-  host.render()
+  const view = host.render()
   assert.equal(host.page().config.council.admissionWaitMs, 30000)
   const input = host.find('input', 'Seat wait limit (ms)')
+  const [enable, label] = host.group('council-admission-controls')
+  assert.equal(enable, host.find('button', 'Enable council'))
+  assert.equal(textOf(label.children[0]), 'Seat wait limit (ms)')
+  assert.equal(label.children[1], input)
+  const control = { getAttribute: key => input[key], matches: selector => selector === ':focus-visible' }
+  control.closest = () => control
+  const span = { closest: () => ({ tagName: 'LABEL', control }) }
+  view.onPointerOver({ target: span })
+  host.render()
+  assert.equal(textOf(host.find('aside')), input['aria-description'])
+  view.onPointerOut({ target: span, relatedTarget: null })
+  host.render()
+  assert.match(textOf(host.find('aside')), /Hover.*Tab/)
+  view.onFocus({ target: control })
+  host.render()
+  assert.equal(textOf(host.find('aside')), input['aria-description'])
+  const changeWait = value => {
+    host.find('input', 'Seat wait limit (ms)').onChange({ target: { value } })
+    host.render()
+  }
   assert.equal(input.value, 30000)
   assert.match(input['aria-description'], /1–2147483647.*30000/i)
   for (const invalid of ['', '0', '-1', '1.5', '2147483648']) {
-    host.change('Seat wait limit (ms)', invalid)
+    changeWait(invalid)
     assert.equal(host.page().issues.some(issue => issue.reason === 'admissionWaitError'), true, `invalid=${invalid}`)
     assert.equal(host.find('button', 'Save changes').disabled, true, `invalid=${invalid}`)
   }
-  host.change('Seat wait limit (ms)', '45000')
+  changeWait('45000')
   assert.equal(host.page().issues.length, 0)
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.admissionWaitMs, 45000)
   host.render('zh')
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /1–2147483647.*30000/)
+  host.click('启用议会')
+  host.render('zh')
+  assert.equal(host.find('input', '席位等待上限（毫秒）').disabled, true)
 })
 
 test('main synthesis can choose its own effort and keeps hidden independent data until restore', async t => {
@@ -1097,11 +1144,18 @@ test('main synthesis can choose its own effort and keeps hidden independent data
   assert.throws(() => host.find('textarea', 'Independent synthesizer · Additional instructions'), /missing textarea/)
   const [synthesize, wait] = host.group('council-synthesis-controls')
   assert.equal(synthesize.children[0], host.find('input', 'Synthesize with the main model'))
+  assert.equal(wait.className, 'council-wait')
+  assert.equal(wait.children[0].tag, 'span')
+  assert.equal(textOf(wait.children[0]), 'Maximum wait (min)')
   assert.equal(wait.children[1], host.find('input', 'Maximum wait (min)'))
   assert.equal(wait.children[1].value, 99999)
-  host.change('Maximum wait (min)', '100000')
+  const changeWait = value => {
+    host.find('input', 'Maximum wait (min)').onChange({ target: { value } })
+    host.render()
+  }
+  changeWait('100000')
   assert.equal(host.find('button', 'Save changes').disabled, true)
-  host.change('Maximum wait (min)', '90')
+  changeWait('90')
   const level = host.find('label', 'Main synthesis effort').children[1]
   assert.equal(level.disabled, false)
   assert.equal(level.value, 'inherit')

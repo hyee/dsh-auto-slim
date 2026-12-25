@@ -216,9 +216,12 @@ export async function probeAuto(ctx, hostRequire) {
       const report = await response.json()
       expect(response.ok && report.rows?.[0]?.modelCheck.status === 'passed', 'model check must receive real adapter text')
       expect(report.rows?.[0]?.judge.status === 'passed' && report.rows[0].judge.effort === 'low', 'model check must run and validate the real judge')
-      expect(calls.length === before + 2 && calls.slice(before).every(call => call.provider === MOCK_PROVIDER && call.judge),
-        'model check must send two local session-free requests')
-      expect(calls[before]?.temperature === 0 && calls[before + 1]?.temperature === 0.4, 'model check must apply both sampling settings')
+      expect(report.rows?.[0]?.modelCheck.latencySamples === 2 && Number.isSafeInteger(report.rows?.[0]?.modelCheck.averageLatencyMs),
+        'model check must report both ordinary latency samples')
+      expect(calls.length === before + 3 && calls.slice(before).every(call => call.provider === MOCK_PROVIDER && call.judge),
+        'model check must send three local session-free requests')
+      expect(calls[before]?.temperature === 0 && calls[before + 1]?.temperature === 0 && calls[before + 2]?.temperature === 0.4,
+        'model check must apply both sampling settings')
     } finally { check.dispose() }
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
       if (record !== null && typeof record === 'object') evidence.push({ ...record })
