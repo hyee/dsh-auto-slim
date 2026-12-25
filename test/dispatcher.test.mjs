@@ -13,8 +13,8 @@ import { createDispatcher } from '../lib/dispatcher.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
-import { displayPath, resolvePhysicalPath } from '../lib/path-identity.js'
-import { rolePrompt } from '../lib/roles.js'
+import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
+import { ROLE_IDS, rolePrompt } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
 const CWD = '/repo'
@@ -10459,6 +10459,136 @@ test('capacity queue: subagent/end is only a wake hint until the local admission
   assert.equal(env.events.total(), 0)
 })
 
+test('capacity queue: pending permit becoming visible on a real start re-pumps its parent queue at known limit 2', async (t) => {
+  let running = 0
+  const limit = 2
+  const gates = []
+  const toolsSeen = []
+  const progress = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500 },
+    host: {
+      capacity: () => ({ running, limit }),
+      start(spec, tools) {
+        tools.manual()
+        running += 1
+        const gate = deferred()
+        gates.push(gate)
+        toolsSeen.push(tools)
+        return { childId: spec.childId, name: spec.childId, result: gate.promise, async dispose() {} }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const executionA = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'First reserved startup.' }, undefined, EXEC_INFO.spawn('call-start-pump-a', 'root-start-pump'))
+  await waitFor(() => env.host.starts.length === 1 && toolsSeen.length === 1, 'first activation reserves a host slot')
+  await settle()
+  // The host probe already counts the reserved startup (running=1) while the
+  // dispatcher still holds one pending local permit. The second launch must
+  // queue rather than double-count or bypass that pending permit.
+  const executionB = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Second waits for start visibility.' }, undefined, EXEC_INFO.spawn('call-start-pump-b', 'root-start-pump'))
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'second ticket queued behind the pending permit')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1, 'the queued caller owns no registry lock')
+
+  // On a real host that counts reserved startup, max one child is active and
+  // the visible permit's pending hold must disappear. The same parent queue
+  // must be re-pumped immediately instead of waiting for a timeout or an end.
+  toolsSeen[0].startEvent()
+  await waitFor(() => env.host.starts.length === 2, 'real start re-pumps the parent queue without any end event')
+  assert.match(env.host.starts[1].prompt[0].text, /Second waits for start visibility\./)
+  assert.equal(progress.filter(event => event.stage === 'failed').length, 0)
+  assert.equal(progress.filter(event => event.stage === 'waiting').length, 1, 'the admitted waiter reported waiting exactly once')
+
+  toolsSeen[1].startEvent()
+  running -= 1
+  toolsSeen[0].endEvent('completed')
+  gates[0].resolve({ output: [{ type: 'text', text: 'first pump done' }], stopReason: 'completed' })
+  const first = await withTimeout(executionA, 'first pumped child completes')
+  assert.equal(first.status, 'completed')
+  running -= 1
+  toolsSeen[1].endEvent('completed')
+  gates[1].resolve({ output: [{ type: 'text', text: 'second pump done' }], stopReason: 'completed' })
+  const second = await withTimeout(executionB, 'second admitted child completes')
+  assert.equal(second.status, 'completed')
+  assert.equal(first.text, 'first pump done')
+  assert.equal(second.text, 'second pump done')
+  await settle()
+  assert.equal(env.events.total(), 0)
+})
+
+test('capacity queue: invalid start events never promote ending or released permits for local admission', async (t) => {
+  let running = 0
+  const limit = 1
+  const gates = []
+  const toolsSeen = []
+  const progress = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500 },
+    host: {
+      capacity: () => ({ running, limit }),
+      start(spec, tools) {
+        tools.manual()
+        running += 1
+        const gate = deferred()
+        gates.push(gate)
+        toolsSeen.push(tools)
+        return { childId: spec.childId, name: spec.childId, result: gate.promise, async dispose() {} }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const executionA = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Ends while local lock unwinds.' }, undefined, EXEC_INFO.spawn('call-ending-a', 'root-ending'))
+  await waitFor(() => env.host.starts.length === 1 && toolsSeen.length === 1, 'first child started')
+  await settle()
+  toolsSeen[0].startEvent()
+  await settle()
+  const executionB = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Must stay behind the ending permit.' }, undefined, EXEC_INFO.spawn('call-ending-b', 'root-ending'))
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'second ticket queued at limit 1')
+  assert.equal(env.host.starts.length, 1)
+
+  // The host end released the real slot, but the activation result is still
+  // pending, so the local permit is only ending and must keep blocking.
+  running = 0
+  toolsSeen[0].endEvent('completed')
+  await settle()
+  assert.equal(env.host.starts.length, 1, 'ending permit still blocks local admission')
+
+  // A stale start with another runId for the already-ended child is invalid
+  // and must not flip the ending permit back to visible. An unrelated real
+  // end then triggers another authoritative pump; only the ending permit can
+  // block it.
+  toolsSeen[0].startEvent({ runId: 'stale-invalid-run' })
+  env.events.emit('subagent/end', {
+    runId: 'external-unrelated', provider: 'spawn', parentSessionId: 'parent-1', id: 'external-unrelated', local: true, stopReason: 'completed',
+  })
+  await settle(15)
+  assert.equal(env.host.starts.length, 1, 'late start did not promote the ending permit')
+  assert.equal(progress.filter(event => event.stage === 'failed').length, 0)
+
+  // Only the real activation result unwinding releases the local permit. The
+  // injected stale start legitimately makes A's own terminal proof unverified;
+  // that must not change the capacity accounting this test observes.
+  gates[0].resolve({ output: [{ type: 'text', text: 'ending child done' }], stopReason: 'completed' })
+  await withTimeout(executionA, 'ending activation result unwinds and releases its local permit')
+  await waitFor(() => env.host.starts.length === 2, 'waiting ticket admitted only after local release')
+  assert.match(env.host.starts[1].prompt[0].text, /Must stay behind the ending permit\./)
+
+  toolsSeen[1].startEvent()
+  running -= 1
+  toolsSeen[1].endEvent('completed')
+  gates[1].resolve({ output: [{ type: 'text', text: 'final child done' }], stopReason: 'completed' })
+  const second = await withTimeout(executionB, 'final child completes')
+  assert.equal(second.status, 'completed')
+  assert.equal(second.text, 'final child done')
+  await settle()
+  assert.equal(env.events.total(), 0)
+})
+
 test('replay: same trusted call distinguishes pending, verified running, and terminal state without aborting or duplicating the original', async (t) => {
   const gate = deferred()
   let captured
@@ -10635,6 +10765,160 @@ test('request identity: synthesized per-step call ids stay distinct by committed
   assert.equal(env.host.starts.length, 6)
 })
 
+test('request identity: legacy pipeline stages include committed step for synthetic fallback call ids and keep opaque ids legacy', async (t) => {
+  let boundary = { kind: 'start', seq: 10 }
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        return { openTurnStartSeq: 1, lastStepStartSeq: boundary.kind === 'start' ? boundary.seq : null, lastStepBoundary: boundary, lastTurn: 1 }
+      },
+    },
+  }
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { pipeline: [{ role: 'explorer', prompt: 'Synthetic pipeline task.' }] }
+  const variants = [
+    { name: 'synthetic call id and root', info: step => ({ callId: 'call-0', rootCallId: 'call-0', toolStep: step }) },
+    { name: 'inner derived call id', info: step => ({ callId: 'call-0:ptc:2', rootCallId: 'opaque-root-inner', toolStep: step }) },
+    { name: 'synthetic rootCallId', info: step => ({ callId: 'opaque-call-rootvariant', rootCallId: 'call-7', toolStep: step }) },
+  ]
+  let stepSeq = 10
+  for (const variant of variants) {
+    boundary = { kind: 'start', seq: stepSeq }
+    const stepA = { id: variant.name + '-step-a' }
+    const stepB = { id: variant.name + '-step-b' }
+    const infoA = variant.info(stepA)
+    const infoB = variant.info(stepB)
+    const startsBefore = env.host.starts.length
+    const beginsBefore = ledger.begins.length
+    const first = await env.dispatcher.execute(parent, args, undefined, infoA)
+    assert.equal(first.status, 'completed', variant.name + ': ' + JSON.stringify(first))
+    const firstBegin = ledger.begins[beginsBefore]
+    assert.equal(firstBegin.stage, '0')
+    assert.equal(firstBegin.taskId, first.taskId)
+    assert.equal(env.host.starts.length, startsBefore + 1)
+
+    boundary = { kind: 'start', seq: stepSeq + 10 }
+    const second = await env.dispatcher.execute(parent, args, undefined, infoB)
+    assert.equal(second.status, 'completed', variant.name + ' different step: ' + JSON.stringify(second))
+    const secondBegin = ledger.begins[beginsBefore + 1]
+    assert.equal(secondBegin.stage, '0')
+    assert.notEqual(secondBegin.requestId, firstBegin.requestId, variant.name + ' must distinguish the committed step')
+    assert.notEqual(secondBegin.taskId, firstBegin.taskId, variant.name + ' must not merge logical tasks')
+    assert.equal(env.host.starts.length, startsBefore + 2)
+
+    const replay = await env.dispatcher.execute(parent, args, undefined, infoA)
+    assert.equal(replay.status, 'failed', variant.name + ' same step replay: ' + JSON.stringify(replay))
+    assert.equal(replay.code, 'TASK_DUPLICATE')
+    assert.equal(replay.taskId, first.taskId)
+    assert.equal(env.host.starts.length, startsBefore + 2, variant.name + ' replay started no fifth child')
+    const replayBegin = ledger.begins[beginsBefore + 2]
+    assert.equal(replayBegin.requestId, firstBegin.requestId)
+    assert.equal(replayBegin.taskId, firstBegin.taskId)
+    stepSeq += 100
+  }
+
+  // Opaque host call ids are not repeatable synthetic fallbacks: their
+  // historical request id stays exactly step-free for non-spawn stages.
+  boundary = { kind: 'start', seq: 5000 }
+  const opaqueBegins = ledger.begins.length
+  const opaqueArgs = { callId: 'opaque-call-id', rootCallId: 'opaque-root-id' }
+  const opaqueFirst = await env.dispatcher.execute(parent, args, undefined, { ...opaqueArgs, toolStep: { id: 'opaque-step-a' } })
+  assert.equal(opaqueFirst.status, 'completed')
+  const expectedRequestId = stableTaskId('dispatch-request', 'parent-1', 'opaque-root-id', 'opaque-call-id', '0')
+  assert.equal(ledger.begins[opaqueBegins].requestId, expectedRequestId, 'opaque non-fallback call ids preserve the legacy request id')
+  boundary = { kind: 'start', seq: 5010 }
+  const opaqueReplay = await env.dispatcher.execute(parent, args, undefined, { ...opaqueArgs, toolStep: { id: 'opaque-step-b' } })
+  assert.equal(opaqueReplay.status, 'failed')
+  assert.equal(opaqueReplay.code, 'TASK_DUPLICATE')
+  assert.equal(ledger.begins[opaqueBegins + 1].requestId, expectedRequestId)
+})
+
+test('request identity: continuation includes committed step for synthetic fallback call ids and fences same-step replay', async (t) => {
+  let boundary = { kind: 'start', seq: 10 }
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        return { openTurnStartSeq: 1, lastStepStartSeq: boundary.kind === 'start' ? boundary.seq : null, lastStepBoundary: boundary, lastTurn: 1 }
+      },
+    },
+  }
+  let continuationRuns = 0
+  let eventBus
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send(parentAgent, childId) {
+        continuationRuns += 1
+        eventBus.emit('subagent/start', {
+          runId: 'cont-synth-run-' + continuationRuns,
+          provider: 'spawn',
+          parentSessionId: parentAgent.session.id,
+          id: childId,
+          local: true,
+        })
+        return 'message-' + continuationRuns
+      },
+    },
+  })
+  eventBus = env.events
+  t.after(() => env.dispatcher.dispose())
+  const initial = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Initial full task.' })
+  assert.equal(initial.status, 'completed')
+  const childId = initial.childId
+  const step1 = { id: 'cont-synth-step-1' }
+  const step2 = { id: 'cont-synth-step-2' }
+  const info1 = { callId: 'call-9', rootCallId: 'call-9', toolStep: step1 }
+  const args = { role: 'fixer', childId, prompt: 'Synthetic continuation one.' }
+  const first = await env.dispatcher.execute(parent, args, undefined, info1)
+  assert.equal(first.status, 'accepted', JSON.stringify(first))
+  assert.equal(first.messageId, 'message-1')
+  const firstBegin = ledger.begins.at(-1)
+  assert.equal(firstBegin.stage, 'continue')
+  assert.equal(firstBegin.continuation, true)
+  assert.equal(firstBegin.requestId, stableTaskId('dispatch-request', 'parent-1', 'call-9', 'call-9', 'continue', 'seq:10'))
+  eventBus.emit('subagent/end', {
+    runId: 'cont-synth-run-1', provider: 'spawn', parentSessionId: 'parent-1', id: childId, local: true, stopReason: 'completed',
+  })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'first synthetic continuation settles')
+
+  boundary = { kind: 'start', seq: 20 }
+  const second = await env.dispatcher.execute(parent, { ...args, prompt: 'Synthetic continuation two.' }, undefined, { callId: 'call-9', rootCallId: 'call-9', toolStep: step2 })
+  assert.equal(second.status, 'accepted', JSON.stringify(second))
+  assert.equal(second.messageId, 'message-2')
+  const secondBegin = ledger.begins.at(-1)
+  assert.equal(secondBegin.stage, 'continue')
+  assert.equal(secondBegin.continuation, true)
+  assert.equal(secondBegin.taskId, firstBegin.taskId, 'continuations inherit the logical task id')
+  assert.notEqual(secondBegin.requestId, firstBegin.requestId, 'same synthetic fallback id on a new real step is a new request')
+  assert.equal(secondBegin.requestId, stableTaskId('dispatch-request', 'parent-1', 'call-9', 'call-9', 'continue', 'seq:20'))
+  eventBus.emit('subagent/end', {
+    runId: 'cont-synth-run-2', provider: 'spawn', parentSessionId: 'parent-1', id: childId, local: true, stopReason: 'completed',
+  })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'second synthetic continuation settles')
+
+  const replay = await env.dispatcher.execute(parent, args, undefined, info1)
+  assert.equal(replay.status, 'failed', JSON.stringify(replay))
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  const replayBegin = ledger.begins.at(-1)
+  assert.equal(replayBegin.requestId, firstBegin.requestId, 'the same-step continuation replay keeps the original request id')
+  assert.equal(replayBegin.taskId, firstBegin.taskId)
+  assert.equal(env.host.sends.length, 2)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, 'the fenced replay registered no live continuation lock')
+})
+
 test('replay metadata is bounded: after terminal eviction the durable ledger still fences the call and truthfully reports persisted terminal state', async (t) => {
   const ledger = createRecordingLedger(t)
   const env = environment({
@@ -10676,6 +10960,106 @@ test('replay metadata is bounded: after terminal eviction the durable ledger sti
   assert.equal(again.taskId, first.taskId)
   assert.equal(env.host.starts.length, 257)
   assert.equal(ledger.begins.length, 259)
+})
+
+test('durable replay fence: changed actor role after local eviction conflicts without a second activation while old same-role replay stays intact', async (t) => {
+  let boundary = { kind: 'start', seq: 10 }
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        return { openTurnStartSeq: 1, lastStepStartSeq: boundary.kind === 'start' ? boundary.seq : null, lastStepBoundary: boundary, lastTurn: 1 }
+      },
+    },
+  }
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    parent,
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      oracle: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+    ledger,
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', prompt: 'Role fence task.', description: 'role fence' }
+  const step = { id: 'role-fence-step' }
+  const info = { callId: 'call-role-fence', rootCallId: 'root-role-fence', toolStep: step }
+  const original = await env.dispatcher.execute(parent, args, undefined, info)
+  assert.equal(original.status, 'completed')
+  const originalTaskId = original.taskId
+  const originalBegin = ledger.begins[0]
+  assert.equal(originalBegin.taskId, originalTaskId)
+  assert.equal(originalBegin.role, 'explorer')
+  assert.equal(Array.isArray(originalBegin.identityTaskIds), true)
+  assert.equal(originalBegin.identityTaskIds.length, ROLE_IDS.length - 1, 'only the other bounded role-derived ids are fenced')
+  assert.equal(new Set(originalBegin.identityTaskIds).size, originalBegin.identityTaskIds.length)
+  assert.equal(originalBegin.identityTaskIds.includes(originalBegin.taskId), false)
+  assert.equal(originalBegin.identityTaskIds.every(id => typeof id === 'string' && id.length > 0), true)
+
+  // 256 newer terminal local recordings evict the original replay metadata.
+  for (let index = 1; index <= 256; index += 1) {
+    const result = await env.dispatcher.execute(parent, args, undefined, EXEC_INFO.spawn('call-role-evict-' + index, 'root-role-evict'))
+    assert.equal(result.status, 'completed')
+  }
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(ledger.begins.length, 257)
+  const observesBefore = ledger.observes.length
+  const claimsBefore = env.registry.calls.claim.length
+
+  const sameRole = await env.dispatcher.execute(parent, args, undefined, info)
+  assert.equal(sameRole.status, 'duplicate', JSON.stringify(sameRole))
+  assert.equal(sameRole.taskStatus, 'completed')
+  assert.equal(sameRole.code, 'TASK_DUPLICATE')
+  assert.equal(sameRole.ledgerState, 'succeeded')
+  assert.equal(sameRole.taskId, originalTaskId)
+  assert.equal(Object.hasOwn(sameRole, 'childId'), false)
+  assert.equal(env.host.starts.length, 257)
+
+  const changed = { ...args, role: 'oracle' }
+  const conflict = await env.dispatcher.execute(parent, changed, undefined, info)
+  assert.equal(conflict.status, 'failed', JSON.stringify(conflict))
+  assert.equal(conflict.code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(conflict.reason, 'payload-conflict')
+  assert.equal(conflict.field, 'callId')
+  assert.equal(conflict.taskId, originalTaskId, 'the original role-derived task is reported')
+  assert.equal(conflict.role, 'explorer')
+  assert.equal(Object.hasOwn(conflict, 'text'), false)
+  assert.equal(env.host.starts.length, 257, 'the changed role started no second child')
+  assert.equal(env.registry.calls.claim.length, claimsBefore)
+  assert.equal(ledger.observes.length, observesBefore, 'no second judge or attempt observation ran')
+  assert.equal(env.registry.calls.finish.at(-1).status, 'failed')
+  const conflictBegin = ledger.begins[258]
+  assert.equal(conflictBegin.role, 'oracle')
+  assert.notEqual(conflictBegin.taskId, originalTaskId)
+  assert.equal(conflictBegin.identityTaskIds.length, ROLE_IDS.length - 1)
+  assert.equal(conflictBegin.identityTaskIds.includes(originalTaskId), true, 'changed role fences across the original role-derived id')
+  assert.equal(conflictBegin.identityTaskIds.includes(conflictBegin.taskId), false)
+
+  // Repeating the conflicting role still conflicts: no local replay entry
+  // was cached for the refusal and no record was written under the new role.
+  const conflictAgain = await env.dispatcher.execute(parent, changed, undefined, info)
+  assert.equal(conflictAgain.status, 'failed')
+  assert.equal(conflictAgain.code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(conflictAgain.taskId, originalTaskId)
+  assert.equal(conflictAgain.role, 'explorer')
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(ledger.observes.length, observesBefore)
+  assert.equal(env.registry.calls.claim.length, claimsBefore)
+
+  // The older record remains authoritative and unchanged for its real role.
+  const oldAgain = await env.dispatcher.execute(parent, args, undefined, info)
+  assert.equal(oldAgain.status, 'duplicate')
+  assert.equal(oldAgain.taskStatus, 'completed')
+  assert.equal(oldAgain.ledgerState, 'succeeded')
+  assert.equal(oldAgain.taskId, originalTaskId)
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(env.registry.calls.claim.length, claimsBefore)
+  assert.equal(ledger.observes.length, observesBefore)
+  assert.equal(ledger.begins.length, 261)
+  await settle()
+  assert.equal(env.events.total(), 0)
 })
 
 test('durable-only replay maps ledger state without guessing current host activity', async () => {
@@ -11166,4 +11550,396 @@ test('explicit host ACTIVATION_LIMIT_REACHED is a no-fallback capacity refusal, 
   assert.equal(progress.length, 0)
   await settle()
   assert.equal(env.events.total(), 0)
+})
+
+test('dispatch pins the committed workingDirectory to scope reservation, launch and audit', async (t) => {
+  const liveCwd = '/workspace/live'
+  const parent = createParent({ cwd: '/workspace/stale' })
+  const lookups = []
+  parent.ctx = {
+    get(name) {
+      if (name !== 'workingDirectory') return undefined
+      return {
+        get(session) {
+          lookups.push(session)
+          return liveCwd
+        },
+      }
+    },
+  }
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: {
+      start(spec, tools) {
+        tools.toolCall('write', 'call-live-audit', JSON.stringify({ file_path: 'other/outside.js' }))
+        return settledActivation(spec.childId, 'pinned')
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+
+  const result = await env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Edit only the scoped source directory.',
+    description: 'live cwd pin',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(lookups, [parent.session], 'the scoped service reads this parent session once')
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve[0].cwd, liveCwd)
+  assert.equal(env.host.starts[0].cwd, liveCwd)
+  assert.equal(env.registry.calls.reserve[0].cwd, env.host.starts[0].cwd,
+    'the scope lock and launch use one absolute directory, not the stale header')
+  assert.deepEqual(result.scopeAudit.outOfScopePaths, [`${liveCwd}/other/outside.js`],
+    'scope audit resolves relative write targets from that same pinned directory')
+})
+
+test('a queued dispatch resolves the current working directory after admission and pins it to lock and launch', async (t) => {
+  let running = 1
+  let currentCwd = '/workspace/before'
+  const lookups = []
+  const progress = []
+  const parent = createParent({ cwd: '/workspace/stale' })
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: {
+      capacity: () => ({ running, limit: 1 }),
+      start(spec) {
+        return settledActivation(spec.childId, 'queued-pinned')
+      },
+    },
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 1000 },
+  })
+  env.ctx.workingDirectory = {
+    get(session) {
+      lookups.push(session)
+      return currentCwd
+    },
+  }
+  t.after(() => env.dispatcher.dispose())
+
+  const pending = env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Wait for capacity, then edit only src.',
+    description: 'queued cwd refresh',
+    scope: ['src'],
+  })
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'dispatch entered the capacity queue')
+  assert.equal(lookups.length, 0, 'no cwd snapshot is read or pinned before admission')
+  assert.equal(env.registry.calls.reserve.length, 0, 'waiting owns no scope lock')
+  assert.equal(env.host.starts.length, 0)
+
+  // The session switches directories while this launch is queued.
+  currentCwd = '/workspace/after'
+  running = 0
+  env.events.emit('subagent/end', {
+    runId: 'external-freed-slot',
+    provider: 'spawn',
+    parentSessionId: parent.session.id,
+    id: 'external-child',
+    local: true,
+    stopReason: 'completed',
+  })
+
+  const result = await withTimeout(pending, 'queued cwd dispatch')
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(lookups, [parent.session], 'the plugin ctx fallback supplies the committed directory once')
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve[0].cwd, currentCwd)
+  assert.equal(env.host.starts[0].cwd, currentCwd)
+  assert.equal(env.registry.calls.reserve[0].cwd, env.host.starts[0].cwd,
+    'a queued session switch updates the lock and launch together')
+})
+
+test('fallback reservations, launches and scope audit reuse the same pinned live cwd', async (t) => {
+  const liveCwd = '/workspace/live'
+  const parent = createParent({ cwd: '/workspace/stale' })
+  parent.ctx = { workingDirectory: { get: () => liveCwd } }
+  const env = environment({
+    parent,
+    config: makeConfig({
+      fixer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    host: {
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') {
+          throw Object.assign(new Error('first route refused before a child existed'), {
+            name: 'SubagentError', code: 'MODEL_UNAVAILABLE',
+          })
+        }
+        tools.toolCall('write', 'call-fallback-audit', JSON.stringify({ file_path: 'other/outside.js' }))
+        return settledActivation(spec.childId, 'fallback-pinned')
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+
+  const result = await env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Use the fallback route without changing the cwd.',
+    description: 'pinned fallback',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'fallback-pinned')
+  assert.deepEqual(env.host.starts.map(spec => spec.agentOptions.model), ['m1', 'm2'])
+  assert.deepEqual(env.host.starts.map(spec => spec.cwd), [liveCwd, liveCwd])
+  assert.deepEqual(env.registry.calls.reserve.map(input => input.cwd), [liveCwd, liveCwd])
+  assert.deepEqual(result.scopeAudit.outOfScopePaths, [`${liveCwd}/other/outside.js`])
+})
+
+test('unreadable, malformed or absent cwd fails closed before reservation, judge or start', async (t) => {
+  const cases = [
+    {
+      label: 'throwing live workingDirectory.get',
+      configure(parent) {
+        parent.ctx = { workingDirectory: { get() { throw new Error('working directory store unavailable') } } }
+      },
+    },
+    {
+      label: 'non-absolute live workingDirectory.get result',
+      configure(parent) {
+        parent.ctx = { workingDirectory: { get: () => 'relative/work' } }
+      },
+    },
+    {
+      label: 'malformed present workingDirectory service',
+      configure(parent) {
+        parent.ctx = { workingDirectory: { get: 'not-a-function' } }
+      },
+    },
+    {
+      label: 'invalid header cwd without a service',
+      configure(parent) {
+        parent.session.header.cwd = 'relative/work'
+      },
+    },
+    {
+      label: 'missing header cwd for a declared scope',
+      configure(parent) {
+        delete parent.session.header.cwd
+      },
+    },
+    {
+      label: 'malformed null header without a service',
+      configure(parent) {
+        parent.session.header = null
+      },
+    },
+  ]
+  for (const variant of cases) {
+    const parent = createParent({ cwd: '/workspace/valid-header' })
+    variant.configure(parent)
+    const progress = []
+    const env = environment({
+      parent,
+      config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      onProgress: event => progress.push(event),
+    })
+    try {
+      const result = await env.dispatcher.execute(parent, {
+        role: 'fixer',
+        prompt: `Refuse cwd: ${variant.label}`,
+        scope: ['src'],
+      })
+      assert.equal(result.status, 'failed', variant.label)
+      assert.equal(result.code, 'INVALID_PARENT', variant.label)
+      assert.equal(result.field, 'cwd', variant.label)
+      assert.match(result.nextAction, /working directory/i, variant.label)
+      assert.equal(env.registry.calls.reserve.length, 0, variant.label)
+      assert.equal(env.registry.calls.claim.length, 0, variant.label)
+      assert.equal(env.host.starts.length, 0, variant.label)
+      assert.equal(env.llm.catalogCalls.length, 0, variant.label)
+      assert.equal(env.llm.configCalls.length, 0, variant.label)
+      assert.equal(progress.some(event => event.stage === 'failed' && event.reasonCode === 'INVALID_PARENT'), true, variant.label)
+    } finally {
+      await env.dispatcher.dispose()
+    }
+  }
+})
+
+test('pipeline stage with an unreadable cwd refuses before the first reservation or launch', async (t) => {
+  const parent = createParent({ cwd: '/workspace/valid-header' })
+  parent.ctx = { workingDirectory: { get: () => null } }
+  const progress = []
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => progress.push(event),
+  })
+  t.after(() => env.dispatcher.dispose())
+
+  const result = await env.dispatcher.execute(parent, {
+    pipeline: [{ role: 'fixer', prompt: 'Edit only the scoped source directory.' }],
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'INVALID_PARENT')
+  assert.equal(env.registry.calls.reserve.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.llm.catalogCalls.length, 0)
+  assert.equal(progress.some(event => event.stage === 'failed' && event.reasonCode === 'INVALID_PARENT'), true)
+})
+
+test('legacy unscoped dispatch without a service or header cwd keeps the pinned process-cwd fallback', async (t) => {
+  const parent = createParent({ cwd: '/workspace/stale' })
+  delete parent.session.header.cwd
+  const expectedCwd = makeCwd(process.cwd()).path
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+  })
+  t.after(() => env.dispatcher.dispose())
+
+  const result = await env.dispatcher.execute(parent, {
+    role: 'explorer',
+    prompt: 'Read-only unscoped legacy launch.',
+  })
+
+  assert.equal(result.status, 'completed')
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve[0].cwd, expectedCwd)
+  assert.equal(env.host.starts[0].cwd, expectedCwd)
+})
+
+test('scope overlap returns structured SCOPE_CONFLICT without foreign ownership or judge/start work', async (t) => {
+  const cwd = '/workspace/live'
+  const parent = createParent({ cwd })
+  const progress = []
+  const env = environment({
+    parent,
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => progress.push(event),
+  })
+  t.after(() => env.dispatcher.dispose())
+  const active = env.registry.inner.reserve({
+    parentId: 'foreign-parent',
+    role: 'designer',
+    prompt: 'foreign private prompt',
+    scope: ['src'],
+    cwd,
+  })
+  t.after(() => active.finish('completed'))
+  env.registry.inner.claim('foreign-child-private', {
+    parentId: 'foreign-parent',
+    role: 'designer',
+    selection: { provider: 'p', model: 'foreign-model' },
+    taskId: active.id,
+  })
+
+  const result = await env.dispatcher.execute(parent, {
+    role: 'fixer',
+    prompt: 'Overlapping edit must be refused before any judge or child.',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SCOPE_CONFLICT')
+  assert.equal(result.field, 'scope')
+  assert.equal(typeof result.nextAction, 'string')
+  assert.match(result.nextAction, /finish/i)
+  assert.match(result.nextAction, /scope/i)
+  const publicResult = JSON.stringify(result)
+  for (const secret of [active.id, 'designer', 'foreign-parent', 'foreign-child-private', 'foreign private prompt', 'foreign-model']) {
+    assert.equal(publicResult.includes(secret), false, `raw foreign ownership leaked: ${secret}`)
+  }
+  assert.equal(env.registry.calls.reserve.length, 1, 'the registry was consulted and refused')
+  assert.equal(env.registry.calls.claim.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.llm.catalogCalls.length, 0)
+  assert.equal(env.llm.configCalls.length, 0)
+  assert.deepEqual(progress.filter(event => event.stage === 'failed').map(event => event.reasonCode), ['SCOPE_CONFLICT'])
+})
+
+test('continuation scope overlap returns sanitized structured SCOPE_CONFLICT without foreign ownership leakage', async (t) => {
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+  })
+  t.after(() => env.dispatcher.dispose())
+  const childId = 'child-cont-scope-owned'
+  seedEndedChild(env.registry, {
+    childId,
+    role: 'fixer',
+    selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+    scope: ['src/owned'],
+    prompt: 'owned original task',
+  })
+  const active = env.registry.inner.reserve({
+    parentId: 'foreign-parent',
+    role: 'designer',
+    prompt: 'foreign private continuation prompt',
+    scope: ['src/owned/deep/foreign-private-target'],
+    cwd: CWD,
+  })
+  t.after(() => active.finish('completed'))
+  env.registry.inner.claim('foreign-child-private', {
+    parentId: 'foreign-parent',
+    role: 'designer',
+    selection: { provider: 'p', model: 'foreign-model' },
+    taskId: active.id,
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Increment requesting a scope that overlaps the foreign lease.',
+    scope: ['src/owned/deep'],
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'SCOPE_CONFLICT')
+  assert.equal(result.field, 'scope')
+  assert.equal(result.role, 'fixer')
+  assert.equal(result.childId, childId)
+  assert.equal(result.taskId, env.registry.inner.lookup(childId).taskId)
+  assert.equal(typeof result.nextAction, 'string')
+  assert.match(result.nextAction, /finish/i)
+  assert.match(result.nextAction, /scope/i)
+  const publicResult = JSON.stringify(result)
+  for (const secret of [
+    active.id, 'designer', 'foreign-parent', 'foreign-child-private',
+    'foreign private continuation prompt', 'foreign-model', 'foreign-private-target',
+  ]) {
+    assert.equal(publicResult.includes(secret), false, `raw foreign ownership leaked: ${secret}`)
+  }
+  assert.equal(env.registry.calls.resume.length, 1, 'the registry was consulted and refused')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.host.starts.length, 0)
+})
+
+test('genuine registry reservation exceptions remain REGISTRY_RESERVE_FAILED', async (t) => {
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+  })
+  t.after(() => env.dispatcher.dispose())
+  env.registry.reserveWithStatus = () => {
+    throw Object.assign(new Error('registry storage offline'), { code: 'ESTORAGE' })
+  }
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Registry exception must not masquerade as a scope conflict.',
+    scope: ['src'],
+  })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'REGISTRY_RESERVE_FAILED')
+  assert.equal(Object.hasOwn(result, 'field'), false)
+  assert.match(result.message, /task reservation failed: registry storage offline/)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.llm.catalogCalls.length, 0)
 })

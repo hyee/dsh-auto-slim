@@ -2259,3 +2259,233 @@ test('a ledger dispatch refusal with unconfirmed disposal retains the seat claim
   assert.equal(env.events.total(), 0)
   assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
 })
+
+// ── synthetic host call ids anchor the real model step ─────────────────────
+
+test('council replay identity: synthetic fallback ids use the anchored host step while opaque and stepless ids stay legacy', async () => {
+  let boundary = { kind: 'start', seq: 10 }
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        return {
+          openTurnStartSeq: 1,
+          lastStepStartSeq: boundary.kind === 'start' ? boundary.seq : null,
+          lastStepBoundary: boundary,
+          lastTurn: 1,
+        }
+      },
+    },
+  }
+  const begins = []
+  const env = createEnvironment({
+    parent,
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    createLedger: true,
+    collectEvents: true,
+    wrapLedger: real => ({
+      beginAttempt(input) {
+        begins.push(input)
+        return real.beginAttempt(input)
+      },
+      observe(input) {
+        return real.observe(input)
+      },
+      close: () => real.close(),
+      get mode() {
+        return real.mode
+      },
+    }),
+    host: {
+      start(spec) {
+        return settledActivation(
+          spec.childId,
+          spec.prompt[0].text.includes('Council seat') ? 'SEAT' : 'SYNTH',
+        )
+      },
+    },
+  })
+  assert.equal(env.ledger.mode, 'memory')
+  const args = { question: 'same synthetic host id on distinct steps' }
+  try {
+    const variants = [
+      { name: 'native fallback', ids: { callId: 'call-0', rootCallId: 'call-0' } },
+      { name: 'PTC inner derivation', ids: { callId: 'call-0:ptc:2', rootCallId: 'call-0' } },
+      { name: 'synthetic root', ids: { callId: 'opaque-call-rootvariant', rootCallId: 'call-7' } },
+    ]
+    let seq = 10
+    for (const variant of variants) {
+      boundary = { kind: 'start', seq }
+      const stepA = { id: `${variant.name}-a` }
+      const stepB = { id: `${variant.name}-b` }
+      const startsBefore = env.host.starts.length
+      const beginsBefore = begins.length
+      const first = await env.council.execute(parent, args, undefined, { ...variant.ids, toolStep: stepA })
+      assert.equal(first.status, 'completed', `${variant.name}: ${JSON.stringify(first)}`)
+      assert.equal(first.text, 'SYNTH')
+      assert.equal(first.councilRunId, stableTaskId('council-run', 'parent-1', variant.ids.callId, `seq:${seq}`))
+      const firstBegins = begins.slice(beginsBefore)
+      assert.equal(firstBegins.length, 3)
+      const firstRequestId = stableTaskId('council-request', 'parent-1', variant.ids.callId, `seq:${seq}`)
+      assert.equal(firstBegins.every(input => input.requestId === firstRequestId), true)
+      assert.notEqual(firstRequestId, variant.ids.callId)
+      assert.equal(firstBegins.every(input => input.councilRunId === first.councilRunId), true)
+      assert.equal(env.host.starts.length, startsBefore + 3)
+
+      boundary = { kind: 'start', seq: seq + 10 }
+      const second = await env.council.execute(parent, args, undefined, { ...variant.ids, toolStep: stepB })
+      assert.equal(second.status, 'completed', `${variant.name} distinct step: ${JSON.stringify(second)}`)
+      assert.notEqual(second.councilRunId, first.councilRunId)
+      const secondBegins = begins.slice(beginsBefore + 3)
+      assert.equal(secondBegins.length, 3)
+      assert.equal(secondBegins.every(input => input.requestId === stableTaskId('council-request', 'parent-1', variant.ids.callId, `seq:${seq + 10}`)), true)
+      assert.equal(secondBegins.every(input => input.requestId !== firstRequestId), true)
+      assert.equal(secondBegins.some(input => firstBegins.some(other => other.taskId === input.taskId)), false)
+      assert.equal(env.host.starts.length, startsBefore + 6)
+
+      // The exact same observed ToolStep object keeps its first anchored
+      // identity even after the committed boundary moved on: replay is fenced.
+      boundary = { kind: 'start', seq: seq + 77 }
+      const replay = await env.council.execute(parent, args, undefined, { ...variant.ids, toolStep: stepA })
+      assert.equal(replay.status, 'failed', `${variant.name} replay: ${JSON.stringify(replay)}`)
+      assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
+      assert.equal(replay.duplicate, true)
+      assert.equal(replay.councilRunId, first.councilRunId)
+      assert.equal(env.host.starts.length, startsBefore + 6)
+      const replayBegins = begins.slice(beginsBefore + 6)
+      assert.equal(replayBegins.length, 1, 'the fenced first seat refuses at the ledger before later seats')
+      assert.equal(replayBegins[0].taskId, firstBegins[0].taskId)
+      assert.equal(replayBegins[0].requestId, firstRequestId)
+      seq += 100
+    }
+
+    // Opaque provider trace ids are not repeatable synthetic fallbacks: their
+    // historical ids stay step-free even with a supplied host step.
+    boundary = { kind: 'start', seq: 5000 }
+    const opaqueArgs = { callId: 'opaque-call-id', rootCallId: 'opaque-root-id' }
+    const opaqueStarts = env.host.starts.length
+    const opaqueBegins = begins.length
+    const opaqueFirst = await env.council.execute(parent, args, undefined, { ...opaqueArgs, toolStep: { id: 'opaque-step-a' } })
+    assert.equal(opaqueFirst.status, 'completed')
+    assert.equal(opaqueFirst.councilRunId, stableTaskId('council-run', 'parent-1', 'opaque-call-id'))
+    assert.equal(begins[opaqueBegins].requestId, 'opaque-call-id')
+    assert.equal(env.host.starts.length, opaqueStarts + 3)
+    boundary = { kind: 'start', seq: 5010 }
+    const opaqueReplay = await env.council.execute(parent, args, undefined, { ...opaqueArgs, toolStep: { id: 'opaque-step-b' } })
+    assert.equal(opaqueReplay.status, 'failed')
+    assert.equal(opaqueReplay.code, 'COUNCIL_DUPLICATE_REQUEST')
+    assert.equal(opaqueReplay.councilRunId, opaqueFirst.councilRunId)
+    assert.equal(env.host.starts.length, opaqueStarts + 3)
+
+    // A synthetic fallback id without any host step keeps the legacy run id
+    // and still fences its own replay exactly as before.
+    boundary = { kind: 'start', seq: 6000 }
+    const steplessArgs = { callId: 'call-55', rootCallId: 'call-55' }
+    const steplessStarts = env.host.starts.length
+    const steplessBegins = begins.length
+    const steplessFirst = await env.council.execute(parent, args, undefined, steplessArgs)
+    assert.equal(steplessFirst.status, 'completed')
+    assert.equal(steplessFirst.councilRunId, stableTaskId('council-run', 'parent-1', 'call-55'))
+    assert.equal(begins[steplessBegins].requestId, 'call-55')
+    assert.equal(env.host.starts.length, steplessStarts + 3)
+    const steplessReplay = await env.council.execute(parent, args, undefined, steplessArgs)
+    assert.equal(steplessReplay.status, 'failed')
+    assert.equal(steplessReplay.code, 'COUNCIL_DUPLICATE_REQUEST')
+    assert.equal(steplessReplay.councilRunId, steplessFirst.councilRunId)
+    assert.equal(env.host.starts.length, steplessStarts + 3)
+  } finally {
+    await env.ledger.close()
+  }
+})
+
+test('council step identity falls back per actual host ToolStep when no valid open model step is committed', async () => {
+  let boundary = { kind: 'end', seq: 30 }
+  let projectionError = false
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        if (projectionError) throw new Error('projection unavailable')
+        return { openTurnStartSeq: null, lastStepStartSeq: null, lastStepBoundary: boundary, lastTurn: 1 }
+      },
+    },
+  }
+  const begins = []
+  const env = createEnvironment({
+    parent,
+    config: councilSnapshot({ useMain: false, seats: { gamma: seat({ enabled: false }) } }),
+    createLedger: true,
+    wrapLedger: real => ({
+      beginAttempt(input) {
+        begins.push(input)
+        return real.beginAttempt(input)
+      },
+      observe(input) {
+        return real.observe(input)
+      },
+      close: () => real.close(),
+      get mode() {
+        return real.mode
+      },
+    }),
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, spec.prompt[0].text.includes('Council seat') ? 'SEAT' : 'SYNTH')
+      },
+    },
+  })
+  const args = { question: 'fallback step anchoring' }
+  const stepA = { id: 'fallback-a' }
+  const stepB = { id: 'fallback-b' }
+  const stepC = { id: 'fallback-c' }
+  const stepD = { id: 'fallback-d' }
+  try {
+    const first = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepA })
+    assert.equal(first.status, 'completed')
+    assert.equal(first.councilRunId, stableTaskId('council-run', 'parent-1', 'call-0', 'local:1'))
+    assert.equal(begins[0].requestId, stableTaskId('council-request', 'parent-1', 'call-0', 'local:1'))
+    assert.equal(env.host.starts.length, 3)
+
+    // A distinct actual step object gets its own local identity even under
+    // the same repeatable synthetic call id and closed/absent boundary.
+    const second = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepB })
+    assert.equal(second.status, 'completed')
+    assert.equal(second.councilRunId, stableTaskId('council-run', 'parent-1', 'call-0', 'local:2'))
+    assert.notEqual(second.councilRunId, first.councilRunId)
+    assert.equal(begins[3].requestId, stableTaskId('council-request', 'parent-1', 'call-0', 'local:2'))
+    assert.equal(env.host.starts.length, 6)
+
+    // The exact step object is cached in the WeakMap: replay still fences.
+    const replay = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepA })
+    assert.equal(replay.status, 'failed')
+    assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
+    assert.equal(replay.councilRunId, first.councilRunId)
+    const replayBegin = begins.at(-1)
+    assert.equal(replayBegin.requestId, begins[0].requestId)
+    assert.equal(replayBegin.taskId, begins[0].taskId)
+    assert.equal(env.host.starts.length, 6)
+
+    // An invalid/negative seq or a throwing host projection is never trusted
+    // as a committed step boundary; each actual step still gets a safe token.
+    boundary = { kind: 'start', seq: -1 }
+    const third = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepC })
+    assert.equal(third.status, 'completed')
+    assert.equal(third.councilRunId, stableTaskId('council-run', 'parent-1', 'call-0', 'local:3'))
+    assert.equal(env.host.starts.length, 9)
+
+    projectionError = true
+    boundary = { kind: 'start', seq: 40 }
+    const fourth = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepD })
+    assert.equal(fourth.status, 'completed')
+    assert.equal(fourth.councilRunId, stableTaskId('council-run', 'parent-1', 'call-0', 'local:4'))
+    assert.notEqual(fourth.councilRunId, third.councilRunId)
+    assert.equal(env.host.starts.length, 12)
+  } finally {
+    await env.ledger.close()
+  }
+})

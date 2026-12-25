@@ -3,8 +3,11 @@
 // Pipe ONE private loopback login URL on stdin; never pass it in argv.
 // This visits only a freshly created blank session. It never opens a history
 // row, sends a prompt, writes auto-slim state, or saves a profile, trace,
-// screenshot or log. Data-populated progress/usage UI needs an active session
-// and is deliberately not exercised here.
+// screenshot or log. The progress dock was intentionally removed, so this
+// check asserts it is absent and never polled; data-populated Token usage or
+// settings UI and host conversation history need an active session/profile and
+// are deliberately not exercised here. One manual read-only progress API GET
+// and bundle markers only prove endpoint/bundle facts, not a rendered UI.
 import { check, hero, loginURL, launchProbe, openBlankSession, origin } from './probe-menu-browser.mjs'
 
 const progressEndpoint = '/api/dsh-auto-slim/progress'
@@ -12,7 +15,7 @@ const usageEndpoint = '/api/dsh-auto-slim/usage'
 const apiPrefix = '/api/dsh-auto-slim/'
 const dockSlot = '[data-slot="conversation.input.dock"]'
 const viewSlot = '[data-slot="conversation.view"]'
-const progress = `${dockSlot} [data-auto-slim-progress]`
+const progress = '[data-auto-slim-progress]'
 const progressRows = `${progress} [data-role][data-stage]`
 const usage = `${viewSlot} [data-auto-slim-usage]`
 const coverage = `${viewSlot} [data-auto-slim-coverage]`
@@ -47,9 +50,10 @@ const report = {
   bundle: false,
   bundleProgress: false,
   bundleUsage: false,
+  bundleSettings: false,
   progressUiObserved: false,
   usageUiObserved: false,
-  limits: 'blank hero has no conversation.view or Token page and no data-bearing progress; the dock entry is mounted without data, while bundle markers prove code presence, not a data-populated UI',
+  limits: 'blank hero has no conversation.view or Token page and no data-bearing snapshot; the Auto Slim progress dock is removed (no entry, progress nodes, polling or queued/delivered receipt UI), host conversation history is host-rendered and not exercised on a blank session, while bundle markers prove settings/usage code presence and progress-dock absence, not a data-populated UI; the progress endpoint is checked only by one manual read-only GET',
 }
 
 async function diagnostics(page) {
@@ -67,8 +71,9 @@ async function probe(page, url) {
   let target
   let manual = false
 
-  // The page may talk only to the target loopback host. Auto-slim reads are
-  // limited to one GET for the fresh blank session after its id is known.
+  // The page may talk only to the target loopback host. With the dock removed
+  // the client must not poll: the only allowed auto-slim read is the explicit
+  // probe GET below for the fresh blank session, after its id is known.
   await context.routeWebSocket(u => {
     if (u.origin === 'ws://127.0.0.1:4080') return false
     report.blockedOrigin++
@@ -126,7 +131,7 @@ async function probe(page, url) {
   report.coverageMounted = await page.locator(coverage).count()
   report.councilMounted = await page.locator(council).count()
 
-  // The UI intentionally does not poll a blank session, so issue the real
+  // The UI never polls progress after the dock removal, so issue the one real
   // read-only request here with the page's own authenticated fetch.
   report.stage = 'real-api'
   manual = true
@@ -164,8 +169,9 @@ async function probe(page, url) {
   report.apiEmpty = api.empty
   check(report.apiStatus === 200 && report.apiJson && report.apiIdentity && report.apiEmpty)
 
-  // A blank hero cannot mount the data UI. Confirm the browser received a
-  // bundle that carries the newly added selectors, without claiming it rendered.
+  // A blank hero cannot mount the data UI. Confirm the browser received the
+  // current bundle: settings/usage markers are present and the removed progress
+  // dock marker is gone, without claiming anything rendered.
   report.stage = 'bundle'
   const bundle = await page.evaluate(async () => {
     const inspect = async (url) => {
@@ -175,7 +181,11 @@ async function probe(page, url) {
         const response = await fetch(absolute.href, { credentials: 'same-origin', cache: 'no-store' })
         if (!response.ok) return null
         const text = await response.text()
-        return { progress: text.includes('data-auto-slim-progress'), usage: text.includes('data-auto-slim-usage') }
+        return {
+          progress: text.includes('data-auto-slim-progress'),
+          usage: text.includes('data-auto-slim-usage'),
+          settings: text.includes('data-auto-slim-model-check') && text.includes('data-auto-slim-help'),
+        }
       } catch {
         return null
       }
@@ -194,18 +204,20 @@ async function probe(page, url) {
       const hit = await inspect(script.src)
       if (hit) return { located: true, ...hit }
     }
-    return { located: false, progress: false, usage: false }
+    return { located: false, progress: false, usage: false, settings: false }
   })
   report.bundle = bundle.located
   report.bundleProgress = bundle.progress
   report.bundleUsage = bundle.usage
+  report.bundleSettings = bundle.settings
 
   report.stage = 'final-blank'
   check(await id() === session)
   report.stage = 'checks'
   check(report.blank)
-  check(report.dockSlot > 0)
-  check(report.dockEntry > 0)
+  // The host may omit an empty composer slot entirely; either way no Auto Slim
+  // entry or progress node may be mounted.
+  check(report.dockEntry === 0)
   check(report.progressMounted === 0)
   check(report.progressRows === 0)
   check(report.tokenTab === 0)
@@ -216,8 +228,10 @@ async function probe(page, url) {
   check(report.usageGets === 0)
   check(report.blockedProgress === 0)
   check(report.blockedWrites === 0)
+  check(report.autoProgress === 0)
   check(report.manualProgress === 1)
-  check(report.bundle && report.bundleProgress && report.bundleUsage)
+  check(report.progressGets === 1)
+  check(report.bundle && !report.bundleProgress && report.bundleUsage && report.bundleSettings)
   check(report.apiStatus === 200 && report.apiJson && report.apiIdentity && report.apiEmpty)
 }
 

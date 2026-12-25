@@ -6,6 +6,9 @@
 // dispatcher/council implementations keep this independent of a real DSH host
 // or Agent.
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve as resolvePath } from 'node:path'
 import test from 'node:test'
 import {
   CHILD_DENY_TOOLS,
@@ -26,6 +29,7 @@ import {
   mountOrchestrator,
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
+import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
   DELEGATION_FEEDBACK_NOTICE_PREFIX,
@@ -91,6 +95,7 @@ function createHarness(options = {}) {
   const defineToolCalls = []
   const conflictCalls = []
   const dispatcherCalls = []
+  const occupancyCalls = []
   const lookupCalls = []
   const storeState = { config: options.config ?? makeConfig(), reads: 0, error: undefined }
   const subagentNames = new Map()
@@ -115,6 +120,14 @@ function createHarness(options = {}) {
       return lookupFn(id)
     },
     guard: registryGuard,
+    ...(typeof options.inspectWorkspaceOccupancy === 'function'
+      ? {
+          inspectWorkspaceOccupancy(input) {
+            occupancyCalls.push(input)
+            return options.inspectWorkspaceOccupancy(input)
+          },
+        }
+      : {}),
   }
 
   const store = {
@@ -512,6 +525,7 @@ function createHarness(options = {}) {
     defineToolCalls,
     conflictCalls,
     dispatcherCalls,
+    occupancyCalls,
     lookupCalls,
     registry,
     registryGuard,
@@ -576,12 +590,19 @@ function slimDelegateTool(h, handle) {
   return registration?.tool
 }
 
+function workspaceStatusTool(h, handle) {
+  const registration = h.activeTools(handle).find(entry => entry.tool.name === WORKSPACE_STATUS_TOOL_NAME)
+  return registration?.tool
+}
+
 test('mounts lazily: no startup config read or conflict scan, but wires the guard and listeners', () => {
   const h = createHarness()
   assert.equal(h.reads(), 0)
   assert.equal(h.conflictCalls.length, 0)
   assert.equal(h.lookupCalls.length, 0)
-  assert.deepEqual(h.defineToolCalls.map(definition => definition.name), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME])
+  assert.deepEqual(h.defineToolCalls.map(definition => definition.name), [
+    ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
+  ])
   assert.equal(h.globalActiveGuards().length, 1)
   assert.equal(typeof h.globalActiveGuards()[0].fn, 'function')
   assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/inbox/claimed', 'loader/volatile-update', 'session/event', 'tools/change', 'tools/result'])
@@ -671,12 +692,30 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.deepEqual(definition.output.schema, { type: 'json' })
   assert.equal(typeof definition.output.render, 'function')
 
+  const statusDefinition = h.defineToolCalls.find(call => call.name === WORKSPACE_STATUS_TOOL_NAME)
+  assert.ok(statusDefinition, 'the read-only workspace status entry is defined once')
+  assert.deepEqual(Object.keys(statusDefinition.parameters), ['paths'])
+  assert.equal(statusDefinition.parameters.paths.type, 'array')
+  assert.deepEqual(statusDefinition.parameters.paths.items, { type: 'string' })
+  assert.equal(statusDefinition.parameters.paths.required, undefined)
+  assert.deepEqual(statusDefinition.output.schema, { type: 'json' })
+  assert.equal(typeof statusDefinition.output.render, 'function')
+  assert.equal(typeof statusDefinition.execute, 'function')
+  assert.match(statusDefinition.description, /read-only/i)
+  assert.match(statusDefinition.description, /verified local session workspace/i)
+  assert.match(statusDefinition.description, /occupancy/i)
+  assert.match(statusDefinition.description, /does not grant or change permissions/i)
+
   const root = createRoot(h)
   assert.deepEqual(h.conflictCalls, [DEFAULT_HOST_TOOLS])
   assert.equal(h.lookupCalls.includes('root-1'), true)
   const tool = orchestratorTool(h, root)
   assert.ok(tool)
   assert.equal(tool, definition)
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
+  )
   assert.deepEqual(h.activeRestrictions(root), [{ deny: [...SPAWN_MASK_TOOLS] }])
 
   const sections = h.activeSections(root)
@@ -690,8 +729,321 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(text, /`orchestrator`/)
   assert.match(text, /`explorer`/)
   assert.match(text, /`librarian`/)
+  assert.match(text, /Workspace status \(optional, read-only\): call `slim_auto_workspace_status` with optional `paths`/)
+  assert.match(text, /does not satisfy the aggressive-delegation handoff/)
   assert.equal(h.activeGuards(root).length, 0)
   assert.equal(h.warnings.length, 0)
+})
+
+test('workspace status mounts on native and PTC roots with verified route-specific guidance and reversible lifecycle', () => {
+  for (const ptc of [false, true]) {
+    const h = createHarness()
+    const root = createRoot(h, ptc ? 'status-root-ptc' : 'status-root-native', { ptc })
+    assert.deepEqual(
+      h.activeTools(root).map(entry => entry.tool.name).sort(),
+      [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
+    )
+    const statusTool = workspaceStatusTool(h, root)
+    assert.ok(statusTool)
+    assert.equal(statusTool.name, WORKSPACE_STATUS_TOOL_NAME)
+    assert.equal(h.defineToolCalls.filter(call => call.name === WORKSPACE_STATUS_TOOL_NAME).length, 1)
+    const visibleNames = root.agent.ctx.tools.getAll(root.agent).map(entry => entry.name)
+    if (ptc) {
+      assert.deepEqual(visibleNames, ['run_code'])
+      assert.equal(root.state.ptcRoot.bindings(root.agent).some(entry => entry.name === WORKSPACE_STATUS_TOOL_NAME), true)
+    } else {
+      assert.equal(visibleNames.includes(WORKSPACE_STATUS_TOOL_NAME), true)
+    }
+    const section = h.activeSections(root)
+      .map(entry => entry.definition)
+      .find(definition => definition.name === 'auto-slim:delegation')
+    assert.ok(section)
+    const text = section.text()
+    if (ptc) {
+      assert.match(text, /PTC transport:/)
+      assert.match(text, /inside \`run_code\`, call \`tools\.slim_auto_workspace_status\` with optional \`paths\`/)
+      assert.doesNotMatch(text, /read-only\): call \`slim_auto_workspace_status\`/)
+    } else {
+      assert.match(text, /Workspace status \(optional, read-only\): call \`slim_auto_workspace_status\` with optional \`paths\`/)
+      assert.doesNotMatch(text, /tools\.slim_auto_workspace_status/)
+    }
+    assert.match(text, /does not satisfy the aggressive-delegation handoff/)
+    assert.match(text, /unavailable or truncated output is not evidence of a clean worktree/)
+
+    h.setConfig(makeConfig({ enabled: false }))
+    h.emit('loader/volatile-update', {})
+    assert.equal(h.activeTools(root).length, 0)
+    assert.equal(section.text(), '')
+    h.setConfig(makeConfig())
+    h.emit('loader/volatile-update', {})
+    assert.equal(h.activeTools(root).length, 3)
+    assert.match(section.text(), /Workspace status \(optional, read-only\)/)
+    h.dispose()
+  }
+})
+
+test('workspace status returns verified cwd, wrapped worktree and separate occupancy without unlocking', async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-workspace-status-'))
+  t.after(() => rmSync(workspace, { recursive: true, force: true }))
+  const occupancyPayload = {
+    visibility: 'same-process-registry-only',
+    complete: true,
+    truncated: false,
+    reservations: [{ taskId: 'task-1', role: 'fixer', phase: 'claimed', childId: 'child-1' }],
+    paths: [{ path: 'package.json', status: 'checked', matches: [], otherRootOverlap: { scope: false, lease: false }, truncated: false }],
+  }
+  const h = createHarness({
+    config: makeConfig({ delegationStrategy: 'aggressive' }),
+    inspectWorkspaceOccupancy: () => occupancyPayload,
+  })
+  const root = createRoot(h, 'status-root', { header: { cwd: workspace } })
+  const guard = h.globalActiveGuards()[0].fn
+  h.emit('session/event', root.agent.session, policyUserEvent('inspect and then fix the workspace'))
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
+  assert.equal(guard({ agent: root.agent, name: WORKSPACE_STATUS_TOOL_NAME }), undefined)
+
+  const tool = workspaceStatusTool(h, root)
+  assert.ok(tool)
+  const signal = new AbortController().signal
+  const result = await tool.execute({ paths: ['package.json'] }, {
+    agent: root.agent,
+    signal,
+    callId: 'status-call-1',
+  })
+  assert.equal(typeof result.cwd, 'string')
+  assert.equal(result.cwd.toLowerCase(), resolvePath(workspace).toLowerCase())
+  assert.equal(Object.hasOwn(result, 'tool'), false, 'helper metadata is wrapped beneath worktree')
+  assert.equal(Object.hasOwn(result, 'cwdReason'), false)
+  assert.equal(Object.hasOwn(result.worktree, 'cwd'), false)
+  assert.equal(result.worktree.tool, WORKSPACE_STATUS_TOOL_NAME)
+  assert.equal(result.worktree.scope, 'worktree')
+  assert.deepEqual(result.worktree.paths.requested, ['package.json'])
+  assert.ok(result.worktree.occupancy, 'filesystem metadata has its own nested helper occupancy')
+  assert.notEqual(result.worktree.occupancy, result.occupancy, 'registry task occupancy is separate')
+  assert.equal(result.occupancy, occupancyPayload)
+  assert.equal(result.worktree.git.clean === true, false)
+  assert.equal(h.occupancyCalls.length, 1)
+  assert.deepEqual(h.occupancyCalls[0], {
+    parentId: 'status-root',
+    cwd: result.cwd,
+    paths: ['package.json'],
+  })
+  assert.equal(h.dispatcherCalls.length, 0)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/, 'status is not a delegation unlock')
+
+  const badPath = await tool.execute({ paths: ['../escape'] }, { agent: root.agent, signal })
+  assert.equal(badPath.status, 'failed')
+  assert.equal(badPath.code, 'INVALID_ARGUMENT')
+  assert.equal(badPath.field, 'paths')
+  assert.match(badPath.message, /paths\[0\]/)
+  assert.match(badPath.nextAction, /Call slim_auto_workspace_status/)
+  const extraKey = await tool.execute({ paths: [], cwd: '/private/secret-workspace' }, { agent: root.agent, signal })
+  assert.equal(extraKey.status, 'failed')
+  assert.equal(extraKey.code, 'INVALID_ARGUMENT')
+  assert.match(extraKey.message, /only the optional paths array/)
+  assert.equal(JSON.stringify(extraKey).includes('/private/secret-workspace'), false)
+  assert.match(extraKey.nextAction, /relative literal path strings/)
+  assert.equal(h.occupancyCalls.length, 1, 'invalid arguments never reach the registry query')
+
+  const definition = h.defineToolCalls.find(call => call.name === WORKSPACE_STATUS_TOOL_NAME)
+  const rendered = definition.output.render({}, { value: 'x'.repeat(60000) })
+  assert.equal(Array.isArray(rendered), true)
+  assert.equal(rendered[0].type, 'text')
+  assert.ok(rendered[0].text.length <= 40200)
+  assert.match(rendered[0].text, /Workspace status output was truncated/)
+  assert.match(rendered[0].text, /not evidence of a clean worktree or empty occupancy/)
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('council-first still blocks workspace status and calling status cannot satisfy the council request', async () => {
+  const councilCalls = []
+  const council = {
+    async execute(...args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  const root = createRoot(h, 'council-status-root')
+  const guard = h.globalActiveGuards()[0].fn
+  h.emit('session/event', root.agent.session, policyUserEvent('/council review this workspace'))
+  const denied = guard({ agent: root.agent, name: WORKSPACE_STATUS_TOOL_NAME })
+  assert.match(denied, /explicitly requested a council review/)
+  assert.match(denied, /Call slim_council now as your first tool call/)
+  const statusTool = workspaceStatusTool(h, root)
+  assert.ok(statusTool)
+  await statusTool.execute({}, { agent: root.agent, signal: new AbortController().signal })
+  assert.match(
+    guard({ agent: root.agent, name: 'bash' }),
+    /explicitly requested a council review/,
+    'a status call neither clears the council lock nor opens aggressive self-work',
+  )
+  assert.equal(councilCalls.length, 0)
+  const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  await councilTool.execute({ question: 'review the workspace' }, { agent: root.agent, signal: new AbortController().signal })
+  assert.equal(councilCalls.length, 1)
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+})
+
+test('workspace status refuses children, claimed roots, and stale held definitions without exposing details', async () => {
+  const h = createHarness({
+    lookup: id => (id === 'claimed-root' ? childRecord('other-parent', 'explorer') : undefined),
+  })
+  const root = createRoot(h, 'status-owner')
+  const tool = workspaceStatusTool(h, root)
+  assert.ok(tool)
+  const child = h.addAgent({ id: 'status-child', parentId: 'status-owner' })
+  await assert.rejects(
+    () => tool.execute({}, { agent: child.agent }),
+    /only a root \(main\) session can inspect workspace status/,
+  )
+  const claimedRoot = h.addAgent({ id: 'claimed-root' })
+  await assert.rejects(
+    () => tool.execute({}, { agent: claimedRoot.agent }),
+    /registered delegated child cannot act as the parent/,
+  )
+  h.setConfig(makeConfig({ enabled: false }))
+  h.emit('loader/volatile-update', {})
+  await assert.rejects(
+    () => tool.execute({}, { agent: root.agent }),
+    /workspace status is unavailable in this session \(there is no active verified root registration for it\)/,
+  )
+  h.setConfig(makeConfig())
+  h.emit('loader/volatile-update', {})
+  h.setConfigError(new Error('private /secret-file token leaked'))
+  h.emit('loader/volatile-update', {})
+  await assert.rejects(
+    () => tool.execute({}, { agent: root.agent }),
+    error => {
+      assert.match(error.message, /workspace status is unavailable in this session/)
+      assert.equal(error.message.includes('private'), false)
+      assert.equal(error.message.includes('secret-file'), false)
+      return true
+    },
+  )
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('workspace status reports remote, unreadable and occupancy failures explicitly and never claims clean', async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-workspace-status-'))
+  t.after(() => rmSync(workspace, { recursive: true, force: true }))
+
+  const remote = createHarness()
+  const remoteRoot = createRoot(remote, 'status-remote', { header: { cwd: workspace } })
+  const remoteTool = workspaceStatusTool(remote, remoteRoot)
+  const remoteResult = await remoteTool.execute({}, {
+    agent: remoteRoot.agent,
+    host: { id: 'remote-host' },
+    signal: new AbortController().signal,
+  })
+  assert.equal(Object.hasOwn(remoteResult, 'cwd'), false)
+  assert.equal(remoteResult.worktree.cwdReason, 'remote-host')
+  assert.equal(remoteResult.worktree.git.clean === true, false)
+  assert.deepEqual(remoteResult.occupancy, { status: 'unavailable' })
+  assert.equal(remote.occupancyCalls.length, 0)
+  assert.equal(Object.hasOwn(remoteResult, 'occupancyReason'), false)
+
+  const unreadable = createHarness()
+  const unreadableRoot = createRoot(unreadable, 'status-unreadable')
+  const unreadableTool = workspaceStatusTool(unreadable, unreadableRoot)
+  const unreadableResult = await unreadableTool.execute({}, { agent: unreadableRoot.agent })
+  assert.equal(Object.hasOwn(unreadableResult, 'cwd'), false)
+  assert.equal(Object.hasOwn(unreadableResult.worktree, 'cwd'), false)
+  assert.equal(unreadableResult.worktree.cwdReason, 'cwd-unavailable')
+  assert.equal(unreadableResult.worktree.git.clean === true, false)
+  assert.deepEqual(unreadableResult.occupancy, { status: 'unavailable' })
+  assert.equal(unreadable.occupancyCalls.length, 0)
+
+  const noInspector = createHarness()
+  const noInspectorRoot = createRoot(noInspector, 'status-no-inspector', { header: { cwd: workspace } })
+  const noInspectorResult = await workspaceStatusTool(noInspector, noInspectorRoot).execute({}, { agent: noInspectorRoot.agent })
+  assert.equal(typeof noInspectorResult.cwd, 'string')
+  assert.deepEqual(noInspectorResult.occupancy, { status: 'unavailable' })
+
+  const failing = createHarness({
+    inspectWorkspaceOccupancy: () => { throw new Error('private registry failure /secret/path') },
+  })
+  const failingRoot = createRoot(failing, 'status-occupancy-failure', { header: { cwd: workspace } })
+  const failed = await workspaceStatusTool(failing, failingRoot).execute({}, { agent: failingRoot.agent })
+  assert.equal(typeof failed.cwd, 'string')
+  assert.deepEqual(failed.occupancy, { status: 'unavailable' })
+  assert.ok(failed.worktree)
+  assert.equal(JSON.stringify(failed).includes('private registry failure'), false)
+  assert.equal(JSON.stringify(failed).includes('/secret/path'), false)
+  assert.equal(failing.occupancyCalls.length, 1)
+})
+
+test('workspace status same-name conflicts are independent across native and PTC views and preserve council', () => {
+  const council = {
+    async execute() { return { status: 'completed', mode: 'independent', text: 'ok' } },
+  }
+  const conflictingTools = [...DEFAULT_HOST_TOOLS, WORKSPACE_STATUS_TOOL_NAME]
+  for (const mode of [
+    { ptc: false },
+    { ptc: true },
+    { ptc: true, ptcWrapper: true },
+  ]) {
+    const h = createHarness({
+      config: makeConfig({ council: councilSettings(), delegationStrategy: 'aggressive' }),
+      council,
+    })
+    const label = mode.ptc ? (mode.ptcWrapper ? 'ptc-wrapper' : 'ptc') : 'native'
+    const root = createRoot(h, 'status-conflict-' + label, { ...mode, hostTools: conflictingTools })
+    const activeNames = h.activeTools(root).map(entry => entry.tool.name).sort()
+    assert.equal(activeNames.includes(WORKSPACE_STATUS_TOOL_NAME), false, label)
+    assert.equal(activeNames.includes(ORCHESTRATOR_TOOL_NAME), true, label)
+    assert.equal(activeNames.includes(SLIM_AUTO_DELEGATE_TOOL_NAME), true, label)
+    assert.equal(activeNames.includes(COUNCIL_TOOL_NAME), true, label)
+    assert.equal(root.state.toolRegistrations.some(entry => entry.tool.name === WORKSPACE_STATUS_TOOL_NAME), false, label)
+    assert.equal(
+      h.warnings.some(message => /foreign or unverified slim_auto_workspace_status/.test(message)),
+      true,
+      label,
+    )
+    const sections = h.activeSections(root).map(entry => entry.definition)
+    const delegation = sections.find(definition => definition.name === 'auto-slim:delegation')
+    const councilSection = sections.find(definition => definition.name === 'auto-slim:council')
+    assert.ok(councilSection, label)
+    assert.equal(delegation.text().includes('Workspace status (optional, read-only):'), false, label)
+
+    const guard = h.globalActiveGuards()[0].fn
+    h.emit('session/event', root.agent.session, policyUserEvent('inspect and fix this workspace'))
+    if (!mode.ptcWrapper) {
+      const denied = guard({ agent: root.agent, name: 'bash' })
+      assert.match(denied, /aggressive delegation is active/, label)
+      assert.match(denied, /use `read`, `glob`, or `grep` instead of a shell command/, label)
+      assert.doesNotMatch(denied, /slim_auto_workspace_status/, label)
+    }
+
+    root.state.allTools = [...DEFAULT_HOST_TOOLS]
+    h.emit('loader/volatile-update', {})
+    const reinstated = h.activeTools(root).some(entry => entry.tool.name === WORKSPACE_STATUS_TOOL_NAME)
+    assert.equal(reinstated, true, label + ' registers status after the foreign definition is removed')
+    assert.ok(h.activeTools(root).some(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME), label)
+    assert.ok(h.activeTools(root).some(entry => entry.tool.name === COUNCIL_TOOL_NAME), label)
+    if (!mode.ptcWrapper) {
+      const deniedAfter = guard({ agent: root.agent, name: 'bash' })
+      assert.match(deniedAfter, /aggressive delegation is active/, label)
+      assert.match(deniedAfter, /slim_auto_workspace_status/, label)
+      assert.match(deniedAfter, /does not satisfy the aggressive-delegation handoff/, label)
+    }
+    h.dispose()
+  }
+
+  // A sibling orchestrator conflict must not disable the independent status
+  // entry, and a status conflict must not remove the rest of the surface.
+  const h = createHarness()
+  const root = createRoot(h, 'status-sibling-conflict', {
+    hostTools: [...DEFAULT_HOST_TOOLS, 'orchestrator'],
+  })
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
+  )
+  const text = h.activeSections(root)[0].definition.text()
+  assert.match(text, /Workspace status \(optional, read-only\): call \`slim_auto_workspace_status\`/)
+  assert.match(text, /Minimal new ordinary delegation: call \`slim_auto_delegate\`/)
+  h.dispose()
 })
 
 test('execute forwards the exact args, parent and signal, and refuses non-root callers', async () => {
@@ -1474,7 +1826,7 @@ test('config changes re-read the same session and stay reversible', () => {
   const h = createHarness()
   const root = createRoot(h)
   const section = h.activeSections(root)[0].definition
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.activeRestrictions(root).length, 1)
 
   h.setConfig(makeConfig({ enabled: false }))
@@ -1485,7 +1837,7 @@ test('config changes re-read the same session and stay reversible', () => {
 
   h.setConfig(makeConfig({ specialistsFirst: false }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.activeRestrictions(root).length, 0)
   assert.match(section.text(), /## Delegating work to specialists/)
 
@@ -1498,20 +1850,20 @@ test('config changes re-read the same session and stay reversible', () => {
 
   h.setConfig(makeConfig({ disabled: ['librarian'] }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(section.text(), /`oracle`/)
   assert.doesNotMatch(section.text(), /`librarian`/)
 
   h.setConfig(makeConfig({ disabled: ['explorer'], specialistsFirst: true }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.activeRestrictions(root).length, 1)
   assert.match(section.text(), /`oracle`/)
   assert.doesNotMatch(section.text(), /`explorer`/)
 
   h.setConfig(makeConfig({ delegationStrategy: 'aggressive' }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(section.text(), /Delegation strategy: aggressive\./)
   assert.equal(h.activeRestrictions(root).length, 1)
 })
@@ -1538,7 +1890,7 @@ test('configuration read failures keep the system prompt static and log raw erro
   )
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
-    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
   )
   const staleOrchestrator = h.activeTools(root)
     .find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).tool
@@ -1626,7 +1978,7 @@ test('configuration read failures keep the system prompt static and log raw erro
   assert.equal(ptcSection.text().includes('configuration could not be read'), false)
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
-    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
   )
   assert.equal(h.activeRestrictions(root).length, 1)
   assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), true)
@@ -1644,7 +1996,7 @@ test('tool registration failure notices stay static while raw errors go to the l
     .map(entry => entry.definition)
     .find(definition => definition.name === 'auto-slim:delegation')
   assert.ok(section)
-  assert.equal(h.activeTools(root).length, 3)
+  assert.equal(h.activeTools(root).length, 4)
 
   // Unregister through a reversible disable, then make registration fail with
   // a raw error containing unstable paths and credential-like text.
@@ -1700,7 +2052,7 @@ test('session menu switches only that session and stale tools honour the effecti
   assert.equal(h.sessionSubscriberCount(), 1)
   const a = createRoot(h, 'session-A')
   const b = createRoot(h, 'session-B')
-  const bothTools = [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort()
+  const bothTools = [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort()
   assert.deepEqual(h.activeTools(a).map(entry => entry.tool.name).sort(), bothTools)
   assert.deepEqual(h.activeTools(b).map(entry => entry.tool.name).sort(), bothTools)
   const staleAOrchestrator = h.activeTools(a)
@@ -1763,7 +2115,7 @@ test('global default off can be overridden on for one session and refreshes per 
   assert.equal(h.activeTools(b).length, 0)
   assert.equal(h.activeRestrictions(b).length, 0)
   assert.equal(sectionB.text(), '')
-  assert.equal(h.activeTools(a).length, 2)
+  assert.equal(h.activeTools(a).length, 3)
   assert.equal(h.activeRestrictions(a).length, 1)
   assert.match(
     h.activeSections(a)
@@ -1785,8 +2137,8 @@ test('global default off can be overridden on for one session and refreshes per 
   assert.equal(h.activeTools(a).length, 0)
   h.setConfig(makeConfig({ enabled: true }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(a).length, 2)
-  assert.equal(h.activeTools(b).length, 2)
+  assert.equal(h.activeTools(a).length, 3)
+  assert.equal(h.activeTools(b).length, 3)
 })
 
 test('session switches never loosen started child guards and subscriptions are cleaned up', () => {
@@ -1856,7 +2208,7 @@ test('existing conflicting tool names block registration without being overwritt
   const root = createRoot(h, 'root-1', { hostTools: conflictingTools })
   // The same-name orchestrator conflict must not disable the independently
   // verified slim_auto_delegate entry or its spawn-tool mask.
-  assert.deepEqual(root.state.toolRegistrations.map(entry => entry.tool.name), [SLIM_AUTO_DELEGATE_TOOL_NAME])
+  assert.deepEqual(root.state.toolRegistrations.map(entry => entry.tool.name), [SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeRestrictions(root).length, 1)
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /Minimal new ordinary delegation: call \`slim_auto_delegate\`/)
@@ -1870,7 +2222,7 @@ test('existing conflicting tool names block registration without being overwritt
   // ordinary existing tools are passed through for the detector.
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
-  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort())
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort())
   assert.equal(h.activeRestrictions(root).length, 1)
   const check = h.conflictCalls[h.conflictCalls.length - 1]
   assert.equal(check.includes('orchestrator'), false)
@@ -1883,7 +2235,7 @@ test('existing conflicting tool names block registration without being overwritt
   // and the existing conflicting tool is left alone.
   root.state.allTools = [...DEFAULT_HOST_TOOLS, 'pipeline']
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeRestrictions(root).length, 0)
   // Our specialists-first mask has hidden the host spawn tools by now, and
   // our own 'orchestrator' is excluded from the names passed to the detector.
@@ -1895,7 +2247,7 @@ test('existing conflicting tool names block registration without being overwritt
 
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(section.text(), /## Delegating work to specialists/)
 })
 
@@ -1907,13 +2259,13 @@ test('live legacy package conflicts from the loader block registration with real
   }]
   const h = createHarness({ loaderEntries })
   const root = createRoot(h)
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /dsh-opencode-slim/)
   assert.match(section.text(), /No orchestrator tool is registered/)
   loaderEntries.length = 0
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(section.text(), /## Delegating work to specialists/)
 })
 
@@ -2305,8 +2657,8 @@ test('verified plugin root mounts parent communication guidance once while deleg
   // The omitted route stays conditional and ignores assembly-only toolStep
   // even when a stale captured stage-2 step suggests another transport.
   assert.equal(definition.text({ toolStep: { route: 'ptc' } }), text)
-  // Existing static delegation section and both entry registrations are unchanged.
-  assert.equal(h.activeTools(root).length, 2)
+  // Existing static delegation section and the independent status entry remain.
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(h.activeSections(root)[0].definition.text(), /## Delegating work to specialists/)
 
   h.emit('loader/volatile-update', {})
@@ -2327,13 +2679,13 @@ test('verified plugin root mounts parent communication guidance once while deleg
   h.emit('loader/volatile-update', {})
   assert.equal(h.activeContexts(root).length, 2)
   assert.equal(root.state.contexts.length, 4)
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
 
   // A conflict that removes the orchestrator registration also removes both
   // contexts; resolving it remounts only when the tool is registered again.
   root.state.allTools = [...DEFAULT_HOST_TOOLS, 'pipeline']
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeContexts(root).length, 0)
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
@@ -2352,7 +2704,7 @@ test('root communication failures stay contained and a host without prompt conte
   // Unsupported host: no prompt context API. Existing tool/section still work.
   const unsupported = createHarness({ subagentsApi: true })
   const unsupportedRoot = createRoot(unsupported, 'root-1', { subagentNames: { self: 'lead' } })
-  assert.equal(unsupported.activeTools(unsupportedRoot).length, 2)
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 3)
   assert.match(unsupported.activeSections(unsupportedRoot)[0].definition.text(), /## Delegating work to specialists/)
   assert.equal(unsupported.activeContexts(unsupportedRoot).length, 0)
   assert.equal(unsupported.warnings.length, 0)
@@ -2361,16 +2713,16 @@ test('root communication failures stay contained and a host without prompt conte
   // Registration throws: helper reports unmounted, plugin policy unchanged.
   const failing = createHarness({ contextApi: true, subagentsApi: true, contextRegister: 'throw' })
   const failingRoot = createRoot(failing, 'root-1', { subagentNames: { self: 'lead' } })
-  assert.equal(failing.activeTools(failingRoot).length, 2)
+  assert.equal(failing.activeTools(failingRoot).length, 3)
   assert.equal(failing.activeContexts(failingRoot).length, 0)
   failing.emit('loader/volatile-update', {})
-  assert.equal(failing.activeTools(failingRoot).length, 2)
+  assert.equal(failing.activeTools(failingRoot).length, 3)
   failing.dispose()
 
   // No disposer returned: treated as unmounted, not a live unremovable shadow.
   const noLift = createHarness({ contextApi: true, subagentsApi: true, contextRegister: 'no-disposer' })
   const noLiftRoot = createRoot(noLift, 'root-1', { subagentNames: { self: 'lead' } })
-  assert.equal(noLift.activeTools(noLiftRoot).length, 2)
+  assert.equal(noLift.activeTools(noLiftRoot).length, 3)
   assert.equal(noLift.activeContexts(noLiftRoot).length, 0)
   noLift.dispose()
 
@@ -2378,7 +2730,7 @@ test('root communication failures stay contained and a host without prompt conte
   // feedback context and existing delegation policy still mount normally.
   const mismatch = createHarness({ contextApi: true, subagentsApi: true })
   const mismatchRoot = createRoot(mismatch, 'root-1', { subagentNames: { self: 'child-name', parent: 'lead' } })
-  assert.equal(mismatch.activeTools(mismatchRoot).length, 2)
+  assert.equal(mismatch.activeTools(mismatchRoot).length, 3)
   assert.deepEqual(mismatch.activeContexts(mismatchRoot).map(entry => entry.name), [DELEGATION_FEEDBACK_CONTEXT_NAME])
   mismatch.dispose()
 })
@@ -2672,7 +3024,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
   const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
-    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
   )
   assert.deepEqual(
     h.activeContexts(root).map(entry => entry.name),
@@ -2693,7 +3045,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
   h.emit('loader/volatile-update', {})
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
-    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME].sort(),
   )
   assert.equal(h.activeContexts(root).length, 2)
 
@@ -2733,7 +3085,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
   // existing tool registration and policy continue; observation is contained.
   const unsupported = createHarness({ subagentsApi: true })
   const unsupportedRoot = createRoot(unsupported, 'root-1', { subagentNames: { self: 'lead' } })
-  assert.equal(unsupported.activeTools(unsupportedRoot).length, 2)
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 3)
   assert.equal(unsupported.activeContexts(unsupportedRoot).length, 0)
   const unsupportedTool = orchestratorTool(unsupported, unsupportedRoot)
   assert.doesNotThrow(() => unsupported.emit(
@@ -2742,7 +3094,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
     { isError: true, error: { info: { code: 'INVALID_ARGS' } } },
   ))
   assert.equal(unsupported.warnings.length, 0)
-  assert.equal(unsupported.activeTools(unsupportedRoot).length, 2)
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 3)
   unsupported.dispose()
 
   // Feedback context registration throws while the communication context
@@ -2752,11 +3104,11 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
     contextApi: true, subagentsApi: true, contextThrowsFor: DELEGATION_FEEDBACK_CONTEXT_NAME,
   })
   const failingRoot = createRoot(failing, 'root-1', { subagentNames: { self: 'lead' } })
-  assert.equal(failing.activeTools(failingRoot).length, 2)
+  assert.equal(failing.activeTools(failingRoot).length, 3)
   assert.deepEqual(failing.activeContexts(failingRoot).map(entry => entry.name), ['subagent:identity'])
   assert.match(failing.activeSections(failingRoot)[0].definition.text(), /## Delegating work to specialists/)
   failing.emit('loader/volatile-update', {})
-  assert.equal(failing.activeTools(failingRoot).length, 2)
+  assert.equal(failing.activeTools(failingRoot).length, 3)
   failing.dispose()
   assert.equal(failing.listenerCount(), 0)
 })
@@ -2797,7 +3149,7 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   // narrowed or broadened.
   assert.equal(CHILD_DENY_TOOLS.includes('ask_user_question'), true)
   assert.deepEqual([...CHILD_DENY_TOOLS], [
-    ...SPAWN_MASK_TOOLS, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, COUNCIL_TOOL_NAME, 'ask_user_question',
+    ...SPAWN_MASK_TOOLS, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME, 'ask_user_question',
   ])
   for (const name of ['send_message', 'session_send_message', 'read', 'glob', 'grep', 'bash', 'edit', 'write']) {
     assert.equal(CHILD_DENY_TOOLS.includes(name), false, name)
@@ -3007,9 +3359,9 @@ test('specialists-first refuses the orchestrator tool when the host cannot mask 
   for (const restrict of ['missing', 'throw']) {
     const h = createHarness()
     const root = createRoot(h, 'root-mask', { restrict })
-    assert.equal(h.activeTools(root).length, 0, restrict)
+    assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME], restrict)
     assert.equal(h.activeRestrictions(root).length, 0, restrict)
-    assert.equal(root.state.toolRegistrations.length, 0, restrict)
+    assert.equal(root.state.toolRegistrations.length, 1, restrict)
     const section = h.activeSections(root)[0].definition
     assert.match(section.text(), /cannot mask the built-in delegation tools/i, restrict)
     assert.match(section.text(), /No orchestrator tool is registered/, restrict)
@@ -3023,8 +3375,9 @@ test('specialists-first refuses the orchestrator tool when the host cannot mask 
       restrict === 'throw',
       restrict,
     )
-    // No plugin tool is added while the host's built-in spawn tools cannot be
-    // hidden: the root keeps exactly its host-provided surface.
+    // No delegation or council tool is added while the host's built-in spawn
+    // tools cannot be hidden. The read-only status entry is independent and
+    // never provides a delegation route.
     assert.deepEqual([...root.state.allTools], [...DEFAULT_HOST_TOOLS], restrict)
     assert.equal(
       h.activeTools(root).some(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME),
@@ -3034,18 +3387,18 @@ test('specialists-first refuses the orchestrator tool when the host cannot mask 
 
     // Repeated syncs stay quiet and never register the tool behind the mask's back.
     h.emit('loader/volatile-update', {})
-    assert.equal(h.activeTools(root).length, 0, restrict)
-    assert.equal(root.state.toolRegistrations.length, 0, restrict)
+    assert.equal(h.activeTools(root).length, 1, restrict)
+    assert.equal(root.state.toolRegistrations.length, 1, restrict)
 
     // Explicitly opting out of specialists-first is the supported way to
     // delegate when the host cannot mask; it is reversible.
     h.setConfig(makeConfig({ specialistsFirst: false }))
     h.emit('loader/volatile-update', {})
-    assert.equal(h.activeTools(root).length, 2, restrict)
+    assert.equal(h.activeTools(root).length, 3, restrict)
     assert.match(section.text(), /## Delegating work to specialists/, restrict)
     h.setConfig(makeConfig({ specialistsFirst: true }))
     h.emit('loader/volatile-update', {})
-    assert.equal(h.activeTools(root).length, 0, restrict)
+    assert.equal(h.activeTools(root).length, 1, restrict)
     assert.match(section.text(), /cannot mask the built-in delegation tools/i, restrict)
   }
 
@@ -3053,11 +3406,11 @@ test('specialists-first refuses the orchestrator tool when the host cannot mask 
   // mask becomes required and still cannot be applied.
   const h = createHarness({ config: makeConfig({ specialistsFirst: false }) })
   const root = createRoot(h, 'root-mask-toggle', { restrict: 'missing' })
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.activeRestrictions(root).length, 0)
   h.setConfig(makeConfig({ specialistsFirst: true }))
   h.emit('loader/volatile-update', {})
-  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeTools(root).length, 1)
   assert.equal(h.activeRestrictions(root).length, 0)
   assert.match(
     h.activeSections(root)[0].definition.text(),
@@ -3069,7 +3422,7 @@ test('a section cannot be registered without breaking the tool, and scope teardo
   const h = createHarness()
   const root = h.addAgent({ id: 'root-1' })
   h.emit('agent/created', { agent: root.agent })
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.activeRestrictions(root).length, 1)
   assert.equal(h.activeSections(root).length, 1)
   const toolEntries = h.activeTools(root)
@@ -3123,11 +3476,12 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.deepEqual(h.defineToolCalls.map(definition => definition.name), [
     ORCHESTRATOR_TOOL_NAME,
     SLIM_AUTO_DELEGATE_TOOL_NAME,
+    WORKSPACE_STATUS_TOOL_NAME,
     COUNCIL_TOOL_NAME,
   ])
   const root = createRoot(h)
   assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
-    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME,
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
   ].sort())
   assert.equal(h.activeSections(root).length, 2)
   assert.equal(h.activeRestrictions(root).length, 1)
@@ -3153,7 +3507,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   // Council off: only the delegation surface remains, council prompt removed.
   h.setConfig(makeConfig({ council: councilSettings({ enabled: false }) }))
   h.emit('loader/volatile-update', {})
-  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME])
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
   assert.equal(h.activeRestrictions(root).length, 1)
 
@@ -3226,7 +3580,7 @@ test('council conflicts block only the conflicting tool; own names are filtered'
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
   assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
-    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME,
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
   ].sort())
   h.emit('loader/volatile-update', {})
   const lastCheck = h.conflictCalls[h.conflictCalls.length - 1]
@@ -3252,7 +3606,7 @@ test('legacy package conflicts block both root tools and show both notices', () 
     loaderEntries,
   })
   const root = createRoot(h)
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeRestrictions(root).length, 0)
   const sections = h.activeSections(root).map(entry => entry.definition)
   assert.match(sections.find(definition => definition.name === 'auto-slim:delegation').text(), /dsh-opencode-slim/)
@@ -3263,7 +3617,7 @@ test('legacy package conflicts block both root tools and show both notices', () 
   loaderEntries.length = 0
   h.emit('loader/volatile-update', {})
   assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [
-    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME,
+    COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
   ].sort())
 })
 
@@ -4229,9 +4583,9 @@ test('PTC child roots fail closed on unreadable bindings and hide extra host bin
 test('council configuration without an injected implementation exposes no tool or prompt', () => {
   const h = createHarness({ config: makeConfig({ council: councilSettings() }) })
   const root = createRoot(h)
-  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME])
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME])
   assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
-  assert.equal(h.defineToolCalls.length, 2)
+  assert.equal(h.defineToolCalls.length, 3)
 })
 
 test('council requires the global tool guard and reports that visibly', () => {
@@ -4286,6 +4640,127 @@ function policyUserEvent(text) {
     },
   }
 }
+
+function policyImageOnlyEvent(source = { kind: 'user', rpcId: 'rpc-policy-image' }) {
+  return {
+    type: 'user/message',
+    data: {
+      role: 'user',
+      content: [{ type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'AA==' } }],
+      source,
+    },
+  }
+}
+
+test('genuine image-only turns reset a prior delegation unlock and pending council lock', async () => {
+  const councilCalls = []
+  const council = {
+    async execute(...args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }),
+    council,
+  })
+  const root = createRoot(h)
+  const guard = h.globalActiveGuards()[0].fn
+  const tool = orchestratorTool(h, root)
+  const signal = new AbortController().signal
+
+  h.emit('session/event', root.agent.session, policyUserEvent('complete the earlier task'))
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
+  await tool.execute({ role: 'explorer', prompt: 'inspect only' }, { agent: root.agent, signal })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'the completed delegation unlocked the text turn')
+
+  h.emit('session/event', root.agent.session, policyImageOnlyEvent())
+  assert.match(
+    guard({ agent: root.agent, name: 'bash' }),
+    /aggressive delegation is active/,
+    'an image-only user turn must not inherit the previous text turn handoff',
+  )
+
+  h.emit('session/event', root.agent.session, policyUserEvent('/council review the earlier change'))
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
+  h.emit('session/event', root.agent.session, policyImageOnlyEvent())
+  assert.equal(
+    guard({ agent: root.agent, name: 'read' }),
+    undefined,
+    'a pending explicit council request must not leak into a later image-only turn',
+  )
+  assert.match(
+    guard({ agent: root.agent, name: 'bash' }),
+    /aggressive delegation is active/,
+    'the new image-only turn still starts with no delegation',
+  )
+
+  await tool.execute({ role: 'explorer', prompt: 'inspect the image context' }, { agent: root.agent, signal })
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  h.emit('session/event', root.agent.session, policyImageOnlyEvent({ kind: 'runtime-context', form: 'snapshot' }))
+  assert.equal(
+    guard({ agent: root.agent, name: 'bash' }),
+    undefined,
+    'a synthetic runtime-context image does not reset a genuine user turn',
+  )
+  assert.equal(councilCalls.length, 0)
+  h.dispose()
+})
+
+test('council-first rechecks exact council ownership and refuses shadowed or stale same-name tools', () => {
+  const councilCalls = []
+  const council = {
+    async execute(...args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }),
+    council,
+  })
+  const root = createRoot(h, 'council-ownership-root')
+  const guard = h.globalActiveGuards()[0].fn
+  const tools = root.agent.ctx.tools
+  const originalGet = tools.get
+
+  h.emit('session/event', root.agent.session, policyUserEvent('/council review this change'))
+  assert.match(guard({ agent: root.agent, name: 'read' }), /Call slim_council now as your first tool call/)
+
+  // A foreign same-name council tool cannot inherit the native registration
+  // flag or satisfy the council-first lock.
+  tools.get = (name, scope) => name === COUNCIL_TOOL_NAME
+    ? { name: COUNCIL_TOOL_NAME, execute() { throw new Error('foreign definition must not run') } }
+    : originalGet.call(tools, name, scope)
+  for (const name of [COUNCIL_TOOL_NAME, 'read', 'bash']) {
+    const denied = guard({ agent: root.agent, name })
+    assert.match(denied, /same-name conflict or is shadowed by a definition this plugin does not own/)
+    assert.match(denied, /other tools remain blocked by the council-first request/i)
+    assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
+  }
+  assert.equal(councilCalls.length, 0)
+
+  // Missing and stale held definitions receive honest guidance as well.
+  tools.get = (name, scope) => name === COUNCIL_TOOL_NAME
+    ? undefined
+    : originalGet.call(tools, name, scope)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /missing from the current tool surface/)
+  assert.doesNotMatch(guard({ agent: root.agent, name: 'bash' }), /Call slim_council now/)
+
+  tools.get = originalGet
+  const staleHeld = guard({
+    agent: root.agent,
+    name: COUNCIL_TOOL_NAME,
+    definition: { name: COUNCIL_TOOL_NAME, execute() {} },
+  })
+  assert.match(staleHeld, /stale because the effective tool surface changed during this model step/)
+  assert.equal(councilCalls.length, 0)
+
+  // The exact owned live definition is recommended and admitted again.
+  assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /Call slim_council now as your first tool call/)
+  h.dispose()
+})
 
 test('explicit council request locks the root to slim_council until it is invoked', async () => {
   const councilCalls = []
@@ -4387,6 +4862,114 @@ test('PTC council publishes one owned job and survives the outer call ending', a
   hooks.cancel()
   assert.equal((await hooks.done).status, 'killed')
   assert.equal(rejectOrAbort, true)
+})
+
+test('slim_council forwards a trusted host toolStep on native calls and omits it when absent', async t => {
+  const calls = []
+  const council = {
+    async execute(parent, args, signal, call) {
+      calls.push({ parent, args, signal, call })
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const signal = new AbortController().signal
+  const step = { id: 'host-step-council-native' }
+  const args = { question: 'Should the host step be forwarded?' }
+  const withStep = await tool.execute(args, {
+    agent: root.agent,
+    signal,
+    callId: 'call-0',
+    rootCallId: 'call-0',
+    toolStep: step,
+  })
+  assert.equal(withStep.status, 'completed')
+  assert.equal(withStep.text, 'synthesis')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].parent, root.agent)
+  assert.equal(calls[0].args, args)
+  assert.equal(calls[0].signal, signal)
+  assert.equal(calls[0].call.toolStep, step)
+  assert.deepEqual(Object.keys(calls[0].call).sort(), ['callId', 'rootCallId', 'toolStep'])
+  assert.equal(calls[0].call.callId, 'call-0')
+  assert.equal(calls[0].call.rootCallId, 'call-0')
+
+  const withoutStep = await tool.execute(args, {
+    agent: root.agent,
+    signal,
+    callId: 'opaque-call-1',
+    rootCallId: 'opaque-root-1',
+  })
+  assert.equal(withoutStep.status, 'completed')
+  assert.equal(calls.length, 2)
+  assert.equal(Object.hasOwn(calls[1].call, 'toolStep'), false)
+  assert.deepEqual(Object.keys(calls[1].call).sort(), ['callId', 'rootCallId'])
+})
+
+test('PTC background slim_council forwards the trusted host toolStep into the detached council run without changing job identity', async t => {
+  const metas = []
+  const releases = []
+  const jobSpecs = []
+  const hooksList = []
+  const council = {
+    async execute(_parent, _args, _signal, meta) {
+      metas.push(meta)
+      return new Promise(resolve => { releases.push(resolve) })
+    },
+  }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  t.after(h.dispose)
+  const root = createRoot(h, 'root-council-step', { ptc: true })
+  root.agent.ctx.jobs = {
+    start(spec) {
+      jobSpecs.push(spec)
+      hooksList.push(spec.run())
+      return `council-job-${jobSpecs.length}`
+    },
+  }
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const step = { id: 'host-step-council-ptc' }
+  const accepted = await tool.execute({ question: 'PTC council with host step' }, {
+    agent: root.agent,
+    signal: new AbortController().signal,
+    parent: {},
+    callId: 'call-0:ptc:1',
+    rootCallId: 'call-0',
+    toolStep: step,
+  })
+  assert.deepEqual(accepted, { status: 'running', jobId: 'council-job-1' })
+  assert.equal(metas.length, 1)
+  assert.equal(metas[0].background, true)
+  assert.equal(metas[0].callId, 'call-0:ptc:1')
+  assert.equal(metas[0].rootCallId, 'call-0')
+  assert.equal(metas[0].toolStep, step)
+  assert.deepEqual(jobSpecs[0].toolCall, { callId: 'call-0:ptc:1', rootCallId: 'call-0' })
+  assert.equal(jobSpecs[0].owner, root.agent.session.id)
+  releases[0]({ status: 'completed', mode: 'independent', text: 'verified result' })
+  const firstDone = await hooksList[0].done
+  assert.equal(firstDone.status, 'completed')
+  assert.match(firstDone.result, /verified result/)
+
+  const second = await tool.execute({ question: 'PTC council without host step' }, {
+    agent: root.agent,
+    signal: new AbortController().signal,
+    parent: {},
+    callId: 'call-1:ptc:1',
+    rootCallId: 'call-1',
+  })
+  assert.deepEqual(second, { status: 'running', jobId: 'council-job-2' })
+  assert.equal(metas.length, 2)
+  assert.equal(Object.hasOwn(metas[1], 'toolStep'), false)
+  assert.equal(metas[1].background, true)
+  releases[1]({ status: 'completed', mode: 'independent', text: 'verified again' })
+  const secondDone = await hooksList[1].done
+  assert.equal(secondDone.status, 'completed')
 })
 
 test('aggressive delegation gate blocks self-work until a completed orchestrator delegation in that turn', async () => {
@@ -5507,7 +6090,7 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
   assert.doesNotMatch(text, /Use .orchestrator. for append\/continue and pipelines/)
   assert.doesNotMatch(text, /tools\.orchestrator/)
-  assert.equal(h.activeTools(root).length, 2, 'classification never unregisters our own definitions')
+  assert.equal(h.activeTools(root).length, 3, 'classification never unregisters our own definitions')
 
   // A foreign slim_auto_delegate is never trusted. The verified legacy orchestrator
   // remains usable for first dispatch and continuation guidance.
@@ -5516,7 +6099,7 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   assert.match(text, /with the .orchestrator. tool:/)
   assert.doesNotMatch(text, /slim_auto_delegate/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
-  assert.equal(h.activeTools(root).length, 2, 'a same-name conflict alone never unregisters our definition')
+  assert.equal(h.activeTools(root).length, 3, 'a same-name conflict alone never unregisters our definition')
 
   // Two foreign definitions leave no verified route to recommend.
   tools.get = (name, scope) => {
@@ -5572,8 +6155,8 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   text = section.text()
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
   assert.match(text, /Use .orchestrator. for append\/continue and pipelines/)
-  assert.equal(h.activeTools(root).length, 2)
-  assert.equal(root.state.toolRegistrations.length, 2)
+  assert.equal(h.activeTools(root).length, 3)
+  assert.equal(root.state.toolRegistrations.length, 3)
   assert.equal(h.activeRestrictions(root).length, 1)
   h.dispose()
 })
@@ -5665,9 +6248,9 @@ test('native captured steps verify both entries and never trust foreign or stale
   // without re-registering either tool.
   tools.get = originalGet
   assert.match(section.text({ scope: root.agent, toolStep: bothStep }), /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   await settleMicrotasks()
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   h.dispose()
 })
 
@@ -5767,8 +6350,8 @@ test('PTC guidance verifies slim_auto_delegate and orchestrator bindings indepen
   assert.match(text, /^PTC transport:/)
   assert.match(text, /tools\.slim_auto_delegate/)
   assert.match(text, /tools\.orchestrator/)
-  assert.equal(h.activeTools(root).length, 2)
-  assert.equal(root.state.toolRegistrations.length, 2)
+  assert.equal(h.activeTools(root).length, 3)
+  assert.equal(root.state.toolRegistrations.length, 3)
   assert.equal(root.state.rootCalls.length, 0)
   h.dispose()
 })
@@ -5800,12 +6383,14 @@ test('opaque wrapper roots keep runtime compatibility but get no unverified SDK 
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
   assert.doesNotMatch(text, /You can hand self-contained tasks/)
   assert.doesNotMatch(text, /tools\.orchestrator\(/)
-  // Council is configured in this harness, so all three plugin tools are active;
-  // the opaque wrapper classification itself never adds or removes one.
+  // Council is configured in this harness. The opaque wrapper cannot prove
+  // SDK ownership, so no unverified status guidance is shown; the status
+  // registration itself is permitted by the clear raw scoped registration view.
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
-    [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, COUNCIL_TOOL_NAME].sort(),
+    [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME].sort(),
   )
+  assert.equal(text.includes('Workspace status (optional, read-only):'), false)
   assert.equal(h.activeTools(root).filter(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).length, 1)
   assert.equal(h.activeTools(root).filter(entry => entry.tool.name === SLIM_AUTO_DELEGATE_TOOL_NAME).length, 1)
 
@@ -5848,8 +6433,8 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
   // Registration inside attachRoot emitted tools/change; the deferred review runs once.
   await settleMicrotasks()
   const registrationsAfterMount = root.state.toolRegistrations.length
-  assert.equal(registrationsAfterMount, 2)
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(registrationsAfterMount, 3)
+  assert.equal(h.activeTools(root).length, 3)
   const readsAfterSettled = h.reads()
 
   // Several synchronous invalidations coalesce into one review.
@@ -5861,8 +6446,8 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
   assert.equal(h.reads(), readsAfterSettled, 'no review runs inside the tools/change callback')
   await settleMicrotasks()
   assert.equal(h.reads(), readsAfterSettled + 1, 'five signals cost one review pass')
-  assert.equal(root.state.toolRegistrations.length, 2, 'stable surface never re-registers')
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(root.state.toolRegistrations.length, 3, 'stable surface never re-registers')
+  assert.equal(h.activeTools(root).length, 3)
   assert.equal(h.warnings.filter(message => /tool-surface review failed/.test(message)).length, 0)
   assert.equal(h.listeners.get('tools/change').size, 1)
 
@@ -5870,9 +6455,9 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
   // unregistered outside the callback, and the resulting event settles.
   root.state.allTools = [...DEFAULT_HOST_TOOLS, 'pipeline']
   h.emit('tools/change')
-  assert.equal(h.activeTools(root).length, 2, 'still registered until the coalesced review runs')
+  assert.equal(h.activeTools(root).length, 3, 'still registered until the coalesced review runs')
   await settleMicrotasks()
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   assert.match(h.activeSections(root)[0].definition.text(), /pipeline/)
   assert.match(h.activeSections(root)[0].definition.text(), /No orchestrator tool is registered/)
   const readsAtConflict = h.reads()
@@ -5883,11 +6468,11 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
   // settles without a review loop.
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('tools/change')
-  assert.equal(h.activeTools(root).length, 0)
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [WORKSPACE_STATUS_TOOL_NAME])
   await settleMicrotasks(6)
-  assert.equal(h.activeTools(root).length, 2)
+  assert.equal(h.activeTools(root).length, 3)
   assert.match(h.activeSections(root)[0].definition.text(), /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.equal(root.state.toolRegistrations.length, 4, 'two original registrations and two recovery registrations')
+  assert.equal(root.state.toolRegistrations.length, 5, 'three original registrations and two recovery registrations')
   const settledReads = h.reads()
   await settleMicrotasks()
   assert.equal(h.reads(), settledReads, 'registration-triggered review stops once stable')

@@ -7,6 +7,7 @@ import {
   createDelegationGate,
   isExplicitCouncilRequest,
   userTextOf,
+  userTurnTextOf,
 } from '../lib/delegation-gate.js'
 import {
   PATH_WRITE_TOOL_NAMES,
@@ -103,10 +104,49 @@ test('slash council is only a leading slash command with a valid boundary', () =
 test('userTextOf accepts only genuine plain-text user turns', () => {
   const source = { kind: 'user', rpcId: 'r1' }
   assert.equal(userTextOf({ role: 'user', source, content: [{ type: 'text', text: 'hello' }, { type: 'image' }] }), 'hello')
+  assert.equal(userTextOf({ role: 'user', source, content: [{ type: 'text', text: '' }] }), '')
   assert.equal(userTextOf({ role: 'user', source, content: [{ type: 'image' }] }), undefined)
   assert.equal(userTextOf({ role: 'user', source: { kind: 'runtime-context', form: 'snapshot' }, content: [{ type: 'text', text: '/council' }] }), undefined)
   assert.equal(userTextOf({ role: 'assistant', source, content: [{ type: 'text', text: 'x' }] }), undefined)
   assert.equal(userTextOf(null), undefined)
+})
+
+test('userTurnTextOf distinguishes a genuine image-only turn from synthetic input', () => {
+  const source = { kind: 'user', rpcId: 'r1' }
+  assert.equal(userTurnTextOf({ role: 'user', source, content: [{ type: 'image' }] }), '')
+  assert.equal(userTurnTextOf({ role: 'user', source, content: [] }), '')
+  assert.equal(userTurnTextOf({ role: 'user', source, content: [{ type: 'text', text: 'hello' }] }), 'hello')
+  for (const message of [
+    { role: 'user', source: { kind: 'runtime-context', form: 'snapshot' }, content: [{ type: 'image' }] },
+    { role: 'user', source: { kind: 'tool-result' }, content: [{ type: 'image' }] },
+    { role: 'assistant', source, content: [{ type: 'image' }] },
+    { role: 'user', source, content: 'not-an-array' },
+    null,
+  ]) {
+    assert.equal(userTurnTextOf(message), undefined)
+  }
+})
+
+test('an empty real user turn resets both prior delegation unlock and council intent', () => {
+  const session = { id: 'session-image-only' }
+  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+  })
+  const exec = name => ({ agent: { session }, name })
+  gate.observeUserMessage(session, 'complete the earlier task')
+  gate.noteDelegationResult(session, { status: 'completed' })
+  assert.equal(gate.check(exec('bash')), undefined, 'the text turn was unlocked')
+  gate.observeUserMessage(session, userTurnTextOf({ role: 'user', source: { kind: 'user' }, content: [{ type: 'image' }] }))
+  assert.match(gate.check(exec('bash')), /user turn has no completed .*delegation yet/, 'an image-only turn does not inherit an old handoff')
+
+  gate.observeUserMessage(session, '/council review the earlier change')
+  assert.match(gate.check(exec('read')), /slim_council/, 'the council lock was pending')
+  gate.observeUserMessage(session, '')
+  assert.equal(gate.check(exec('read')), undefined, 'an image-only turn does not inherit a pending council request')
+  assert.match(gate.check(exec('bash')), /user turn has no completed .*delegation yet/, 'aggressive gating resets for the new image-only turn')
 })
 
 test('delegation gate resets per turn and only accepts completed or accepted delegations', () => {
@@ -358,6 +398,153 @@ test('aggressive self-work requires verified delegation while native substitutio
   gate.noteDelegationResult(session, { status: 'accepted' })
   assert.equal(gate.check(exec('bash')), undefined)
   assert.equal(observed.length, before)
+})
+
+test('aggressive shell denials recommend status only with exact verified ownership and never unlock', () => {
+  const session = { id: 'session-status-advice' }
+  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  let statusProof
+  let statusCalls = 0
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    ownershipOf: (_session, _exec, name) => name === 'slim_auto_delegate'
+      ? { route: 'native', state: 'own', stale: false, registered: true }
+      : undefined,
+    workspaceStatusOf: () => {
+      statusCalls += 1
+      if (statusProof === 'throw') throw new Error('status proof unavailable')
+      return statusProof
+    },
+  })
+  const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
+  gate.observeUserMessage(session, 'inspect and then change the workspace')
+
+  statusProof = { route: 'native', state: 'own', stale: false, registered: true }
+  let denied = gate.check(exec('bash'))
+  assert.match(denied, /call `slim_auto_workspace_status` with optional `paths` instead of a shell command/)
+  assert.doesNotMatch(denied, /tools\.slim_auto_workspace_status/)
+  assert.match(denied, /does not satisfy the aggressive-delegation handoff/)
+  const callsAfterDenial = statusCalls
+
+  // The read-only name is naturally allowed by the self-work classifier. Its
+  // call is not a delegation result, grants no state transition, and does not
+  // consult ownership as a special trusted name.
+  assert.equal(gate.check(exec('slim_auto_workspace_status', { callId: 'status-call' })), undefined)
+  assert.equal(statusCalls, callsAfterDenial)
+  assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
+  assert.match(gate.check(exec('terminal_open')), /aggressive delegation is active/)
+  assert.match(gate.check(exec('write_file')), /aggressive delegation is active/)
+
+  statusProof = { route: 'ptc', state: 'own', stale: false, registered: true }
+  denied = gate.check(exec('bash'))
+  assert.match(denied, /inside `run_code` call `tools\.slim_auto_workspace_status` with optional `paths`/)
+
+  // A foreign same-name definition, stale held copy, unregistered proof,
+  // unknown/conflicting route, or a throwing proof never earns status advice.
+  for (const sample of [
+    { route: 'native', state: 'conflict', stale: false, registered: true },
+    { route: 'native', state: 'own', stale: true, registered: true },
+    { route: 'native', state: 'own', stale: false, registered: false },
+    { route: 'ptc', state: 'missing', stale: false, registered: true },
+    { route: 'unknown', state: 'unknown', stale: false, registered: true },
+    'throw',
+  ]) {
+    statusProof = sample
+    denied = gate.check(exec('bash'))
+    assert.equal(typeof denied, 'string')
+    assert.match(denied, /use `read`, `glob`, or `grep` instead of a shell command/)
+    assert.doesNotMatch(denied, /slim_auto_workspace_status/)
+  }
+
+  // Native delegation denials and ordinary read-only calls do not consult or
+  // advertise the status tool.
+  statusProof = { route: 'native', state: 'own', stale: false, registered: true }
+  const before = statusCalls
+  assert.match(gate.check(exec('subagent')), /native delegation|substitute built-in|call .*slim_auto_delegate/i)
+  assert.equal(gate.check(exec('read')), undefined)
+  const codeDenied = gate.check(exec('run_code'))
+  assert.match(codeDenied, /aggressive delegation is active/)
+  assert.doesNotMatch(codeDenied, /slim_auto_workspace_status/)
+  assert.equal(statusCalls, before)
+
+  // Council-first still blocks the status name and does not advertise it.
+  gate.observeUserMessage(session, '/council review the workspace')
+  const councilDenied = gate.check(exec('slim_auto_workspace_status'))
+  assert.match(councilDenied, /explicitly requested a council review/)
+  assert.match(councilDenied, /Call slim_council now as your first tool call/)
+  assert.doesNotMatch(councilDenied, /For read-only workspace and task status/)
+  assert.equal(statusCalls, before)
+})
+
+test('council-first stops recommending a positively shadowed, stale or missing council definition', () => {
+  const session = { id: 'session-council-ownership' }
+  const config = { enabled: true, delegationStrategy: 'balanced', council: { enabled: true } }
+  let proof = { route: 'native', state: 'own', stale: false, registered: true }
+  let calls = 0
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => config,
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    councilOwnershipOf: () => {
+      calls += 1
+      if (proof === 'throw') throw new Error('council ownership unavailable')
+      return proof
+    },
+  })
+  const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
+  gate.observeUserMessage(session, '/council review this change')
+  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.match(gate.check(exec('read')), /Call slim_council now as your first tool call/)
+
+  for (const [sample, reason] of [
+    [{ route: 'native', state: 'conflict', stale: false, registered: true }, /same-name conflict or is shadowed by a definition this plugin does not own/],
+    [{ route: 'native', state: 'conflict', stale: true, registered: true }, /stale because the effective tool surface changed during this model step/],
+    [{ route: 'native', state: 'missing', stale: false, registered: true }, /missing from the current tool surface/],
+    [{ route: 'native', state: 'own', stale: false, registered: false }, /not registered for this step/],
+  ]) {
+    proof = sample
+    for (const name of ['slim_council', 'read', 'bash']) {
+      const denied = gate.check(exec(name))
+      assert.equal(typeof denied, 'string', name)
+      assert.match(denied, reason)
+      assert.match(denied, /other tools remain blocked by the council-first request/i)
+      assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
+      assert.doesNotMatch(denied, /call tools\.slim_council/)
+    }
+  }
+
+  // Only the positively identified opaque PTC wrapper keeps the legacy
+  // runtime-compatible path because it has no SDK bindings to classify.
+  proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper', stale: false, registered: true }
+  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.match(gate.check(exec('read')), /Call slim_council now as your first tool call/)
+
+  // Other unverified proofs fail closed without suggesting the council tool.
+  for (const sample of [
+    { route: 'native', state: 'unknown', stale: false, registered: true },
+    { route: 'unknown', state: 'unknown', stale: false, registered: true },
+  ]) {
+    proof = sample
+    for (const name of ['slim_council', 'read', 'bash']) {
+      const denied = gate.check(exec(name))
+      assert.match(denied, /could not be verified/)
+      assert.match(denied, /other tools remain blocked by the council-first request/i)
+      assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
+    }
+  }
+  proof = 'throw'
+  const thrownDenial = gate.check(exec('slim_council'))
+  assert.match(thrownDenial, /could not be verified/)
+  assert.doesNotMatch(thrownDenial, /Call slim_council now as your first tool call/)
+  assert.match(gate.check(exec('bash')), /other tools remain blocked by the council-first request/i)
+
+  proof = { route: 'native', state: 'own', stale: false, registered: true }
+  const before = calls
+  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.match(gate.check(exec('bash')), /Call slim_council now as your first tool call/)
+  assert.equal(calls - before, 2, 'the exact proof is re-read for each guarded call')
 })
 
 test('PTC outer transport and council-first policy stay exactly as before with ownership wired', () => {

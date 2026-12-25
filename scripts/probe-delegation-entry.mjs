@@ -27,13 +27,24 @@
  *     and progress snapshot unchanged;
  *   - a one-call gated wrapper around real subagents.startActivation shows
  *     P3 dispatch.requested/preflight before the real start and
- *     start-confirmed after it; no duplicate request/start.
+ *     start-confirmed after it; no duplicate request/start;
+ *   - real native and official-PTC model-facing slim_auto_workspace_status:
+ *     the actual host schema/SDK expose only optional literal relative paths,
+ *     real filesystem/app-layer occupancy metadata is returned (honest
+ *     worktree unavailability is allowed), invalid extra keys and traversal
+ *     are refused, and queries start no child; under aggressive delegation a
+ *     status call is allowed before any handoff while a same-turn pwsh call
+ *     stays blocked, an accepted background handoff becomes visible in
+ *     occupancy, and the root-only entry is absent from the real child's
+ *     model tool list.
  *
  * Every assertion uses host ids/events; PTC ids are compared by equality, not
  * parsed. Fixture overrides are reported in the result so coverage is not
  * overstated.
  */
 import { randomUUID } from 'node:crypto'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -191,6 +202,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   const forbiddenChildMarkers = []
   const unexpectedChildCalls = []
   const mockCalls = []
+  const childToolCalls = []
   const handles = []
 
   const teardown = []
@@ -440,6 +452,116 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     }
   }
 
+  /** Validate the real host-projected root-only workspace status schema. */
+  function checkWorkspaceStatusSchema(tool, label) {
+    if (!expect(tool !== undefined && tool !== null && typeof tool === 'object',
+      label + ': model host schema omitted slim_auto_workspace_status')) return
+    const parameters = tool.parameters
+    const properties = parameters?.properties ?? {}
+    expect(parameters?.type === 'object',
+      label + ': slim_auto_workspace_status parameters are not an object schema: ' + JSON.stringify(parameters))
+    expect(isDeepStrictEqual(Object.keys(properties).sort(), ['paths']),
+      label + ': slim_auto_workspace_status properties must be exactly optional paths, got ' + JSON.stringify(Object.keys(properties)))
+    expect(parameters?.required === undefined,
+      label + ': slim_auto_workspace_status must not require paths, got ' + JSON.stringify(parameters?.required))
+    const paths = properties.paths
+    expect(paths?.type === 'array',
+      label + ': slim_auto_workspace_status paths is not an array schema: ' + JSON.stringify(paths))
+    expect(isDeepStrictEqual(paths?.items, { type: 'string' }),
+      label + ': slim_auto_workspace_status paths items must be string: ' + JSON.stringify(paths?.items))
+    expect(typeof paths?.description === 'string' && paths.description.includes('Optional')
+      && paths.description.includes('relative literal') && paths.description.includes('Omit'),
+    label + ': slim_auto_workspace_status paths description does not document optional literal relative paths')
+    expect(typeof tool.description === 'string' && /read-only/i.test(tool.description)
+      && tool.description.includes('Only a root (main) session may call it')
+      && tool.description.includes('delegated children cannot use it'),
+    label + ': slim_auto_workspace_status description lacks root-only/read-only meaning: ' + JSON.stringify(tool.description))
+    for (const key of ['command', 'cwd', 'workdir', 'host', 'shell']) {
+      expect(properties[key] === undefined, label + ': slim_auto_workspace_status schema leaks input ' + key)
+    }
+  }
+
+  /** Validate the actual generated PTC SDK block for slim_auto_workspace_status. */
+  function checkWorkspaceStatusSdk(systemText, label) {
+    const match = systemText.match(/^  slim_auto_workspace_status: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
+    const block = match?.[1] ?? ''
+    expect(match !== null, label + ': PTC SDK did not declare slim_auto_workspace_status')
+    const fields = block.split('\n').filter(line => /^    [A-Za-z_$][A-Za-z0-9_$]*\??: /.test(line))
+    expect(isDeepStrictEqual(fields, ['    paths?: string[];']),
+      label + ': PTC slim_auto_workspace_status SDK must declare only optional paths: ' + JSON.stringify(block))
+    expect(block.includes('relative literal paths'),
+      label + ': PTC slim_auto_workspace_status SDK did not document literal relative paths: ' + JSON.stringify(block))
+  }
+
+  /** Validate one real host workspace-status success while allowing honest worktree unavailability. */
+  function checkWorkspaceStatusValue(host, label, requestedPaths) {
+    if (!expect(host !== undefined && host.isError === false
+      && host.value !== null && typeof host.value === 'object' && !Array.isArray(host.value),
+      label + ': expected a successful structured status result, got ' + JSON.stringify({
+        isError: host?.isError, errorCode: host?.errorCode, errorMessage: host?.errorMessage, value: host?.value,
+      }))) return undefined
+    const value = host.value
+    const reportedCwd = typeof value.cwd === 'string'
+      ? value.cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : ''
+    const expectedCwd = process.cwd().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    expect(reportedCwd === expectedCwd,
+      label + ': reported cwd is not the verified process workspace: ' + JSON.stringify(value.cwd))
+    const worktree = value.worktree
+    expect(worktree !== null && typeof worktree === 'object' && !Array.isArray(worktree),
+      label + ': missing structured worktree metadata')
+    if (worktree === null || typeof worktree !== 'object' || Array.isArray(worktree)) return value
+    expect(worktree.tool === 'slim_auto_workspace_status' && worktree.scope === 'worktree',
+      label + ': worktree marker is not slim_auto_workspace_status/worktree: '
+      + JSON.stringify({ tool: worktree.tool, scope: worktree.scope }))
+    expect(isDeepStrictEqual(worktree.paths?.requested, requestedPaths),
+      label + ': requested literal paths changed: ' + JSON.stringify(worktree.paths?.requested))
+    const fsOccupancy = worktree.occupancy
+    expect(fsOccupancy !== null && typeof fsOccupancy === 'object' && fsOccupancy.status === 'ok'
+      && Array.isArray(fsOccupancy.entries),
+    label + ': requested-path filesystem metadata is not useful: ' + JSON.stringify(fsOccupancy))
+    if (Array.isArray(fsOccupancy?.entries)) {
+      expect(fsOccupancy.entries.length === requestedPaths.length,
+        label + ': filesystem metadata entry count mismatch: ' + JSON.stringify(fsOccupancy.entries))
+      expect(isDeepStrictEqual(worktree.paths?.forwarded, requestedPaths),
+        label + ': filesystem-verified paths were not forwarded exactly: ' + JSON.stringify(worktree.paths?.forwarded))
+      expect(isDeepStrictEqual(worktree.paths?.excluded, []),
+        label + ': excluded paths on valid requested files: ' + JSON.stringify(worktree.paths?.excluded))
+    }
+    const git = worktree.git
+    expect(git !== null && typeof git === 'object' && !Array.isArray(git),
+      label + ': missing git/worktree report')
+    if (git !== null && typeof git === 'object' && !Array.isArray(git)) {
+      expect(['ok', 'incomplete', 'git-unavailable', 'not_repository'].includes(git.status),
+        label + ': unexpected git worktree status: ' + JSON.stringify(git.status))
+      expect(git.unstaged?.status === 'not_checked' && typeof git.unstaged?.reason === 'string',
+        label + ': unstaged worktree state was claimed without being checked')
+      expect(git.clean === null || git.clean === false,
+        label + ': unavailable or partial worktree data must never claim a clean tree: ' + JSON.stringify(git.clean))
+      expect(git.pathScope === (requestedPaths.length === 0 ? 'worktree' : 'requested'),
+        label + ': git report path scope = ' + JSON.stringify(git.pathScope))
+      if (git.status === 'git-unavailable' || git.status === 'not_repository') {
+        expect(git.clean === null && git.staged?.status === 'unavailable' && git.untracked?.status === 'unavailable',
+          label + ': unavailable worktree output is not honest: ' + JSON.stringify(git))
+      }
+    }
+    const registryOccupancy = value.occupancy
+    expect(registryOccupancy !== null && typeof registryOccupancy === 'object'
+      && registryOccupancy.visibility === 'same-process-registry-only'
+      && Array.isArray(registryOccupancy.reservations) && Array.isArray(registryOccupancy.paths)
+      && registryOccupancy.complete === true && registryOccupancy.truncated === false,
+    label + ': missing complete same-process app-layer occupancy metadata: ' + JSON.stringify(registryOccupancy))
+    if (registryOccupancy !== null && typeof registryOccupancy === 'object' && Array.isArray(registryOccupancy.paths)) {
+      expect(registryOccupancy.paths.length === requestedPaths.length,
+        label + ': app-layer occupancy path count mismatch: ' + JSON.stringify(registryOccupancy.paths))
+      for (const entry of registryOccupancy.paths) {
+        expect(entry?.status === 'checked' && Array.isArray(entry.matches)
+          && entry.otherRootOverlap !== null && typeof entry.otherRootOverlap === 'object'
+          && entry.truncated === false, label + ': app-layer path result not checked: ' + JSON.stringify(entry))
+      }
+    }
+    return value
+  }
+
   /** Require a model-visible, body-entered structured INVALID_ARGUMENT result. */
   function checkStructuredInvalid(sessionId, callId, field, label, options = {}) {
     const host = hostResultOf(sessionId, callId)
@@ -550,6 +672,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   let pluginEntry
   let pluginCtx
   let settings
+  let configStore
   let progressTracker
   let ToolStep
   let defineTool
@@ -611,6 +734,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       'real session settings (for config-change fixtures) are unavailable')
     expect(progressTracker !== null && progressTracker !== undefined && typeof progressTracker.snapshot === 'function',
       'real progress tracker snapshot is unavailable')
+    if (typeof pluginNamespace?.getConfigStore === 'function') {
+      configStore = pluginNamespace.getConfigStore(pluginCtx) ?? pluginNamespace.getConfigStore(ctx)
+    }
+    expect(configStore !== undefined && configStore !== null && typeof configStore.current === 'function',
+      'real config store (for the aggressive-strategy fixture) is unavailable')
 
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
     const subagents = (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined) ?? ctx.subagents
@@ -789,6 +917,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           yield* emitText('DE_UNEXPECTED_CHILD ' + String(sessionId))
           return
         }
+        childToolCalls.push({ sessionId, marker: matched.marker, tools: call.tools })
         if (matched.gate !== undefined) await withTimeout(matched.gate.promise, 60_000, 'held child gate')
         yield* emitText(matched.reply)
       }
@@ -987,12 +1116,30 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             startLimit: 1,
             ...(step.entryName === undefined ? {} : { entryName: step.entryName }),
           })
+          const callStart = state.startIndexes[index]
+          const callEnd = state.startIndexes[index + 1] ?? observed.starts.length
+          const callStarts = observed.starts.slice(callStart, callEnd)
+            .filter(info => info.parentSessionId === sessionId)
+          expect(callStarts.length === 1,
+            label + ': expected exactly one observed start in its call interval, got ' + callStarts.length)
+          expect(callStarts.length === 1 && callStarts[0].id === host?.value?.childId,
+            label + ': call interval start does not match completed result/confirm childId: '
+            + JSON.stringify({ starts: callStarts.map(info => info.id), resultChildId: host?.value?.childId }))
           expectedStarts += 1
-          expect(startsForParent(sessionId, startIndex).length === expectedStarts,
-            label + ': starts after valid call = ' + startsForParent(sessionId, startIndex).length + ', expected ' + expectedStarts)
         }
         const starts = startsForParent(sessionId, startIndex)
         expect(starts.length === expectedStarts, 'native slim: expected ' + expectedStarts + ' real starts, got ' + starts.length)
+        for (let index = 0; index < steps.length; index += 1) {
+          const step = steps[index]
+          if (step.outcome === 'spawn') continue
+          const callStart = state.startIndexes[index]
+          const callEnd = state.startIndexes[index + 1] ?? observed.starts.length
+          const callStarts = observed.starts.slice(callStart, callEnd)
+            .filter(info => info.parentSessionId === sessionId)
+          expect(callStarts.length === 0,
+            'native slim ' + step.name + ': invalid call observed ' + callStarts.length + ' child start(s): '
+            + JSON.stringify(callStarts.map(info => info.id)))
+        }
         expect(observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length === expectedStarts,
           'native slim: expected ' + expectedStarts + ' child agents, got '
           + observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length)
@@ -2605,6 +2752,383 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           else delete subagents.startActivation
         }
         await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 9. Native workspace status: real schema, metadata, aggressive gate ──
+    await scenario('native-workspace-status', async (details) => {
+      const sessionId = 'de-entry-native-workspace-status-' + id
+      const fixtureDir = 'delegation-entry-workspace-status-' + id
+      const presentPath = fixtureDir + '/present.txt'
+      const missingPath = fixtureDir + '/missing.txt'
+      const traversalPath = '../delegation-entry-outside-workspace-' + id
+      const childMarker = 'DE_CHILD_WORKSPACE_STATUS_' + id
+      const childGate = deferred()
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_WORKSPACE_STATUS_' + id, childGate)
+      await mkdir(join(process.cwd(), fixtureDir), { recursive: true })
+      await writeFile(join(process.cwd(), fixtureDir, 'present.txt'),
+        'delegation-entry workspace status fixture ' + id + '\n')
+      const initialConfig = JSON.parse(JSON.stringify(configStore.current()))
+      const aggressiveConfig = JSON.parse(JSON.stringify(initialConfig))
+      aggressiveConfig.delegationStrategy = 'aggressive'
+      let configChanged = false
+      let handle
+      const state = {
+        noPathsCallId: null,
+        withPathsCallId: null,
+        extraKeyCallId: null,
+        traversalCallId: null,
+        shellCallId: null,
+        delegateCallId: null,
+        activeStatusCallId: null,
+        sawPwsh: false,
+      }
+      const h = addHandler(sessionId, async function* ({ n, call, options }) {
+        if (n === 0) {
+          const names = toolNamesOf(options?.tools)
+          expect(names.includes('slim_auto_workspace_status'),
+            'native workspace status: real model host tools lack slim_auto_workspace_status: ' + JSON.stringify(names))
+          expect(names.includes('slim_auto_delegate') && names.includes('orchestrator'),
+            'native workspace status: real model host tools lack the delegation entries: ' + JSON.stringify(names))
+          checkWorkspaceStatusSchema(options?.tools?.find(tool => tool.name === 'slim_auto_workspace_status'), 'native workspace status')
+          state.noPathsCallId = 'de-native-workspace-status-noargs-' + randomUUID()
+          yield* emitToolCall(state.noPathsCallId, 'slim_auto_workspace_status', {})
+          return
+        }
+        if (n === 1) {
+          state.withPathsCallId = 'de-native-workspace-status-paths-' + randomUUID()
+          yield* emitToolCall(state.withPathsCallId, 'slim_auto_workspace_status', { paths: [presentPath, missingPath] })
+          return
+        }
+        if (n === 2) {
+          state.extraKeyCallId = 'de-native-workspace-status-extra-' + randomUUID()
+          yield* emitToolCall(state.extraKeyCallId, 'slim_auto_workspace_status', { paths: [presentPath], cwd: process.cwd() })
+          return
+        }
+        if (n === 3) {
+          state.traversalCallId = 'de-native-workspace-status-traversal-' + randomUUID()
+          yield* emitToolCall(state.traversalCallId, 'slim_auto_workspace_status', { paths: [traversalPath] })
+          return
+        }
+        if (n === 4) {
+          state.sawPwsh = call.tools.includes('pwsh')
+          state.shellCallId = 'de-native-workspace-status-pwsh-' + randomUUID()
+          yield* emitToolCall(state.shellCallId, 'pwsh', {
+            description: 'Probe that aggressive delegation blocks pwsh',
+            command: 'echo DE_SHELL_SHOULD_NOT_RUN_' + id,
+          })
+          return
+        }
+        if (n === 5) {
+          state.delegateCallId = 'de-native-workspace-status-handoff-' + randomUUID()
+          yield* emitToolCall(state.delegateCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker, scope: [presentPath],
+            waitMode: 'background', description: 'DE_WORKSPACE_STATUS_HANDOFF_' + id,
+          })
+          return
+        }
+        if (n === 6) {
+          state.activeStatusCallId = 'de-native-workspace-status-active-' + randomUUID()
+          yield* emitToolCall(state.activeStatusCallId, 'slim_auto_workspace_status', { paths: [presentPath, missingPath] })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_NATIVE_WORKSPACE_STATUS_' + id + '_' + n)
+      })
+      try {
+        await pluginEntry.update({ config: aggressiveConfig })
+        configChanged = true
+        await waitFor(() => configStore.current().delegationStrategy === 'aggressive',
+          SETTLE_TIMEOUT_MS, 'native workspace status: aggressive strategy applied')
+        handle = await createAgent(sessionId, 'native-workspace-status')
+        const parent = handle.agent
+        details.parentSessionId = sessionId
+        await waitFor(() => getTool(parent, 'slim_auto_workspace_status') !== undefined
+          && getTool(parent, 'slim_auto_delegate') !== undefined
+          && getTool(parent, 'orchestrator') !== undefined,
+        SETTLE_TIMEOUT_MS, 'native workspace status: root tool registration')
+        const evIndex = observed.evidence.length
+        const startIndex = observed.starts.length
+        const createdIndex = observed.created.length
+        followup(parent, 'DE_PARENT_PROMPT_WORKSPACE_STATUS_' + id)
+        await waitFor(() => h.calls >= 8, FLOW_TIMEOUT_MS, 'native workspace status: final model step')
+        await idle(parent)
+        expect(state.sawPwsh,
+          'native workspace status: real model tools did not expose pwsh for the aggressive gate proof')
+        expect(endsForParent(sessionId, startIndex).length === 0,
+          'native workspace status: handoff child ended before the active occupancy status was inspected')
+
+        const noPathsHost = hostResultOf(sessionId, state.noPathsCallId)
+        const noPathsValue = checkWorkspaceStatusValue(noPathsHost, 'native workspace status no paths', [])
+        expect(Array.isArray(noPathsValue?.occupancy?.reservations) && noPathsValue.occupancy.reservations.length === 0,
+          'native workspace status: no-paths query did not report empty same-root occupancy before a handoff: ' + JSON.stringify(noPathsValue?.occupancy))
+        expect(String(noPathsHost?.contentText ?? '').includes('"tool": "slim_auto_workspace_status"'),
+          'native workspace status: rendered result omits the worktree identity: ' + String(noPathsHost?.contentText ?? '').slice(0, 300))
+
+        const withPathsHost = hostResultOf(sessionId, state.withPathsCallId)
+        const withPathsValue = checkWorkspaceStatusValue(withPathsHost, 'native workspace status with paths', [presentPath, missingPath])
+        expect(Array.isArray(withPathsValue?.occupancy?.reservations) && withPathsValue.occupancy.reservations.length === 0,
+          'native workspace status: with-paths query reported a task before any handoff: ' + JSON.stringify(withPathsValue?.occupancy?.reservations))
+        expect(Array.isArray(withPathsValue?.occupancy?.paths)
+          && withPathsValue.occupancy.paths.every(entry => entry?.status === 'checked'
+            && Array.isArray(entry.matches) && entry.matches.length === 0),
+        'native workspace status: requested paths reported unexpected own occupancy before a handoff: ' + JSON.stringify(withPathsValue?.occupancy?.paths))
+        const fsEntries = Array.isArray(withPathsValue?.worktree?.occupancy?.entries) ? withPathsValue.worktree.occupancy.entries : []
+        const presentEntry = fsEntries.find(entry => entry?.path === presentPath)
+        const missingEntry = fsEntries.find(entry => entry?.path === missingPath)
+        expect(presentEntry?.status === 'present' && presentEntry?.exists === true && presentEntry?.type === 'file'
+          && typeof presentEntry?.size === 'number' && presentEntry.size > 0,
+        'native workspace status: fixture file metadata is not useful: ' + JSON.stringify(presentEntry))
+        expect(missingEntry?.status === 'absent' && missingEntry?.exists === false,
+          'native workspace status: missing fixture path was not reported absent: ' + JSON.stringify(missingEntry))
+
+        const extraHost = hostResultOf(sessionId, state.extraKeyCallId)
+        const extraValue = extraHost?.value
+        expect(extraHost?.isError === false && extraValue?.status === 'failed'
+          && extraValue?.code === 'INVALID_ARGUMENT' && extraValue?.field === 'paths'
+          && typeof extraValue?.message === 'string' && extraValue.message.includes('only the optional paths array')
+          && typeof extraValue?.nextAction === 'string' && extraValue.nextAction.length > 0
+          && extraValue?.worktree === undefined,
+        'native workspace status: extra cwd key was not a structured refusal: '
+          + JSON.stringify({ isError: extraHost?.isError, value: extraValue }))
+        const traversalHost = hostResultOf(sessionId, state.traversalCallId)
+        const traversalValue = traversalHost?.value
+        expect(traversalHost?.isError === false && traversalValue?.status === 'failed'
+          && traversalValue?.code === 'INVALID_ARGUMENT' && traversalValue?.field === 'paths'
+          && typeof traversalValue?.message === 'string' && traversalValue.message.includes('paths[0]')
+          && traversalValue.message.includes('parent-traversal')
+          && typeof traversalValue?.nextAction === 'string' && traversalValue.nextAction.length > 0
+          && traversalValue?.worktree === undefined,
+        'native workspace status: literal relative path validation did not refuse traversal: '
+          + JSON.stringify({ isError: traversalHost?.isError, value: traversalValue }))
+
+        const shellHost = hostResultOf(sessionId, state.shellCallId)
+        const denialText = String(shellHost?.errorMessage ?? '') + '\n' + String(shellHost?.contentText ?? '')
+        expect(shellHost !== undefined && shellHost.isError === true,
+          'native workspace status: same-turn pwsh attempt was not blocked: '
+            + JSON.stringify({ isError: shellHost?.isError, value: shellHost?.value, errorMessage: shellHost?.errorMessage }))
+        expect(denialText.includes('aggressive delegation is active')
+          && /Do not (?:run|use) pwsh/.test(denialText) && denialText.includes('slim_auto_delegate')
+          && denialText.includes('slim_auto_workspace_status')
+          && denialText.includes('does not satisfy the aggressive-delegation handoff'),
+        'native workspace status: pwsh denial was not the aggressive gate with read-only status advice: ' + denialText.slice(0, 1200))
+        expect(!String(shellHost?.contentText ?? '').includes('DE_SHELL_SHOULD_NOT_RUN_' + id),
+          'native workspace status: blocked pwsh command unexpectedly executed')
+        expect(observed.evidence.slice(evIndex).filter(record => record.type === 'dispatch.requested'
+          && record.sessionId === sessionId).length === 1
+          && observed.evidence.slice(evIndex).find(record => record.type === 'dispatch.requested'
+            && record.sessionId === sessionId)?.callId === state.delegateCallId,
+        'native workspace status: a status query produced delegation/dispatch evidence')
+
+        const delegateHost = hostResultOf(sessionId, state.delegateCallId)
+        const receipt = delegateHost?.value
+        expect(delegateHost?.isError === false && receipt?.status === 'accepted'
+          && typeof receipt?.childId === 'string' && receipt.childId.length > 0
+          && typeof receipt?.taskId === 'string' && receipt.taskId.length > 0,
+        'native workspace status: background handoff did not return an accepted receipt: '
+          + JSON.stringify({ isError: delegateHost?.isError, value: receipt }))
+        const starts = startsForParent(sessionId, startIndex)
+        expect(starts.length === 1 && starts[0]?.id === receipt?.childId,
+          'native workspace status: exactly one real handoff child start expected: ' + JSON.stringify(starts.map(item => item.id)))
+        const handoffChildren = observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId)
+        expect(handoffChildren.length === 1,
+          'native workspace status: handoff child creation count = ' + handoffChildren.length + ', expected 1')
+
+        const activeHost = hostResultOf(sessionId, state.activeStatusCallId)
+        const activeValue = checkWorkspaceStatusValue(activeHost, 'native workspace status active handoff', [presentPath, missingPath])
+        const reservations = Array.isArray(activeValue?.occupancy?.reservations) ? activeValue.occupancy.reservations : []
+        const reservation = reservations.find(item => item?.taskId === receipt?.taskId)
+        expect(reservations.length === 1 && reservation?.role === 'explorer' && reservation?.phase === 'claimed'
+          && reservation?.childId === receipt?.childId,
+        'native workspace status: active accepted handoff is missing from app-layer occupancy: ' + JSON.stringify(reservations))
+        const activePaths = Array.isArray(activeValue?.occupancy?.paths) ? activeValue.occupancy.paths : []
+        const presentOccupancy = activePaths.find(entry => entry?.path === presentPath)
+        expect(presentOccupancy?.status === 'checked' && Array.isArray(presentOccupancy?.matches)
+          && presentOccupancy.matches.some(match => match?.owner === 'own' && match?.kind === 'scope'
+            && match?.taskId === receipt?.taskId && match?.role === 'explorer' && match?.phase === 'claimed'
+            && match?.childId === receipt?.childId),
+        'native workspace status: scoped active handoff did not own the requested path: ' + JSON.stringify(presentOccupancy))
+        const missingOccupancy = activePaths.find(entry => entry?.path === missingPath)
+        expect(missingOccupancy?.status === 'checked' && Array.isArray(missingOccupancy?.matches)
+          && missingOccupancy.matches.length === 0,
+        'native workspace status: unscoped sibling path reported an owner: ' + JSON.stringify(missingOccupancy))
+
+        await waitFor(() => childToolCalls.some(entry => entry.marker === childMarker),
+          SETTLE_TIMEOUT_MS, 'native workspace status: held child model call')
+        const childCall = childToolCalls.find(entry => entry.marker === childMarker)
+        expect(childCall !== undefined && !childCall.tools.includes('slim_auto_workspace_status'),
+          'native workspace status: root-only status tool leaked into child model tools: ' + JSON.stringify(childCall?.tools))
+        expect(childCall !== undefined && childCall.tools.includes('report_to_parent'),
+          'native workspace status: held explorer child lost its expected report_to_parent tool: ' + JSON.stringify(childCall?.tools))
+
+        let pwshAllowedAfterHandoff = null
+        if (typeof ctx.tools.checkGuards === 'function') {
+          const afterHandoff = ctx.tools.checkGuards({
+            agent: parent, name: 'pwsh',
+            arguments: { description: 'Probe the post-handoff gate state', command: 'echo DE_GATE_AFTER_HANDOFF_' + id },
+          })
+          pwshAllowedAfterHandoff = afterHandoff === undefined
+          expect(afterHandoff === undefined,
+            'native workspace status: accepted handoff did not unlock same-turn pwsh in the gate: ' + JSON.stringify(afterHandoff))
+        }
+        expect(startsForParent(sessionId, startIndex).length === 1,
+          'native workspace status: a read-only status query created a new child')
+
+        const git = withPathsValue?.worktree?.git
+        details.shell = { name: 'pwsh', blockedBeforeHandoff: shellHost?.isError === true }
+        details.handoffStatus = receipt?.status ?? null
+        details.activeReservations = reservations
+        details.childToolNames = childCall?.tools ?? null
+        details.worktree = git === undefined ? null : {
+          status: git.status ?? null, reason: git.reason ?? null, enforcement: git.enforcement ?? null, clean: git.clean ?? null,
+        }
+        details.checks = {
+          nativeSchemaChecked: true,
+          optionalPathsWithoutArguments: true,
+          structuredInvalidRefusals: 2,
+          presentAndAbsentMetadata: true,
+          worktreeClean: git?.clean ?? null,
+          statusAllowedBeforeHandoff: withPathsValue !== undefined,
+          sameTurnPwshBlocked: shellHost?.isError === true,
+          acceptedHandoff: receipt?.status === 'accepted',
+          activeOccupancyVisible: reservation !== undefined,
+          childToolsOmitStatus: childCall !== undefined && !childCall.tools.includes('slim_auto_workspace_status'),
+          statusQueriesCreatedNoChild: starts.length === 1,
+          pwshAllowedAfterHandoff,
+        }
+
+        childGate.resolve()
+        await waitFor(() => observed.ends.some(info => info.parentSessionId === sessionId && info.id === receipt?.childId),
+          SETTLE_TIMEOUT_MS, 'native workspace status: child end after release').catch(() => {})
+        await delay(30)
+        await idle(parent).catch(() => {})
+      } finally {
+        childGate.resolve()
+        if (handle !== undefined) await disposeHandle(handles.find(entry => entry.handle === handle))
+        if (configChanged) {
+          try {
+            await pluginEntry.update({ config: JSON.parse(JSON.stringify(initialConfig)) })
+            await waitFor(() => configStore.current().delegationStrategy === initialConfig.delegationStrategy,
+              SETTLE_TIMEOUT_MS, 'native workspace status: config restored')
+          } catch (error) {
+            failures.push('native workspace status config restore: ' + errorMessage(error))
+          }
+        }
+      }
+    })
+
+    // ── 10. Official PTC run_code SDK: read-only workspace status ───────
+    await scenario('ptc-workspace-status', async (details) => {
+      const sessionId = 'de-entry-ptc-workspace-status-' + id
+      const fixtureDir = 'delegation-entry-ptc-workspace-status-' + id
+      const presentPath = fixtureDir + '/present.txt'
+      const missingPath = fixtureDir + '/missing.txt'
+      await mkdir(join(process.cwd(), fixtureDir), { recursive: true })
+      await writeFile(join(process.cwd(), fixtureDir, 'present.txt'),
+        'delegation-entry ptc workspace status fixture ' + id + '\n')
+      plannedPtc.add(sessionId)
+      usePtcWrapper = true
+      let handle
+      const state = { outerCallId: null }
+      const code = [
+        'const noPaths = await tools.slim_auto_workspace_status({})',
+        'inspect(noPaths)',
+        'const withPaths = await tools.slim_auto_workspace_status(' + JSON.stringify({ paths: [presentPath, missingPath] }) + ')',
+        'inspect(withPaths)',
+      ].join('\n')
+      const h = addHandler(sessionId, async function* ({ n, call, options }) {
+        if (n === 0) {
+          expect(call.tools.length === 1 && call.tools[0] === 'run_code',
+            'ptc workspace status: real model tools are not PTC-only: ' + JSON.stringify(call.tools))
+          const systemText = options.messages.filter(message => message.role === 'system')
+            .map(message => contentText(message.content)).join('\n')
+          checkWorkspaceStatusSdk(systemText, 'ptc workspace status')
+          state.outerCallId = 'de-ptc-workspace-status-' + randomUUID()
+          yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry PTC workspace status' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_PTC_WORKSPACE_STATUS_' + id + '_' + n)
+      })
+      try {
+        handle = await createAgent(sessionId, 'ptc-workspace-status')
+        const parent = handle.agent
+        details.parentSessionId = sessionId
+        const names = toolNamesFor(parent)
+        expect(names.length === 1 && names[0] === 'run_code', 'ptc workspace status: visible root tools = ' + JSON.stringify(names))
+        try {
+          const bindings = ptcRegistry.bindings(parent).map(tool => tool.name)
+          expect(bindings.includes('slim_auto_workspace_status'),
+            'ptc workspace status: official root lacks slim_auto_workspace_status binding: ' + JSON.stringify(bindings))
+        } catch (error) { failures.push('ptc workspace status bindings read: ' + errorMessage(error)) }
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        const createdIndex = observed.created.length
+        followup(parent, 'DE_PARENT_PROMPT_PTC_WORKSPACE_STATUS_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'ptc workspace status: final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const starts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
+          .filter(event => event.data?.name === 'slim_auto_workspace_status' && event.data?.rootCallId === outerCallId)
+        const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
+          .filter(event => event.data?.name === 'slim_auto_workspace_status' && event.data?.rootCallId === outerCallId)
+        expectCount(starts, 2, 'ptc workspace status inner dispatch-start')
+        expectCount(settles, 2, 'ptc workspace status inner dispatch settle')
+        const innerIds = starts.map(event => event.data?.subCallId)
+        expect(innerIds.length === 2 && new Set(innerIds).size === 2
+          && innerIds.every(value => typeof value === 'string' && value.length > 0 && value !== outerCallId),
+        'ptc workspace status: inner ids are missing or not distinct: ' + JSON.stringify(innerIds))
+        expect(starts.every(event => event.data?.parentCallId === outerCallId && event.data?.rootCallId === outerCallId),
+          'ptc workspace status: inner dispatch parent/root ids do not equal the host outer id')
+        expect(settles.every(event => innerIds.includes(event.data?.subCallId) && event.data?.isError === false),
+          'ptc workspace status: inner dispatch settle was missing or an error')
+        const outerResult = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResult !== undefined && outerResult.data?.message?.isError !== true,
+          'ptc workspace status: outer run_code did not settle successfully')
+        const noPathsValue = checkWorkspaceStatusValue(
+          hostResultOf(sessionId, innerIds[0]), 'ptc workspace status no paths', [])
+        const withPathsValue = checkWorkspaceStatusValue(
+          hostResultOf(sessionId, innerIds[1]), 'ptc workspace status paths', [presentPath, missingPath])
+        expect(Array.isArray(noPathsValue?.occupancy?.reservations) && noPathsValue.occupancy.reservations.length === 0
+          && Array.isArray(noPathsValue?.occupancy?.paths) && noPathsValue.occupancy.paths.length === 0,
+        'ptc workspace status: no-paths query did not report empty app-layer occupancy: ' + JSON.stringify(noPathsValue?.occupancy))
+        expect(Array.isArray(withPathsValue?.occupancy?.reservations) && withPathsValue.occupancy.reservations.length === 0
+          && Array.isArray(withPathsValue?.occupancy?.paths) && withPathsValue.occupancy.paths.length === 2
+          && withPathsValue.occupancy.paths.every(entry => entry?.status === 'checked'
+            && Array.isArray(entry.matches) && entry.matches.length === 0),
+        'ptc workspace status: with-paths query did not report empty checked app-layer occupancy: ' + JSON.stringify(withPathsValue?.occupancy))
+        const fsEntries = Array.isArray(withPathsValue?.worktree?.occupancy?.entries) ? withPathsValue.worktree.occupancy.entries : []
+        const presentEntry = fsEntries.find(entry => entry?.path === presentPath)
+        const missingEntry = fsEntries.find(entry => entry?.path === missingPath)
+        expect(presentEntry?.status === 'present' && presentEntry?.exists === true && presentEntry?.type === 'file'
+          && typeof presentEntry?.size === 'number' && presentEntry.size > 0,
+        'ptc workspace status: fixture file metadata is not useful: ' + JSON.stringify(presentEntry))
+        expect(missingEntry?.status === 'absent' && missingEntry?.exists === false,
+          'ptc workspace status: missing fixture path was not reported absent: ' + JSON.stringify(missingEntry))
+        expect(startsForParent(sessionId, startIndex).length === 0,
+          'ptc workspace status: status query started a real child: ' + JSON.stringify(startsForParent(sessionId, startIndex).map(item => item.id)))
+        expect(observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length === 0,
+          'ptc workspace status: status query created a child agent')
+        expect(observed.evidence.slice(evIndex).filter(record => record.type === 'dispatch.requested'
+          && record.sessionId === sessionId).length === 0,
+        'ptc workspace status: status query produced a delegation dispatch request')
+        const git = withPathsValue?.worktree?.git
+        details.outerCallId = outerCallId
+        details.innerCallIds = innerIds
+        details.worktree = git === undefined ? null : {
+          status: git.status ?? null, reason: git.reason ?? null, enforcement: git.enforcement ?? null, clean: git.clean ?? null,
+        }
+        details.checks = {
+          ptcSdkChecked: true,
+          dispatchStartCount: starts.length,
+          dispatchSettleCount: settles.length,
+          optionalPaths: true,
+          presentAndAbsentMetadata: true,
+          worktreeClean: git?.clean ?? null,
+          noChildFromStatusQueries: true,
+        }
+      } finally {
+        usePtcWrapper = false
+        if (handle !== undefined) await disposeHandle(handles.find(entry => entry.handle === handle))
       }
     })
 

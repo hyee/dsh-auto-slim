@@ -973,8 +973,8 @@ export async function probeSpawn(ctx, hostRequire) {
       if (options.probeScopeConflict !== undefined) {
         scopeConflict = await probeActiveScopeConflict(label, options.probeScopeConflict)
         expect(scopeConflict.status === 'failed'
-          && scopeConflict.code === 'REGISTRY_RESERVE_FAILED'
-          && /write scope overlaps active task/i.test(scopeConflict.message ?? '')
+          && scopeConflict.code === 'SCOPE_CONFLICT'
+          && /requested scope overlaps another active delegation/i.test(scopeConflict.message ?? '')
           && scopeConflict.adapterCalls === 0,
         `${label}: an overlapping write scope was not rejected by the active reservation (${JSON.stringify(scopeConflict)})`)
       }

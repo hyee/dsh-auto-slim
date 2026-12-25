@@ -610,3 +610,149 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   assert.equal(notStale.state, 'unknown')
   assert.equal(notStale.stale, false)
 })
+
+test('a same-origin PTC binding replacement is stale and an unchanged copy is not', () => {
+  const owned = { name: ORCHESTRATOR }
+  const first = { name: ORCHESTRATOR, origin: owned }
+  const second = { name: ORCHESTRATOR, origin: owned }
+  assert.notEqual(first, second)
+  const surface = ptcSurface({ liveBindings: [first] })
+  const step = stepFor(surface.agent, [surface.runCode])
+
+  // Live-only classification is unchanged: a derived copy is own/origin.
+  const liveOnly = classifyToolOwnership({
+    tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned, registered: true,
+  })
+  assert.equal(liveOnly.state, 'own')
+  assert.equal(liveOnly.identity, 'origin')
+  assert.equal(liveOnly.stale, false)
+
+  // The step pinned the same derived copy the live surface resolves. The
+  // original resolution is unchanged, so it is own and not stale.
+  const unchanged = classifyToolOwnership({
+    tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: step,
+  })
+  assert.deepEqual(unchanged, {
+    route: 'ptc', state: 'own', registered: true,
+    source: 'ptc-step-bindings', capturedStep: true, stale: false,
+    transport: 'run_code', identity: 'origin',
+  })
+
+  // The live binding becomes a different copy of the same own definition.
+  // It is still ours, but the exact reference pinned by the step is no longer
+  // the one the host would admit.
+  surface.state.liveBindings = [second]
+  const replaced = classifyToolOwnership({
+    tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: step,
+  })
+  assert.equal(replaced.route, 'ptc')
+  assert.equal(replaced.state, 'own')
+  assert.equal(replaced.identity, 'origin')
+  assert.equal(replaced.source, 'ptc-step-bindings')
+  assert.equal(replaced.capturedStep, true)
+  assert.equal(replaced.stale, true)
+
+  // The plain live resolution stays own/origin even after that replacement:
+  // the exact-reference check only applies to a captured or held reference.
+  assert.equal(classifyToolOwnership({
+    tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned, registered: true,
+  }).stale, false)
+
+  // A direct pinned definition and a derived live copy are distinct references.
+  const direct = ptcSurface({ liveBindings: [owned] })
+  const directStep = stepFor(direct.agent, [direct.runCode])
+  assert.equal(classifyToolOwnership({
+    tools: direct.tools, agent: direct.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: directStep,
+  }).stale, false)
+  direct.state.liveBindings = [first]
+  const directReplaced = classifyToolOwnership({
+    tools: direct.tools, agent: direct.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: directStep,
+  })
+  assert.equal(directReplaced.state, 'own')
+  assert.equal(directReplaced.stale, true)
+
+  // Public proofs carry metadata only, never the definition reference.
+  assert.deepEqual(Object.keys(replaced).sort(), [
+    'capturedStep', 'identity', 'registered', 'route', 'source', 'stale', 'state', 'transport',
+  ])
+})
+
+test('native captured steps require the exact declared reference and do not guess from unknown live reads', () => {
+  const owned = { name: ORCHESTRATOR }
+  const declared = { name: ORCHESTRATOR, origin: owned }
+  const other = { name: ORCHESTRATOR, origin: owned }
+  const agent = { id: 'root-native-exact' }
+  const step = stepFor(agent, [named('read'), declared])
+
+  const same = classifyToolOwnership({
+    tools: nativeSurface({ resolved: declared }).tools,
+    agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
+  })
+  assert.equal(same.state, 'own')
+  assert.equal(same.identity, 'origin')
+  assert.equal(same.source, 'native-step-declarations')
+  assert.equal(same.capturedStep, true)
+  assert.equal(same.stale, false)
+
+  const changed = classifyToolOwnership({
+    tools: nativeSurface({ resolved: other }).tools,
+    agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
+  })
+  assert.equal(changed.route, 'native')
+  assert.equal(changed.state, 'own')
+  assert.equal(changed.identity, 'origin')
+  assert.equal(changed.stale, true)
+
+  // The live resolver names no usable entry: the captured step is still the
+  // effective proof, but nothing positively known says the reference changed.
+  const unknownLive = classifyToolOwnership({
+    tools: { getAll: () => [named('read')], get: () => ({ name: 'something-else' }) },
+    agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
+  })
+  assert.equal(unknownLive.route, 'native')
+  assert.equal(unknownLive.state, 'own')
+  assert.equal(unknownLive.source, 'native-step-declarations')
+  assert.equal(unknownLive.capturedStep, true)
+  assert.equal(unknownLive.stale, false)
+})
+
+test('a held execution definition must be the exact effective own reference', () => {
+  const owned = { name: ORCHESTRATOR }
+  const effective = { name: ORCHESTRATOR, origin: owned }
+  const other = { name: ORCHESTRATOR, origin: owned }
+  const surface = ptcSurface({ liveBindings: [effective] })
+  const step = stepFor(surface.agent, [surface.runCode])
+  const withHeld = held => classifyToolOwnership({
+    tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: step, heldDefinition: held,
+  })
+
+  const same = withHeld(effective)
+  assert.equal(same.state, 'own')
+  assert.equal(same.capturedStep, true)
+  assert.equal(same.stale, false)
+
+  const replaced = withHeld(other)
+  assert.equal(replaced.state, 'own')
+  assert.equal(replaced.identity, 'origin')
+  assert.equal(replaced.stale, true)
+
+  // A held direct reference also differs from the pinned derived copy.
+  assert.equal(withHeld(owned).state, 'own')
+  assert.equal(withHeld(owned).stale, true)
+
+  // With no captured step the live own reference plays the effective role.
+  const liveSurface = ptcSurface({ liveBindings: [owned] })
+  const liveHeld = held => classifyToolOwnership({
+    tools: liveSurface.tools, agent: liveSurface.agent, name: ORCHESTRATOR, owned,
+    registered: true, heldDefinition: held,
+  })
+  assert.equal(liveHeld(owned).capturedStep, false)
+  assert.equal(liveHeld(owned).stale, false)
+  assert.equal(liveHeld(other).state, 'own')
+  assert.equal(liveHeld(other).stale, true)
+})

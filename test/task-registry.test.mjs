@@ -3510,7 +3510,7 @@ test('occupancy query reports same-root reserved and claimed reservations and ex
   assert.equal(MAX_OCCUPANCY_PATHS, 16)
 
   const reserved = reserveFor(registry, { prompt: 'Reserved occupancy metadata.', scope: ['/repo/src'] })
-  const claimed = reserveFor(registry, { prompt: 'Claimed occupancy metadata.', scope: ['/repo/docs'] })
+  const claimed = reserveFor(registry, { prompt: 'Claimed occupancy metadata.', scope: ['/repo/docs'], logicalTaskId: 'public-task-id' })
   claimFor(registry, claimed, 'child-claimed')
   let result = query(['src/a.js', 'docs/b.js', 'unrelated/c.js'])
   assert.equal(result.visibility, 'same-process-registry-only')
@@ -3519,7 +3519,7 @@ test('occupancy query reports same-root reserved and claimed reservations and ex
   assert.deepEqual(result.caps, caps)
   assert.deepEqual(result.reservations, [
     { taskId: reserved.id, role: 'fixer', phase: 'reserved' },
-    { taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
+    { taskId: 'public-task-id', reservationId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
   ])
   assert.equal('childId' in result.reservations[0], false)
   assert.deepEqual(result.paths, [
@@ -3533,7 +3533,7 @@ test('occupancy query reports same-root reserved and claimed reservations and ex
     {
       path: 'docs/b.js',
       status: 'checked',
-      matches: [{ owner: 'own', kind: 'scope', taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' }],
+      matches: [{ owner: 'own', kind: 'scope', taskId: 'public-task-id', reservationId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' }],
       otherRootOverlap: { scope: false, lease: false },
       truncated: false,
     },
@@ -3554,7 +3554,7 @@ test('occupancy query reports same-root reserved and claimed reservations and ex
   assert.equal(reserved.finish('failed'), true)
   result = query(['src/a.js', 'docs/b.js'])
   assert.deepEqual(result.reservations, [
-    { taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
+    { taskId: 'public-task-id', reservationId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
   ])
   assert.equal(result.paths[0].status, 'checked')
   assert.deepEqual(result.paths[0].matches, [])

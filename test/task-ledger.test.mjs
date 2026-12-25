@@ -19,6 +19,7 @@ import test from 'node:test'
 import { createHash } from 'node:crypto'
 import {
   MAX_ATTEMPTS_PER_TASK,
+  MAX_IDENTITY_TASK_IDS,
   MAX_LOCAL_FAILED_TASKS,
   MAX_RETAINED_TASKS,
   TASK_LEDGER_DOMAIN,
@@ -1195,6 +1196,116 @@ test('opt-in replay refusal returns only the recorded state, including after reo
   assert.deepEqual(await reopened.beginAttempt(done), { ok: false, reason: 'duplicate' })
   assert.deepEqual(await reopened.beginAttempt({ ...pending, includeState: true }), { ok: false, reason: 'unreconciled', state: 'running' })
   await reopened.close()
+})
+
+test('optional identityTaskIds fence refuses a conflicting role record read-only and enforces its bound', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'role-explorer', requestId: 'req-shared', parentId: 'parent-1', role: 'explorer',
+    includeState: true, identityTaskIds: ['role-oracle', 'role-fixer'],
+  }), { ok: true, attemptId: 'a1' })
+  const before = structuredClone(recordOf(storage, 'role-explorer'))
+  assert.equal(Object.hasOwn(before.attempts[0], 'identityTaskIds'), false, 'fence candidates are never persisted in the attempt record')
+
+  const conflict = await ledger.beginAttempt({
+    taskId: 'role-oracle', requestId: 'req-shared', parentId: 'parent-1', role: 'oracle',
+    includeState: true, identityTaskIds: ['role-explorer', 'role-fixer'],
+  })
+  assert.deepEqual(conflict, {
+    ok: false,
+    reason: 'identity-conflict',
+    conflict: { taskId: 'role-explorer', role: 'explorer', attemptId: 'a1' },
+    state: 'planned',
+  })
+  assert.equal(recordOf(storage, 'role-oracle'), undefined, 'the conflicting role writes no record')
+  assert.deepEqual(recordOf(storage, 'role-explorer'), before, 'the prior role record is neither mutated nor migrated')
+
+  const tooMany = Array.from({ length: MAX_IDENTITY_TASK_IDS + 1 }, (_, index) => 'peer-' + index)
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'role-bounded', requestId: 'req-bounded', role: 'fixer', identityTaskIds: tooMany,
+  }), { ok: false, reason: 'invalid' })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'role-bounded', requestId: 'req-bounded', role: 'fixer', identityTaskIds: ['valid-peer', 42],
+  }), { ok: false, reason: 'invalid' })
+  assert.equal(recordOf(storage, 'role-bounded'), undefined)
+  const maxPeers = Array.from({ length: MAX_IDENTITY_TASK_IDS }, (_, index) => 'peer-limit-' + index)
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'role-bounded', requestId: 'req-bounded', role: 'fixer', identityTaskIds: maxPeers,
+  }), { ok: true, attemptId: 'a1' })
+  await ledger.close()
+})
+
+test('identityTaskIds begin fence serializes different roles sharing one request identity', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const [first, second] = await Promise.all([
+    ledger.beginAttempt({
+      taskId: 'role-first', requestId: 'req-race', parentId: 'parent-1', role: 'explorer',
+      includeState: true, identityTaskIds: ['role-second'],
+    }),
+    ledger.beginAttempt({
+      taskId: 'role-second', requestId: 'req-race', parentId: 'parent-1', role: 'oracle',
+      includeState: true, identityTaskIds: ['role-first'],
+    }),
+  ])
+  assert.equal([first, second].filter(result => result.ok).length, 1, JSON.stringify([first, second]))
+  const loser = first.ok ? second : first
+  const winnerTaskId = first.ok ? 'role-first' : 'role-second'
+  const winnerRole = first.ok ? 'explorer' : 'oracle'
+  assert.deepEqual(loser, {
+    ok: false,
+    reason: 'identity-conflict',
+    conflict: { taskId: winnerTaskId, role: winnerRole, attemptId: 'a1' },
+    state: 'planned',
+  })
+  assert.equal(recordOf(storage, 'role-first' === winnerTaskId ? 'role-second' : 'role-first'), undefined)
+  await ledger.close()
+})
+
+test('identity fence refuses before awaiting when a peer task id is already inside an issued delete', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId: 'peer-old', requestId: 'req-shared', parentId: 'parent-1', role: 'explorer',
+  }), { ok: true, attemptId: 'a1' })
+  assert.equal(await ledger.observe({ taskId: 'peer-old', attemptId: 'a1', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({ taskId: 'peer-old', attemptId: 'a1', state: 'dispatched', childId: 'child-peer-old' }), true)
+  assert.equal(await ledger.observe({ taskId: 'peer-old', attemptId: 'a1', state: 'succeeded' }), true)
+
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  let gateResolved = false
+  const releaseGate = () => {
+    if (gateResolved) return
+    gateResolved = true
+    gate.resolve()
+  }
+  storage.control.beforeDelete = () => {
+    entered.resolve()
+    return gate.promise
+  }
+  const secondJudge = ledger.judgeOnce({ taskId: 'retention-new', revision: 1 }, async () => ({ ok: true, effort: 'high' }))
+  await entered.promise
+  let raced
+  try {
+    raced = await Promise.race([
+      ledger.beginAttempt({
+        taskId: 'peer-new', requestId: 'req-shared', parentId: 'parent-1', role: 'oracle',
+        includeState: true, identityTaskIds: ['peer-old'],
+      }),
+      new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), 100)),
+    ])
+    assert.deepEqual(raced, { ok: false, reason: 'persistence' })
+    assert.equal(recordOf(storage, 'peer-new'), undefined, 'no fresh record is written while the peer delete is issued')
+    releaseGate()
+    assert.deepEqual(await secondJudge, { ok: true, effort: 'high' })
+    assert.equal(recordOf(storage, 'peer-old'), undefined)
+  } finally {
+    releaseGate()
+    await secondJudge
+    await ledger.close()
+  }
 })
 
 test('success requires a real startup record and pre-dispatch failures never fabricate attempt.terminal evidence', async () => {
