@@ -3663,6 +3663,15 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(cssRule(rules, '.das.settings :where(input:not([type=checkbox]):not([type=radio]),select)').background,
     'var(--dsw-alias-bg-layer-1,var(--base))')
   assert.equal(cssRule(rules, '.das.settings textarea')['font-size'], '13px')
+  assert.equal(cssRule(rules, '.das footer').position, 'sticky')
+  assert.equal(rules.some(rule => rule.selector === '.das.settings footer' && cssDeclarations(rule.body).position), false,
+    'settings footer styling leaves the sticky position intact')
+  const footerHelp = cssRule(rules, '.das.settings footer>.help')
+  assert.equal(footerHelp.position, 'absolute', 'hover help leaves the footer flow and cannot change its height (inferred cause of the model-test hover flicker)')
+  assert.equal(footerHelp['pointer-events'], 'none', 'the floating help never intercepts pointer events')
+  assert.equal(footerHelp['inset-inline'], '0')
+  assert.equal(footerHelp.bottom, 'calc(100% + 6px)')
+  assert.equal(cssRule(rules, '.das.settings .help[hidden]').display, 'none', 'hidden help still toggles out of view')
   assert.equal(rules.some(rule => rule.selector === '.das .judge-fields'
     && rule.context.some(context => context.includes('min-width:600px'))), false,
   'the unreachable four-column judge breakpoint stays removed')

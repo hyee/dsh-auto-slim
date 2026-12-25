@@ -395,6 +395,10 @@ window.__ModuleLoader__.load({
       const style = document.createElement('style')
       style.setAttribute('data-plugin', 'dsh-auto-slim')
       style.setAttribute('data-plugin-css', 'dsh-auto-slim/settings.css')
+      // Inferred root cause of the "model test" hover flicker: the sticky footer grew
+      // whenever hover/focus help appeared, pushing the hovered button under the pointer
+      // and looping pointerover/out. The footer>.help rule floats the help above the
+      // footer without changing its height; keep that help out of normal flow.
       style.textContent = `
 .das{--accent:var(--dsw-alias-state-business-primary,#385be8);--line:var(--dsw-alias-border-l2,#878fa333);--muted:var(--dsw-alias-label-secondary,#6a7281);--base:var(--dsw-alias-bg-layer-2,Canvas);--soft:color-mix(in srgb,var(--accent) 8%,transparent);container-type:inline-size;color:var(--dsw-alias-label-primary,CanvasText);font:inherit;font-size:14px;line-height:1.5;overflow-wrap:anywhere;padding-block:8px;min-width:0}
 .das *{box-sizing:border-box;min-width:0}.das :is(h2,h3,p,fieldset){margin:0}.das h2{font-size:18px;font-weight:600}.das h3{font-size:14px;font-weight:550}.das small,.das .note,.das label{font-size:12px;color:var(--muted)}
@@ -513,6 +517,7 @@ window.__ModuleLoader__.load({
 .das.settings .model-check .row{flex-wrap:wrap}
 .das.settings .model-check-table-wrap{border:.5px solid var(--line);border-radius:var(--dsw-radius-md,8px)}
 .das.settings footer{gap:6px;padding:8px 0 0;border-top:.5px solid var(--line)}
+.das.settings footer>.help{position:absolute;inset-inline:0;bottom:calc(100% + 6px);z-index:1;padding:8px 10px;border:.5px solid var(--line);border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-overlay,var(--base));box-shadow:var(--dsw-shadow-lv2,0 4px 12px #0000001a);pointer-events:none}
 .das.settings .settings-help-access summary{font-size:12px;line-height:18px;font-weight:400}
 @container (max-width:540px){
   .das.settings .model-check-table-wrap{max-block-size:none}
