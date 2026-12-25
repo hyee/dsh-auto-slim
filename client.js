@@ -217,38 +217,7 @@ window.__ModuleLoader__.load({
       paste: ['只粘贴脱敏后的插件 JSON。仅在本页统计，不读取旧配置文件，也不会导入或写入。', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.'],
       inspect: ['预览并清空输入', 'Preview and clear input'], invalid: ['无法识别配置。请检查 JSON（最多 128 KiB）。', 'Unrecognized configuration. Check the JSON (128 KiB max).'],
       count: ['方案数', 'Presets'], fixedCount: ['固定模型角色数', 'Fixed routes'], fallbackCount: ['备选数', 'Fallbacks'],
-      progress: ['委派进度', 'Delegation progress'], seatName: ['席位', 'Seat'], synthesis: ['议会合成', 'Council synthesis'],
-      receipts: ['消息回执', 'Message receipts'], receiptMessage: ['消息', 'Message'],
-      receiptQueued: ['已排队', 'Queued'], receiptDelivered: ['已送达', 'Delivered'],
-      receiptNotDelivered: ['确认未送达', 'Not delivered'], receiptUnconfirmed: ['无法确认', 'Unconfirmed'],
-      receiptQueuedNote: ['已请求排队，尚未确认进入子代理输入', 'Queued only; not yet confirmed in the child’s input'],
-      receiptDeliveredNote: ['已记录进入子代理输入，不代表已读、已处理或任务完成', 'Entered the child’s input; not proof it was read, processed or completed'],
-      receiptNotDeliveredNote: ['确认未进入输入（入队前被撤回或替换）', 'Confirmed not admitted (withdrawn or replaced before admission)'],
-      receiptUnconfirmedNote: ['无法确认送达或撤回，不要当作成功、失败或自动重发', 'Delivery or withdrawal unconfirmed; not success, failure or automatic resend'],
-      waiting: ['等待中', 'Waiting'], judging: ['判断中', 'Judging'], starting: ['启动中', 'Starting'], running: ['执行中', 'Running'],
-      retrying: ['重试中', 'Retrying'], switching: ['切换备选', 'Switching models'], completed: ['已完成', 'Completed'],
-      taskFailed: ['失败', 'Failed'], cancelled: ['已取消', 'Cancelled'], unreconciled: ['未对账', 'Unreconciled'],
-      attemptPrefix: ['第 ', 'Attempt '], attemptSuffix: [' 次尝试', ''], waited: ['曾等待', 'Waited'], judged: ['曾调用判断模型', 'Judge model called'],
-      whyCapacity: ['没有可用名额', 'No capacity available'], whyTimeout: ['等待名额超时', 'Timed out waiting for capacity'],
-      whyJudge: ['判断超时', 'Judging timed out'], whyAborted: ['任务已中止', 'Task stopped'],
-      whyCancel: ['未能确认取消', 'Cancellation not confirmed'], whyStart: ['未能启动', 'Could not start'],
-      whyStartUnknown: ['启动结果不明确', 'Start not confirmed'], whyModel: ['模型不可用', 'Model unavailable'],
-      whyRoute: ['无法确认模型选择', 'Could not verify the model selection'], whyEffort: ['无法应用推理强度', 'Could not apply reasoning effort'],
-      whyLedger: ['无法核实任务记录', 'Could not verify the task record'], whySave: ['未能确认保存任务记录', 'Task record save not confirmed'],
-      whyResult: ['无法核实任务结果', 'Could not verify the result'], whyDuplicate: ['任务已被接收', 'Task already accepted'],
-      whyBusy: ['前一次尝试尚未结束', 'An earlier attempt has not finished'], whyRetry: ['不允许重试', 'Retry not allowed'],
-      whyContinue: ['无法继续此任务', 'Cannot continue this task'], whyIdentity: ['任务与代理记录不符', 'Agent and task records do not match'],
-      whyConfig: ['请检查委派设置', 'Check delegation settings'], whyDisabled: ['相关角色或议会未启用', 'Role or council disabled'],
-      whyRequest: ['请求不符合要求', 'Invalid request'], whyScope: ['超出允许范围', 'Outside the allowed scope'],
-      whyAttemptLimit: ['已达到任务尝试上限', 'Task attempt limit reached'],
-      whyCouncilTimeout: ['超过议会最大等待时间', 'Council wait limit exceeded'],
-      whyOffline: ['相关服务不可用', 'Service unavailable'], whyLimit: ['输入过长', 'Input too long'],
-      whyEmpty: ['没有可用结果', 'No usable result'], whyPreflight: ['启动前检查未通过', 'Preflight check failed'],
-      whyFailed: ['任务未能完成', 'Task could not be completed'], whySeat: ['席位未能完成任务', 'Seat could not finish its task'],
-      whySynthesis: ['未能合成议会结论', 'Could not synthesize council results'], whyClosed: ['任务已关闭', 'Task closed'],
-      whyBefore: ['派发前失败', 'Failed before dispatch'], whyCancelledBefore: ['派发前取消', 'Cancelled before dispatch'],
-      whyAmbiguousDelivery: ['请求送达不确定，请核对后再试', 'Request delivery uncertain; verify before retrying'],
-      whyHidden: ['未提供详细原因', 'No further details available'],
+      seatName: ['席位', 'Seat'], synthesis: ['议会合成', 'Council synthesis'],
       temperature: ['温度', 'Temperature'],
       temperatureDefault: ['供应商默认', 'Provider default'],
       temperatureHelp: ['留空使用供应商默认值。模型是否接受温度取决于供应商，可用下方模型测试确认。', 'Leave blank for the provider default. Use the model test to check whether the provider accepts this temperature.'],
@@ -265,19 +234,18 @@ window.__ModuleLoader__.load({
       independentSynthesis: ['独立合成器', 'Independent synthesizer'],
       helpSettingsGuide: ['查看范围、策略差异与各角色的模型选择原则。', 'Read the scope, strategy differences and model priorities for each role.'],
       helpRoleAdvanced: ['展开备选路由、附加提示词和外部工具权限。', 'Expand fallback routes, additional instructions and external tool permissions.'],
-      modelCheckCost: ['每项配置最多两次模型可用性采样，启用模型选档时还可能额外测试判断模型。请求可能产生用量，不使用会话内容或会话覆盖。', 'Up to two availability probes per configuration, plus a judge probe when model-based tier selection is enabled. Requests may incur usage and do not use conversation content or overrides.'],
+      modelCheckCost: ['每项配置最多两次模型可用性采样。请求可能产生用量，不使用会话内容或会话覆盖。', 'Up to two availability probes per configuration. Requests may incur usage and do not use conversation content or overrides.'],
       modelCheckRunning: ['正在测试模型…', 'Testing models…'], modelCheckCancelled: ['测试已取消。', 'Test cancelled.'],
       modelCheckFailed: ['无法完成模型测试，请检查宿主连接后再试。', 'Could not complete the model test. Check the host connection and try again.'],
       modelCheckBusy: ['宿主正在执行另一项模型测试，请待其结束。', 'The host is already running a model test. Wait for it to finish.'],
       modelCheckDeadline: ['已达到测试时间上限，以下仅为部分结果。', 'The test reached its time limit. These results are partial.'],
       modelCheckSummary: ['通过 {0} · 失败 {1} · 未测试 {2}', 'Passed {0} · Failed {1} · Not tested {2}'],
       modelCheckMain: ['主模型（DSH 默认）', 'Main model (DSH default)'], modelCheckMainSynthesis: ['主模型合成', 'Main-model synthesis'],
-      modelCheckModel: ['模型响应', 'Model response'], modelCheckJudge: ['Auto Level 选档', 'Auto Level judgement'],
+      modelCheckModel: ['响应', 'Response'],
       modelCheckTarget: ['测试项', 'Check'], modelCheckLatency: ['平均延迟', 'Avg. latency'],
       modelCheckProvider: ['服务商', 'Provider'],
       modelCheckLatencyValue: ['{0} 毫秒', '{0} ms'], modelCheckSamples: ['{0} 次', '{0} sample(s)'],
-      modelCheckLatencyHint: ['同一配置最多测试两次。延迟从发起模型请求计到完成，仅平均成功样本，不含 Auto Level 判定；只有一次成功时显示单次值。', 'Up to two requests per configuration. Latency runs from request start to completion and averages successful samples only, excluding Auto Level. One successful sample is shown as-is.'],
-      modelCheckNoJudge: ['当前没有配置为动态 Auto 的测试项。', 'None of the tested settings use Dynamic Auto.'],
+      modelCheckLatencyHint: ['同一配置最多测试两次。延迟从发起模型请求计到完成，仅平均成功样本；只有一次成功时显示单次值。', 'Up to two requests per configuration. Latency runs from request start to completion and averages successful samples only. One successful sample is shown as-is.'],
       modelCheckPassed: ['通过', 'Passed'], modelCheckFailedStatus: ['失败', 'Failed'], modelCheckSkipped: ['未测试', 'Not tested'],
       modelCheck_localRules: ['使用本地规则，无需判断模型', 'Local rules: no judge model needed'],
       modelCheck_noEffortLevels: ['目标模型未声明推理档位，动态 Auto 使用模型默认', 'Target declares no effort levels; Dynamic Auto uses its model default'],
@@ -539,13 +507,6 @@ window.__ModuleLoader__.load({
   .das.settings .delegation-strategy{flex-basis:100%;max-width:none}
 }
 @media(prefers-reduced-motion:reduce){.das.settings details>summary::after,.das.settings .role-toggle .chevron{transition:none}}
-.das.progress{box-sizing:border-box;flex:none;width:calc(100% - 2 * var(--dsh-composer-side-clearance,12px) - 4 * var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,900px) - 4 * var(--dsh-composer-dock-inset,8px));margin-inline:auto;padding:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu,var(--base));box-shadow:var(--dsw-elevation-panel,0 0 0 1px var(--line));backdrop-filter:var(--dsw-menu-backdrop-filter,none);font-size:13px;line-height:1.5}
-.das.progress details>summary{display:flex;align-items:center;gap:9px;list-style:none;margin:0;padding:8px 12px;border-radius:inherit}.das.progress summary::-webkit-details-marker{display:none}.das.progress summary:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 2px 4px 0;flex:none}.das.progress details[open]>summary:after{transform:rotate(225deg);margin-bottom:-4px}
-.das.progress strong{font-weight:550}.das.progress summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.das.progress summary:hover{color:var(--accent)}.das.progress ul{list-style:none;margin:0 12px;padding:3px 0 6px;border-top:1px solid var(--line);max-height:min(160px,24dvh);overflow-y:auto;overscroll-behavior:contain}.das.progress li{padding:4px 0}.das.progress [data-stage=running]{color:var(--accent)}
-.das.progress [data-stage=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-stage=unreconciled]{color:var(--dsw-alias-state-warning-primary,#99620c)}.das.progress [data-stage=completed]{color:var(--muted)}
-.das.progress .receipts{padding-top:2px}.das.progress .receipt-summary{display:block;margin:4px 12px 0;color:var(--muted)}.das.progress .receipts li small{display:block;color:var(--muted);line-height:1.4}
-.das.progress [data-receipt-state=delivered]{color:var(--dsw-alias-state-success-primary,#258778)}.das.progress [data-receipt-state=not_delivered]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das.progress [data-receipt-state=unconfirmed]{color:var(--dsw-alias-state-warning-primary,#99620c)}
-@container (max-width:430px){.das.progress summary strong{display:none}.das.progress details>summary{gap:6px;padding-inline:9px}}
 .das.usage{box-sizing:border-box;width:100%;max-width:1200px;margin-inline:auto;padding:22px clamp(14px,3.2%,36px) 40px;gap:18px;font-variant-numeric:tabular-nums;align-content:start}
 .das.usage .panel{padding:20px 22px;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--line));border-radius:var(--dsw-radius-xl,16px);background:var(--dsw-alias-settings-card-fill,var(--base))}
 .das.usage .stack{gap:14px}
@@ -912,7 +873,7 @@ window.__ModuleLoader__.load({
           if (a.enabled || checkedRoute(fallback)) add(`${role}-${i + 1}`, fallback, fallback.effort)
         })
       }
-      const { council, auto } = config
+      const { council } = config
       if (council.enabled) {
         for (const seat of enabledSeats(council)) {
           const a = council.seats[seat]
@@ -921,10 +882,7 @@ window.__ModuleLoader__.load({
         if (council.useMain) add('main-synthesis', 'inherit', council.mainEffort)
         else add('synthesis', council.synthesizer.model, council.synthesizer.effort)
       }
-      return { targets, auto: auto.mode === 'model' ? {
-        judgeModel: typeof auto.judgeModel === 'string' ? auto.judgeModel : checkedRoute(auto.judgeModel),
-        timeoutMs: auto.timeoutMs,
-      } : null }
+      return { targets, auto: null }
     }
 
     function validModelChecks(report, plan) {
@@ -937,9 +895,7 @@ window.__ModuleLoader__.load({
         return !hasLatency && ['failed', 'skipped'].includes(result.status) && checkCodes.has(result.code)
       }
       return typeof report?.interrupted === 'boolean' && Array.isArray(report.rows) && report.rows.length === plan.targets.length
-        && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck)
-          && (plan.targets[index].effort === 'dynamic' || (row.id === 'main' && plan.auto !== null
-            && !plan.targets.some(target => target.effort === 'dynamic')) ? valid(row.judge) : row.judge === undefined))
+        && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck))
     }
 
     function controller(ctx) {
@@ -1035,7 +991,6 @@ window.__ModuleLoader__.load({
       async function checkModels(view) {
         if (pendingCheck || view !== snapshot || !view.writable || view.conflict || saving || disposed || !mounted) return
         const plan = modelCheckPlan(view.config)
-        if (plan.auto && (!Number.isInteger(plan.auto.timeoutMs) || plan.auto.timeoutMs < 100 || plan.auto.timeoutMs > 60000)) return
         const controller = new AbortController()
         const active = { controller }
         pendingCheck = active
@@ -1439,25 +1394,24 @@ window.__ModuleLoader__.load({
       const routeLines = item => item.provider && item.model ? h('dl', { className: 'model-route' },
         h('dt', null, `${t('modelCheckProvider')}:`), h('dd', null, item.provider),
         h('dt', null, `${t('model')}:`), h('dd', null, item.model)) : null
-      function result(check, showRoute = false) {
+      function result(check) {
         if (!check) return h('span', { className: 'muted' }, '—')
         const status = check.status === 'passed' ? 'modelCheckPassed' : check.status === 'failed' ? 'modelCheckFailedStatus' : 'modelCheckSkipped'
         return h(React.Fragment, null,
           h('span', { className: 'model-check-status', 'data-check-status': check.status }, t(status)),
           check.effort !== undefined && h('small', null, check.effort),
-          showRoute && routeLines(check),
           check.code && h('small', null, t(`modelCheck_${check.code}`)))
       }
       const formatLatency = formatsFor(t).number
       const latency = result => result.averageLatencyMs === undefined ? h('span', { className: 'muted' }, '—') : h(React.Fragment, null,
         fill(t('modelCheckLatencyValue'), formatLatency.format(result.averageLatencyMs)),
         h('small', null, fill(t('modelCheckSamples'), result.latencySamples)))
-      const checks = report?.rows.flatMap(row => row.judge ? [row.modelCheck, row.judge] : [row.modelCheck]) ?? []
+      const checks = report?.rows.map(row => row.modelCheck) ?? []
       const count = status => checks.filter(item => item.status === status).length
       const status = running ? t('modelCheckRunning') : check?.state === 'cancelled' ? t('modelCheckCancelled')
         : check?.state === 'busy' ? t('modelCheckBusy') : check?.state === 'failed' ? t('modelCheckFailed')
           : report && fill(t('modelCheckSummary'), count('passed'), count('failed'), count('skipped'))
-      const columns = ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckJudge', 'modelCheckLatency']
+      const columns = ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckLatency']
       return h('div', { className: 'advanced-block stack model-check', id: 'auto-slim-model-check', 'data-auto-slim-model-check': '', tabIndex: -1, 'aria-label': t('modelCheckTitle') },
         row(h('h3', { className: 'grow' }, t('modelCheckTitle')),
           status && h('small', { role: 'status' }, status),
@@ -1472,10 +1426,9 @@ window.__ModuleLoader__.load({
         h('details', { className: 'model-check-help' }, h('summary', describe(t('modelCheckLatencyHint')), t('settingsHelp')),
           note(t('modelCheckHelp')), note(t('modelCheckCost'))),
         report?.interrupted && note(t('modelCheckDeadline')),
-        report && !report.rows.some(item => item.judge) && note(t('modelCheckNoJudge')),
         report && h('div', { className: 'model-check-table-wrap', role: 'region', tabIndex: 0, 'aria-label': t('modelCheckTitle') },
           h('table', { className: 'model-check-table', 'aria-label': t('modelCheckTitle') },
-            h('colgroup', null, [17, 25, 15, 25, 18].map((width, i) => h('col', { key: i, style: { width: `${width}%` } }))),
+            h('colgroup', null, [20, 48, 14, 18].map((width, i) => h('col', { key: i, style: { width: `${width}%` } }))),
             h('thead', null, h('tr', null, columns.map(key =>
               h('th', { key, scope: 'col', ...(key === 'modelCheckLatency' && { className: 'model-check-latency',
                 title: t('modelCheckLatencyHint'), ...describe(t('modelCheckLatencyHint')) }) }, t(key))))),
@@ -1483,7 +1436,6 @@ window.__ModuleLoader__.load({
               h('th', { scope: 'row', className: 'model-check-row-head' }, checkLabel(item.id)),
               h('td', { 'data-label': t('model') }, routeLines(item) || '—'),
               h('td', { 'data-label': t('modelCheckModel') }, result(item.modelCheck)),
-              h('td', { 'data-label': t('modelCheckJudge') }, result(item.judge, true)),
               h('td', { className: 'model-check-latency', 'data-label': t('modelCheckLatency') }, latency(item.modelCheck))))))),
       )
     }
@@ -1774,212 +1726,10 @@ window.__ModuleLoader__.load({
       return props.sessionOptions?.id && props.sessionOptions.id === props.sessionId ? h(SessionControls, props) : null
     }
 
-    const liveStages = ['waiting', 'judging', 'starting', 'running', 'retrying', 'fallback']
-    const stages = [...liveStages, 'completed', 'failed', 'cancelled', 'unreconciled']
     const councilRoles = ['council', ...seats.map(id => `councillor-${id}`)]
-    // Quiet delivery receipts are display-only progress details; they never start polling or turns.
-    const receiptStates = ['queued', 'delivered', 'not_delivered', 'unconfirmed']
-    const receiptLabels = new Map(receiptStates.map(state => [state, `receipt${state.split('_').map(part => part[0].toUpperCase() + part.slice(1)).join('')}`]))
-    const receiptNotes = new Map(receiptStates.map(state => [state, `${receiptLabels.get(state)}Note`]))
-    const shortReceiptId = id => id.length <= 16 ? id : `${id.slice(0, 8)}…${id.slice(-4)}`
-    function receiptTime(at, t) {
-      try {
-        const date = new Date(at)
-        if (!Number.isFinite(date.getTime())) return ''
-        return date.toLocaleTimeString(t('localeTag'), { hour12: false })
-      } catch { return '' }
-    }
-    // Closed groups, not a pattern: even an apparently well-formed unknown error can carry private text.
-    const reasons = new Map(Object.entries({
-      whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY COUNCIL_JOBS_UNAVAILABLE',
-      whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT COUNCIL_WAIT_TIMEOUT',
-      whyJudge: 'EFFORT_JUDGE_TIMEOUT',
-      whyAborted: 'aborted cancelled CHILD_ABORTED COUNCIL_ABORTED DISPATCH_ABORTED EFFORT_ABORTED',
-      whyCancel: 'cancel-unconfirmed stop-unconfirmed ABORT_UNVERIFIED CANCEL_CONFIRMATION_FAILED',
-      whyStart: 'activation-rejected start-failed ACTIVATION_RESULT_REJECTED ACTIVATION_START_FAILED COUNCIL_SEATS_NOT_STARTED SEAT_NOT_STARTED',
-      whyStartUnknown: 'started-before-reject START_REJECTED_UNRECONCILED ACTIVATION_RESULT_UNVERIFIED',
-      whyModel: 'NO_ADAPTER UNKNOWN_MODEL ROLE_ROUTE_UNAVAILABLE COUNCIL_PARENT_ROUTE_UNAVAILABLE',
-      whyRoute: 'CHILD_ROUTE_CHANGED CHILD_ROUTE_UNVERIFIABLE MODEL_CAPABILITY_UNKNOWN ROLE_PARENT_ROUTE_INVALID ROLE_ROUTE_INVALID',
-      whyEffort: 'CHILD_EFFORT_CHANGE_FAILED CHILD_EFFORT_CHANGE_UNAVAILABLE EFFORT_NOT_APPLIED EFFORT_PREFLIGHT_FAILED UNSUPPORTED_REASONING_EFFORT',
-      whyLedger: 'ledger-error registry-claim-failed storage-unavailable COUNCIL_LEDGER_REFUSED LEDGER_REFUSED REGISTRY_CLAIM_FAILED REGISTRY_FORGET_FAILED REGISTRY_INVALID REGISTRY_RESERVE_FAILED REGISTRY_TASK_LOST TASK_LEDGER_CLOSED TASK_LEDGER_UNAVAILABLE CHILD_LOOKUP_FAILED CHILD_NOT_FOUND USAGE_SESSION_UNREADABLE',
-      whySave: 'persistence PERSISTENCE_UNCONFIRMED TASK_LEDGER_PERSISTENCE',
-      whyResult: 'completion-unverified observation-unavailable start-unconfirmed unreconciled COMPLETION_UNVERIFIED COUNCIL_SEAT_UNVERIFIED COUNCIL_SYNTHESIS_UNVERIFIED EVENT_OBSERVATION_UNAVAILABLE RESULT_UNVERIFIED SIDE_EFFECTS_OBSERVED SIDE_EFFECTS_UNVERIFIED TASK_UNRECONCILED TERMINAL_UNVERIFIED',
-      whyDuplicate: 'duplicate CHILD_ALREADY_CLAIMED COUNCIL_DUPLICATE_REQUEST TASK_ALREADY_CLAIMED TASK_DUPLICATE',
-      whyBusy: 'attempt-active CHILD_TASK_ACTIVE TASK_IN_PROGRESS',
-      whyRetry: 'retry-denied TASK_RETRY_DENIED',
-      whyContinue: 'continuation-denied CHILD_CONTINUATION_REFUSED CHILD_CONTINUATION_UNAVAILABLE TASK_CONTINUATION_DENIED TASK_NOT_ACTIVE',
-      whyIdentity: 'child-id-mismatch CHILD_ID_MISMATCH CHILD_PARENT_MISMATCH CHILD_ROLE_MISMATCH TASK_MISMATCH',
-      whyConfig: 'CONFIG_UNAVAILABLE COUNCIL_CONFIG_INVALID COUNCIL_CONFIG_UNAVAILABLE COUNCIL_SEATS_INVALID COUNCIL_SEAT_CONFIG_INVALID COUNCIL_SYNTHESIZER_INVALID ROLE_CONFIG_INVALID ROLE_NOT_CONFIGURED ROLE_SCHEME_MISSING UNKNOWN_ROLE',
-      whyDisabled: 'COUNCIL_DISABLED ROLE_CONFIG_DISABLED ROLE_DISABLED',
-      whyRequest: 'invalid invalid-activation invalid-selection INVALID_ACTIVATION INVALID_ARGUMENT INVALID_PARENT INVALID_SELECTION TASK_REQUEST_INVALID COUNCIL_INVALID_ARGUMENT COUNCIL_INVALID_PARENT INHERIT_CONTEXT_UNSUPPORTED',
-      whyScope: 'SCOPE_CONFLICT SCOPE_ESCALATION TASK_GATED',
-      whyAttemptLimit: 'TASK_ATTEMPT_LIMIT attempt-limit',
-      whyCouncilTimeout: 'COUNCIL_WAIT_TIMEOUT',
-      whyOffline: 'COUNCIL_DISPOSED COUNCIL_SERVICES_UNAVAILABLE DISPATCHER_DISPOSED SERVICES_UNAVAILABLE',
-      whyLimit: 'INPUT_LIMIT COUNCIL_SYNTHESIS_INPUT_LIMIT',
-      whyEmpty: 'COUNCIL_NO_VALID_OPINIONS COUNCIL_SYNTHESIS_EMPTY EMPTY_COMPLETION',
-      whyPreflight: 'preflight-failed COUNCIL_SYNTHESIS_PREFLIGHT_FAILED PREFLIGHT_FAILED SEAT_PREFLIGHT_FAILED',
-      whyAmbiguousDelivery: 'ambiguous-delivery',
-      whyFailed: 'child-error not-completed CHILD_ERROR CHILD_NOT_COMPLETED COUNCIL_FAILED DISPATCH_FAILED',
-      whySeat: 'COUNCIL_CHILD_FAILED COUNCIL_SEAT_WORKER_FAILED SEAT_ATTEMPT_FAILED SEAT_FAILED',
-      whyBefore: 'failed-before-dispatch', whyCancelledBefore: 'cancelled-before-dispatch',
-      whySynthesis: 'COUNCIL_SYNTHESIS_FAILED', whyClosed: 'closed', whyHidden: 'redacted',
-    }).flatMap(([key, values]) => values.split(' ').map(code => [code, key])))
     function roleTitle(role, t) {
       if (roles.includes(role)) return t(role)
       return role === 'council' ? t('synthesis') : `${t('seatName')} ${role.slice('councillor-'.length)}`
-    }
-    function progressDetails(item, t) {
-      const parts = []
-      if (Number.isSafeInteger(item.attempt) && item.attempt > 1) parts.push(`${t('attemptPrefix')}${item.attempt}${t('attemptSuffix')}`)
-      if (Number.isSafeInteger(item.fallbackIndex) && item.fallbackIndex > 0) parts.push(`${t('fallback')} ${item.fallbackIndex}`)
-      if (item.waited === true && item.stage !== 'waiting') parts.push(t('waited'))
-      if (item.judged === true && item.stage !== 'judging') parts.push(t('judged'))
-      const why = ['failed', 'cancelled', 'unreconciled'].includes(item.stage) && reasons.get(item.reasonCode)
-      if (why) parts.push(`${t(why)} (${item.reasonCode})`)
-      return parts.length ? h('small', null, ` · ${parts.join(' · ')}`) : null
-    }
-    const live = item => liveStages.includes(item.stage)
-    function ProgressDock({ sessionId, session, usePage, t }) {
-      const epoch = usePage(state => state.epoch)
-      const [snapshot, setSnapshot] = React.useState({})
-      // The parent can wake the reader; only the progress endpoint can name a running child.
-      const running = session?.running === true
-      const eligible = typeof sessionId === 'string' && !!sessionId.trim() && session?.sessionId === sessionId &&
-        !session.removed && (!session.blank || running) && (!session.openState || session.openState === 'open')
-      React.useEffect(() => {
-        if (!eligible) { setSnapshot({}); return }
-        const page = typeof document !== 'undefined' ? document : null
-        const interval = 1800, quietInterval = 12000
-        const checkDelays = [2000, 5000, 10000]
-        let pending, timer, failures = 0, checks = 0
-        // After a confirmed quiet result, errors use slow backoff as well.
-        let quiet = false
-        const schedule = delay => { timer = setTimeout(read, delay) }
-        // A late settlement can correct an unknown outcome. Recheck briefly, never mark it live.
-        function recheck() {
-          if (checks === checkDelays.length) return false
-          schedule(checkDelays[checks++])
-          return true
-        }
-        function discover() {
-          if (running) schedule(quietInterval)
-        }
-        function stop() {
-          clearTimeout(timer)
-          pending?.abort()
-          pending = null
-        }
-        function failed() {
-          stop()
-          setSnapshot({}) // Never leave a stale Running label on screen.
-          if (checks) {
-            if (!recheck()) discover()
-            return
-          }
-          failures++
-          if (running || failures <= 3) schedule(Math.min(30000, (quiet ? quietInterval : interval) * 2 ** failures))
-        }
-        async function read() {
-          if (page?.hidden || page?.visibilityState === 'hidden') {
-            stop()
-            setSnapshot({})
-            return
-          }
-          if (pending) return
-          clearTimeout(timer)
-          const request = new AbortController()
-          pending = request
-          timer = setTimeout(failed, 9000)
-          try {
-            const response = await fetch(`api/dsh-auto-slim/progress?sessionId=${encodeURIComponent(sessionId)}`, {
-              signal: request.signal, method: 'GET', mode: 'same-origin', cache: 'no-store',
-            })
-            if (!response.ok) throw new Error()
-            const data = await response.json()
-            if (pending !== request) return
-            if (data.sessionId !== sessionId || !Array.isArray(data.items)) throw new Error()
-            const items = data.items.filter(item => typeof item?.id === 'string' && item.id.trim() &&
-              stages.includes(item.stage) && (roles.includes(item.role) || councilRoles.includes(item.role)))
-            if (new Set(items.map(item => item.id)).size !== items.length) throw new Error()
-            if (data.messages !== undefined && !Array.isArray(data.messages)) throw new Error()
-            const messages = []
-            const seenMessages = new Set()
-            for (const message of data.messages ?? []) {
-              if (typeof message?.messageId !== 'string' || !message.messageId || message.messageId.length > 512 ||
-                !receiptStates.includes(message.state) || !Number.isSafeInteger(message.at) || message.at < 0) continue
-              if (seenMessages.has(message.messageId)) throw new Error()
-              seenMessages.add(message.messageId)
-              const receipt = { messageId: message.messageId, state: message.state, at: message.at }
-              if (typeof message.itemId === 'string' && message.itemId.length > 0 && message.itemId.length <= 512) receipt.itemId = message.itemId
-              if (typeof message.childId === 'string' && message.childId.length > 0 && message.childId.length <= 512) receipt.childId = message.childId
-              messages.push(receipt)
-            }
-            clearTimeout(timer)
-            pending = null
-            failures = 0
-            setSnapshot({ sessionId, epoch, items, messages })
-            quiet = !items.some(live)
-            if (!quiet) {
-              checks = 0
-              schedule(interval)
-            } else if (items.some(item => item.stage === 'unreconciled')) {
-              if (!recheck()) discover()
-            } else {
-              checks = 0
-              // A later delegation can appear during the same parent turn without a focus event.
-              discover()
-            }
-          } catch {
-            if (pending === request) failed()
-          }
-        }
-        function wake() {
-          checks = 0
-          void read()
-        }
-        page?.addEventListener('visibilitychange', wake)
-        window.addEventListener?.('focus', wake)
-        void read()
-        return () => {
-          page?.removeEventListener('visibilitychange', wake)
-          window.removeEventListener?.('focus', wake)
-          stop()
-        }
-      }, [sessionId, epoch, eligible, running])
-      if (!eligible || snapshot.sessionId !== sessionId || snapshot.epoch !== epoch) return null
-      const items = snapshot.items ?? []
-      const messages = snapshot.messages ?? []
-      if (!items.length && !messages.length) return null
-      const title = item => `${roleTitle(item.role, t)} · ${t(item.stage === 'failed' ? 'taskFailed' : item.stage === 'fallback' ? 'switching' : item.stage)}`
-      const problem = items.find(item => item.stage === 'failed' || item.stage === 'unreconciled')
-      const first = items.find(live) ?? problem ?? items[0]
-      const second = problem && problem !== first ? problem : items.find(item => item !== first)
-      const headline = items.length > 0
-        ? [first, second].filter(Boolean).map(title).join(' / ')
-        : `${t('receipts')} · ${messages.length}`
-      const receiptCounts = receiptStates.map(state =>
-        `${t(receiptLabels.get(state))} ${messages.filter(message => message.state === state).length}`).join(' · ')
-      const itemsById = new Map(items.map(item => [item.id, item]))
-      const receiptRow = (message, index) => {
-        const item = itemsById.get(message.itemId)
-        const parts = [`${t('receiptMessage')} ${shortReceiptId(message.messageId)}`, t(receiptLabels.get(message.state))]
-        if (item !== undefined) parts.push(roleTitle(item.role, t))
-        const time = receiptTime(message.at, t)
-        if (time) parts.push(time)
-        return h('li', { key: `${message.messageId}:${index}`, 'data-receipt-state': message.state },
-          parts.join(' · '), h('small', null, ` · ${t(receiptNotes.get(message.state))}`))
-      }
-      return h('section', { className: 'das progress', 'aria-label': t('progress'), 'data-auto-slim-progress': '' },
-        h('details', null, h('summary', null, h('strong', null, t('progress')),
-          h('span', { role: 'status' }, headline), items.length > 2 && h('small', null, `+${items.length - 2}`),
-          messages.length > 0 && h('small', { 'data-receipt-count': '' }, `${t('receipts')} ${messages.length}`)),
-        items.length > 0 && h('ul', { key: 'items', tabIndex: 0, 'data-progress-items': '' }, items.map((item, index) => h('li', {
-          key: `${item.role}:${index}`, 'data-role': item.role, 'data-stage': item.stage,
-        }, title(item), progressDetails(item, t)))),
-        messages.length > 0 && h('div', { key: 'receipts', className: 'receipts', 'data-progress-receipts': '' },
-          h('small', { className: 'receipt-summary' }, `${t('receipts')} · ${receiptCounts}`),
-          h('ul', { tabIndex: 0, 'aria-label': t('receipts') }, messages.map(receiptRow)))))
     }
 
     // conversation.view mounts only the selected tab. Usage is read once when
@@ -2687,9 +2437,6 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
           name: 'conversation.input.model.pane', key: effortPane, locale: ns, inject: injectMenu,
         }, props => h(ModelMenu, { ...props, detail: true })))
-        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
-          name: 'conversation.input.dock', id: 'auto-slim-progress', order: 10, locale: ns, inject: editor.inject,
-        }, ProgressDock))
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
         }, UsageView))

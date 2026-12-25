@@ -108,8 +108,8 @@ flowchart LR
   H --> UT[On-demand usage tracker]
   AU[Auxiliary Auto usage store] --> UT
   AD[Live Auto decision tracker] --> UT
-  UT --> WEB[Settings, model menu, dock, Token view]
-  PG --> WEB
+  UT --> WEB[Settings, model menu, Token view]
+  PG --> DIAG[Read-only progress API]
   SS --> WEB
 ```
 
@@ -125,7 +125,7 @@ DSH profiles may expose tools natively or through a PTC root whose only outer to
 
 Verified PTC-only roots get prompt guidance naming `tools.orchestrator(...)` or `tools.slim_council(...)` inside `run_code`. For rc.4 wrappers that expose the real host program entry but hide `bindings()`, the official program entry's identity lookup proves a matching definition. Observations are tied to the exact captured step; a change in live binding identity invalidates them. Other opaque wrappers, missing/foreign bindings and stale steps do not get call guidance. An opaque or otherwise unverified entry does not justify an aggressive self-work lock. This does not authorize any tool or substitute a delegation entry.
 
-For authorized multi-step fixes, root guidance asks for a visible `todo_write` checklist before file changes or write delegation, updated after each verified step. A goal, task ledger or child-progress card is not a checklist. This is workflow guidance, not a new runtime write gate; explicit council-first and host permissions remain unchanged.
+For authorized multi-step fixes, root guidance asks for a visible `todo_write` checklist before file changes or write delegation, updated after each verified step. A goal, task ledger or progress snapshot is not a checklist. This is workflow guidance, not a new runtime write gate; explicit council-first and host permissions remain unchanged.
 
 ### Compatibility and conflict policy
 
@@ -929,7 +929,7 @@ The UI exposes three grouping tabs—by model, by Agent type, and by reasoning e
 
 ### Progress tracker
 
-Progress is an in-memory, session-scoped, read-only projection used by the dock above the chat composer. It never schedules, cancels, retries, or authorizes work and never feeds back into dispatch decisions. Inputs are deliberately separated by trust level:
+Progress is an in-memory, session-scoped, read-only projection available for diagnostics. It never schedules, cancels, retries, or authorizes work and never feeds back into dispatch decisions. Inputs are deliberately separated by trust level:
 
 1. **Persistent ledger facts (authoritative for attempt state):** emitted only after a real durable write or real refusal/persistence failure. `running` stage requires persisted `dispatched`/`running` state for the exact attempt plus a real host `subagent/start` matching both parent and recorded `childId`. Activation handles, `accepted` receipts, `admitted` writes, and pre-attempt hints never prove `running`. A continuation reusing `childId` must observe a fresh unseen run start.
 2. **Pre-attempt dispatcher/council callbacks (supplementary):** supply `waiting`, `starting`, pre-ledger `failed`/`cancelled`/`unreconciled` states that a ledger cannot know. They are merge-guarded so they can never overwrite an already confirmed running, terminal, or ledger-unreconciled item. Ordinary first-dispatch capacity preflight is not a queue and does not emit `waiting`.
@@ -941,16 +941,9 @@ Bounds are 24 task items and 24 message receipts per parent session and 64 paren
 
 `GET /api/dsh-auto-slim/progress?sessionId=…` validates the session id, reads the in-process snapshot, re-validates every item/receipt against the closed enums and id formats, drops unknown fields, and returns `no-store` JSON or fixed `progress_unavailable` on failure.
 
-### Progress dock refresh and display
+### Conversation history
 
-The dock appears only for an open, non-removed session matching the current page session (blank sessions qualify while running). Unlike the Token view—which never polls—the progress dock uses controlled lightweight polling so background work can appear without user clicks:
-
-- Reads once on mount/eligibility change and immediately on window focus or visibility change to visible. A request timeout of 9 s or fetch failure clears displayed progress immediately (so a stale `Running` label is never left on screen), then backs off exponentially from its base interval (capped at 30 s), with bounded extra rechecks for uncertain states.
-- While any item is in a live stage (`waiting`, `judging`, `starting`, `running`, `retrying`, `fallback`), refresh interval is **1.8 s**.
-- When items are quiet, it stops fast polling; if the parent session itself is still `running`, it schedules slow discovery checks every **12 s** so a new delegation later in the same parent turn can appear without a focus event. Unreconciled items receive three brief rechecks at 2 s, 5 s, and 10 s before falling back to slow discovery.
-- Hiding the browser tab stops timers/aborts pending reads and clears displayed snapshot until visible again.
-
-The dock summary shows up to two headline items (prioritizing live items and failed/unreconciled problems), total additional count, and receipt count; expanding shows per-item role, stage, attempt/fallback number, whether it previously waited or judged, and mapped failure reason code where allowed, plus per-receipt id suffix, state, role, time, and a short explanation of what that state does and does not mean. Progress is observational: blank or lagging UI is never proof that a task did not start or may be taken over.
+Delegation uses the host conversation history for agent messages, tool results, and `subagent-settled` notices. Auto Slim does not mount a composer dock or poll the progress API from its Web client. Quiet steer delivery receipts remain in the diagnostic snapshot and do not add a history message or wake the parent.
 
 ### Session settings API
 
@@ -964,9 +957,9 @@ The global settings section (`settings.section`, label `Delegation`) keeps the c
 
 ### Model availability check
 
-The settings page explicitly sends a POST with only a bounded projection of route assignments, effort settings, and the judge configuration from the visible draft. It omits custom prompts, session identity, and credentials. The host resolves inherited routes against the deployment default, not a live session. The check neither saves configuration nor starts a session. One host batch is admitted at a time; the batch is time-bounded, uses at most three concurrent workers, deduplicates identical requests within the batch, and observes cancellation. Partial results are distinguished from completed checks.
+The settings page explicitly sends a POST with only a bounded projection of route assignments and effort settings from the visible draft. It always sends `auto: null` and omits judge configuration, custom prompts, session identity, and credentials. The host resolves inherited routes against the deployment default, not a live session. The check neither saves configuration nor starts a session. One host batch is admitted at a time; the batch is time-bounded, uses at most three concurrent workers, deduplicates identical requests within the batch, and observes cancellation. Partial results are distinguished from completed checks.
 
-Model checks require a catalogued route, an exact prepared route and effort where applicable, and a small successful text stream with a synthetic prompt. Dynamic rows in model-judge mode independently use the production judge prompt, streaming path, and parser on a synthetic task, then verify the returned tier with the target adapter. The test never treats policy fallback as a judge success. Local mode and missing target tiers skip the judge request. No Auto usage records or judge-budget records are created. Results use bounded categories rather than provider error messages or raw sample output.
+Model checks require a catalogued route, an exact prepared route and effort where applicable, and a small successful text stream with a synthetic prompt. The settings-page test verifies model responses and latency only; it does not probe, validate, or display Auto Level tier selection or a judge model. The server retains the `auto` request field and `judge` result field for compatibility, but the current client sends no judge configuration and ignores any returned `judge` value when validating, summarizing, and rendering results. No Auto usage records or judge-budget records are created. Results use bounded categories rather than provider error messages or raw sample output.
 
 Fixed model references can optionally set a temperature from 0 to 2. Verified active subagent requests apply it as a sampling control before the host prepares the call, without changing model or reasoning selection. The fixed Auto judge and task card use it when preparing their independent calls. The settings test uses the same override. The host has no request-scoped proxy contract in rc.4; the UI shows host-managed routing and does not store proxy addresses or change global networking.
 

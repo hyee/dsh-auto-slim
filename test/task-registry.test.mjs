@@ -20,7 +20,18 @@ import {
   makeCwd,
   resolvePhysicalPath,
 } from '../lib/path-identity.js'
-import { createTaskRegistry, inspectScopeCalls, MAX_CONFLICT_NOTICES, MAX_ENDED_TASKS, MAX_RESOLVED_CACHE_ENTRIES } from '../lib/task-registry.js'
+import {
+  createTaskRegistry,
+  inspectScopeCalls,
+  MAX_CONFLICT_NOTICES,
+  MAX_ENDED_TASKS,
+  MAX_OCCUPANCY_MATCHES_PER_PATH,
+  MAX_OCCUPANCY_PATHS,
+  MAX_OCCUPANCY_RESERVATIONS,
+  MAX_OCCUPANCY_TEXT_LENGTH,
+  MAX_RESOLVED_CACHE_ENTRIES,
+  OCCUPANCY_VISIBILITY,
+} from '../lib/task-registry.js'
 import { PATH_WRITE_TOOL_NAMES, SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 
 const SELECTION = { provider: 'mock-provider', model: 'mock-model', reasoningEffort: 'high' }
@@ -3476,4 +3487,445 @@ test('reserve validates optional trusted requestId metadata without retaining a 
   const handle = registry.reserve({ ...base, requestId: 'valid-call' })
   assert.equal(typeof handle.id, 'string')
   assert.equal(handle.finish('completed'), true)
+})
+
+test('occupancy query reports same-root reserved and claimed reservations and excludes finished tasks', () => {
+  const registry = createTaskRegistry()
+  const query = (paths, parentId = 'parent-1') => registry.inspectWorkspaceOccupancy({ parentId, cwd: '/repo', paths })
+  const caps = {
+    maxPaths: MAX_OCCUPANCY_PATHS,
+    maxReservations: MAX_OCCUPANCY_RESERVATIONS,
+    maxMatchesPerPath: MAX_OCCUPANCY_MATCHES_PER_PATH,
+    maxTextLength: MAX_OCCUPANCY_TEXT_LENGTH,
+  }
+  assert.deepEqual(query([]), {
+    visibility: 'same-process-registry-only',
+    complete: true,
+    truncated: false,
+    caps,
+    reservations: [],
+    paths: [],
+  })
+  assert.equal(OCCUPANCY_VISIBILITY, 'same-process-registry-only')
+  assert.equal(MAX_OCCUPANCY_PATHS, 16)
+
+  const reserved = reserveFor(registry, { prompt: 'Reserved occupancy metadata.', scope: ['/repo/src'] })
+  const claimed = reserveFor(registry, { prompt: 'Claimed occupancy metadata.', scope: ['/repo/docs'] })
+  claimFor(registry, claimed, 'child-claimed')
+  let result = query(['src/a.js', 'docs/b.js', 'unrelated/c.js'])
+  assert.equal(result.visibility, 'same-process-registry-only')
+  assert.equal(result.complete, true)
+  assert.equal(result.truncated, false)
+  assert.deepEqual(result.caps, caps)
+  assert.deepEqual(result.reservations, [
+    { taskId: reserved.id, role: 'fixer', phase: 'reserved' },
+    { taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
+  ])
+  assert.equal('childId' in result.reservations[0], false)
+  assert.deepEqual(result.paths, [
+    {
+      path: 'src/a.js',
+      status: 'checked',
+      matches: [{ owner: 'own', kind: 'scope', taskId: reserved.id, role: 'fixer', phase: 'reserved' }],
+      otherRootOverlap: { scope: false, lease: false },
+      truncated: false,
+    },
+    {
+      path: 'docs/b.js',
+      status: 'checked',
+      matches: [{ owner: 'own', kind: 'scope', taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' }],
+      otherRootOverlap: { scope: false, lease: false },
+      truncated: false,
+    },
+    {
+      path: 'unrelated/c.js',
+      status: 'checked',
+      matches: [],
+      otherRootOverlap: { scope: false, lease: false },
+      truncated: false,
+    },
+  ])
+  const serialized = JSON.stringify(result)
+  for (const forbidden of ['mock-provider', 'mock-model', 'reasoningEffort', 'selection', 'Reserved occupancy metadata.']) {
+    assert.equal(serialized.includes(forbidden), false, 'leaked ' + forbidden)
+  }
+
+  // Finishing a task removes its metadata and its path matches.
+  assert.equal(reserved.finish('failed'), true)
+  result = query(['src/a.js', 'docs/b.js'])
+  assert.deepEqual(result.reservations, [
+    { taskId: claimed.id, role: 'fixer', phase: 'claimed', childId: 'child-claimed' },
+  ])
+  assert.equal(result.paths[0].status, 'checked')
+  assert.deepEqual(result.paths[0].matches, [])
+  assert.deepEqual(result.paths[0].otherRootOverlap, { scope: false, lease: false })
+  assert.equal(result.complete, true)
+  assert.equal(claimed.finish('aborted'), true)
+  result = query(['docs/b.js'])
+  assert.deepEqual(result.reservations, [])
+  assert.deepEqual(result.paths[0].matches, [])
+})
+
+test('occupancy query discloses same-root reservations only when they occupy the queried workspace', () => {
+  const registry = createTaskRegistry()
+  const outside = registry.reserve({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Elsewhere reservation.',
+    scope: ['/elsewhere/src'],
+    cwd: '/elsewhere',
+  })
+  const touching = registry.reserve({
+    parentId: 'parent-1',
+    role: 'oracle',
+    prompt: 'Elsewhere cwd with workspace scope.',
+    scope: ['/repo/touching'],
+    cwd: '/elsewhere',
+  })
+  const inside = reserveFor(registry, { prompt: 'Inside reservation.', scope: ['/repo/src'] })
+  let result = registry.inspectWorkspaceOccupancy({
+    parentId: 'parent-1',
+    cwd: '/repo',
+    paths: ['src/a.js', 'touching/a.js'],
+  })
+  assert.equal(result.complete, true)
+  assert.deepEqual(result.reservations.map(entry => entry.taskId), [touching.id, inside.id])
+  assert.deepEqual(result.reservations.map(entry => entry.phase), ['reserved', 'reserved'])
+  assert.deepEqual(result.paths[0].matches.map(match => match.taskId), [inside.id])
+  assert.deepEqual(result.paths[1].matches.map(match => match.taskId), [touching.id])
+  assert.equal(JSON.stringify(result).includes(outside.id), false)
+  assert.equal(JSON.stringify(result).includes('/elsewhere'), false)
+
+  // An unrelated root sees only redacted overlap for these same-root tasks.
+  result = registry.inspectWorkspaceOccupancy({ parentId: 'parent-2', cwd: '/repo', paths: ['src/a.js'] })
+  assert.deepEqual(result.reservations, [])
+  assert.deepEqual(result.paths[0].matches, [])
+  assert.deepEqual(result.paths[0].otherRootOverlap, { scope: true, lease: false })
+})
+
+test('occupancy query redacts other-root reservations to boolean overlap by kind', () => {
+  const registry = createTaskRegistry()
+  const own = reserveFor(registry, { prompt: 'Own occupancy.', scope: ['/repo/src'] })
+  claimFor(registry, own, 'own-child')
+  const foreignParent = 'foreign-parent-7f31'
+  const foreignChild = 'foreign-child-7f31'
+  const foreign = registry.reserve({
+    parentId: foreignParent,
+    role: 'designer',
+    prompt: 'Foreign occupancy.',
+    scope: ['/repo/foreign'],
+    cwd: '/repo',
+  })
+  registry.claim(foreignChild, { parentId: foreignParent, role: 'designer', selection: SELECTION, taskId: foreign.id })
+  assert.equal(
+    runtimeWrite(registry, foreignChild, '/repo/generated/out.js', { parentSession: foreignParent }),
+    undefined,
+  )
+
+  const result = registry.inspectWorkspaceOccupancy({
+    parentId: 'parent-1',
+    cwd: '/repo',
+    paths: ['foreign/a.js', 'generated/out.js', 'src/own.js', 'free/x.js'],
+  })
+  assert.deepEqual(result.reservations, [
+    { taskId: own.id, role: 'fixer', phase: 'claimed', childId: 'own-child' },
+  ])
+  assert.deepEqual(result.paths.map(entry => entry.status), ['checked', 'checked', 'checked', 'checked'])
+  assert.deepEqual(result.paths.map(entry => entry.matches), [
+    [],
+    [],
+    [{ owner: 'own', kind: 'scope', taskId: own.id, role: 'fixer', phase: 'claimed', childId: 'own-child' }],
+    [],
+  ])
+  assert.deepEqual(result.paths.map(entry => entry.otherRootOverlap), [
+    { scope: true, lease: false },
+    { scope: false, lease: true },
+    { scope: false, lease: false },
+    { scope: false, lease: false },
+  ])
+  const serialized = JSON.stringify(result)
+  for (const secret of [foreign.id, foreignParent, foreignChild, '"designer"', '/repo/foreign', '/repo/generated/out.js', '/repo/src']) {
+    assert.equal(serialized.includes(secret), false, 'leaked ' + secret)
+  }
+
+  // From the other root's view the disclosure flips symmetrically.
+  const foreignView = registry.inspectWorkspaceOccupancy({
+    parentId: foreignParent,
+    cwd: '/repo',
+    paths: ['foreign/a.js', 'generated/out.js', 'src/own.js'],
+  })
+  assert.deepEqual(foreignView.reservations, [
+    { taskId: foreign.id, role: 'designer', phase: 'claimed', childId: foreignChild },
+  ])
+  assert.deepEqual(foreignView.paths[0].matches, [
+    { owner: 'own', kind: 'scope', taskId: foreign.id, role: 'designer', phase: 'claimed', childId: foreignChild },
+  ])
+  assert.deepEqual(foreignView.paths[1].matches, [
+    { owner: 'own', kind: 'lease', taskId: foreign.id, role: 'designer', phase: 'claimed', childId: foreignChild },
+  ])
+  assert.deepEqual(foreignView.paths[2].matches, [])
+  assert.deepEqual(foreignView.paths[2].otherRootOverlap, { scope: true, lease: false })
+  const foreignSerialized = JSON.stringify(foreignView)
+  for (const secret of [own.id, 'own-child', '"fixer"']) {
+    assert.equal(foreignSerialized.includes(secret), false, 'leaked ' + secret)
+  }
+
+  // Unrelated roots receive neither metadata nor identity strings.
+  const stranger = registry.inspectWorkspaceOccupancy({
+    parentId: 'unrelated-parent',
+    cwd: '/repo',
+    paths: ['src/own.js', 'foreign/a.js', 'generated/out.js'],
+  })
+  assert.deepEqual(stranger.reservations, [])
+  assert.deepEqual(stranger.paths.map(entry => entry.matches), [[], [], []])
+  assert.deepEqual(stranger.paths.map(entry => entry.otherRootOverlap), [
+    { scope: true, lease: false },
+    { scope: true, lease: false },
+    { scope: false, lease: true },
+  ])
+  assert.equal(JSON.stringify(stranger).includes('task-'), false)
+
+  // Root membership follows the existing claim chain: a claimed child shares its parent's root.
+  const viaChild = registry.inspectWorkspaceOccupancy({
+    parentId: 'own-child',
+    cwd: '/repo',
+    paths: ['src/own.js'],
+  })
+  assert.deepEqual(viaChild.reservations, result.reservations)
+})
+
+test('occupancy query reports scope and lease matches separately without mutating leases', () => {
+  const registry = createTaskRegistry()
+  const handle = reserveFor(registry, { prompt: 'Occupancy scope and lease.', scope: ['/repo/src'] })
+  claimFor(registry, handle, 'child-occ')
+  const query = paths => registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths })
+
+  let result = query(['src/new.js', 'generated/out.js'])
+  assert.deepEqual(result.paths[0].matches, [
+    { owner: 'own', kind: 'scope', taskId: handle.id, role: 'fixer', phase: 'claimed', childId: 'child-occ' },
+  ])
+  assert.deepEqual(result.paths[1].matches, [])
+  assert.deepEqual(result.paths[1].otherRootOverlap, { scope: false, lease: false })
+
+  // Querying is read-only: a scope reservation at a queried path is still possible.
+  result = query(['probe/a.js'])
+  assert.equal(result.paths[0].status, 'checked')
+  assert.deepEqual(result.paths[0].matches, [])
+  const probe = reserveFor(registry, { prompt: 'Probe after read-only query.', scope: ['/repo/probe'] })
+  assert.equal(probe.finish('completed'), true)
+
+  const before = registry.lookup('child-occ')
+  const identityBefore = registry.identityOf('child-occ')
+  // Allowed guarded writes outside the declared scope and inside it record leases.
+  assert.equal(runtimeWrite(registry, 'child-occ', '/repo/generated/out.js'), undefined)
+  assert.equal(runtimeWrite(registry, 'child-occ', '/repo/src/new.js'), undefined)
+  assert.deepEqual(registry.lookup('child-occ'), before)
+  assert.deepEqual(registry.identityOf('child-occ'), identityBefore)
+
+  result = query(['src/new.js', 'generated/out.js'])
+  assert.deepEqual(result.paths[0].matches, [
+    { owner: 'own', kind: 'scope', taskId: handle.id, role: 'fixer', phase: 'claimed', childId: 'child-occ' },
+    { owner: 'own', kind: 'lease', taskId: handle.id, role: 'fixer', phase: 'claimed', childId: 'child-occ' },
+  ])
+  assert.deepEqual(result.paths[1].matches, [
+    { owner: 'own', kind: 'lease', taskId: handle.id, role: 'fixer', phase: 'claimed', childId: 'child-occ' },
+  ])
+  assert.deepEqual(result.paths[1].otherRootOverlap, { scope: false, lease: false })
+  assert.deepEqual(registry.lookup('child-occ'), before)
+  assert.deepEqual(registry.identityOf('child-occ'), identityBefore)
+
+  // Overlap semantics match the guard: a requested ancestor directory overlaps a file scope.
+  const leafRegistry = createTaskRegistry()
+  const leaf = leafRegistry.reserve({
+    parentId: 'parent-1',
+    role: 'oracle',
+    prompt: 'Leaf file scope.',
+    scope: ['/repo/src/leaf.js'],
+    cwd: '/repo',
+  })
+  const leafResult = leafRegistry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths: ['src'] })
+  assert.deepEqual(leafResult.paths[0].matches, [
+    { owner: 'own', kind: 'scope', taskId: leaf.id, role: 'oracle', phase: 'reserved' },
+  ])
+
+  // Finishing releases both the reservation and its leases.
+  assert.equal(handle.finish('completed'), true)
+  result = query(['src/new.js', 'generated/out.js'])
+  assert.deepEqual(result.reservations, [])
+  assert.deepEqual(result.paths.map(entry => entry.matches), [[], []])
+  assert.equal(result.complete, true)
+})
+
+test('occupancy query rejects invalid and escaping relative literal paths without guessing', () => {
+  const registry = createTaskRegistry()
+  reserveFor(registry, { prompt: 'Occupancy path validation.', scope: ['/repo/src'] })
+  const query = paths => registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths })
+  const backslash = String.fromCharCode(92)
+  const invalid = [
+    '',
+    '   ',
+    '/etc/passwd',
+    backslash + backslash + 'server' + backslash + 'share',
+    'C:' + backslash + 'repo' + backslash + 'src' + backslash + 'a.js',
+    ' src/a.js',
+    'src/a.js ',
+    'src/' + String.fromCharCode(0) + 'a.js',
+  ]
+  let result = query(invalid)
+  assert.equal(result.complete, false)
+  assert.equal(result.truncated, false)
+  assert.deepEqual(result.paths.map(entry => entry.path), invalid)
+  for (const entry of result.paths) {
+    assert.equal(entry.status, 'invalid-path')
+    assert.deepEqual(entry.matches, [])
+    assert.equal(entry.otherRootOverlap, null)
+    assert.equal(entry.truncated, false)
+  }
+
+  const escapes = ['../outside.js', 'src/../../outside.js', 'nested/../../src', '..']
+  result = query(escapes)
+  assert.equal(result.complete, false)
+  for (const entry of result.paths) {
+    assert.equal(entry.status, 'outside-workspace')
+    assert.deepEqual(entry.matches, [])
+    assert.equal(entry.otherRootOverlap, null)
+  }
+
+  result = query(['./src/a.js', 'src/../src/a.js', '.', 'src'])
+  assert.equal(result.complete, true)
+  assert.deepEqual(result.paths.map(entry => entry.status), ['checked', 'checked', 'checked', 'checked'])
+  for (const entry of result.paths) {
+    assert.deepEqual(entry.matches.map(match => match.kind), ['scope'])
+    assert.deepEqual(entry.otherRootOverlap, { scope: false, lease: false })
+  }
+})
+
+test('occupancy query resolves paths physically, rejects link escapes, and never guesses unconfirmable targets', (t) => {
+  const root = makeWorkspace(t)
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-occupancy-outside-'))
+  t.after(() => rmSync(outside, { recursive: true, force: true }))
+  const src = join(root, 'src')
+  mkdirSync(src, { recursive: true })
+  writeFileSync(join(outside, 'secret.txt'), 'outside')
+  const registry = createTaskRegistry()
+  const handle = registry.reserve({
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Physical occupancy.',
+    scope: ['src'],
+    cwd: root,
+  })
+  registry.claim('child-fit', { parentId: 'parent-1', role: 'fixer', selection: SELECTION, taskId: handle.id })
+  const query = paths => registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: root, paths })
+  const expected = { owner: 'own', kind: 'scope', taskId: handle.id, role: 'fixer', phase: 'claimed', childId: 'child-fit' }
+
+  let result = query(['src/file.js'])
+  assert.deepEqual(result.paths[0].matches, [expected])
+
+  writeFileSync(join(src, 'file.txt'), 'file')
+  result = query(['src/file.txt/child.js'])
+  assert.equal(result.paths[0].status, 'unresolvable')
+  assert.deepEqual(result.paths[0].matches, [])
+  assert.equal(result.complete, false)
+
+  const alias = join(root, 'alias')
+  if (linkDirectory(src, alias)) {
+    result = query(['alias/file.js'])
+    assert.equal(result.paths[0].status, 'checked')
+    assert.deepEqual(result.paths[0].matches, [expected])
+
+    const escape = join(root, 'escape')
+    if (linkDirectory(outside, escape)) {
+      result = query(['escape', 'escape/secret.txt'])
+      assert.deepEqual(result.paths.map(entry => entry.status), ['outside-workspace', 'outside-workspace'])
+      assert.deepEqual(result.paths.map(entry => entry.matches), [[], []])
+      assert.deepEqual(result.paths.map(entry => entry.otherRootOverlap), [null, null])
+    }
+
+    const target = join(root, 'missing-target')
+    mkdirSync(target, { recursive: true })
+    const dangling = join(src, 'dangling')
+    if (linkDirectory(target, dangling)) {
+      rmSync(target, { recursive: true, force: true })
+      result = query(['src/dangling', 'src/dangling/escape.js'])
+      assert.deepEqual(result.paths.map(entry => entry.status), ['unresolvable', 'unresolvable'])
+      assert.deepEqual(result.paths.map(entry => entry.matches), [[], []])
+      assert.throws(
+        () => registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: dangling, paths: [] }),
+        error => error?.code === 'WORKSPACE_UNRESOLVED',
+      )
+    }
+  }
+})
+
+test('occupancy query enforces path bounds and reports truncated reservations and text', () => {
+  const registry = createTaskRegistry()
+  const base = { parentId: 'parent-1', cwd: '/repo' }
+  assert.throws(
+    () => registry.inspectWorkspaceOccupancy({ ...base, paths: new Array(MAX_OCCUPANCY_PATHS + 1).fill('src/a.js') }),
+    error => error instanceof TypeError && /at most 16/.test(error.message),
+  )
+  assert.throws(() => registry.inspectWorkspaceOccupancy({ ...base, paths: 'src/a.js' }), /paths must be an array/)
+  assert.throws(() => registry.inspectWorkspaceOccupancy({ ...base, paths: ['src/a.js', 7] }), /entries must be strings/)
+  assert.throws(() => registry.inspectWorkspaceOccupancy({ ...base, paths: null }), /paths must be an array/)
+  assert.throws(() => registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: 'relative/repo', paths: [] }), /cwd/)
+  assert.throws(() => registry.inspectWorkspaceOccupancy({ parentId: '', cwd: '/repo', paths: [] }), /parentId/)
+  assert.throws(() => registry.inspectWorkspaceOccupancy(null), /options must be an object/)
+
+  const maxPaths = registry.inspectWorkspaceOccupancy({ ...base, paths: new Array(MAX_OCCUPANCY_PATHS).fill('src/a.js') })
+  assert.equal(maxPaths.paths.length, MAX_OCCUPANCY_PATHS)
+  assert.equal(maxPaths.complete, true)
+  assert.equal(maxPaths.paths.every(entry => entry.status === 'checked'), true)
+
+  const handles = []
+  for (let index = 0; index <= MAX_OCCUPANCY_RESERVATIONS; index += 1) {
+    handles.push(reserveFor(registry, {
+      prompt: 'Occupancy bound ' + index,
+      scope: ['/repo/occupancy-bounds/' + index],
+    }))
+  }
+  let result = registry.inspectWorkspaceOccupancy({ ...base, paths: [] })
+  assert.equal(result.truncated, true)
+  assert.equal(result.complete, false)
+  assert.equal(result.caps.maxReservations, MAX_OCCUPANCY_RESERVATIONS)
+  assert.equal(result.reservations.length, MAX_OCCUPANCY_RESERVATIONS)
+  assert.deepEqual(
+    result.reservations.map(entry => entry.taskId),
+    handles.slice(0, MAX_OCCUPANCY_RESERVATIONS).map(handle => handle.id),
+  )
+  result = registry.inspectWorkspaceOccupancy({ ...base, paths: ['occupancy-bounds/' + MAX_OCCUPANCY_RESERVATIONS] })
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.paths[0].matches.map(match => match.taskId), [handles[MAX_OCCUPANCY_RESERVATIONS].id])
+
+  const longRole = 'r'.repeat(MAX_OCCUPANCY_TEXT_LENGTH + 9)
+  const longChild = 'c'.repeat(MAX_OCCUPANCY_TEXT_LENGTH + 9)
+  const textRegistry = createTaskRegistry()
+  const textHandle = textRegistry.reserve({
+    parentId: 'parent-1',
+    role: longRole,
+    prompt: 'Long identifier occupancy.',
+    scope: ['/repo/src'],
+    cwd: '/repo',
+  })
+  textRegistry.claim(longChild, { parentId: 'parent-1', role: longRole, selection: SELECTION, taskId: textHandle.id })
+  const textResult = textRegistry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths: ['src/a.js'] })
+  assert.equal(textResult.truncated, true)
+  assert.equal(textResult.complete, false)
+  assert.equal(textResult.caps.maxTextLength, MAX_OCCUPANCY_TEXT_LENGTH)
+  const entry = textResult.reservations[0]
+  assert.equal(entry.taskId, textHandle.id)
+  assert.equal(entry.phase, 'claimed')
+  assert.equal(entry.role.length, MAX_OCCUPANCY_TEXT_LENGTH)
+  assert.equal(entry.role.endsWith('…'), true)
+  assert.equal(entry.role.slice(0, -1), longRole.slice(0, MAX_OCCUPANCY_TEXT_LENGTH - 1))
+  assert.equal(entry.childId.length, MAX_OCCUPANCY_TEXT_LENGTH)
+  assert.equal(entry.childId.endsWith('…'), true)
+  assert.equal(textResult.paths[0].matches[0].role.length, MAX_OCCUPANCY_TEXT_LENGTH)
+  assert.equal(textResult.paths[0].matches[0].childId.length, MAX_OCCUPANCY_TEXT_LENGTH)
+
+  registry.dispose()
+  assert.throws(
+    () => registry.inspectWorkspaceOccupancy({ ...base, paths: [] }),
+    error => error?.code === 'DISPOSED',
+  )
 })

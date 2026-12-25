@@ -20,9 +20,10 @@ const catalog = { ok: true, value: {
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
 function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
-  let slot, section, menu, pane, dock, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
+  const slotInjections = [], slotRegistrations = []
   const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
     reply: value => resolve({ ok: true, json: async () => value }), fail: value => resolve({ ok: false, json: async () => value }),
   }))
@@ -81,16 +82,7 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       cursor = 0
       return section({ ...face, t: k => dictionaries[language][k], usePage: selector => selector(face.hooks.page.getSnapshot()) })
     },
-    failures: [], requests,
-    progress(sessionId, session = {}, language = 'en') {
-      assert.ok(dock, 'progress is registered above the composer')
-      nodes = []
-      cursor = 200 // the composer stays mounted independently of the selected view
-      const injected = dock.options.inject(sessionId)
-      return dock.component({ ...injected, sessionId, session: { sessionId, running: false, ...session },
-        t: key => dictionaries[language][key], usePage: selector => selector(injected.hooks.page.getSnapshot()) })
-    },
-    closeDock() { for (const hook of hooks.splice(200)) hook?.cleanup?.() },
+    failures: [], requests, slotInjections, slotRegistrations,
     unmountUsage() {
       for (const hook of hooks) {
         if (typeof hook?.cleanup !== 'function') continue
@@ -161,13 +153,13 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       bind: () => key => dictionaries.zh[key],
     },
     slots: {
-      inject(name, register) { assert.ok(['settings.section', 'conversation.input.model.options', 'conversation.input.model.pane', 'conversation.input.dock', 'conversation.view'].includes(name)); register() },
+      inject(name, register) { slotInjections.push(name); register() },
       register(options, component) {
+        slotRegistrations.push([options.name, options.id ?? options.key])
         if (options.name === 'settings.section') { slot = options; section = component }
         else if (options.name === 'conversation.view') usage = { options, component }
-        else if (options.name === 'conversation.input.dock') dock = { options, component }
         else if (options.name === 'conversation.input.model.pane') pane = { options, component }
-        else menu = { options, component }
+        else if (options.name === 'conversation.input.model.options') menu = { options, component }
         return () => {}
       },
     },
@@ -244,30 +236,43 @@ test('model check lives in Advanced tools and tests unsaved settings', async t =
   assert.equal(url, 'api/dsh-auto-slim/model-check')
   assert.equal(init.method, 'POST')
   const input = JSON.parse(init.body)
-  assert.deepEqual(input.auto, { judgeModel: 'model', timeoutMs: 5000 })
+  assert.equal(input.auto, null, 'model checks never probe Auto Level judging')
   assert.deepEqual(input.targets[0], { id: 'main', route: 'inherit', effort: 'dynamic' })
   assert.deepEqual(input.targets.filter(target => target.id.endsWith('-1')), [
     { id: 'explorer-1', route: { provider: 'p', model: 'b', temperature: 0 }, effort: 'low' },
     { id: 'oracle-1', route: { provider: 'q', model: 'c' }, effort: 'default' },
   ])
   assert.equal(input.targets.some(target => target.id === 'oracle'), false)
+  const judge = { status: 'skipped', code: 'localRules', provider: 'p', model: 'judge' }
   const rows = input.targets.map(target => ({ id: target.id, provider: 'p', model: 'a',
     modelCheck: { status: 'passed', ...(target.id === 'main' ? { effort: 'high', averageLatencyMs: 1250, latencySamples: 2 } : {}) },
-    ...(target.effort === 'dynamic' ? { judge: { status: 'failed', code: 'invalidJudgement', provider: 'p', model: 'judge' } } : {}),
+    ...(target.effort === 'dynamic' ? { judge } : {}),
   }))
   reply({ interrupted: false, rows })
   await pending
   const reportTree = host.render()
   const table = findNode(reportTree, node => node.tag === 'table' && hasClass(node, 'model-check-table'))
   assert.deepEqual(findAllNodes(table, node => node.scope === 'col').map(textOf),
-    ['Check', 'Model', 'Model response', 'Auto Level judgement', 'Avg. latency'])
-  const [firstRow, secondRow] = findNode(table, node => node.tag === 'tbody').children
+    ['Check', 'Model', 'Response', 'Avg. latency'])
+  assert.deepEqual(findAllNodes(table, node => node.tag === 'col').map(node => node.style.width),
+    ['20%', '48%', '14%', '18%'])
+  const bodyRows = findNode(table, node => node.tag === 'tbody').children
+  const [firstRow, secondRow] = bodyRows
+  for (const row of bodyRows) {
+    assert.equal(row.children.length, 4)
+    assert.equal(row.children[0].tag, 'th')
+    assert.equal(row.children[0].scope, 'row')
+    assert.deepEqual(row.children.slice(1).map(cell => cell.tag), ['td', 'td', 'td'])
+  }
   assert.deepEqual(firstRow.children.slice(0, 3).map(textOf), ['Main model (DSH default)', 'Provider:pModel:a', 'Passedhigh'])
-  assert.match(textOf(firstRow.children[3]), /Failed.*Provider:pModel:judge.*valid effort/)
-  assert.equal(textOf(firstRow.children[4]), '1,250 ms2 sample(s)')
-  assert.equal(textOf(secondRow.children[4]), '—')
+  assert.equal(textOf(firstRow.children[3]), '1,250 ms2 sample(s)')
+  assert.equal(textOf(secondRow.children[3]), '—')
   assert.ok(findAllNodes(table, node => node.scope === 'row').map(textOf).includes('Explorer · Fallback 1'))
-  assert.equal(host.page().modelCheck.report.rows[0].judge.code, 'invalidJudgement')
+  assert.doesNotMatch(textOf(table), /judge|Auto Level|valid effort/i, 'judge route and verdict never render in the table')
+  const modelCheck = findNode(reportTree, node => hasClass(node, 'model-check'))
+  assert.deepEqual(findAllNodes(modelCheck, node => node.role === 'status').map(textOf),
+    ['Passed 12 · Failed 0 · Not tested 0'], 'the summary counts modelCheck results only')
+  assert.deepEqual(host.page().modelCheck.report.rows[0].judge, judge, 'compat judge output is retained but ignored')
   assert.equal(host.page().dirty, true)
   assert.deepEqual(host.writes, [])
 })
@@ -1665,411 +1670,18 @@ test('menu shows application failures and pending verification until a new level
 
 const textOf = node => typeof node === 'object' ? node?.children?.map(textOf).join('') ?? '' : String(node)
 
-test('progress dock names only confirmed roles and stages, never infers execution from the parent', async t => {
+test('Auto Slim registers its existing client slots without a composer dock', t => {
   const host = fixture(t)
-  const sessionId = 'main /?'
-  const view = language => host.progress(sessionId, { running: true, lastAgentError: 'private' }, language)
-  assert.equal(view(), null)
-  const [read] = host.requests
-  assert.equal(read.url, 'api/dsh-auto-slim/progress?sessionId=main%20%2F%3F')
-  assert.equal(read.init.method, 'GET')
-  assert.equal(read.init.mode, 'same-origin')
-  assert.equal(read.init.cache, 'no-store')
-  read.reply({ sessionId, items: [
-    { id: 'private', role: 'designer', stage: 'waiting' }, { id: 'b', role: 'oracle', stage: 'judging' },
-    { id: 'c', role: 'councillor-alpha', stage: 'starting' }, { id: 'd', role: 'fixer', stage: 'running' },
-    { id: 'e', role: 'private', stage: 'running' }, { id: 'f', role: 'observer', stage: 'tool/call' },
-  ] })
-  await setImmediate()
-  assert.equal(view()['aria-label'], 'Delegation progress')
-  const rows = () => host.find('ul').children.map(textOf)
-  assert.deepEqual(rows(), ['Designer · Waiting', 'Oracle · Judging', 'Seat alpha · Starting', 'Fixer · Running'])
-  assert.doesNotMatch(JSON.stringify(view('zh')), /private|tool\/call/)
-  assert.deepEqual(rows(), ['设计 · 等待中', '顾问 · 判断中', '席位 alpha · 启动中', '实现 · 执行中'])
-  assert.equal(host.requests.length, 1, 'opening a chat does not fetch usage')
-})
-
-test('progress separates multiple attempts, known past steps and unconfirmed outcomes', async t => {
-  const host = fixture(t)
-  const view = language => host.progress('A', {}, language)
-  view()
-  host.requests[0].reply({ sessionId: 'A', items: [
-    { id: '1', role: 'librarian', stage: 'completed', attempt: 3, fallbackIndex: 2, judged: true, waited: true },
-    { id: '2', role: 'council', stage: 'unreconciled', reasonCode: 'private' },
-    { id: '3', role: 'councillor-epsilon', stage: 'cancelled' },
-    { id: '4', role: 'designer', stage: 'retrying', attempt: 2 },
-    { id: '5', role: 'observer', stage: 'fallback', fallbackIndex: 1 },
-    { id: '6', role: 'explorer', stage: 'failed', reasonCode: 'private', message: 'private', attempt: 'private' },
-  ] })
-  await setImmediate()
-  const dock = view('zh')
-  assert.doesNotMatch(JSON.stringify(dock), /private|执行中/)
-  const headline = textOf(host.find('summary'))
-  assert.match(headline, /失败|未对账/)
-  assert.match(headline, /设计 · 重试中/, 'older failures do not crowd current work out of the summary')
-  const rows = host.find('ul').children.map(textOf)
-  assert.ok(rows.includes('议会合成 · 未对账'))
-  assert.ok(rows.includes('席位 epsilon · 已取消'))
-  assert.ok(rows.includes('设计 · 重试中 · 第 2 次尝试'))
-  assert.ok(rows.includes('观察 · 切换备选 · 备选 1'))
-  assert.ok(rows.includes('文献检索 · 已完成 · 第 3 次尝试 · 备选 2 · 曾等待 · 曾调用判断模型'))
-  assert.match(textOf(view()), /Council synthesis · Unreconciled/)
-  assert.match(textOf(view()), /Waited · Judge model called/)
-})
-
-test('progress explains allowed reasons without echoing exceptions, unsupported codes or guessed causes', async t => {
-  const host = fixture(t)
-  const view = language => host.progress('A', {}, language)
-  view()
-  const reasons = [
-    ['failed', 'ADMISSION_TIMEOUT', '等待名额超时'], ['failed', 'no-capacity', '没有可用名额'],
-    ['failed', 'start-failed', '未能启动'], ['failed', 'UNKNOWN_MODEL', '模型不可用'],
-    ['failed', 'ambiguous-delivery', '请求送达不确定，请核对后再试'],
-    ['unreconciled', 'TASK_LEDGER_UNAVAILABLE', '无法核实任务记录'],
-    ['unreconciled', 'start-unconfirmed', '无法核实任务结果'], ['unreconciled', 'stop-unconfirmed', '未能确认取消'],
-    ['cancelled', 'CHILD_ABORTED', '任务已中止'], ['failed', 'SEAT_FAILED', '席位未能完成任务'],
-    ['failed', 'failed-before-dispatch', '派发前失败'], ['cancelled', 'cancelled-before-dispatch', '派发前取消'],
+  const expected = [
+    ['settings.section', 'auto-slim'],
+    ['conversation.input.model.options', 'auto-slim'],
+    ['conversation.input.model.pane', 'auto-slim-effort'],
+    ['conversation.view', 'auto-slim-usage'],
   ]
-  host.requests[0].reply({ sessionId: 'A', items: [...reasons,
-    ['failed', 'private'], ['unreconciled', 'constructor'], ['running', 'LEDGER_REFUSED'], ['cancelled', ['CHILD_ERROR']],
-  ].map(([stage, reasonCode], index) => ({ id: String(index), role: 'oracle', stage, reasonCode, message: 'private' })) })
-  await setImmediate()
-  assert.doesNotMatch(JSON.stringify(view('zh')), /private|constructor|LEDGER_REFUSED|CHILD_ERROR/)
-  const rows = host.find('ul').children.map(textOf)
-  for (const [, code, explanation] of reasons) {
-    assert.ok(rows.some(row => row.includes(code) && row.includes(explanation)), code)
-  }
-  assert.match(textOf(view('en')), /Timed out waiting for capacity/)
+  assert.deepEqual(host.slotInjections, expected.map(([name]) => name))
+  assert.deepEqual(host.slotRegistrations, expected)
+  assert.equal(host.requests.length, 0, 'applying the plugin does not fetch progress')
 })
-
-test('progress reads only a visible bound session, aborts on hide or switch, and rejects stale results', async t => {
-  const window = new EventTarget()
-  const document = Object.assign(new EventTarget(), { hidden: true, querySelector: () => true })
-  const host = fixture(t, undefined, { window, document })
-  const visibility = hidden => { document.hidden = hidden; document.dispatchEvent(new Event('visibilitychange')) }
-  const focus = () => window.dispatchEvent(new Event('focus'))
-  const running = sessionId => ({ sessionId, items: [{ id: '1', role: 'fixer', stage: 'running' }] })
-  host.progress('A')
-  focus()
-  assert.equal(host.requests.length, 0)
-  visibility(false)
-  focus()
-  assert.equal(host.requests.length, 1, 'focus while a read is pending must not duplicate it')
-  host.progress('B')
-  assert.ok(host.requests[0].init.signal.aborted)
-  host.requests[1].reply(running('A'))
-  await setImmediate()
-  assert.equal(host.progress('B'), null, 'wrong-session reply is never visible')
-  focus()
-  host.requests[2].reply(running('B'))
-  host.requests[0].reply(running('A'))
-  await setImmediate()
-  assert.match(textOf(host.progress('B')), /Fixer · Running/)
-  visibility(true)
-  assert.equal(host.progress('B'), null, 'the last running label must not reappear on wake')
-  visibility(false)
-  visibility(true)
-  assert.ok(host.requests[3].init.signal.aborted)
-  visibility(false)
-  host.events.get('connection/reset')()
-  assert.equal(host.progress('B'), null)
-  assert.ok(host.requests[4].init.signal.aborted)
-  host.closeDock()
-  assert.ok(host.requests[5].init.signal.aborted)
-  focus()
-  visibility(false)
-  for (const session of [{ blank: true }, { sessionId: 'C' }, { removed: true }, { openState: 'loading' }]) host.progress('B', session)
-  host.progress('')
-  assert.equal(host.requests.length, 6)
-})
-
-function progressClock() {
-  const timers = new Map()
-  const clock = {
-    setTimeout(fn, delay) { const id = {}; timers.set(id, { fn, delay }); return id },
-    clearTimeout(id) { timers.delete(id) },
-  }
-  const advance = () => {
-    assert.equal(timers.size, 1, 'one future read or request deadline')
-    const [[id, task]] = timers
-    timers.delete(id)
-    task.fn()
-    return task.delay
-  }
-  return { clock, timers, advance }
-}
-
-test('progress polls active work, backs off without stale execution, and stops on the first confirmed outcome', async t => {
-  const { clock, timers, advance } = progressClock()
-  const host = fixture(t, undefined, clock)
-  const view = running => host.progress('A', { running })
-  async function reply(stage) {
-    host.requests.at(-1).reply({ sessionId: 'A', items: stage ? [{ id: '1', role: 'oracle', stage }] : [] })
-    await setImmediate()
-  }
-  view(false)
-  await reply()
-  assert.equal(view(false), null)
-  assert.equal(timers.size, 0)
-  view(true)
-  assert.equal(host.requests.length, 2, 'parent starts: refresh even without current items')
-  await reply('judging')
-  const period = advance()
-  assert.ok(period >= 1000 && period <= 3000)
-  await reply('running')
-  assert.match(textOf(view(true)), /Running/)
-  view(false)
-  await reply('running')
-  assert.match(textOf(view(false)), /Running/, 'a child can outlive the parent turn')
-  advance()
-  host.requests.at(-1).fail({ message: 'private' })
-  await setImmediate()
-  assert.doesNotMatch(JSON.stringify(view(false)), /Running|private/)
-  const backoff = advance()
-  assert.ok(backoff > period)
-  advance() // the new read stalls until its deadline
-  assert.ok(host.requests.at(-1).init.signal.aborted)
-  assert.ok(advance() > backoff)
-  await reply('unreconciled')
-  assert.match(textOf(view(false)), /Unreconciled/)
-  assert.equal(advance(), 2000)
-  await reply('completed')
-  assert.match(textOf(view(false)), /Oracle · Completed/)
-  assert.equal(timers.size, 0)
-  view(true)
-  await reply('waiting')
-  host.closeDock()
-  assert.equal(timers.size, 0)
-  assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
-})
-
-test('progress limits idle rechecks even on errors; focus wakes them and visibility or unmount cancels them', async t => {
-  const { clock, timers, advance } = progressClock()
-  const window = new EventTarget()
-  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => true })
-  const host = fixture(t, undefined, { ...clock, window, document })
-  const view = () => host.progress('A')
-  const unknown = async () => {
-    host.requests.at(-1).reply({ sessionId: 'A', items: [{ id: '1', role: 'oracle', stage: 'unreconciled', attempt: 2 }] })
-    await setImmediate()
-    assert.match(textOf(view()), /Oracle · Unreconciled · Attempt 2/)
-    assert.doesNotMatch(textOf(view()), /Running|Completed/)
-  }
-  view()
-  await unknown()
-  for (const delay of [2000, 5000, 10000]) {
-    assert.equal(advance(), delay)
-    await unknown()
-  }
-  assert.equal(host.requests.length, 4)
-  assert.equal(timers.size, 0, 'passive checks must stop even if the record has not settled')
-  window.dispatchEvent(new Event('focus'))
-  await unknown()
-  assert.equal(advance(), 2000)
-  host.requests.at(-1).fail({ message: 'private' })
-  await setImmediate()
-  assert.equal(advance(), 5000, 'a failed check consumes one of the three attempts')
-  await unknown()
-  assert.equal(advance(), 10000)
-  host.requests.at(-1).fail()
-  await setImmediate()
-  assert.equal(timers.size, 0)
-  window.dispatchEvent(new Event('focus'))
-  await unknown()
-  document.hidden = true
-  document.dispatchEvent(new Event('visibilitychange'))
-  assert.equal(timers.size, 0)
-  assert.equal(view(), null)
-  document.hidden = false
-  document.dispatchEvent(new Event('visibilitychange'))
-  await unknown()
-  assert.equal(timers.size, 1)
-  host.closeDock()
-  assert.equal(timers.size, 0)
-  assert.ok(host.requests.every(request => request.url === 'api/dsh-auto-slim/progress?sessionId=A'))
-})
-
-test('progress probes a quiet running parent and detects a later delegation without focus', async t => {
-  const clock = fakeClock()
-  const window = new EventTarget()
-  const document = Object.assign(new EventTarget(), { hidden: false, querySelector: () => true })
-  const host = fixture(t, undefined, { ...clock, document, window })
-  const view = () => host.progress('A', { running: true })
-  const reply = async stage => {
-    host.requests.at(-1).reply({ sessionId: 'A', items: stage ? [{ id: '1', role: 'oracle', stage }] : [] })
-    await setImmediate()
-  }
-  assert.equal(view(), null)
-  await reply()
-  for (let read = 1; read <= 5; read++) {
-    clock.advance(11999)
-    assert.equal(host.requests.length, read, 'quiet does not poll at the 1800 ms live cadence')
-    clock.advance(1)
-    assert.equal(host.requests.length, read + 1, 'a quiet parent wakes within 12 seconds')
-    await reply()
-  }
-  assert.equal(view(), null, 'the parent has been running for a minute without delegation')
-  clock.advance(12000)
-  await reply('waiting')
-  assert.match(textOf(view()), /Oracle · Waiting/)
-  clock.advance(1799)
-  assert.equal(host.requests.length, 7)
-  clock.advance(1)
-  assert.equal(host.requests.length, 8, 'confirmed work resumes 1800 ms polling')
-  await reply('completed')
-  assert.match(textOf(view()), /Oracle · Completed/)
-  clock.advance(1800)
-  assert.equal(host.requests.length, 8, 'a terminal result alone does not resume fast polling')
-  document.hidden = true
-  document.dispatchEvent(new Event('visibilitychange'))
-  clock.advance(120000)
-  assert.equal(clock.timers.size, 0)
-  assert.equal(host.requests.length, 8)
-  document.hidden = false
-  document.dispatchEvent(new Event('visibilitychange'))
-  assert.equal(host.requests.length, 9, 'becoming visible reads immediately')
-  host.closeDock()
-  assert.equal(clock.timers.size, 0)
-  assert.ok(host.requests[8].init.signal.aborted)
-  clock.advance(120000)
-  assert.equal(host.requests.length, 9)
-})
-
-test('progress preserves bounded unreconciled checks before returning to quiet probes', async t => {
-  const { clock, timers, advance } = progressClock()
-  const host = fixture(t, undefined, clock)
-  const view = () => host.progress('A', { running: true })
-  const unresolved = async () => {
-    host.requests.at(-1).reply({ sessionId: 'A', items: [{ id: '1', role: 'oracle', stage: 'unreconciled' }] })
-    await setImmediate()
-    assert.match(textOf(view()), /Oracle · Unreconciled/)
-  }
-  view()
-  await unresolved()
-  for (const delay of [2000, 5000, 10000]) {
-    assert.equal(advance(), delay)
-    await unresolved()
-  }
-  assert.equal(advance(), 12000, 'uncertainty does not keep a parent on the short recheck schedule')
-  await unresolved()
-  assert.equal(advance(), 12000, 'the same unresolved snapshot does not reset the recheck budget')
-  assert.equal(advance(), 9000)
-  assert.ok(host.requests.at(-1).init.signal.aborted)
-  assert.equal(view(), null, 'a timed out check clears the last snapshot')
-  assert.equal(advance(), 12000, 'timeout does not lose bounded discovery within the same parent turn')
-  host.closeDock()
-  assert.equal(timers.size, 0)
-})
-
-test('progress never publishes contradictory or unidentified tasks as running', async t => {
-  const host = fixture(t)
-  const progress = () => host.progress('A')
-  progress()
-  host.requests[0].reply({ sessionId: 'A', items: [
-    { role: 'oracle', stage: 'running' }, { id: '', role: 'designer', stage: 'running' },
-    { id: 'conflict', role: 'fixer', stage: 'running' }, { id: 'conflict', role: 'fixer', stage: 'failed' },
-  ] })
-  await setImmediate()
-  assert.equal(progress(), null)
-})
-
-test('progress dock shows quiet receipt counts, correlated details and semantics without new reads or turns', async t => {
-  const { clock, timers } = progressClock()
-  const host = fixture(t, undefined, clock)
-  const view = language => host.progress('A', {}, language)
-  view()
-  const itemId = 'a'.repeat(64)
-  const at = Date.UTC(2024, 0, 1, 12, 0, 0)
-  host.requests[0].reply({ sessionId: 'A', items: [{ id: itemId, role: 'fixer', stage: 'completed' }], messages: [
-    { messageId: 'msg-queued', itemId, childId: 'child-1', state: 'queued', at,
-      text: 'SECRET_TEXT', path: 'C:/secret', rolePrompt: 'SECRET_PROMPT' },
-    { messageId: 'msg-delivered', itemId, childId: 'child-1', state: 'delivered', at: at + 1000 },
-    { messageId: 'msg-not-delivered', itemId, childId: 'child-1', state: 'not_delivered', at: at + 2000 },
-    { messageId: 'msg-unconfirmed', itemId, childId: 'child-1', state: 'unconfirmed', at: at + 3000 },
-    { messageId: 'bad-state', state: 'read', at: at + 1, text: 'SECRET_BAD_STATE' },
-    { messageId: 'bad-time', state: 'queued', at: 'yesterday', text: 'SECRET_BAD_TIME' },
-    { messageId: 'bad-negative', state: 'queued', at: -1 },
-    { messageId: '', state: 'queued', at },
-    { messageId: 'bad-extra', extra: 'SECRET_EXTRA' },
-    null,
-  ] })
-  await setImmediate()
-  assert.equal(timers.size, 0, 'quiet receipts never schedule polling')
-  assert.equal(host.requests.length, 1)
-  const zh = view('zh')
-  const zhText = textOf(zh)
-  for (const secret of ['SECRET_TEXT', 'C:/secret', 'SECRET_PROMPT', 'SECRET_BAD_STATE', 'SECRET_BAD_TIME', 'SECRET_EXTRA']) {
-    assert.equal(zhText.includes(secret), false, secret)
-  }
-  assert.match(zhText, /消息回执/)
-  assert.match(zhText, /消息回执 · 已排队 1 · 已送达 1 · 确认未送达 1 · 无法确认 1/)
-  assert.match(textOf(host.find('summary')), /消息回执 4/)
-  const zhRows = host.find('ul', '消息回执').children.map(textOf)
-  assert.equal(zhRows.length, 4)
-  assert.match(zhRows[0], /^消息 msg-queued · 已排队 · 实现 · \d{1,2}:\d{2}:\d{2}/)
-  assert.match(zhRows[0], /已请求排队，尚未确认进入子代理输入/)
-  assert.match(zhRows[1], /已送达 · 实现/)
-  assert.match(zhRows[1], /已记录进入子代理输入，不代表已读、已处理或任务完成/)
-  assert.match(zhRows[2], /确认未送达 · 实现/)
-  assert.match(zhRows[2], /确认未进入输入（入队前被撤回或替换）/)
-  assert.match(zhRows[3], /无法确认 · 实现/)
-  assert.match(zhRows[3], /无法确认送达或撤回，不要当作成功、失败或自动重发/)
-
-  const enText = textOf(view('en'))
-  assert.match(enText, /Message receipts · Queued 1 · Delivered 1 · Not delivered 1 · Unconfirmed 1/)
-  assert.match(enText, /Message msg-delivered · Delivered · Fixer · \d{1,2}:\d{2}:\d{2}/)
-  assert.match(enText, /Queued only; not yet confirmed in the child/)
-  assert.match(enText, /Entered the child.*input; not proof.*read.*processed.*completed/)
-  assert.match(enText, /Confirmed not admitted \(withdrawn or replaced before admission\)/)
-  assert.match(enText, /Delivery or withdrawal unconfirmed; not success, failure or automatic resend/)
-  assert.equal(host.requests.length, 1, 'rendering receipts reuses the single existing progress read')
-  assert.equal(host.writes.length, 0, 'receipts never change model turns or save settings')
-  host.closeDock()
-})
-
-test('quiet receipts alone can render in the existing dock without polling and contradictory replies stay hidden', async t => {
-  const { clock, timers } = progressClock()
-  const host = fixture(t, undefined, clock)
-  const view = () => host.progress('A', { running: false })
-  assert.equal(view(), null)
-  host.requests[0].reply({ sessionId: 'A', items: [], messages: [
-    { messageId: 'only-message', state: 'queued', at: 1700000000000 },
-  ] })
-  await setImmediate()
-  assert.equal(timers.size, 0)
-  assert.equal(host.requests.length, 1)
-  const root = view()
-  assert.ok(root, 'receipt-only snapshots remain visible in the existing dock')
-  assert.equal(root['aria-label'], 'Delegation progress')
-  const text = textOf(root)
-  assert.match(text, /Message receipts · Queued 1 · Delivered 0 · Not delivered 0 · Unconfirmed 0/)
-  assert.match(text, /Message only-message · Queued ·/)
-  assert.match(text, /Queued only; not yet confirmed in the child/)
-  assert.equal(host.requests.length, 1, 'receipt-only state starts no polling')
-  assert.equal(host.writes.length, 0)
-  host.closeDock()
-
-  const duplicate = progressClock()
-  const duplicateHost = fixture(t, undefined, duplicate.clock)
-  const duplicateView = () => duplicateHost.progress('A', {})
-  duplicateView()
-  duplicateHost.requests[0].reply({ sessionId: 'A', items: [{ id: 't1', role: 'fixer', stage: 'completed' }], messages: [
-    { messageId: 'dup', state: 'queued', at: 1 }, { messageId: 'dup', state: 'delivered', at: 2 },
-  ] })
-  await setImmediate()
-  assert.equal(duplicateView(), null)
-  duplicateHost.closeDock()
-
-  const malformed = progressClock()
-  const malformedHost = fixture(t, undefined, malformed.clock)
-  const malformedView = () => malformedHost.progress('A', {})
-  malformedView()
-  malformedHost.requests[0].reply({ sessionId: 'A', items: [{ id: 't1', role: 'fixer', stage: 'completed' }], messages: { text: 'SECRET_CONTAINER' } })
-  await setImmediate()
-  assert.equal(malformedView(), null)
-  malformedHost.closeDock()
-})
-
 
 function usageReport(label = 'Model A') {
   const bucket = { inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872, calls: 5,
