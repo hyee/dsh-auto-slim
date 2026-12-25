@@ -62,7 +62,7 @@ const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
 // Stable plugin role-prompt fragment: ordinary children finish with a final answer.
 const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
-const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_delegate', 'slim_council']
+const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_auto_delegate', 'slim_council']
 const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
 const ROLE_PROMPT_KEYS = {
   oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },

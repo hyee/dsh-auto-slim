@@ -15,7 +15,7 @@ import {
 const ORCHESTRATOR = 'orchestrator'
 const owned = { name: ORCHESTRATOR, marker: 'owned-definition' }
 const councilOwned = { name: 'slim_council', marker: 'owned-council-definition' }
-const slimOwned = { name: 'slim_delegate', marker: 'owned-slim-definition' }
+const slimOwned = { name: 'slim_auto_delegate', marker: 'owned-slim-definition' }
 const SECRET_ARGS = 'SECRET_ARGUMENT_VALUE_NEVER_ECHO'
 const SECRET_RESULT = 'SECRET_RESULT_PAYLOAD_NEVER_ECHO'
 const SECRET_NEXT = 'SECRET_NEXT_ACTION_NEVER_ECHO'
@@ -1079,11 +1079,11 @@ test('legacy pipeline and scope INVALID_ARGUMENT results group prompt-only rewri
   fb.dispose()
 })
 
-test('slim_delegate malformed role, prompt, scope and legacy argument errors group by structured field and shape', () => {
+test('slim_auto_delegate malformed role, prompt, scope and legacy argument errors group by structured field and shape', () => {
   const host = createHost()
-  const fb = feedbackFor(host, [{ name: 'slim_delegate', definition: slimOwned }])
+  const fb = feedbackFor(host, [{ name: 'slim_auto_delegate', definition: slimOwned }])
   const emitSlim = (target, args, result) => emitInternalInvalid(fb, host, target, {
-    args, result, overrides: { name: 'slim_delegate', definition: slimOwned },
+    args, result, overrides: { name: 'slim_auto_delegate', definition: slimOwned },
   })
 
   const roleAgent = agent('slim-role')
@@ -1142,7 +1142,7 @@ test('slim_delegate malformed role, prompt, scope and legacy argument errors gro
   const legacyAgent = agent('slim-legacy')
   const legacyError = invalidResult({
     field: 'intent',
-    message: 'legacy delegation argument intent is not supported by slim_delegate',
+    message: 'legacy delegation argument intent is not supported by slim_auto_delegate',
     nextAction: 'Remove legacy arguments such as intent; pass only role, prompt and optional scope.',
   })
   const legacyPrompts = ['legacy task one', 'legacy task two', 'legacy task three']
@@ -1163,7 +1163,7 @@ test('slim_delegate malformed role, prompt, scope and legacy argument errors gro
 
 test('structured grouping separates fields, malformed shapes and owned tool definitions', () => {
   const host = createHost()
-  const fb = feedbackFor(host, [{ name: 'slim_delegate', definition: slimOwned }])
+  const fb = feedbackFor(host, [{ name: 'slim_auto_delegate', definition: slimOwned }])
   const emitStructured = (target, tool, args, field) => emitInternalInvalid(fb, host, target, {
     args,
     result: invalidResult({
@@ -1171,7 +1171,7 @@ test('structured grouping separates fields, malformed shapes and owned tool defi
       message: `same deterministic message for ${field}`,
       nextAction: `same deterministic correction for ${field}`,
     }),
-    ...(tool === 'slim_delegate' ? { overrides: { name: 'slim_delegate', definition: slimOwned } } : {}),
+    ...(tool === 'slim_auto_delegate' ? { overrides: { name: 'slim_auto_delegate', definition: slimOwned } } : {}),
   })
 
   const fieldAgent = agent('group-field')
@@ -1202,11 +1202,11 @@ test('structured grouping separates fields, malformed shapes and owned tool defi
   emitStructured(toolAgent, ORCHESTRATOR, { role: '', prompt: 'tool one' }, 'role')
   emitStructured(toolAgent, ORCHESTRATOR, { role: '', prompt: 'tool two' }, 'role')
   assert.equal(fb.status(toolAgent), '')
-  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool three' }, 'role')
+  emitStructured(toolAgent, 'slim_auto_delegate', { role: '', prompt: 'tool three' }, 'role')
   assert.equal(fb.status(toolAgent), '', 'the same field and shape under another owned tool starts a new group')
-  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool four' }, 'role')
+  emitStructured(toolAgent, 'slim_auto_delegate', { role: '', prompt: 'tool four' }, 'role')
   assert.equal(fb.status(toolAgent), '')
-  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool five' }, 'role')
+  emitStructured(toolAgent, 'slim_auto_delegate', { role: '', prompt: 'tool five' }, 'role')
   assert.ok(fb.status(toolAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 3)
   fb.dispose()

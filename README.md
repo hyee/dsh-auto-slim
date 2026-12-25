@@ -95,7 +95,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 - `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册委派入口 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到真实委派的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
 - **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。普通只读角色与议席按已启用工具名限制，假定宿主扩展正确提供对应能力；独立合成器另核验工具定义。
-- **新任务**：Native 用 `slim_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。追加、续跑、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
+- **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。追加、续跑、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
 - **`childId` 继续工作**：
 

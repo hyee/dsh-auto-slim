@@ -124,7 +124,7 @@ test('recognizes conflicts by entry id and excludes the self entry by identity',
 
 test('reports both delegation entries, pipeline and future council tool-name conflicts once', () => {
   const tools = [
-    'orchestrator', 'slim_delegate', 'pipeline', 'council', 'subagent_council',
+    'orchestrator', 'slim_auto_delegate', 'pipeline', 'council', 'subagent_council',
     'councillor_alpha', 'subagent_councillor_epsilon', 'orchestrator',
     'council_synthesizer', 'read', 'unrelated_council', 'subagent_oracle',
   ]
@@ -134,7 +134,7 @@ test('reports both delegation entries, pipeline and future council tool-name con
     'councillor_alpha',
     'orchestrator',
     'pipeline',
-    'slim_delegate',
+    'slim_auto_delegate',
     'subagent_council',
     'subagent_councillor_epsilon',
   ])

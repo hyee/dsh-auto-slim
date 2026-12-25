@@ -361,8 +361,8 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.equal(refreshedPtc.contexts.find(entry => entry.name === 'host:working-directory').text, 'Working directory: /workspace/example')
 
   for (const [simpleRoute, expected, unavailable] of [
-    [COMMUNICATION_ROUTES.NATIVE_SIMPLE, 'verified native slim_delegate tool', 'tools.slim_delegate'],
-    [COMMUNICATION_ROUTES.PTC_SIMPLE, 'tools.slim_delegate binding inside run_code', 'native slim_delegate'],
+    [COMMUNICATION_ROUTES.NATIVE_SIMPLE, 'verified native slim_auto_delegate tool', 'tools.slim_auto_delegate'],
+    [COMMUNICATION_ROUTES.PTC_SIMPLE, 'tools.slim_auto_delegate binding inside run_code', 'native slim_auto_delegate'],
   ]) {
     route = simpleRoute
     const simpleText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text

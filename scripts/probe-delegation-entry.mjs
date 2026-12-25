@@ -10,7 +10,7 @@
  * Coverage:
  *   - native + official-PTC normal explicit spawn: one request, one real
  *     subagent/start, exact host call-id correlation (inner id for PTC);
- *   - native slim_delegate and its verified official-PTC inner binding: real
+ *   - native slim_auto_delegate and its verified official-PTC inner binding: real
  *     model host schemas, trimmed/lowercased role and singleton string scope
  *     normalized into an actual child start, malformed/missing write scope and
  *     legacy control keys refused (no dispatch; structured field when the body
@@ -235,10 +235,10 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   const ADVISORY_MARKER = 'Auto Slim runtime advisory:'
   const ADVISORY_REPEAT_MARKER = 'returned the same deterministic invalid result 3 consecutive times'
 
-  /** Whether model guidance recommends the independently verified slim_delegate entry. */
+  /** Whether model guidance recommends the independently verified slim_auto_delegate entry. */
   function verifiedSlimGuidanceSeen(prompt) {
     return typeof prompt === 'string'
-      && /(?:verified[^\n]{0,100}\bslim_delegate\b|\bslim_delegate\b[^\n]{0,100}\bverified\b)/i.test(prompt)
+      && /(?:verified[^\n]{0,100}\bslim_auto_delegate\b|\bslim_auto_delegate\b[^\n]{0,100}\bverified\b)/i.test(prompt)
   }
 
   function delegationContextFlagsFromMessages(messages) {
@@ -398,45 +398,45 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     return true
   }
 
-  /** Validate the real host-projected slim_delegate schema passed to the model. */
+  /** Validate the real host-projected slim_auto_delegate schema passed to the model. */
   function checkSlimDelegateSchema(tool, label) {
     if (!expect(tool !== undefined && tool !== null && typeof tool === 'object',
-      label + ': model host schema omitted slim_delegate')) return
+      label + ': model host schema omitted slim_auto_delegate')) return
     const parameters = tool.parameters
     const properties = parameters?.properties ?? {}
-    expect(parameters?.type === 'object', label + ': slim_delegate parameters are not an object schema: ' + JSON.stringify(parameters))
+    expect(parameters?.type === 'object', label + ': slim_auto_delegate parameters are not an object schema: ' + JSON.stringify(parameters))
     expect(isDeepStrictEqual(Object.keys(properties).sort(), ['prompt', 'role', 'scope']),
-      label + ': slim_delegate properties must be exactly role/prompt/scope, got ' + JSON.stringify(Object.keys(properties)))
+      label + ': slim_auto_delegate properties must be exactly role/prompt/scope, got ' + JSON.stringify(Object.keys(properties)))
     expect(Array.isArray(parameters?.required)
       && isDeepStrictEqual([...parameters.required].sort(), ['prompt', 'role']),
-    label + ': slim_delegate must require exactly role and prompt, got ' + JSON.stringify(parameters?.required))
-    expect(properties.role?.type === 'string', label + ': slim_delegate role is not a string schema')
-    expect(properties.prompt?.type === 'string', label + ': slim_delegate prompt is not a string schema')
+    label + ': slim_auto_delegate must require exactly role and prompt, got ' + JSON.stringify(parameters?.required))
+    expect(properties.role?.type === 'string', label + ': slim_auto_delegate role is not a string schema')
+    expect(properties.prompt?.type === 'string', label + ': slim_auto_delegate prompt is not a string schema')
     const scope = properties.scope
     const branches = Array.isArray(scope?.oneOf) ? scope.oneOf : []
     expect(scope?.type === undefined && branches.length === 2,
-      label + ': slim_delegate scope is not an optional two-branch oneOf: ' + JSON.stringify(scope))
+      label + ': slim_auto_delegate scope is not an optional two-branch oneOf: ' + JSON.stringify(scope))
     expect(branches.some(branch => branch?.type === 'string'),
-      label + ': slim_delegate scope oneOf has no string branch: ' + JSON.stringify(branches))
+      label + ': slim_auto_delegate scope oneOf has no string branch: ' + JSON.stringify(branches))
     expect(branches.some(branch => branch?.type === 'array' && branch?.items?.type === 'string'),
-      label + ': slim_delegate scope oneOf has no string-array branch: ' + JSON.stringify(branches))
+      label + ': slim_auto_delegate scope oneOf has no string-array branch: ' + JSON.stringify(branches))
     for (const key of ['childId', 'pipeline', 'intent', 'replaceMessageId', 'waitMode', 'inheritContext']) {
-      expect(properties[key] === undefined, label + ': slim_delegate schema leaks legacy control field ' + key)
+      expect(properties[key] === undefined, label + ': slim_auto_delegate schema leaks legacy control field ' + key)
     }
   }
 
-  /** Validate the actual generated PTC SDK block for slim_delegate. */
+  /** Validate the actual generated PTC SDK block for slim_auto_delegate. */
   function checkSlimDelegateSdk(systemText, label) {
-    const match = systemText.match(/^  slim_delegate: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
+    const match = systemText.match(/^  slim_auto_delegate: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
     const block = match?.[1] ?? ''
-    expect(match !== null, label + ': PTC SDK did not declare slim_delegate')
-    expect(/^    role: string;$/m.test(block), label + ': PTC slim_delegate role is not required string')
-    expect(/^    prompt: string;$/m.test(block), label + ': PTC slim_delegate prompt is not required string')
+    expect(match !== null, label + ': PTC SDK did not declare slim_auto_delegate')
+    expect(/^    role: string;$/m.test(block), label + ': PTC slim_auto_delegate role is not required string')
+    expect(/^    prompt: string;$/m.test(block), label + ': PTC slim_auto_delegate prompt is not required string')
     expect(/^    scope\?: (?:string \| string\[\]|string\[\] \| string);$/m.test(block),
-      label + ': PTC slim_delegate scope is not optional string | string[]: ' + JSON.stringify(block))
+      label + ': PTC slim_auto_delegate scope is not optional string | string[]: ' + JSON.stringify(block))
     for (const key of ['childId', 'pipeline', 'intent', 'replaceMessageId', 'waitMode', 'inheritContext']) {
       expect(new RegExp('^    ' + key + '\\?:').test(block) === false,
-        label + ': PTC slim_delegate SDK leaks legacy control field ' + key)
+        label + ': PTC slim_auto_delegate SDK leaks legacy control field ' + key)
     }
   }
 
@@ -863,7 +863,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 1b. Native slim_delegate contract, normalization, refusals, advisory ──
+    // ── 1b. Native slim_auto_delegate contract, normalization, refusals, advisory ──
     await scenario('native-slim-delegate', async (details) => {
       const sessionId = 'de-entry-native-slim-' + id
       const handle = await createAgent(sessionId, 'native-slim')
@@ -879,33 +879,33 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       forbiddenChildMarkers.push(invalidPrompt)
       const steps = [
         {
-          name: 'slim-normalized-string-scope', tool: 'slim_delegate', outcome: 'spawn', entryName: 'slim_delegate',
+          name: 'slim-normalized-string-scope', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
           args: { role: '  FiXeR  ', prompt: childMarkerSlim, scope: 'src/native-slim.js' },
           childReply: 'DE_CHILD_DONE_NATIVE_SLIM_' + id,
         },
-        { name: 'slim-missing-role', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
-        { name: 'slim-missing-prompt', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
-        { name: 'slim-scope-number', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 42 } },
-        { name: 'slim-scope-array-nonstring', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 7] } },
-        { name: 'slim-scope-null', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: null } },
-        { name: 'slim-missing-write-scope', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt } },
-        { name: 'slim-scope-glob-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/*.js' } },
-        { name: 'slim-scope-glob-array', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 'src/[ab].js'] } },
-        { name: 'slim-scope-multiline-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js\nsrc/b.js' } },
-        { name: 'slim-scope-nul-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js' + String.fromCharCode(0) + 'x' } },
-        { name: 'slim-scope-surrounding-whitespace', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '  src/a.js  ' } },
-        { name: 'slim-scope-blank-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '   ' } },
-        { name: 'slim-scope-empty-array', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: [] } },
-        { name: 'slim-scope-blank-entry', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', '   '] } },
-        { name: 'slim-blank-role', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'role', args: { role: '   ', prompt: invalidPrompt } },
-        { name: 'slim-blank-prompt', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'prompt', args: { role: 'explorer', prompt: '   ' } },
-        { name: 'slim-legacy-childId', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'childId', args: { role: 'explorer', prompt: invalidPrompt, childId: 'not-a-child' } },
-        { name: 'slim-legacy-pipeline', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'pipeline', args: { role: 'explorer', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
-        { name: 'slim-legacy-intent', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'intent', args: { role: 'explorer', prompt: invalidPrompt, intent: 'spawn' } },
-        { name: 'slim-legacy-replaceMessageId', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'replaceMessageId', args: { role: 'explorer', prompt: invalidPrompt, replaceMessageId: 'pending-message' } },
-        { name: 'slim-legacy-waitMode', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
-        { name: 'slim-legacy-inheritContext', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
-        { name: 'slim-legacy-description', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
+        { name: 'slim-missing-role', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
+        { name: 'slim-missing-prompt', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
+        { name: 'slim-scope-number', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 42 } },
+        { name: 'slim-scope-array-nonstring', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 7] } },
+        { name: 'slim-scope-null', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: null } },
+        { name: 'slim-missing-write-scope', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt } },
+        { name: 'slim-scope-glob-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/*.js' } },
+        { name: 'slim-scope-glob-array', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 'src/[ab].js'] } },
+        { name: 'slim-scope-multiline-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js\nsrc/b.js' } },
+        { name: 'slim-scope-nul-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js' + String.fromCharCode(0) + 'x' } },
+        { name: 'slim-scope-surrounding-whitespace', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '  src/a.js  ' } },
+        { name: 'slim-scope-blank-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '   ' } },
+        { name: 'slim-scope-empty-array', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: [] } },
+        { name: 'slim-scope-blank-entry', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', '   '] } },
+        { name: 'slim-blank-role', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'role', args: { role: '   ', prompt: invalidPrompt } },
+        { name: 'slim-blank-prompt', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'prompt', args: { role: 'explorer', prompt: '   ' } },
+        { name: 'slim-legacy-childId', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'childId', args: { role: 'explorer', prompt: invalidPrompt, childId: 'not-a-child' } },
+        { name: 'slim-legacy-pipeline', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'pipeline', args: { role: 'explorer', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
+        { name: 'slim-legacy-intent', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: invalidPrompt, intent: 'spawn' } },
+        { name: 'slim-legacy-replaceMessageId', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'replaceMessageId', args: { role: 'explorer', prompt: invalidPrompt, replaceMessageId: 'pending-message' } },
+        { name: 'slim-legacy-waitMode', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
+        { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
+        { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
         {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
@@ -913,11 +913,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         },
         { name: 'legacy-spawn-nonempty-childId', tool: 'orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
         { name: 'legacy-spawn-nonempty-pipeline', tool: 'orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
-        { name: 'advisory-changed-prompt-1', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_ONE_' + id, intent: 'spawn' } },
-        { name: 'advisory-changed-prompt-2', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_TWO_' + id, intent: 'spawn' } },
-        { name: 'advisory-changed-prompt-3', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_THREE_' + id, intent: 'spawn' } },
+        { name: 'advisory-changed-prompt-1', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_ONE_' + id, intent: 'spawn' } },
+        { name: 'advisory-changed-prompt-2', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_TWO_' + id, intent: 'spawn' } },
+        { name: 'advisory-changed-prompt-3', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_THREE_' + id, intent: 'spawn' } },
         {
-          name: 'slim-final-valid-clears-advisory', tool: 'slim_delegate', outcome: 'spawn', entryName: 'slim_delegate',
+          name: 'slim-final-valid-clears-advisory', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
           args: { role: 'explorer', prompt: childMarkerFinal },
           childReply: 'DE_CHILD_DONE_NATIVE_SLIM_FINAL_' + id,
         },
@@ -926,9 +926,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
           const names = toolNamesOf(options?.tools)
-          expect(names.includes('orchestrator') && names.includes('slim_delegate'),
-            'native slim: real model host tools lack orchestrator/slim_delegate: ' + JSON.stringify(names))
-          checkSlimDelegateSchema(options?.tools?.find(tool => tool.name === 'slim_delegate'), 'native slim')
+          expect(names.includes('orchestrator') && names.includes('slim_auto_delegate'),
+            'native slim: real model host tools lack orchestrator/slim_auto_delegate: ' + JSON.stringify(names))
+          checkSlimDelegateSchema(options?.tools?.find(tool => tool.name === 'slim_auto_delegate'), 'native slim')
         }
         if (n < steps.length) {
           const step = steps[n]
@@ -941,8 +941,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         yield* emitText('DE_PARENT_FINAL_NATIVE_SLIM_' + id + '_' + n)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined && getTool(parent, 'slim_delegate') !== undefined,
-          SETTLE_TIMEOUT_MS, 'native slim: both orchestrator and slim_delegate registration')
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined && getTool(parent, 'slim_auto_delegate') !== undefined,
+          SETTLE_TIMEOUT_MS, 'native slim: both orchestrator and slim_auto_delegate registration')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
         const startIndex = observed.starts.length
@@ -1000,8 +1000,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           && record.sessionId === sessionId).length === expectedStarts,
         'native slim: dispatch.requested count differs from successful starts')
         expect(observed.evidence.slice(evIndex).some(record => record.type === 'entry.surface'
-          && record.layer === 'native' && record.state === 'own' && record.entryName === 'slim_delegate'),
-        'native slim: no native own entry.surface proof labelled slim_delegate observed')
+          && record.layer === 'native' && record.state === 'own' && record.entryName === 'slim_auto_delegate'),
+        'native slim: no native own entry.surface proof labelled slim_auto_delegate observed')
         const advisoryOne = steps.findIndex(step => step.name === 'advisory-changed-prompt-1')
         const advisoryThree = steps.findIndex(step => step.name === 'advisory-changed-prompt-3')
         const finalValid = steps.findIndex(step => step.name === 'slim-final-valid-clears-advisory')
@@ -1015,7 +1015,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         'native slim: changed-prompt same-shape invalid calls did not raise advisory before correction')
         expect(h.records[finalValid + 1]?.delegationAdvisorySeen === false
           && h.records[finalValid + 1]?.delegationAdvisoryRepeatSeen === false,
-        'native slim: valid slim_delegate call did not clear the repetition advisory')
+        'native slim: valid slim_auto_delegate call did not clear the repetition advisory')
         details.cases = steps.map((step, index) => ({
           name: step.name,
           tool: step.tool,
@@ -1132,7 +1132,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 2b. PTC slim_delegate inner binding: schema, normalization, refusals, advisory ──
+    // ── 2b. PTC slim_auto_delegate inner binding: schema, normalization, refusals, advisory ──
     await scenario('ptc-slim-delegate', async (details) => {
       const sessionId = 'de-entry-ptc-slim-' + id
       plannedPtc.add(sessionId)
@@ -1150,33 +1150,33 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       forbiddenChildMarkers.push(invalidPrompt)
       const steps = [
         {
-          name: 'slim-normalized-string-scope', tool: 'slim_delegate', outcome: 'spawn', entryName: 'slim_delegate',
+          name: 'slim-normalized-string-scope', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
           args: { role: '  FiXeR  ', prompt: childMarkerSlim, scope: 'src/ptc-slim.js' },
           childReply: 'DE_CHILD_DONE_PTC_SLIM_' + id,
         },
-        { name: 'slim-missing-role', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
-        { name: 'slim-missing-prompt', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
-        { name: 'slim-scope-number', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 42 } },
-        { name: 'slim-scope-array-nonstring', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 7] } },
-        { name: 'slim-scope-null', tool: 'slim_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: null } },
-        { name: 'slim-missing-write-scope', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt } },
-        { name: 'slim-scope-glob-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/*.js' } },
-        { name: 'slim-scope-glob-array', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 'src/[ab].js'] } },
-        { name: 'slim-scope-multiline-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js\nsrc/b.js' } },
-        { name: 'slim-scope-nul-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js' + String.fromCharCode(0) + 'x' } },
-        { name: 'slim-scope-surrounding-whitespace', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '  src/a.js  ' } },
-        { name: 'slim-scope-blank-string', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '   ' } },
-        { name: 'slim-scope-empty-array', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: [] } },
-        { name: 'slim-scope-blank-entry', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', '   '] } },
-        { name: 'slim-blank-role', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'role', args: { role: '   ', prompt: invalidPrompt } },
-        { name: 'slim-blank-prompt', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'prompt', args: { role: 'explorer', prompt: '   ' } },
-        { name: 'slim-legacy-childId', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'childId', args: { role: 'explorer', prompt: invalidPrompt, childId: 'not-a-child' } },
-        { name: 'slim-legacy-pipeline', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'pipeline', args: { role: 'explorer', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
-        { name: 'slim-legacy-intent', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'intent', args: { role: 'explorer', prompt: invalidPrompt, intent: 'spawn' } },
-        { name: 'slim-legacy-replaceMessageId', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'replaceMessageId', args: { role: 'explorer', prompt: invalidPrompt, replaceMessageId: 'pending-message' } },
-        { name: 'slim-legacy-waitMode', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
-        { name: 'slim-legacy-inheritContext', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
-        { name: 'slim-legacy-description', tool: 'slim_delegate', outcome: 'invalid', entryName: 'slim_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
+        { name: 'slim-missing-role', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
+        { name: 'slim-missing-prompt', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
+        { name: 'slim-scope-number', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 42 } },
+        { name: 'slim-scope-array-nonstring', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 7] } },
+        { name: 'slim-scope-null', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: null } },
+        { name: 'slim-missing-write-scope', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt } },
+        { name: 'slim-scope-glob-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/*.js' } },
+        { name: 'slim-scope-glob-array', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', 'src/[ab].js'] } },
+        { name: 'slim-scope-multiline-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js\nsrc/b.js' } },
+        { name: 'slim-scope-nul-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: 'src/a.js' + String.fromCharCode(0) + 'x' } },
+        { name: 'slim-scope-surrounding-whitespace', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '  src/a.js  ' } },
+        { name: 'slim-scope-blank-string', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: '   ' } },
+        { name: 'slim-scope-empty-array', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: [] } },
+        { name: 'slim-scope-blank-entry', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'scope', args: { role: 'fixer', prompt: invalidPrompt, scope: ['src/ok.js', '   '] } },
+        { name: 'slim-blank-role', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'role', args: { role: '   ', prompt: invalidPrompt } },
+        { name: 'slim-blank-prompt', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'prompt', args: { role: 'explorer', prompt: '   ' } },
+        { name: 'slim-legacy-childId', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'childId', args: { role: 'explorer', prompt: invalidPrompt, childId: 'not-a-child' } },
+        { name: 'slim-legacy-pipeline', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'pipeline', args: { role: 'explorer', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
+        { name: 'slim-legacy-intent', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: invalidPrompt, intent: 'spawn' } },
+        { name: 'slim-legacy-replaceMessageId', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'replaceMessageId', args: { role: 'explorer', prompt: invalidPrompt, replaceMessageId: 'pending-message' } },
+        { name: 'slim-legacy-waitMode', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
+        { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
+        { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
         {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
@@ -1197,7 +1197,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const args = { role: 'explorer', prompt: 'DE_PTC_ADVISORY_' + part + '_' + id, intent: 'spawn' }
         return [
           'try {',
-          '  const advisory' + index + ' = await tools.slim_delegate(' + JSON.stringify(args) + ')',
+          '  const advisory' + index + ' = await tools.slim_auto_delegate(' + JSON.stringify(args) + ')',
           '  inspect(advisory' + index + ')',
           '} catch (error) {',
           '  inspect(String(error))',
@@ -1206,7 +1206,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }).join('\n')
       const finalArgs = { role: 'explorer', prompt: childMarkerFinal }
       const finalProgram = [
-        'const finalValue = await tools.slim_delegate(' + JSON.stringify(finalArgs) + ')',
+        'const finalValue = await tools.slim_auto_delegate(' + JSON.stringify(finalArgs) + ')',
         'inspect(finalValue)',
       ].join('\n')
       const state = { outerCallIds: [], programCodes: [] }
@@ -1240,8 +1240,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(names.length === 1 && names[0] === 'run_code', 'ptc slim: visible root tools = ' + JSON.stringify(names))
         try {
           const bindings = ptcRegistry.bindings(parent).map(tool => tool.name)
-          expect(bindings.includes('orchestrator') && bindings.includes('slim_delegate'),
-            'ptc slim: official root lacks orchestrator/slim_delegate binding: ' + JSON.stringify(bindings))
+          expect(bindings.includes('orchestrator') && bindings.includes('slim_auto_delegate'),
+            'ptc slim: official root lacks orchestrator/slim_auto_delegate binding: ' + JSON.stringify(bindings))
         } catch (error) { failures.push('ptc slim bindings read: ' + errorMessage(error)) }
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
@@ -1256,7 +1256,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const advisoryOuter = outerIds[1]
         const finalOuter = outerIds[2]
         const eventsForOuter = (name, root) => sessionEventsSince(sessionId, eventIndex, name)
-          .filter(event => event.data?.rootCallId === root && event.data?.name === 'slim_delegate' || event.data?.rootCallId === root && event.data?.name === 'orchestrator')
+          .filter(event => event.data?.rootCallId === root && event.data?.name === 'slim_auto_delegate' || event.data?.rootCallId === root && event.data?.name === 'orchestrator')
         const suiteStarts = eventsForOuter('tool/ptc-dispatch-start', suiteOuter)
         const suiteSettles = eventsForOuter('tool/ptc-dispatch', suiteOuter)
         expectCount(suiteStarts, steps.length, 'ptc slim suite inner dispatch-start')
@@ -1326,11 +1326,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         for (let index = 0; index < advisoryStarts.length; index += 1) {
           const start = advisoryStarts[index]
           const innerId = start?.data?.subCallId
-          expect(start?.data?.name === 'slim_delegate' && typeof innerId === 'string' && innerId.length > 0 && innerId !== advisoryOuter,
+          expect(start?.data?.name === 'slim_auto_delegate' && typeof innerId === 'string' && innerId.length > 0 && innerId !== advisoryOuter,
             'ptc slim advisory: invalid inner dispatch identity mismatch')
           checkStructuredInvalid(sessionId, innerId, 'intent', 'ptc slim advisory #' + (index + 1), {
             rootCallId: advisoryOuter, layer: 'ptc-inner', evidenceSince: evIndex, startSince: startIndex,
-            entryName: 'slim_delegate',
+            entryName: 'slim_auto_delegate',
           })
         }
         const advisoryOuterEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === advisoryOuter)
@@ -1342,13 +1342,13 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(h.records[2]?.delegationAdvisorySeen === true && h.records[2]?.delegationAdvisoryRepeatSeen === true,
           'ptc slim: three changed-prompt same-shape inner refusals did not raise advisory for next model step')
         expect(h.records[3]?.delegationAdvisorySeen === false && h.records[3]?.delegationAdvisoryRepeatSeen === false,
-          'ptc slim: valid inner slim_delegate call did not clear advisory before next outer step')
+          'ptc slim: valid inner slim_auto_delegate call did not clear advisory before next outer step')
         const finalStarts = eventsForOuter('tool/ptc-dispatch-start', finalOuter)
         const finalSettles = eventsForOuter('tool/ptc-dispatch', finalOuter)
         expectCount(finalStarts, 1, 'ptc slim final inner dispatch-start')
         expectCount(finalSettles, 1, 'ptc slim final inner dispatch settle')
         const finalInnerId = finalStarts[0]?.data?.subCallId
-        expect(finalStarts[0]?.data?.name === 'slim_delegate' && finalStarts[0]?.data?.parentCallId === finalOuter
+        expect(finalStarts[0]?.data?.name === 'slim_auto_delegate' && finalStarts[0]?.data?.parentCallId === finalOuter
           && finalStarts[0]?.data?.rootCallId === finalOuter
           && typeof finalInnerId === 'string' && finalInnerId.length > 0 && finalInnerId !== finalOuter,
         'ptc slim final: inner dispatch identity mismatch')
@@ -1359,7 +1359,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           && String(finalHost?.contentText ?? '').includes('DE_CHILD_DONE_PTC_SLIM_FINAL_' + id),
         'ptc slim final: completed child result missing')
         checkEnteredCall(sessionId, finalInnerId, finalOuter, 'ptc-inner', evIndex, startIndex + expectedStarts, {
-          startLimit: 1, entryName: 'slim_delegate',
+          startLimit: 1, entryName: 'slim_auto_delegate',
         })
         expectedStarts += 1
         const finalOuterEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === finalOuter)
@@ -1374,8 +1374,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           && record.sessionId === sessionId).length === expectedStarts,
         'ptc slim: dispatch.requested count differs from successful starts')
         expect(observed.evidence.slice(evIndex).some(record => record.type === 'entry.surface'
-          && record.layer === 'ptc-inner' && record.state === 'own' && record.entryName === 'slim_delegate'),
-        'ptc slim: no owned ptc-inner entry.surface proof labelled slim_delegate')
+          && record.layer === 'ptc-inner' && record.state === 'own' && record.entryName === 'slim_auto_delegate'),
+        'ptc slim: no owned ptc-inner entry.surface proof labelled slim_auto_delegate')
         details.outerCallIds = outerIds
         details.innerCallIds = innerIds
         details.advisoryInnerCallIds = advisoryStarts.map(event => event.data?.subCallId)
@@ -1689,9 +1689,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await waitFor(() => {
           try {
             const names = ptcRegistry.bindings(parent).map(tool => tool.name)
-            return names.includes('orchestrator') && names.includes('slim_delegate')
+            return names.includes('orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
-        }, SETTLE_TIMEOUT_MS, 'ptc missing: initial orchestrator and slim_delegate bindings')
+        }, SETTLE_TIMEOUT_MS, 'ptc missing: initial orchestrator and slim_auto_delegate bindings')
         // The host has no public per-binding withdrawal API. Keep the real
         // official registry/root and remove the effective binding only for
         // this fixture Agent in its public bindings view and program lookup.
@@ -1743,7 +1743,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(missingSurface.length >= 1, 'ptc missing: no entry.surface missing proof emitted')
         const missingPrompt = h.records[0]?.prompt ?? ''
         expect(verifiedSlimGuidanceSeen(missingPrompt),
-          'ptc missing: independently verified slim_delegate binding was not recommended')
+          'ptc missing: independently verified slim_auto_delegate binding was not recommended')
         expect(!/verified `orchestrator` binding/.test(missingPrompt),
           'ptc missing: prompt still claimed the unavailable legacy orchestrator binding was verified')
         details.surface = missingSurface.slice(0, 2)
@@ -1809,9 +1809,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await waitFor(() => {
           try {
             const names = ptcRegistry.bindings(parent).map(tool => tool.name)
-            return names.includes('orchestrator') && names.includes('slim_delegate')
+            return names.includes('orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
-        }, SETTLE_TIMEOUT_MS, 'ptc conflict: initial orchestrator and slim_delegate bindings')
+        }, SETTLE_TIMEOUT_MS, 'ptc conflict: initial orchestrator and slim_auto_delegate bindings')
         // Same safety boundary as the missing fixture: override only this
         // fixture Agent's effective public binding view and program lookup in
         // the real official PTC registry. The classifier's live and pinned
@@ -1865,7 +1865,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(conflicts.length >= 1, 'ptc conflict: no entry.surface conflict proof emitted')
         const conflictPrompt = h.records[0]?.prompt ?? ''
         expect(verifiedSlimGuidanceSeen(conflictPrompt),
-          'ptc conflict: independently verified slim_delegate binding was not recommended')
+          'ptc conflict: independently verified slim_auto_delegate binding was not recommended')
         expect(!/verified `orchestrator` binding/.test(conflictPrompt),
           'ptc conflict: prompt still claimed the shadowed legacy orchestrator binding was verified')
         details.surface = conflicts.slice(0, 2)
