@@ -15,6 +15,7 @@ import {
 const ORCHESTRATOR = 'orchestrator'
 const owned = { name: ORCHESTRATOR, marker: 'owned-definition' }
 const councilOwned = { name: 'slim_council', marker: 'owned-council-definition' }
+const slimOwned = { name: 'slim_delegate', marker: 'owned-slim-definition' }
 const SECRET_ARGS = 'SECRET_ARGUMENT_VALUE_NEVER_ECHO'
 const SECRET_RESULT = 'SECRET_RESULT_PAYLOAD_NEVER_ECHO'
 const SECRET_NEXT = 'SECRET_NEXT_ACTION_NEVER_ECHO'
@@ -440,7 +441,7 @@ test('host INVALID_ARGS repeats both the pre-entry notice and one advisory; othe
   fb.dispose()
 })
 
-test('changed arguments or result and a verified success reset the streak; other failures are only changed results', () => {
+test('changed result and a verified success reset the streak; prompt-only rewrites keep the structured group', () => {
   const host = createHost()
   const fb = feedbackFor(host)
   const a = agent('reset')
@@ -450,11 +451,7 @@ test('changed arguments or result and a verified success reset the streak; other
   emitInternalInvalid(fb, host, a, { args: argsOne })
   assert.equal(fb.status(a), '')
   emitInternalInvalid(fb, host, a, { args: argsTwo })
-  assert.equal(fb.status(a), '', 'changed arguments start a new streak')
-  emitInternalInvalid(fb, host, a, { args: argsTwo })
-  assert.equal(fb.status(a), '')
-  emitInternalInvalid(fb, host, a, { args: argsTwo })
-  assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX), 'a prompt-only rewrite keeps the same structured invalid key')
   assert.equal(fb.snapshot().warningsIssued, 1)
 
   // Same arguments, changed result: reset and count the new result separately.
@@ -991,5 +988,311 @@ test('the definition descriptor may carry its own name and a second owned tool i
   assert.ok(fb.status(a).includes('APPROVAL_UNAVAILABLE'))
   host.emit('tools/result', execFor(a, { name: 'slim_council', definition: owned }), hostFailure('APPROVAL_REJECTED'))
   assert.ok(fb.status(a).includes('APPROVAL_UNAVAILABLE'), 'a different owned name cannot borrow another name\'s definition')
+  fb.dispose()
+})
+
+test('legacy orchestrator structured INVALID_ARGUMENT groups prompt-only rewrites by field and malformed shape until corrected', () => {
+  const host = createHost()
+  const fb = feedbackFor(host)
+  const a = agent('legacy-group')
+  const childError = invalidResult({
+    field: 'childId',
+    message: 'childId must be a non-empty string when supplied',
+    nextAction: 'Omit childId if starting a new ordinary delegation or a pipeline; to target an existing child, pass its verified childId instead.',
+  })
+  const prompts = ['first task', 'second rewritten task', 'third rewritten task']
+  for (let index = 0; index < prompts.length; index += 1) {
+    emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: prompts[index], childId: '' }, result: childError })
+    if (index < 2) {
+      assert.equal(fb.status(a).includes('3 consecutive times'), false, 'no repetition advisory before the threshold')
+      assert.match(fb.status(a), /refused for `childId` before delegation/)
+    }
+  }
+  const warning = fb.status(a)
+  assert.ok(warning.includes(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.ok(warning.includes('3 consecutive times'))
+  assert.match(warning, /refused for `childId` before delegation/)
+  assert.equal(fb.snapshot().warningsIssued, 1)
+  assert.equal(warning.includes(SECRET_ARGS), false)
+  for (const prompt of prompts) assert.equal(warning.includes(prompt), false)
+
+  // A continuing prompt-only rewrite keeps the same single advisory.
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'fourth task wording', childId: '' }, result: childError })
+  assert.equal(fb.status(a), warning)
+  assert.equal(fb.snapshot().warningsIssued, 1)
+
+  // A verified successful (corrected) call clears immediately; the next
+  // invalid call starts a fresh streak instead of inheriting the old one.
+  emitMarkedSuccess(fb, host, a)
+  assert.equal(fb.status(a), '')
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'fresh invalid attempt', childId: '' }, result: childError })
+  assert.equal(fb.status(a).includes('3 consecutive times'), false)
+  assert.equal(fb.snapshot().warningsIssued, 1)
+  emitMarkedSuccess(fb, host, a)
+  assert.equal(fb.status(a), '')
+  fb.dispose()
+})
+
+test('legacy pipeline and scope INVALID_ARGUMENT results group prompt-only rewrites but not changed shapes', () => {
+  const host = createHost()
+  const fb = feedbackFor(host)
+  const pipelineError = invalidResult({
+    field: 'pipeline',
+    message: 'pipeline stage 2 must be { role, prompt } with non-empty strings',
+    nextAction: 'Give every pipeline stage non-empty role and prompt strings.',
+  })
+  const a = agent('legacy-pipeline')
+  const args = (topPrompt, stagePrompt) => ({
+    prompt: topPrompt,
+    pipeline: [{ role: 'fixer', prompt: 'stage one wording' }, { role: 'explorer', prompt: stagePrompt }],
+  })
+  emitInternalInvalid(fb, host, a, { args: args('top one', 'stage two A'), result: pipelineError })
+  emitInternalInvalid(fb, host, a, { args: args('top two', 'stage two B'), result: pipelineError })
+  assert.equal(fb.status(a), '')
+  emitInternalInvalid(fb, host, a, { args: args('top three', 'stage two C'), result: pipelineError })
+  assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 1)
+
+  // A changed stage prompt shape (missing prompt) is a different malformed
+  // shape: it clears the warning and starts a new group.
+  const missingStagePrompt = { prompt: 'top four', pipeline: [{ role: 'fixer', prompt: 'stage' }, { role: 'explorer' }] }
+  emitInternalInvalid(fb, host, a, { args: missingStagePrompt, result: pipelineError })
+  assert.equal(fb.status(a), '', 'a changed pipeline stage shape resets the warning')
+  emitInternalInvalid(fb, host, a, { args: { ...missingStagePrompt, prompt: 'top five' }, result: pipelineError })
+  assert.equal(fb.status(a), '')
+  emitInternalInvalid(fb, host, a, { args: { ...missingStagePrompt, prompt: 'top six' }, result: pipelineError })
+  assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 2)
+
+  const c = agent('legacy-scope')
+  const scopeError = invalidResult({
+    field: 'scope',
+    message: 'scope must be an array of strings when supplied',
+    nextAction: 'Provide an array of path strings for scope or omit scope.',
+  })
+  for (const [index, prompt] of ['scope rewrite one', 'scope rewrite two', 'scope rewrite three'].entries()) {
+    emitInternalInvalid(fb, host, c, { args: { role: 'fixer', prompt, scope: 'not-an-array' }, result: scopeError })
+    if (index < 2) assert.equal(fb.status(c), '')
+  }
+  assert.ok(fb.status(c).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 3)
+  fb.dispose()
+})
+
+test('slim_delegate malformed role, prompt, scope and legacy argument errors group by structured field and shape', () => {
+  const host = createHost()
+  const fb = feedbackFor(host, [{ name: 'slim_delegate', definition: slimOwned }])
+  const emitSlim = (target, args, result) => emitInternalInvalid(fb, host, target, {
+    args, result, overrides: { name: 'slim_delegate', definition: slimOwned },
+  })
+
+  const roleAgent = agent('slim-role')
+  const roleError = invalidResult({
+    field: 'role',
+    message: 'role must name an enabled specialist role',
+    nextAction: 'Provide an enabled specialist role.',
+  })
+  const rolePrompts = ['role task one', 'role task two', 'role task three']
+  for (let index = 0; index < rolePrompts.length; index += 1) {
+    emitSlim(roleAgent, { role: '', prompt: rolePrompts[index] }, roleError)
+    if (index < 2) assert.equal(fb.status(roleAgent), '')
+  }
+  const roleWarning = fb.status(roleAgent)
+  assert.ok(roleWarning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 1)
+  for (const prompt of rolePrompts) assert.equal(roleWarning.includes(prompt), false)
+  // Blank role and non-blank role are different malformed shapes.
+  emitSlim(roleAgent, { role: 'not-a-role', prompt: 'role task four' }, roleError)
+  assert.equal(fb.status(roleAgent), '', 'non-blank role shape is distinct from blank role')
+  assert.equal(fb.snapshot().warningsIssued, 1)
+
+  const promptAgent = agent('slim-prompt')
+  const promptError = invalidResult({
+    field: 'prompt',
+    message: 'prompt must be a non-empty complete task',
+    nextAction: 'Provide a non-empty complete task in prompt.',
+  })
+  emitSlim(promptAgent, { role: 'fixer', prompt: '' }, promptError)
+  emitSlim(promptAgent, { role: 'fixer', prompt: '  \n\t ' }, promptError)
+  assert.equal(fb.status(promptAgent), '', 'two blank prompt shapes do not warn yet')
+  emitSlim(promptAgent, { role: 'fixer', prompt: 'A valid task prompt' }, promptError)
+  assert.equal(fb.status(promptAgent), '', 'a valid prompt is distinguishable from a blank prompt and resets the streak')
+  assert.equal(fb.snapshot().warningsIssued, 1)
+  emitSlim(promptAgent, { role: 'fixer', prompt: '' }, promptError)
+  emitSlim(promptAgent, { role: 'fixer', prompt: '   ' }, promptError)
+  assert.equal(fb.status(promptAgent), '')
+  emitSlim(promptAgent, { role: 'fixer', prompt: '' }, promptError)
+  assert.ok(fb.status(promptAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 2)
+
+  const scopeAgent = agent('slim-scope')
+  const scopeError = invalidResult({
+    field: 'scope',
+    message: 'scope must be an array of path strings when supplied',
+    nextAction: 'Provide scope as an array of path strings or omit scope.',
+  })
+  const scopePrompts = ['scope task one', 'scope task two', 'scope task three']
+  for (let index = 0; index < scopePrompts.length; index += 1) {
+    emitSlim(scopeAgent, { role: 'fixer', prompt: scopePrompts[index], scope: 'not-an-array' }, scopeError)
+    if (index < 2) assert.equal(fb.status(scopeAgent), '')
+  }
+  assert.ok(fb.status(scopeAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 3)
+
+  const legacyAgent = agent('slim-legacy')
+  const legacyError = invalidResult({
+    field: 'intent',
+    message: 'legacy delegation argument intent is not supported by slim_delegate',
+    nextAction: 'Remove legacy arguments such as intent; pass only role, prompt and optional scope.',
+  })
+  const legacyPrompts = ['legacy task one', 'legacy task two', 'legacy task three']
+  for (let index = 0; index < legacyPrompts.length; index += 1) {
+    emitSlim(legacyAgent, { role: 'fixer', prompt: legacyPrompts[index], intent: 'append' }, legacyError)
+    if (index < 2) assert.equal(fb.status(legacyAgent), '')
+  }
+  const legacyWarning = fb.status(legacyAgent)
+  assert.ok(legacyWarning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 4)
+  // A different malformed legacy intent shape resets the group.
+  emitSlim(legacyAgent, { role: 'fixer', prompt: 'legacy task four', intent: 7 }, legacyError)
+  assert.equal(fb.status(legacyAgent), '')
+  assert.equal(fb.snapshot().warningsIssued, 4)
+  assert.equal(JSON.stringify(fb.snapshot()).includes('legacy task'), false)
+  fb.dispose()
+})
+
+test('structured grouping separates fields, malformed shapes and owned tool definitions', () => {
+  const host = createHost()
+  const fb = feedbackFor(host, [{ name: 'slim_delegate', definition: slimOwned }])
+  const emitStructured = (target, tool, args, field) => emitInternalInvalid(fb, host, target, {
+    args,
+    result: invalidResult({
+      field,
+      message: `same deterministic message for ${field}`,
+      nextAction: `same deterministic correction for ${field}`,
+    }),
+    ...(tool === 'slim_delegate' ? { overrides: { name: 'slim_delegate', definition: slimOwned } } : {}),
+  })
+
+  const fieldAgent = agent('group-field')
+  emitStructured(fieldAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'field one', scope: 'nope' }, 'scope')
+  emitStructured(fieldAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'field two', scope: 'nope' }, 'scope')
+  assert.equal(fb.status(fieldAgent), '')
+  emitStructured(fieldAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'field three', scope: 'nope' }, 'childId')
+  assert.equal(fb.status(fieldAgent), '', 'a different invalid field starts a new group')
+  emitStructured(fieldAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'field four', scope: 'nope' }, 'childId')
+  assert.equal(fb.status(fieldAgent), '')
+  emitStructured(fieldAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'field five', scope: 'nope' }, 'childId')
+  assert.ok(fb.status(fieldAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 1)
+
+  const shapeAgent = agent('group-shape')
+  emitStructured(shapeAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'shape one', childId: 7 }, 'childId')
+  emitStructured(shapeAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'shape two', childId: 7 }, 'childId')
+  assert.equal(fb.status(shapeAgent), '')
+  emitStructured(shapeAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'shape three', childId: '' }, 'childId')
+  assert.equal(fb.status(shapeAgent).includes('3 consecutive times'), false, 'a different malformed childId shape starts a new group')
+  emitStructured(shapeAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'shape four', childId: '' }, 'childId')
+  assert.equal(fb.status(shapeAgent).includes('3 consecutive times'), false)
+  emitStructured(shapeAgent, ORCHESTRATOR, { role: 'fixer', prompt: 'shape five', childId: '' }, 'childId')
+  assert.ok(fb.status(shapeAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 2)
+
+  const toolAgent = agent('group-tool')
+  emitStructured(toolAgent, ORCHESTRATOR, { role: '', prompt: 'tool one' }, 'role')
+  emitStructured(toolAgent, ORCHESTRATOR, { role: '', prompt: 'tool two' }, 'role')
+  assert.equal(fb.status(toolAgent), '')
+  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool three' }, 'role')
+  assert.equal(fb.status(toolAgent), '', 'the same field and shape under another owned tool starts a new group')
+  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool four' }, 'role')
+  assert.equal(fb.status(toolAgent), '')
+  emitStructured(toolAgent, 'slim_delegate', { role: '', prompt: 'tool five' }, 'role')
+  assert.ok(fb.status(toolAgent).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 3)
+  fb.dispose()
+})
+
+test('structured grouping includes operation intent and falls back conservatively without reliable structure', () => {
+  const host = createHost()
+  const fb = feedbackFor(host)
+  const a = agent('intent-group')
+  const pipelineIntentError = invalidResult({
+    field: 'pipeline',
+    message: 'pipeline cannot be combined with this intent',
+    nextAction: 'Omit pipeline for this intent.',
+  })
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'intent one', intent: 'append', pipeline: {} }, result: pipelineIntentError })
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'intent two', intent: 'append', pipeline: {} }, result: pipelineIntentError })
+  assert.equal(fb.status(a), '')
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'intent three', intent: 'continue', pipeline: {} }, result: pipelineIntentError })
+  assert.equal(fb.status(a), '', 'a changed intent starts a new group with identical message and nextAction')
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'intent four', intent: 'continue', pipeline: {} }, result: pipelineIntentError })
+  assert.equal(fb.status(a), '')
+  emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'intent five', intent: 'continue', pipeline: {} }, result: pipelineIntentError })
+  assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 1)
+
+  // A structured field without a reliable nextAction keeps full identity:
+  // prompt rewrites are different identities there.
+  const b = agent('missing-next-action')
+  const noNextAction = invalidResult({ field: 'scope', nextAction: undefined })
+  for (const prompt of ['fallback one', 'fallback two', 'fallback three']) {
+    emitInternalInvalid(fb, host, b, { args: { role: 'fixer', prompt }, result: noNextAction })
+  }
+  assert.equal(fb.status(b), '', 'without nextAction prompt rewrites stay distinct')
+  assert.equal(fb.snapshot().warningsIssued, 1)
+  for (const prompt of ['stable prompt', 'stable prompt']) {
+    emitInternalInvalid(fb, host, b, { args: { role: 'fixer', prompt }, result: noNextAction })
+  }
+  assert.equal(fb.status(b), '')
+  emitInternalInvalid(fb, host, b, { args: { role: 'fixer', prompt: 'stable prompt' }, result: noNextAction })
+  assert.ok(fb.status(b).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 2)
+
+  // A result without a structured field also keeps full identity.
+  const c = agent('missing-field')
+  const noField = invalidResult({ field: undefined })
+  for (const prompt of ['no field one', 'no field two', 'no field three']) {
+    emitInternalInvalid(fb, host, c, { args: { role: 'fixer', prompt }, result: noField })
+  }
+  assert.equal(fb.status(c), '')
+  assert.equal(fb.snapshot().warningsIssued, 2)
+
+  // The structured contract needs field and nextAction; message is optional.
+  const d = agent('no-message')
+  const noMessage = {
+    isError: false,
+    content: [{ type: 'text', text: 'Delegation failed (INVALID_ARGUMENT). Field: scope' }],
+    value: { status: 'failed', code: 'INVALID_ARGUMENT', field: 'scope', nextAction: 'Correct scope.' },
+  }
+  emitInternalInvalid(fb, host, d, { args: { role: 'fixer', prompt: 'no message one', scope: 'bad' }, result: noMessage })
+  emitInternalInvalid(fb, host, d, { args: { role: 'fixer', prompt: 'no message two', scope: 'bad' }, result: noMessage })
+  assert.equal(fb.status(d), '')
+  emitInternalInvalid(fb, host, d, { args: { role: 'fixer', prompt: 'no message three', scope: 'bad' }, result: noMessage })
+  assert.ok(fb.status(d).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(fb.snapshot().warningsIssued, 3)
+  fb.dispose()
+})
+
+test('host INVALID_ARGS without a structured field keeps full conservative identity across prompt rewrites', () => {
+  const host = createHost()
+  const fb = feedbackFor(host)
+  const a = agent('host-prompt-rewrite')
+  const send = prompt => {
+    host.emit('tools/result', execFor(a, { arguments: { role: 'fixer', prompt } }), hostArgsError())
+    return fb.status(a)
+  }
+  assert.equal(send('host prompt one').includes(DELEGATION_FEEDBACK_REPEAT_PREFIX), false)
+  assert.equal(send('host prompt one').includes(DELEGATION_FEEDBACK_REPEAT_PREFIX), false)
+  const changed = send('host prompt two')
+  assert.ok(changed.includes(DELEGATION_FEEDBACK_NOTICE_PREFIX))
+  assert.equal(changed.includes(DELEGATION_FEEDBACK_REPEAT_PREFIX), false, 'a host prompt rewrite is a changed full identity')
+  assert.equal(send('host prompt two').includes(DELEGATION_FEEDBACK_REPEAT_PREFIX), false)
+  const warned = send('host prompt two')
+  assert.ok(warned.includes(DELEGATION_FEEDBACK_NOTICE_PREFIX))
+  assert.ok(warned.includes(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.equal(warned.includes(SECRET_HOST), false)
+  assert.equal(warned.includes(SECRET_ARGS), false)
+  assert.equal(fb.snapshot().warningsIssued, 1)
   fb.dispose()
 })

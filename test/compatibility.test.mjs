@@ -122,9 +122,9 @@ test('recognizes conflicts by entry id and excludes the self entry by identity',
   assert.deepEqual(detectConflicts(bySelf), [])
 })
 
-test('reports orchestrator, pipeline and future council tool-name conflicts once', () => {
+test('reports both delegation entries, pipeline and future council tool-name conflicts once', () => {
   const tools = [
-    'orchestrator', 'pipeline', 'council', 'subagent_council',
+    'orchestrator', 'slim_delegate', 'pipeline', 'council', 'subagent_council',
     'councillor_alpha', 'subagent_councillor_epsilon', 'orchestrator',
     'council_synthesizer', 'read', 'unrelated_council', 'subagent_oracle',
   ]
@@ -134,6 +134,7 @@ test('reports orchestrator, pipeline and future council tool-name conflicts once
     'councillor_alpha',
     'orchestrator',
     'pipeline',
+    'slim_delegate',
     'subagent_council',
     'subagent_councillor_epsilon',
   ])

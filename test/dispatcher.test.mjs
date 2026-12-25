@@ -3594,22 +3594,24 @@ test('ledger: first dispatch records one logical task, the real child lifecycle,
     && event.taskId === first.taskId && event.attemptId === 'a1'
     && event.state === 'succeeded' && event.childId === first.childId))
 
-  // Replaying the same host call id after completion cannot start another child.
+  // Replaying the same host call id after completion reports the cached
+  // truthful terminal state without starting a child or flushing/retaining
+  // its output text again. The local replay boundary answers before ledger work.
   const gatesBefore = recorded.filter(event => event.type === 'dispatch.gated').length
   const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
-  assert.equal(replay.status, 'failed')
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.taskStatus, 'completed')
   assert.equal(replay.code, 'TASK_DUPLICATE')
   assert.equal(replay.reason, 'duplicate')
   assert.equal(replay.taskId, first.taskId)
+  assert.equal(replay.childId, first.childId)
+  assert.equal(replay.attemptId, first.attemptId)
+  assert.equal(Object.hasOwn(replay, 'text'), false, 'replay never returns the prior child output')
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.registry.calls.claim.length, 1)
-  assert.equal(ledger.begins.length, 2)
-  assert.equal(ledger.begins[1].taskId, first.taskId)
-  assert.equal(ledger.begins[1].retry, undefined)
+  assert.equal(ledger.begins.length, 1)
   const gatesAfter = recorded.filter(event => event.type === 'dispatch.gated')
-  assert.equal(gatesAfter.length, gatesBefore + 1)
-  assert.equal(gatesAfter.at(-1).reason, 'duplicate')
-  assert.equal(gatesAfter.at(-1).taskId, first.taskId)
+  assert.equal(gatesAfter.length, gatesBefore)
 
   // A different host call is a different logical task and may run normally.
   const next = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-second'))
@@ -3827,6 +3829,7 @@ test('ledger: capacity is preflighted before an attempt, judge, or child can sta
     host: { capacity: () => ({ running: 2, limit: 2 }) },
     ledger,
     recordEvent: event => recorded.push(event),
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const result = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -3835,16 +3838,18 @@ test('ledger: capacity is preflighted before an attempt, judge, or child can sta
   }, undefined, EXEC_INFO.spawn('call-capacity'))
 
   assert.equal(result.status, 'failed')
-  assert.equal(result.code, 'NO_CAPACITY')
-  assert.equal(result.reason, 'no-capacity')
+  assert.equal(result.code, 'CAPACITY_WAIT_TIMEOUT')
+  assert.equal(result.reason, 'capacity-timeout')
+  assert.equal(result.field, 'capacity')
+  assert.equal(result.timedOut, true)
   assert.equal(ledger.begins.length, 0)
   assert.equal(ledger.observes.length, 0)
   assert.equal(env.host.starts.length, 0)
   assert.equal(env.llm.catalogCalls.length, 0)
   assert.equal(env.llm.configCalls.length, 0)
   assert.equal(env.registry.calls.claim.length, 0)
-  assert.equal(env.registry.calls.reserve.length, 1)
-  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.equal(env.registry.calls.reserve.length, 0, 'a queued/known-full first launch holds no registry execution or scope lock')
+  assert.deepEqual(env.registry.calls.finish, [])
   const gate = recorded.find(event => event.type === 'dispatch.gated')
   assert.equal(gate.reason, 'no-capacity')
   assert.equal(gate.taskId, result.taskId)
@@ -4398,16 +4403,16 @@ test('ledger: a start rejection after a real subagent/start keeps the scope lock
   assert.ok(env.registry.inner.lookup(startedChildId))
 })
 
-test('ledger: an active input duplicate keeps TASK_IN_PROGRESS, reports the existing logical task, and consumes no attempt', async (t) => {
-  const started = deferred()
-  const terminal = deferred()
+test('ledger+registry: distinct trusted host calls with identical payload do not coalesce or consume the other call\'s attempt', async (t) => {
   const recorded = []
+  const starts = []
   const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
   const env = environment({
     config: ledgerConfig(),
     host: {
       start(spec) {
-        started.resolve(spec)
+        const terminal = deferred()
+        starts.push({ spec, terminal })
         return {
           childId: spec.childId,
           result: terminal.promise,
@@ -4420,29 +4425,32 @@ test('ledger: an active input duplicate keeps TASK_IN_PROGRESS, reports the exis
     ledger,
     recordEvent: event => recorded.push(event),
   })
-  const args = { role: 'explorer', prompt: 'Active duplicate task.', description: 'd' }
+  const args = { role: 'explorer', prompt: 'Identical payload, distinct trusted calls.', description: 'd' }
   const firstExecution = env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-active-1'))
-  const spec = await withTimeout(started.promise, 'first start')
-  const firstTaskId = ledger.begins[0].taskId
+  await waitFor(() => starts.length === 1 && env.host.starts.length === 1, 'first trusted call start')
+  const secondExecution = env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-active-2'))
+  await waitFor(() => starts.length === 2 && env.host.starts.length === 2, 'second distinct trusted call start')
 
-  const duplicate = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-active-2'))
-  assert.equal(duplicate.status, 'accepted')
-  assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
-  assert.equal(duplicate.taskId, firstTaskId)
-  assert.equal(env.host.starts.length, 1)
-  assert.equal(env.registry.calls.claim.length, 1)
-  assert.equal(env.registry.calls.finish.length, 0)
-  assert.equal(ledger.begins.length, 1)
-  assert.equal(recorded.filter(event => event.type === 'dispatch.gated'
-    && event.reason === 'attempt-active').length, 1)
-  assert.equal(recorded.find(event => event.type === 'dispatch.gated').taskId, firstTaskId)
+  assert.equal(ledger.begins.length, 2, 'each distinct trusted call gets its own ledger attempt')
+  const admitted = ledger.observes.filter(entry => entry.state === 'admitted')
+  assert.deepEqual(admitted.map(entry => entry.attemptId), ['a1', 'a1'])
+  assert.notEqual(ledger.begins[0].taskId, ledger.begins[1].taskId)
+  assert.notEqual(ledger.begins[0].requestId, ledger.begins[1].requestId)
+  assert.equal(env.registry.calls.claim.length, 2)
+  assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId, 'distinct trusted calls never share one execution lock')
+  assert.notEqual(env.registry.calls.claim[0].childId, env.registry.calls.claim[1].childId)
+  assert.equal(recorded.filter(event => event.type === 'dispatch.gated').length, 0)
 
-  terminal.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
-  const first = await withTimeout(firstExecution, 'first completion')
+  for (const [index, start] of starts.entries()) {
+    start.terminal.resolve({ output: [{ type: 'text', text: `done ${index + 1}` }], stopReason: 'completed' })
+  }
+  const [first, second] = await withTimeout(Promise.all([firstExecution, secondExecution]), 'both trusted calls complete')
   assert.equal(first.status, 'completed')
-  assert.equal(first.childId, spec.childId)
-  assert.equal(env.host.starts.length, 1)
-  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(second.status, 'completed')
+  assert.equal(first.childId, starts[0].spec.childId)
+  assert.equal(second.childId, starts[1].spec.childId)
+  assert.notEqual(first.taskId, second.taskId)
+  assert.equal(env.host.starts.length, 2)
 })
 
 test('ledger: revisions are passed to beginAttempt and the judge task id is the logical task, not the main task', async (t) => {
@@ -4799,6 +4807,7 @@ test('ledger: dispatch.requested is not emitted when capacity or a gate blocks b
     host: { capacity: () => ({ running: 2, limit: 2 }) },
     ledger,
     recordEvent: event => recorded.push(event),
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const blocked = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -4806,7 +4815,7 @@ test('ledger: dispatch.requested is not emitted when capacity or a gate blocks b
     description: 'd',
   }, undefined, EXEC_INFO.spawn('call-requested-blocked'))
   assert.equal(blocked.status, 'failed')
-  assert.equal(blocked.code, 'NO_CAPACITY')
+  assert.equal(blocked.code, 'CAPACITY_WAIT_TIMEOUT')
   assert.equal(recorded.filter(event => event.type === 'dispatch.requested').length, 0)
   assert.equal(ledger.begins.length, 0)
   assert.equal(env.host.starts.length, 0)
@@ -4838,18 +4847,25 @@ test('ledger: dispatch.requested is not emitted when capacity or a gate blocks b
     },
   })
   const args = { role: 'explorer', prompt: 'Active duplicate request.', description: 'd' }
-  const firstExecution = healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, EXEC_INFO.spawn('call-requested-active'))
-  await withTimeout(started.promise, 'active request start')
+  const info = EXEC_INFO.spawn('call-requested-active')
+  const firstExecution = healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, info)
+  const startedSpec = await withTimeout(started.promise, 'active request start')
+  await settle()
   const requestedBeforeDuplicate = recordedHealthy.filter(event => event.type === 'dispatch.requested').length
-  const duplicate = await healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, EXEC_INFO.spawn('call-requested-active-2'))
-  assert.equal(duplicate.status, 'accepted')
+  const duplicate = await healthyEnv.dispatcher.execute(healthyEnv.parent, args, undefined, info)
+  assert.equal(duplicate.status, 'duplicate')
+  assert.equal(duplicate.taskStatus, 'running')
   assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
   assert.equal(
     recordedHealthy.filter(event => event.type === 'dispatch.requested').length,
     requestedBeforeDuplicate,
   )
+  assert.equal(duplicate.childId, startedSpec.childId)
   terminal.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
-  await withTimeout(firstExecution, 'active request completion')
+  const first = await withTimeout(firstExecution, 'active request completion')
+  assert.equal(first.status, 'completed')
+  assert.equal(first.childId, startedSpec.childId)
+  assert.equal(healthyEnv.host.starts.length, 1)
 })
 
 test('dispatcher dispose removes retained start-after-reject watchers and releases their scope locks', async (t) => {
@@ -4948,24 +4964,22 @@ test('ledger: changing the memory-only main task anchor never makes the same hos
   // request/task identity for the same host call.
   mainTasks.set(env.parent, 'main-anchor-b')
   const rehung = await env.dispatcher.execute(env.parent, args, undefined, info)
-  assert.equal(rehung.status, 'failed')
+  assert.equal(rehung.status, 'duplicate')
+  assert.equal(rehung.taskStatus, 'completed')
   assert.equal(rehung.code, 'TASK_DUPLICATE')
   assert.equal(rehung.reason, 'duplicate')
   assert.equal(rehung.taskId, first.taskId)
   assert.equal(env.host.starts.length, 1)
-  assert.equal(ledger.begins.length, 2)
-  assert.equal(ledger.begins[1].taskId, first.taskId)
-  assert.equal(ledger.begins[1].requestId, ledger.begins[0].requestId)
+  assert.equal(ledger.begins.length, 1, 'the bounded local replay record answers truthfully before any new attempt')
 
   mainTasks.delete(env.parent)
   const unanchored = await env.dispatcher.execute(env.parent, args, undefined, info)
-  assert.equal(unanchored.status, 'failed')
+  assert.equal(unanchored.status, 'duplicate')
+  assert.equal(unanchored.taskStatus, 'completed')
   assert.equal(unanchored.code, 'TASK_DUPLICATE')
   assert.equal(unanchored.taskId, first.taskId)
   assert.equal(env.host.starts.length, 1)
-  assert.equal(ledger.begins.length, 3)
-  assert.equal(ledger.begins[2].taskId, first.taskId)
-  assert.equal(ledger.begins[2].requestId, ledger.begins[0].requestId)
+  assert.equal(ledger.begins.length, 1)
 })
 
 test('ledger: an async diagnostic failure on dispatch.requested cannot change the dispatch flow', async (t) => {
@@ -5031,6 +5045,7 @@ test('onProgress reports a pre-attempt capacity refusal without duplicating a le
     host: { capacity: () => ({ running: 2, limit: 2 }) },
     ledger,
     onProgress: event => { progress.push(event) },
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const result = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -5039,9 +5054,14 @@ test('onProgress reports a pre-attempt capacity refusal without duplicating a le
   }, undefined, EXEC_INFO.spawn('call-progress-capacity'))
 
   assert.equal(result.status, 'failed')
-  assert.equal(result.code, 'NO_CAPACITY')
+  assert.equal(result.code, 'CAPACITY_WAIT_TIMEOUT')
   assert.equal(ledger.begins.length, 0)
   assert.deepEqual(progress, [{
+    parentId: 'parent-1',
+    taskId: result.taskId,
+    role: 'explorer',
+    stage: 'waiting',
+  }, {
     parentId: 'parent-1',
     taskId: result.taskId,
     role: 'explorer',
@@ -5247,7 +5267,10 @@ test('onProgress ignores duplicate active and replayed requests so active tasks 
 
   const firstExecution = env.dispatcher.execute(env.parent, args, undefined, info)
   await withTimeout(started.promise, 'start')
+  await settle()
   const duplicate = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(duplicate.status, 'duplicate')
+  assert.equal(duplicate.taskStatus, 'running')
   assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
   assert.equal(progress.length, 0)
 
@@ -5257,7 +5280,8 @@ test('onProgress ignores duplicate active and replayed requests so active tasks 
   assert.equal(progress.length, 0)
 
   const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
-  assert.equal(replay.status, 'failed')
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.taskStatus, 'completed')
   assert.equal(replay.code, 'TASK_DUPLICATE')
   assert.equal(progress.length, 0)
 })
@@ -5343,9 +5367,10 @@ test('onProgress failures and rejections cannot change dispatcher results or dia
     host,
     ledger: createRecordingLedger(t),
     recordEvent: event => expectedDiagnostics.push(event),
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const expected = await control.dispatcher.execute(control.parent, args, undefined, info)
-  assert.equal(expected.code, 'NO_CAPACITY')
+  assert.equal(expected.code, 'CAPACITY_WAIT_TIMEOUT')
 
   const thrownDiagnostics = []
   let thrownCalls = 0
@@ -5358,6 +5383,7 @@ test('onProgress failures and rejections cannot change dispatcher results or dia
       thrownCalls += 1
       throw new Error('progress callback exploded')
     },
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const actualThrown = await throwing.dispatcher.execute(throwing.parent, args, undefined, info)
   assert.equal(thrownCalls > 0, true)
@@ -5375,6 +5401,7 @@ test('onProgress failures and rejections cannot change dispatcher results or dia
       rejectedCalls += 1
       return Promise.reject(new Error('progress callback rejected'))
     },
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const actualRejected = await rejecting.dispatcher.execute(rejecting.parent, args, undefined, info)
   await new Promise(resolve => setImmediate(resolve))
@@ -9392,6 +9419,7 @@ test('capacity failures preserve their existing codes and preflight behavior whi
   const full = environment({
     config,
     host: { capacity: () => ({ running: 2, limit: 2 }) },
+    dispatcherOptions: { capacityWaitMs: 5 },
   })
   const before = {
     starts: full.host.starts.length,
@@ -9403,22 +9431,22 @@ test('capacity failures preserve their existing codes and preflight behavior whi
     prompt: 'Capacity full task.',
   })
   assert.equal(result.status, 'failed')
-  assert.equal(result.code, 'NO_CAPACITY')
-  assert.equal(result.reason, 'no-capacity')
+  assert.equal(result.code, 'CAPACITY_WAIT_TIMEOUT')
+  assert.equal(result.reason, 'capacity-timeout')
   assert.equal(result.field, 'capacity')
   assert.equal(typeof result.nextAction, 'string')
-  assert.match(result.nextAction, /wait for an active subagent to finish/i)
+  assert.match(result.nextAction, /wait/i)
   assert.equal(full.host.starts.length, before.starts)
   assert.equal(full.registry.calls.claim.length, before.claims)
   assert.equal(full.events.total(), before.events)
-  assert.equal(full.registry.calls.reserve.length, 1, 'the existing preflight attempt reservation count is unchanged')
+  assert.equal(full.registry.calls.reserve.length, 0, 'capacity admission precedes every registry lock; timeout leaves no lock to release')
 
   const explicit = await full.dispatcher.execute(full.parent, {
     role: 'explorer',
     prompt: 'Explicit spawn with full capacity.',
     intent: 'spawn',
   })
-  assert.equal(explicit.code, 'NO_CAPACITY')
+  assert.equal(explicit.code, 'CAPACITY_WAIT_TIMEOUT')
   assert.equal(explicit.field, 'capacity')
   assert.equal(typeof explicit.nextAction, 'string')
   assert.equal(full.host.starts.length, before.starts)
@@ -10049,14 +10077,21 @@ test('P3: absent, throwing, malformed and full capacity refuse spawn and explici
     const makeHost = () => variant.kind === 'absent' ? { capacity: null } : { capacity }
     const recorded = []
     const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
-    const env = environment({ config, host: makeHost(), ledger, recordEvent: event => recorded.push(event) })
+    const env = environment({
+      config, host: makeHost(), ledger,
+      recordEvent: event => recorded.push(event),
+      dispatcherOptions: { capacityWaitMs: 5 },
+    })
     const spawned = await env.dispatcher.execute(env.parent, {
       role: 'explorer',
       prompt: 'P3 capacity ' + variant.kind + ' spawn.',
     })
+    const expectedSpawn = variant.kind === 'full'
+      ? { code: 'CAPACITY_WAIT_TIMEOUT', reason: 'capacity-timeout' }
+      : variant
     assert.equal(spawned.status, 'failed', variant.kind)
-    assert.equal(spawned.code, variant.code, variant.kind)
-    assert.equal(spawned.reason, variant.reason, variant.kind)
+    assert.equal(spawned.code, expectedSpawn.code, variant.kind)
+    assert.equal(spawned.reason, expectedSpawn.reason, variant.kind)
     assert.equal(spawned.field, 'capacity', variant.kind)
     assert.equal(typeof spawned.nextAction, 'string', variant.kind)
     assert.equal(env.host.starts.length, 0, variant.kind)
@@ -10194,4 +10229,941 @@ test('dynamic delegation binds actual child stream requests to the parent logica
   assert.deepEqual(usage.recentRequests.map(row => [row.scope, row.taskId, row.effort, row.reason]), [
     ['delegation', result.taskId, 'low', 'local'], ['delegation', result.taskId, 'low', 'local'],
   ])
+})
+
+test('capacity queue: known-full ordinary launches stay FIFO without locks, report waiting, and need real end plus local permit release', async (t) => {
+  let running = 1
+  const limit = 1
+  const gates = []
+  const progress = []
+  const roles = []
+  const ledger = createRecordingLedger(t)
+  const host = {
+    capacity: () => ({ running, limit }),
+    start(spec) {
+      running += 1
+      const gate = deferred()
+      const item = { spec, gate, released: false }
+      gates.push(item)
+      const result = gate.promise.then(value => {
+        if (!item.released) {
+          item.released = true
+          running -= 1
+        }
+        return value
+      })
+      return {
+        childId: spec.childId,
+        name: spec.childId,
+        result,
+        async dispose() {
+          if (!item.released) {
+            item.released = true
+            running -= 1
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          }
+        },
+      }
+    },
+  }
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host,
+    ledger,
+    onRole: info => roles.push(info),
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500 },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const infoA = EXEC_INFO.spawn('call-queue-a', 'root-queue')
+  const infoB = EXEC_INFO.spawn('call-queue-b', 'root-queue')
+  const executionA = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Queue task A.' }, undefined, infoA)
+  const executionB = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Queue task B.' }, undefined, infoB)
+  await waitFor(() => progress.filter(event => event.stage === 'waiting').length === 2, 'both waits announced')
+  const waiting = progress.filter(event => event.stage === 'waiting')
+  assert.notEqual(waiting[0].taskId, waiting[1].taskId)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 0, 'no registry execution/scope lock before admission')
+  assert.equal(env.registry.calls.claim.length, 0)
+  assert.equal(ledger.begins.length, 0)
+
+  // An identical in-flight call is a duplicate of the queued ticket. Its own
+  // caller abort cannot cancel or enqueue another original.
+  const duplicateAbort = new AbortController()
+  const duplicate = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Queue task A.' }, duplicateAbort.signal, infoA)
+  assert.equal(duplicate.status, 'duplicate')
+  assert.equal(duplicate.taskStatus, 'queued')
+  assert.equal(duplicate.code, 'TASK_IN_PROGRESS')
+  assert.equal(duplicate.taskId, waiting[0].taskId)
+  assert.equal(Object.hasOwn(duplicate, 'childId'), false)
+  duplicateAbort.abort(new Error('duplicate caller gave up'))
+  await settle()
+  assert.equal(progress.filter(event => event.stage === 'waiting').length, 2, 'duplicate did not enqueue')
+  assert.equal(progress.filter(event => event.stage === 'cancelled').length, 0)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 0)
+
+  // A real host end frees the external slot. Only the FIFO head is admitted.
+  running = 0
+  env.events.emit('subagent/end', {
+    runId: 'external-run', provider: 'spawn', parentSessionId: 'parent-1', id: 'external-child', local: true, stopReason: 'completed',
+  })
+  await waitFor(() => env.host.starts.length === 1, 'first waiter admitted')
+  assert.match(env.host.starts[0].prompt[0].text, /Queue task A\./)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  await settle()
+  assert.equal(env.host.starts.length, 1, 'second waiter cannot stampede the one freed slot')
+
+  gates[0].gate.resolve({ output: [{ type: 'text', text: 'A finished' }], stopReason: 'completed' })
+  const first = await withTimeout(executionA, 'queued A completion')
+  await waitFor(() => env.host.starts.length === 2, 'second waiter admitted after first local release')
+  assert.match(env.host.starts[1].prompt[0].text, /Queue task B\./)
+  gates[1].gate.resolve({ output: [{ type: 'text', text: 'B finished' }], stopReason: 'completed' })
+  const second = await withTimeout(executionB, 'queued B completion')
+  assert.equal(first.status, 'completed')
+  assert.equal(first.text, 'A finished')
+  assert.equal(second.status, 'completed')
+  assert.equal(second.text, 'B finished')
+  assert.notEqual(first.taskId, second.taskId)
+  assert.equal(first.childId, env.host.starts[0].childId)
+  assert.equal(second.childId, env.host.starts[1].childId)
+  assert.equal(roles.length, 2)
+  assert.equal(ledger.begins.length, 2)
+  assert.deepEqual(progress.map(event => event.stage), ['waiting', 'waiting'])
+  await settle()
+  assert.equal(env.events.total(), 0, 'capacity listeners are removed after queued work settles')
+})
+
+test('capacity queue: cancelling one queued caller removes only its ticket and a full bounded queue is refused explicitly', async (t) => {
+  let running = 1
+  const limit = 1
+  const gates = []
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500, maxCapacityQueue: 2 },
+    host: {
+      capacity: () => ({ running, limit }),
+      start(spec) {
+        running += 1
+        const gate = deferred()
+        gates.push({ spec, gate })
+        return {
+          childId: spec.childId,
+          result: gate.promise.then(value => {
+            running -= 1
+            return value
+          }),
+          async dispose() {},
+        }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const controllerA = new AbortController()
+  const executionA = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Cancelled ticket.' }, controllerA.signal, EXEC_INFO.spawn('call-ticket-a'))
+  const executionB = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Surviving ticket.' }, undefined, EXEC_INFO.spawn('call-ticket-b'))
+  await waitFor(() => progress.filter(event => event.stage === 'waiting').length === 2, 'two tickets queued')
+  const overflow = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Overflow ticket.' }, undefined, EXEC_INFO.spawn('call-ticket-c'))
+  assert.equal(overflow.status, 'failed')
+  assert.equal(overflow.code, 'CAPACITY_QUEUE_FULL')
+  assert.equal(overflow.reason, 'queue-limit')
+  assert.equal(overflow.field, 'capacity')
+  assert.equal(overflow.queueLimit, 2)
+  assert.equal(progress.filter(event => event.stage === 'waiting').length, 2, 'the refused ticket never reported waiting')
+  assert.equal(env.registry.calls.reserve.length, 0)
+  assert.equal(ledger.begins.length, 0)
+
+  controllerA.abort(new Error('caller cancelled while queued'))
+  const cancelled = await withTimeout(executionA, 'queued cancellation')
+  assert.equal(cancelled.status, 'aborted')
+  const cancelledEvent = progress.find(event => event.parentId === 'parent-1' && event.stage === 'cancelled')
+  assert.equal(cancelledEvent.role, 'explorer')
+  assert.equal(typeof cancelledEvent.taskId, 'string')
+  await settle()
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 0)
+
+  running = 0
+  env.events.emit('subagent/end', { runId: 'ext-2', provider: 'spawn', parentSessionId: 'parent-1', id: 'external-two', local: true, stopReason: 'completed' })
+  await waitFor(() => env.host.starts.length === 1, 'remaining waiter starts')
+  assert.match(env.host.starts[0].prompt[0].text, /Surviving ticket\./)
+  gates[0].gate.resolve({ output: [{ type: 'text', text: 'survived' }], stopReason: 'completed' })
+  const completed = await withTimeout(executionB, 'surviving ticket completes')
+  assert.equal(completed.status, 'completed')
+  assert.equal(completed.text, 'survived')
+  assert.equal(env.host.starts.length, 1, 'cancelled ticket was never started')
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(progress.filter(event => event.stage === 'failed').map(event => event.reasonCode), ['NO_CAPACITY'])
+  await settle()
+  assert.equal(env.events.total(), 0)
+})
+
+test('capacity queue: subagent/end is only a wake hint until the local admission permit releases', async (t) => {
+  let running = 0
+  const limit = 1
+  const gates = []
+  const toolsSeen = []
+  const progress = []
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500 },
+    host: {
+      capacity: () => ({ running, limit }),
+      start(spec, tools) {
+        tools.manual()
+        running += 1
+        tools.startEvent()
+        const gate = deferred()
+        gates.push(gate)
+        toolsSeen.push(tools)
+        return { childId: spec.childId, result: gate.promise, async dispose() {} }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const firstExecution = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'First running.' }, undefined, EXEC_INFO.spawn('call-local-release-a'))
+  await waitFor(() => env.host.starts.length === 1, 'first child running')
+  await settle()
+  const secondExecution = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Second waits for local cleanup.' }, undefined, EXEC_INFO.spawn('call-local-release-b'))
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'second is queued')
+  assert.equal(env.registry.calls.reserve.length, 1)
+
+  // Real host capacity is released before subagent/end, but the activation
+  // result has not resolved and the plugin still holds its registry lock.
+  running = 0
+  toolsSeen[0].endEvent('completed')
+  await settle(15)
+  assert.equal(env.host.starts.length, 1, 'free host capacity alone does not admit behind an unwinding local permit')
+  assert.equal(env.registry.calls.reserve.length, 1)
+
+  gates[0].resolve({ output: [{ type: 'text', text: 'first done' }], stopReason: 'completed' })
+  const first = await withTimeout(firstExecution, 'first completion and release')
+  await waitFor(() => env.host.starts.length === 2, 'permit release admits the next waiter')
+  assert.match(env.host.starts[1].prompt[0].text, /Second waits/)
+  running = 0
+  toolsSeen[1].endEvent('completed')
+  gates[1].resolve({ output: [{ type: 'text', text: 'second done' }], stopReason: 'completed' })
+  const second = await withTimeout(secondExecution, 'second completion')
+  assert.equal(first.status, 'completed')
+  assert.equal(second.status, 'completed')
+  assert.equal(first.text, 'first done')
+  assert.equal(second.text, 'second done')
+  await settle()
+  assert.equal(env.events.total(), 0)
+})
+
+test('replay: same trusted call distinguishes pending, verified running, and terminal state without aborting or duplicating the original', async (t) => {
+  const gate = deferred()
+  let captured
+  const progress = []
+  const roles = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    onProgress: event => progress.push(event),
+    onRole: info => roles.push(info),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        captured = { spec, tools }
+        return { childId: spec.childId, name: spec.childId, result: gate.promise, async dispose() {} }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', prompt: 'Replay lifecycle task.', description: 'replay' }
+  const info = EXEC_INFO.spawn('call-replay-lifecycle', 'root-lifecycle')
+  const firstExecution = env.dispatcher.execute(env.parent, args, undefined, info)
+  await waitFor(() => env.host.starts.length === 1, 'activation in flight')
+  await settle()
+
+  const pending = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(pending.status, 'duplicate')
+  assert.equal(pending.taskStatus, 'pending')
+  assert.equal(pending.code, 'TASK_IN_PROGRESS')
+  assert.equal(pending.role, 'explorer')
+  assert.equal(pending.taskId, ledger.begins[0].taskId)
+  assert.equal(Object.hasOwn(pending, 'childId'), false, 'no child is reported before a verified real start')
+  assert.equal(Object.hasOwn(pending, 'attemptId'), false)
+
+  captured.tools.startEvent()
+  await settle()
+  const duplicateAbort = new AbortController()
+  const running = await env.dispatcher.execute(env.parent, args, duplicateAbort.signal, info)
+  assert.equal(running.status, 'duplicate')
+  assert.equal(running.taskStatus, 'running')
+  assert.equal(running.code, 'TASK_IN_PROGRESS')
+  assert.equal(running.childId, captured.spec.childId)
+  assert.equal(running.attemptId, 'a1')
+  duplicateAbort.abort(new Error('duplicate call aborted'))
+  await settle()
+  assert.equal(env.registry.calls.finish.length, 0, 'aborting the duplicate did not abort or release the original')
+  assert.equal(progress.length, 0)
+  assert.equal(roles.length, 1)
+
+  captured.tools.endEvent('completed')
+  gate.resolve({ output: [{ type: 'text', text: 'PRIVATE ORIGINAL OUTPUT' }], stopReason: 'completed' })
+  const original = await withTimeout(firstExecution, 'original completes')
+  assert.equal(original.status, 'completed')
+  assert.equal(original.text, 'PRIVATE ORIGINAL OUTPUT')
+  await settle()
+  const terminal = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(terminal.status, 'duplicate')
+  assert.equal(terminal.taskStatus, 'completed')
+  assert.equal(terminal.code, 'TASK_DUPLICATE')
+  assert.equal(terminal.taskId, original.taskId)
+  assert.equal(terminal.childId, original.childId)
+  assert.equal(Object.hasOwn(terminal, 'text'), false)
+  assert.equal(JSON.stringify(terminal).includes('PRIVATE ORIGINAL OUTPUT'), false)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(roles.length, 1, 'replay never announces a second role/child')
+  assert.equal(progress.length, 0)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'])
+  assert.equal(env.events.total(), 0)
+})
+
+test('replay: same trusted identity with changed payload fails closed while resident without dispatching conflicting data', async (t) => {
+  const gate = deferred()
+  const progress = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    onProgress: event => progress.push(event),
+    host: { start(spec) { return { childId: spec.childId, result: gate.promise, async dispose() {} } } },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', prompt: 'Original payload.', description: 'd' }
+  const info = EXEC_INFO.spawn('call-payload-conflict', 'root-conflict')
+  const originalExecution = env.dispatcher.execute(env.parent, args, undefined, info)
+  await waitFor(() => env.host.starts.length === 1, 'original starts')
+  await settle()
+  const conflict = await env.dispatcher.execute(env.parent, { ...args, prompt: 'Conflicting payload.' }, undefined, info)
+  assert.equal(conflict.status, 'failed')
+  assert.equal(conflict.code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(conflict.reason, 'payload-conflict')
+  assert.equal(conflict.field, 'callId')
+  assert.equal(conflict.taskId, ledger.begins[0].taskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.registry.calls.reserve.length, 1)
+  assert.equal(env.registry.calls.claim.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(progress.length, 0)
+
+  gate.resolve({ output: [{ type: 'text', text: 'original only' }], stopReason: 'completed' })
+  const original = await withTimeout(originalExecution, 'original unaffected')
+  assert.equal(original.status, 'completed')
+  const changedDescription = await env.dispatcher.execute(env.parent, { ...args, description: 'different description' }, undefined, info)
+  assert.equal(changedDescription.code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(changedDescription.taskId, original.taskId)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(env.registry.calls.finish.length, 1)
+})
+
+test('request identity: synthesized per-step call ids stay distinct by committed seq or per-step object; root alone never coalesces', async (t) => {
+  let boundary = { kind: 'start', seq: 10 }
+  const parent = createParent()
+  parent.ctx = {
+    agents: {
+      turnBoundaryOf(session) {
+        assert.equal(session, parent.session)
+        return { openTurnStartSeq: 1, lastStepStartSeq: boundary.kind === 'start' ? boundary.seq : null, lastStepBoundary: boundary, lastTurn: 1 }
+      },
+    },
+  }
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    parent,
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', prompt: 'Same PTC payload.' }
+  const step1 = { id: 'host-step-1' }
+  const step2 = { id: 'host-step-2' }
+  const first = await env.dispatcher.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'ptc-root', toolStep: step1 })
+  boundary = { kind: 'start', seq: 20 }
+  const second = await env.dispatcher.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'ptc-root', toolStep: step2 })
+  assert.equal(first.status, 'completed')
+  assert.equal(second.status, 'completed')
+  assert.notEqual(first.taskId, second.taskId)
+  assert.notEqual(first.childId, second.childId)
+  assert.notEqual(ledger.begins[0].requestId, ledger.begins[1].requestId)
+  assert.equal(env.host.starts.length, 2)
+
+  // Reusing the exact observed step object + synthesized id is the same call.
+  boundary = { kind: 'start', seq: 99 }
+  const sameStep = await env.dispatcher.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'ptc-root', toolStep: step1 })
+  assert.equal(sameStep.status, 'duplicate')
+  assert.equal(sameStep.taskStatus, 'completed')
+  assert.equal(sameStep.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 2, 'the anchored toolStep retained its original committed-seq identity')
+
+  // With no valid open boundary, distinct known host step objects still get
+  // separate WeakMap identities and the same synthesized call id cannot merge.
+  boundary = { kind: 'end', seq: 30 }
+  const fallbackStepA = { id: 'fallback-step-a' }
+  const fallbackStepB = { id: 'fallback-step-b' }
+  const [third, fourth] = await Promise.all([
+    env.dispatcher.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'ptc-root', toolStep: fallbackStepA }),
+    env.dispatcher.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'ptc-root', toolStep: fallbackStepB }),
+  ])
+  assert.equal(third.status, 'completed')
+  assert.equal(fourth.status, 'completed')
+  assert.notEqual(third.taskId, fourth.taskId)
+  assert.notEqual(third.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 4)
+
+  // RootCallId by itself is not an inner host call identity. Calls without a
+  // callId stay independent legacy requests even with the same root.
+  const rootOnlyA = await env.dispatcher.execute(parent, args, undefined, { rootCallId: 'shared-root-only' })
+  const rootOnlyB = await env.dispatcher.execute(parent, args, undefined, { rootCallId: 'shared-root-only' })
+  assert.equal(rootOnlyA.status, 'completed')
+  assert.equal(rootOnlyB.status, 'completed')
+  assert.notEqual(rootOnlyA.taskId, rootOnlyB.taskId)
+  assert.equal(env.host.starts.length, 6)
+})
+
+test('replay metadata is bounded: after terminal eviction the durable ledger still fences the call and truthfully reports persisted terminal state', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', prompt: 'Eviction replay task.', description: 'd' }
+  const firstInfo = EXEC_INFO.spawn('call-evict-0', 'root-evict')
+  const first = await env.dispatcher.execute(env.parent, args, undefined, firstInfo)
+  assert.equal(first.status, 'completed')
+  // 256 newer terminal records evict the first local record (the bound is 256).
+  for (let index = 1; index <= 256; index += 1) {
+    const result = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-evict-' + index, 'root-evict'))
+    assert.equal(result.status, 'completed')
+  }
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(ledger.begins.length, 257)
+
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, firstInfo)
+  assert.equal(replay.status, 'duplicate', JSON.stringify(replay))
+  assert.equal(replay.taskStatus, 'completed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.taskStatus, 'completed')
+  assert.equal(replay.ledgerState, 'succeeded')
+  assert.equal(replay.taskId, first.taskId)
+  assert.equal(Object.hasOwn(replay, 'childId'), false, 'ledger-only replay invents no current child')
+  assert.equal(Object.hasOwn(replay, 'text'), false)
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(ledger.begins.length, 258, 'the durable beginAttempt fence was consulted after eviction')
+  assert.equal(env.registry.calls.finish.at(-1).status, 'failed', 'the fresh placeholder lock for a durable replay is released')
+
+  // A ledger-only duplicate is never cached as a guessed local failure: the
+  // next identical replay consults the durable fence and reports the same state.
+  const again = await env.dispatcher.execute(env.parent, args, undefined, firstInfo)
+  assert.equal(again.status, 'duplicate')
+  assert.equal(again.taskStatus, 'completed')
+  assert.equal(again.ledgerState, 'succeeded')
+  assert.equal(again.taskId, first.taskId)
+  assert.equal(env.host.starts.length, 257)
+  assert.equal(ledger.begins.length, 259)
+})
+
+test('durable-only replay maps ledger state without guessing current host activity', async () => {
+  const cases = [
+    { reason: 'duplicate', state: 'succeeded', taskStatus: 'completed', code: 'TASK_DUPLICATE', ledgerState: 'succeeded' },
+    { reason: 'duplicate', state: 'failed', taskStatus: 'failed', code: 'TASK_DUPLICATE', ledgerState: 'failed' },
+    { reason: 'duplicate', state: 'cancelled', taskStatus: 'aborted', code: 'TASK_DUPLICATE', ledgerState: 'cancelled' },
+    { reason: 'duplicate', state: 'planned', taskStatus: 'pending', code: 'TASK_DUPLICATE', ledgerState: 'planned' },
+    { reason: 'duplicate', state: 'admitted', taskStatus: 'pending', code: 'TASK_DUPLICATE', ledgerState: 'admitted' },
+    { reason: 'duplicate', state: 'dispatched', taskStatus: 'pending', code: 'TASK_DUPLICATE', ledgerState: 'dispatched' },
+    { reason: 'duplicate', state: 'running', taskStatus: 'pending', code: 'TASK_DUPLICATE', ledgerState: 'running' },
+    { reason: 'duplicate', state: 'unreconciled', taskStatus: 'unreconciled', code: 'TASK_UNRECONCILED', ledgerState: 'unreconciled' },
+    { reason: 'attempt-active', state: 'running', taskStatus: 'pending', code: 'TASK_IN_PROGRESS', ledgerState: 'running' },
+    { reason: 'unreconciled', state: 'dispatched', taskStatus: 'unreconciled', code: 'TASK_UNRECONCILED', ledgerState: 'dispatched' },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const ledger = {
+      begins: 0,
+      async beginAttempt() {
+        this.begins += 1
+        return {
+          ok: false,
+          reason: entry.reason,
+          ...(entry.state === undefined ? {} : { state: entry.state }),
+        }
+      },
+      async observe() { throw new Error('observe must not run for a durable replay') },
+      async judgeOnce() { throw new Error('judge must not run for a durable replay') },
+    }
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+      host: { start() { throw new Error('no child may start for a durable replay') } },
+    })
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Durable replay ' + index + '.' }, undefined, EXEC_INFO.spawn('call-durable-map-' + index))
+    assert.equal(result.status, 'duplicate', JSON.stringify(entry))
+    assert.equal(result.taskStatus, entry.taskStatus, JSON.stringify(entry))
+    assert.equal(result.code, entry.code, JSON.stringify(entry))
+    assert.equal(result.reason, 'duplicate', JSON.stringify(entry))
+    assert.equal(result.ledgerState, entry.ledgerState, JSON.stringify(entry))
+    if (entry.ledgerState === 'dispatched' || entry.ledgerState === 'running') {
+      assert.equal(Object.hasOwn(result, 'childId'), false, 'durable activity is not current verified child evidence')
+      assert.equal(result.taskStatus === 'running', false)
+    }
+    assert.equal(result.ledgerState === undefined, !Object.hasOwn(result, 'ledgerState'))
+    assert.equal(ledger.begins, 1)
+    assert.equal(env.host.starts.length, 0)
+    assert.equal(env.registry.calls.claim.length, 0)
+    assert.deepEqual(env.registry.calls.finish.map(item => item.status), ['failed'])
+    await env.dispatcher.dispose()
+  }
+})
+
+test('replay of local TASK_UNRECONCILED and CANCEL_CONFIRMATION_FAILED reports unreconciled rather than failed/stopped', async (t) => {
+  {
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      host: { start() { throw new Error('untyped startup failure') } },
+    })
+    const info = EXEC_INFO.spawn('call-replay-unreconciled')
+    const args = { role: 'explorer', prompt: 'Unconfirmed startup.' }
+    const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'TASK_UNRECONCILED')
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'unreconciled')
+    assert.equal(replay.code, 'TASK_UNRECONCILED')
+    assert.equal(replay.priorCode, 'TASK_UNRECONCILED')
+    assert.equal(replay.taskId, original.taskId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(Object.hasOwn(replay, 'childId'), false)
+    await env.dispatcher.dispose()
+  }
+  {
+    let capturedChild
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      dispatcherOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          capturedChild = spec.childId
+          tools.startEvent()
+          return { childId: spec.childId, result: new Promise(() => {}), dispose() { return new Promise(() => {}) } }
+        },
+      },
+    })
+    const info = EXEC_INFO.spawn('call-replay-cancel-unconfirmed')
+    const args = { role: 'explorer', prompt: 'Unconfirmed cancellation.' }
+    const controller = new AbortController()
+    const execution = env.dispatcher.execute(env.parent, args, controller.signal, info)
+    await waitFor(() => capturedChild !== undefined, 'cancellation test child started')
+    await settle(5)
+    controller.abort(new Error('parent cancellation cannot confirm stop'))
+    const original = await withTimeout(execution, 'bounded unconfirmed cancellation')
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'CANCEL_CONFIRMATION_FAILED')
+    assert.equal(original.childId, capturedChild)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'unreconciled')
+    assert.equal(replay.code, 'TASK_UNRECONCILED')
+    assert.equal(replay.priorCode, 'CANCEL_CONFIRMATION_FAILED')
+    assert.equal(replay.childId, capturedChild)
+    assert.equal(replay.taskId, original.taskId)
+    assert.equal(env.host.starts.length, 1)
+    const eventsBeforeDispose = env.events.total()
+    assert.ok(eventsBeforeDispose > 0, 'retained unconfirmed child remains watched until teardown')
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0, 'disposal releases the retained observation and capacity listeners')
+  }
+})
+
+test('capacity queue + replay: queued launch may switch to the next configured same-role model as a fresh attempt of the same task', async (t) => {
+  let running = 1
+  const gates = []
+  const progress = []
+  const roles = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'bad' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'good', effort: 'high' }],
+      }),
+    }),
+    llm: { catalog: (provider, model) => model !== 'bad' },
+    ledger,
+    onRole: info => roles.push(info),
+    onProgress: event => progress.push(event),
+    dispatcherOptions: { capacityWaitMs: 500 },
+    host: {
+      capacity: () => ({ running, limit: 1 }),
+      start(spec) {
+        running += 1
+        const gate = deferred()
+        gates.push({ spec, gate })
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise.then(value => {
+            running -= 1
+            return value
+          }),
+          async dispose() {},
+        }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const info = EXEC_INFO.spawn('call-queued-fallback', 'root-fallback')
+  const args = { role: 'explorer', prompt: 'Transient preflight failure after queueing.' }
+  const execution = env.dispatcher.execute(env.parent, args, undefined, info)
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'launch queued before any attempt')
+  assert.equal(ledger.begins.length, 0)
+  assert.equal(env.registry.calls.reserve.length, 0)
+
+  running = 0
+  env.events.emit('subagent/end', { runId: 'external-fb', provider: 'spawn', parentSessionId: 'parent-1', id: 'external-fb', local: true, stopReason: 'completed' })
+  await waitFor(() => env.host.starts.length === 1 && ledger.begins.length === 2, 'queued launch admitted and fallback started')
+  assert.equal(gates.length, 1, 'the failed primary preflight never started a child')
+  assert.equal(gates[0].spec.agentOptions.model, 'good')
+  assert.equal(gates[0].spec.agentOptions.provider, 'p')
+  assert.equal(gates[0].spec.agentOptions.reasoningEffort, 'high')
+  assert.equal(ledger.begins[0].taskId, ledger.begins[1].taskId, 'one logical task covers both route attempts')
+  assert.equal(ledger.begins[0].requestId, ledger.begins[1].requestId)
+  assert.equal(ledger.begins[0].retry, undefined)
+  assert.equal(ledger.begins[1].retry, true)
+  assert.equal(ledger.begins[0].role, 'explorer')
+  assert.equal(ledger.begins[1].role, 'explorer')
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'], 'only the failed primary attempt lock was released so far')
+  assert.equal(env.llm.catalogCalls.some(call => call.model === 'good'), true)
+  await settle()
+
+  const duplicate = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(duplicate.status, 'duplicate')
+  assert.equal(duplicate.taskStatus, 'running')
+  assert.equal(duplicate.childId, gates[0].spec.childId)
+  assert.equal(duplicate.taskId, ledger.begins[0].taskId)
+
+  gates[0].gate.resolve({ output: [{ type: 'text', text: 'fallback result' }], stopReason: 'completed' })
+  const original = await withTimeout(execution, 'queued fallback completion')
+  assert.equal(original.status, 'completed')
+  assert.equal(original.text, 'fallback result')
+  assert.equal(original.selection.model, 'good')
+  assert.equal(original.attemptId, 'a2')
+  assert.equal(original.taskId, ledger.begins[0].taskId)
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.taskStatus, 'completed')
+  assert.equal(replay.taskId, original.taskId)
+  assert.equal(replay.childId, original.childId)
+  assert.equal(replay.attemptId, 'a2')
+  assert.equal(Object.hasOwn(replay, 'text'), false)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 2)
+  assert.equal(roles.length, 1)
+  assert.deepEqual(progress.map(event => event.stage), ['waiting'])
+  await settle()
+  assert.equal(env.events.total(), 0)
+})
+
+test('fallback + replay: ambiguous startup, ambiguous delivery, and write-side-effect errors make one attempt and never auto-switch', async (t) => {
+  // (1) Startup rejection after a real start: lock retained, replay is unreconciled.
+  {
+    let childId
+    const progress = []
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' }, effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      ledger,
+      onProgress: event => progress.push(event),
+      host: {
+        start(spec, tools) {
+          childId = spec.childId
+          tools.manual()
+          tools.startEvent()
+          throw new Error('private startup explosion')
+        },
+      },
+    })
+    const info = EXEC_INFO.spawn('call-uncertain-startup')
+    const args = { role: 'explorer', prompt: 'Uncertain startup.' }
+    const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'TASK_UNRECONCILED')
+    assert.equal(original.childId, childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.starts[0].agentOptions.model, 'm1')
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+    assert.equal(ledger.begins.length, 1)
+    assert.equal(progress.length, 0)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'unreconciled')
+    assert.equal(replay.code, 'TASK_UNRECONCILED')
+    assert.equal(replay.priorCode, 'TASK_UNRECONCILED')
+    assert.equal(replay.childId, childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    assert.equal(progress.length, 0)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  }
+
+  // (2) Verified ambiguous provider delivery on the matching child turn.
+  {
+    const gate = deferred()
+    let childId
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' }, effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      ledger,
+      host: {
+        start(spec) {
+          childId = spec.childId
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: gate.promise,
+            async dispose() { gate.resolve({ output: [], stopReason: 'aborted' }) },
+          }
+        },
+      },
+    })
+    const info = EXEC_INFO.spawn('call-uncertain-delivery')
+    const args = { role: 'explorer', prompt: 'Uncertain delivery.' }
+    const execution = env.dispatcher.execute(env.parent, args, undefined, info)
+    await waitFor(() => env.host.starts.length === 1, 'primary child starts')
+    await settle()
+    const session = { id: childId }
+    env.events.emit('session/event', session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+    env.events.emit('session/event', session, { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'error', error: { code: 'AMBIGUOUS_DELIVERY', message: 'PRIVATE_PROVIDER_MESSAGE' } } } })
+    gate.resolve({ output: [], stopReason: 'error' })
+    const original = await withTimeout(execution, 'ambiguous delivery result')
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'CHILD_ERROR')
+    assert.equal(original.causeCode, 'AMBIGUOUS_DELIVERY')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+    assert.equal(ledger.begins.length, 1)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'failed')
+    assert.equal(replay.code, 'TASK_DUPLICATE')
+    assert.equal(replay.priorCode, 'CHILD_ERROR')
+    assert.equal(replay.childId, childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  }
+
+  // (3) Write-capable child already invoked a side-effecting tool.
+  {
+    let childId
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: writeConfig(),
+      ledger,
+      host: {
+        start(spec, tools) {
+          if (spec.agentOptions.model === 'm1') {
+            childId = spec.childId
+            tools.manual()
+            tools.startEvent()
+            tools.toolCall('write', 'call-write-once')
+            tools.endEvent('error')
+            return settledActivation(spec.childId, 'failed', 'error')
+          }
+          return settledActivation(spec.childId, 'must not start')
+        },
+      },
+    })
+    const info = EXEC_INFO.spawn('call-uncertain-write')
+    const args = { role: 'fixer', prompt: 'Write once then fail.' }
+    const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'SIDE_EFFECTS_OBSERVED')
+    assert.equal(original.childId, childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+    assert.equal(ledger.begins.length, 1)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'failed')
+    assert.equal(replay.priorCode, 'SIDE_EFFECTS_OBSERVED')
+    assert.equal(replay.childId, childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('foreground fallback refuses unverified stopReason error and rejected activation results, with truthful one-attempt replay', async (t) => {
+  // Runtime error without the matching real subagent/end pair for a read-only role.
+  {
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' }, effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      emitEnd: false,
+      host: {
+        emitEnd: false,
+        start(spec) {
+          if (spec.agentOptions.model === 'm2') return settledActivation(spec.childId, 'must not start')
+          return settledActivation(spec.childId, 'failed', 'error')
+        },
+      },
+      ledger,
+    })
+    const info = EXEC_INFO.spawn('call-error-without-end')
+    const args = { role: 'explorer', prompt: 'Error without terminal lifecycle evidence.' }
+    const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'TERMINAL_UNVERIFIED')
+    assert.equal(original.reason, 'terminal-unverified')
+    assert.equal(original.childId, env.host.starts[0].childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+    assert.equal(ledger.begins.length, 1)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'failed')
+    assert.equal(replay.code, 'TASK_DUPLICATE')
+    assert.equal(replay.priorCode, 'TERMINAL_UNVERIFIED')
+    assert.equal(replay.childId, original.childId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  }
+
+  // Activation.result rejection after a valid host handle: confirmed stop is
+  // cleanup, not proof of safe delivery or permission to try another model.
+  {
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' }, effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
+      }),
+      host: {
+        start(spec) {
+          if (spec.agentOptions.model === 'm2') return settledActivation(spec.childId, 'must not start')
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: Promise.reject(Object.assign(new Error('activation result rejected'), { code: 'ACTIVATION_RESULT_REJECTED' })),
+            async dispose() {},
+          }
+        },
+      },
+      ledger,
+    })
+    const info = EXEC_INFO.spawn('call-result-rejected-foreground')
+    const args = { role: 'explorer', prompt: 'Rejected activation result.' }
+    const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(original.status, 'failed')
+    assert.equal(original.code, 'ACTIVATION_RESULT_REJECTED')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0)
+    assert.equal(ledger.begins.length, 1)
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.taskStatus, 'failed')
+    assert.equal(replay.priorCode, 'ACTIVATION_RESULT_REJECTED')
+    assert.equal(replay.taskId, original.taskId)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  }
+})
+
+test('explicit host ACTIVATION_LIMIT_REACHED is a no-fallback capacity refusal, including under replay metadata', async (t) => {
+  const progress = []
+  const roles = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' }, effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    onProgress: event => progress.push(event),
+    onRole: info => roles.push(info),
+    host: {
+      start(spec) {
+        throw Object.assign(new Error('activation pool is at capacity'), {
+          name: 'SubagentError',
+          code: 'ACTIVATION_LIMIT_REACHED',
+        })
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const info = EXEC_INFO.spawn('call-activation-limit')
+  const args = { role: 'explorer', prompt: 'Activation capacity refusal.' }
+  const original = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(original.status, 'failed')
+  assert.equal(original.code, 'NO_CAPACITY')
+  assert.equal(original.reason, 'no-capacity')
+  assert.equal(original.causeCode, 'ACTIVATION_LIMIT_REACHED')
+  assert.equal(original.field, 'capacity')
+  assert.match(original.message, /ACTIVATION_LIMIT_REACHED/)
+  assert.equal(original.roles, undefined)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.starts[0].agentOptions.model, 'm1')
+  assert.equal(env.llm.catalogCalls.filter(call => call.model === 'm2').length, 0, 'capacity is never a model-switch reason')
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(ledger.begins[0].includeState, true, 'trusted direct-spawn begin opts into durable refusal state reporting')
+  assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'failed'])
+  assert.equal(roles.length, 0)
+  assert.equal(progress.length, 0)
+  assert.deepEqual(env.registry.calls.finish, [], 'the clean pre-publication rejection releases its unstarted claim via forget rather than finishing a child')
+  assert.deepEqual(env.registry.calls.forget.length, 1)
+
+  const replay = await env.dispatcher.execute(env.parent, args, undefined, info)
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.taskStatus, 'failed')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.priorCode, 'NO_CAPACITY')
+  assert.equal(Object.hasOwn(replay, 'childId'), false, 'the unpublished reserved id is not reported as a child')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(progress.length, 0)
+  await settle()
+  assert.equal(env.events.total(), 0)
 })

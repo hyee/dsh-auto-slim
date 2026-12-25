@@ -3401,3 +3401,79 @@ test('root-to-child message denial names role, childId, prompt and explicit inte
   assert.equal(registry.guard(execFor('send_message', { agent: 'other', message: 'hi' }, 'parent-1')), undefined)
   assert.equal(registry.guard(execFor('send_message', { agent: 'unclaimed', message: 'hi' }, 'unrelated-agent')), undefined)
 })
+
+test('trusted requestId keys active registry reservations by request identity while legacy prompt dedup stays intact', () => {
+  const registry = createTaskRegistry()
+  const base = {
+    parentId: 'parent-1',
+    role: 'explorer',
+    prompt: 'Identical trusted payload.',
+    scope: [],
+    cwd: '/repo',
+  }
+  const first = registry.reserveWithStatus({ ...base, requestId: 'host-call-1' })
+  assert.equal(first.created, true)
+  const same = registry.reserveWithStatus({ ...base, requestId: 'host-call-1' })
+  assert.equal(same.created, false)
+  assert.equal(same.handle.id, first.handle.id)
+  const distinct = registry.reserveWithStatus({ ...base, requestId: 'host-call-2' })
+  assert.equal(distinct.created, true, 'distinct trusted calls with identical payload never coalesce')
+  assert.notEqual(distinct.handle.id, first.handle.id)
+
+  // Legacy calls without a trusted request id retain prompt-digest/scope dedup.
+  const legacy = registry.reserveWithStatus(base)
+  assert.equal(legacy.created, true)
+  const legacyDup = registry.reserveWithStatus({ ...base, scope: [] })
+  assert.equal(legacyDup.created, false)
+  assert.equal(legacyDup.handle.id, legacy.handle.id)
+  assert.notEqual(legacy.handle.id, first.handle.id, 'a trusted and an untrusted identity are not merged by similar payload')
+
+  assert.equal(first.handle.finish('completed'), true)
+  const reusedAfterFinish = registry.reserveWithStatus({ ...base, requestId: 'host-call-1' })
+  assert.equal(reusedAfterFinish.created, true, 'the registry retains active locks only; durable/finite replay fencing belongs to callers')
+  assert.notEqual(reusedAfterFinish.handle.id, first.handle.id)
+  assert.equal(reusedAfterFinish.handle.finish('completed'), true)
+  assert.equal(distinct.handle.finish('completed'), true)
+  assert.equal(legacy.handle.finish('completed'), true)
+})
+
+test('trusted request identities still enforce scope conflicts for write-capable and scoped reservations', () => {
+  const registry = createTaskRegistry()
+  const writer = {
+    parentId: 'parent-1',
+    role: 'fixer',
+    prompt: 'Write src.',
+    scope: ['/repo/src'],
+    cwd: '/repo',
+    requestId: 'write-call-1',
+  }
+  const first = registry.reserveWithStatus(writer)
+  assert.equal(first.created, true)
+  assert.equal(registry.reserveWithStatus(writer).created, false, 'same trusted request is idempotent')
+  assert.throws(
+    () => registry.reserveWithStatus({ ...writer, requestId: 'write-call-2' }),
+    error => error?.code === 'SCOPE_CONFLICT',
+    'a distinct trusted call cannot bypass a writer scope conflict',
+  )
+  assert.throws(
+    () => registry.reserveWithStatus({ ...writer, role: 'explorer', requestId: 'write-call-3' }),
+    error => error?.code === 'SCOPE_CONFLICT',
+    'even a read-only reservation overlapping a declared active scope keeps the existing scope conflict',
+  )
+  const disjoint = registry.reserveWithStatus({ ...writer, prompt: 'Same payload, other scope.', scope: ['/repo/docs'], requestId: 'write-call-4' })
+  assert.equal(disjoint.created, true)
+  assert.equal(first.handle.finish('completed'), true)
+  assert.equal(disjoint.created, true)
+  assert.equal(disjoint.handle.finish('completed'), true)
+})
+
+test('reserve validates optional trusted requestId metadata without retaining a lock', () => {
+  const registry = createTaskRegistry()
+  const base = { parentId: 'parent-1', role: 'explorer', prompt: 'Invalid request metadata.', scope: [], cwd: '/repo' }
+  for (const requestId of ['', '   ', ' padded ', 7, null]) {
+    assert.throws(() => registry.reserve({ ...base, requestId }), /requestId/)
+  }
+  const handle = registry.reserve({ ...base, requestId: 'valid-call' })
+  assert.equal(typeof handle.id, 'string')
+  assert.equal(handle.finish('completed'), true)
+})

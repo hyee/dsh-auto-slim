@@ -93,9 +93,9 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 - **多步骤修复的可见清单**：主会话应在首次修改或派发修改任务前调用宿主 `todo_write`，每核实完成一项就更新；任务账本、目标和委派进度不替代清单。明确要求议会时仍须先召开；后续获准修复前再建清单。
 
-- `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册 `orchestrator` 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到 `orchestrator` 的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
+- `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册委派入口 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到真实委派的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
 - **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。普通只读角色与议席按已启用工具名限制，假定宿主扩展正确提供对应能力；独立合成器另核验工具定义。
-- **新任务**：最少 `role` + 自包含 `prompt`，写任务建议给 `scope`；`description` 只是标签。未用可选参数省略，不传 `childId: ""`、`pipeline: []`，按返回的 `field`/`nextAction` 修正而非原样重发。
+- **新任务**：Native 用 `slim_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。追加、续跑、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
 - **`childId` 继续工作**：
 
@@ -107,7 +107,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
   续派和 `append` 返回 `accepted` 仅表示已排队/受理。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新进度、不唤醒父模型。
 - **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
-- **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后补**一次** `subagent-settled` 结算通知。`waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样补一次。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**。普通首派容量满/未知分别报 `NO_CAPACITY`/`CAPACITY_UNAVAILABLE`，不排队、不先花判断预算。没有硬超时保证。
+- **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后补**一次** `subagent-settled` 结算通知。旧入口 `waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样补一次。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**。普通首派容量已知满时先短暂排队，可取消，超时不启动；容量未知立即拒绝，不消耗判断预算。排队不是已启动。宿主重放同一调用时返回既有 `taskId` 和可核实状态，不派第二个子代理，也不按提示词相似性合并任务。没有硬执行超时保证。
 - **热重载**：根会话会重新挂载工具；若宿主保留旧子会话，旧子仍保有原角色限制，插件撤回旧的 `report_to_parent`。新实例不能接管旧的归属，请用新的委派继续。
 - **进度显示**：`running` 需台账运行写入与真实 `subagent/start` 对应；活跃项约 1.8 秒刷新，安静但父会话运行时约 12 秒慢发现，页面隐藏暂停清空，读取失败不留过期“执行中”。进度只供观测，不作接管依据。
 

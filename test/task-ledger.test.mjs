@@ -1174,6 +1174,29 @@ test('a non-terminal attempt from a previous process is reported as unreconciled
   await reopened.close()
 })
 
+test('opt-in replay refusal returns only the recorded state, including after reopen', async () => {
+  const medium = createMedium()
+  const storage = createStorage(medium)
+  const ledger = createTaskLedger(ctxFor(storage))
+  const done = { taskId: 'replay-finished', requestId: 'req-finished' }
+  const pending = { taskId: 'replay-pending', requestId: 'req-pending' }
+  assert.deepEqual(await ledger.beginAttempt({ ...done, includeState: true }), { ok: true, attemptId: 'a1' })
+  assert.deepEqual(await ledger.beginAttempt({ ...done, includeState: true }), { ok: false, reason: 'attempt-active', state: 'planned' })
+  await ledger.observe({ taskId: done.taskId, attemptId: 'a1', state: 'admitted' })
+  await ledger.observe({ taskId: done.taskId, attemptId: 'a1', state: 'dispatched', childId: 'finished-child' })
+  assert.equal(await ledger.observe({ taskId: done.taskId, attemptId: 'a1', state: 'succeeded' }), true)
+  await ledger.beginAttempt(pending)
+  await ledger.observe({ taskId: pending.taskId, attemptId: 'a1', state: 'admitted' })
+  await ledger.observe({ taskId: pending.taskId, attemptId: 'a1', state: 'dispatched', childId: 'pending-child' })
+  await ledger.observe({ taskId: pending.taskId, attemptId: 'a1', state: 'running' })
+  await ledger.close()
+  const reopened = createTaskLedger(ctxFor(createStorage(medium)))
+  assert.deepEqual(await reopened.beginAttempt({ ...done, includeState: true }), { ok: false, reason: 'duplicate', state: 'succeeded' })
+  assert.deepEqual(await reopened.beginAttempt(done), { ok: false, reason: 'duplicate' })
+  assert.deepEqual(await reopened.beginAttempt({ ...pending, includeState: true }), { ok: false, reason: 'unreconciled', state: 'running' })
+  await reopened.close()
+})
+
 test('success requires a real startup record and pre-dispatch failures never fabricate attempt.terminal evidence', async () => {
   const storage = createStorage()
   const events = []

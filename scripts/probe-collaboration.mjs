@@ -49,7 +49,7 @@ const MODEL = 'collaboration-probe-model'
 const ROLE = 'explorer'
 const REPORT_TOOL = 'report_to_parent'
 const ASK_USER_TOOL = 'ask_user_question'
-const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'orchestrator', 'slim_council', 'run_code']
+const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'orchestrator', 'slim_delegate', 'slim_council', 'run_code']
 // Stable host rc.4 source fragments (dsh-tool-subagent-control) used to tell
 // the original host identity guidance from the plugin-scoped replacement.
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
