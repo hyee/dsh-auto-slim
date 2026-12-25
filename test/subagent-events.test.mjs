@@ -1,15 +1,7 @@
-// Tests for lib/subagent-events.js.
-//
-// Evidence boundary: these tests replay payloads shaped like the lifecycle
-// events published by `@deepseek-ai/dsh-subagent` 0.3.0-rc.4 into a fake Cordis
-// context (listener ownership only). They do not start a real DSH host, a real
-// subagent, or the host's scope-filtered dispatch; the host-side dispatch
-// itself is verified separately against a live Cordis context.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { watchSubagents } from '../lib/subagent-events.js'
 
-/** A run payload with the real host's start/end shape. */
 function run(overrides = {}) {
   return {
     runId: 'run-1',
@@ -29,7 +21,6 @@ function frozen(value) {
   return value
 }
 
-/** Minimal stand-in for the parts of Cordis the watcher relies on. */
 function createHost() {
   const listeners = new Map()
   return {
@@ -41,14 +32,12 @@ function createHost() {
         return () => set.delete(listener)
       },
     },
-    /** Dispatch one filtered event; listeners receive only the payload. */
     dispatch(name, info) {
       for (const listener of [...(listeners.get(name) ?? [])]) listener(info)
     },
     count(name) {
       return listeners.get(name)?.size ?? 0
     },
-    /** What Cordis does to `ctx.on` hooks when the owning plugin fiber disposes. */
     unloadFiber() {
       for (const set of listeners.values()) set.clear()
     },
@@ -117,7 +106,6 @@ test('pairs concurrent parent/child runs by runId and admits a later residency e
   host.dispatch('subagent/end', { ...c, stopReason: 'aborted' })
   host.dispatch('subagent/end', { ...a, stopReason: 'completed' })
 
-  // A resumed child has the same child id but a fresh runId: a new paired edge.
   const a2 = run({ runId: 'run-a2', parentSessionId: 'root', id: 'child-a' })
   host.dispatch('subagent/start', a2)
   host.dispatch('subagent/end', { ...a2, stopReason: 'max-tokens' })
@@ -218,7 +206,6 @@ test('maxRuns bounds completed history only and never evicts live runs', () => {
   const seen = []
   watchSubagents(host.ctx, event => seen.push(event), { maxRuns: 2 })
 
-  // Three live runs exceed the history bound while all are still unfinished.
   for (const runId of ['run-1', 'run-2', 'run-3']) {
     host.dispatch('subagent/start', run({ runId }))
   }
@@ -226,17 +213,14 @@ test('maxRuns bounds completed history only and never evicts live runs', () => {
   for (const runId of ['run-1', 'run-2', 'run-3']) {
     host.dispatch('subagent/end', { ...run({ runId }), stopReason: 'completed' })
   }
-  // All three ends survive even though completed history holds only two ids.
   assert.equal(seen.filter(event => event.event === 'subagent/end').length, 3)
   assert.equal(seen.length, 6)
 
-  // Completed ids still inside the FIFO stay deduplicated.
   for (const runId of ['run-2', 'run-3']) {
     host.dispatch('subagent/start', run({ runId }))
   }
   assert.equal(seen.length, 6)
 
-  // Evicted history is forgotten: the oldest completed id is accepted again.
   host.dispatch('subagent/start', run({ runId: 'run-1' }))
   assert.equal(seen.length, 7)
   assert.equal(seen.at(-1).event, 'subagent/start')
@@ -252,7 +236,6 @@ test('keeps every end for 1025 concurrently live runs under the default history 
     host.dispatch('subagent/start', run({ runId: `live-${index}`, id: `child-${index}` }))
   }
   assert.equal(seen.length, count)
-  // Finish in reverse order: the oldest live run ends last and must still pair.
   for (let index = count - 1; index >= 0; index -= 1) {
     host.dispatch('subagent/end', {
       ...run({ runId: `live-${index}`, id: `child-${index}` }),
@@ -285,7 +268,6 @@ test('keeps every end for concurrent live runs when maxRuns is 1', () => {
     ['subagent/end', 'run-b', 'completed'],
   ])
 
-  // The one retained completed id still deduplicates; the evicted one is accepted again.
   host.dispatch('subagent/start', second)
   assert.equal(seen.length, 4)
   host.dispatch('subagent/start', first)
@@ -295,7 +277,6 @@ test('keeps every end for concurrent live runs when maxRuns is 1', () => {
 test('contains synchronous and rejected emit failures without changing lifecycle state', async () => {
   const host = createHost()
   const warnings = []
-  // Cordis's logger service is callable (a function object with warn on it).
   const logger = () => {}
   logger.warn = message => warnings.push(message)
   host.ctx.logger = logger
@@ -319,7 +300,6 @@ test('contains synchronous and rejected emit failures without changing lifecycle
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0].includes('SECRET'), false)
 
-    // The aborted end was recorded even though its emit failed: a late completion is ignored.
     host.dispatch('subagent/end', { ...first, stopReason: 'completed' })
     assert.equal(calls, 2)
   } finally {

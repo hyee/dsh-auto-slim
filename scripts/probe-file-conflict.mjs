@@ -1,33 +1,4 @@
 #!/usr/bin/env node
-/**
- * Real rc.4 file-coordination probe. Runs only inside the isolated smoke child.
- *
- * Two real ordinary fixer children are started by one real root parent through
- * the mounted orchestrator and an in-memory LlmAdapter (no external model,
- * network, or active GUI). Both are driven through the host's actual tool
- * pipeline, so the mounted plugin's global ToolGuard and scoped guards run:
- *
- * 1. The holder child performs a real native edit of the shared smoke-temp
- *    target. Its next model step is held open, so its task and runtime target
- *    lease stay active.
- * 2. The requester child attempts a real native edit and then a real native
- *    write of the exact same target. Both tool calls must fail before mutation
- *    with the runtime conflict denial; the file remains the holder's content.
- * 3. The requester's unrelated native write must still succeed, and the
- *    verified parent must receive one metadata-only conflict notice (path,
- *    requesting child, tool, same-parent owner) without file contents.
- * 4. The holder is released and must finish (the parent receives its
- *    subagent-settled notice, proving task settlement/release).
- * 5. Only then is the requester released. It performs a fresh native read of
- *    the shared target, observes the holder's content, and performs one new
- *    native write. No automatic retry, merge, replay, or owner transfer is
- *    involved: the in-memory model fixture explicitly issues each tool call.
- *
- * All writes are under the smoke child's temporary workspace; the smoke
- * parent removes that temp root. Scenario transitions use promise gates and
- * real host events; the only elapsed-time waits are the mounted plugin's
- * bounded background wait and timeout guards.
- */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, posix, resolve, win32 } from 'node:path'
@@ -107,9 +78,6 @@ function matchingCall(events, callId) {
 function samePath(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string') return false
   const normalize = value => {
-    // The guard reports physical identity, which on Windows may use a
-    // different drive letter or case for the same smoke-temp file than the
-    // lexical process.cwd() path used by this probe. Compare the real paths.
     let absolute
     try { absolute = realpathSync.native(value) } catch { absolute = resolve(value) }
     return process.platform === 'win32' ? absolute.toLowerCase() : absolute
@@ -213,11 +181,6 @@ export async function probeFileConflict(ctx, hostRequire) {
   const rawEnds = []
   const guard = { allowed: 0, blockedNonLocal: 0, blockedOther: 0, blockedOtherDetails: [] }
 
-  // Notifier contract: a relayed agent-message to the verified parent with
-  // reportKind 'file_conflict'. The prose may change; these structural markers
-  // and field labels are the coordination contract. The parent-model
-  // observation check also requires the dynamic target basename, which no
-  // static role guidance carries.
   function isConflictNoticeText(value) {
     return typeof value === 'string' && value.includes('File conflict:') && value.includes(SHARED_BASENAME)
   }
@@ -234,8 +197,6 @@ export async function probeFileConflict(ctx, hostRequire) {
       const match = /^[\s-]*(Child|Role|Task|Tool|Path|Owner task|Owner child):\s*(.+?)\s*$/.exec(line)
       if (match === null) continue
       let value = match[2].trim()
-      // Path is rendered as a JSON string literal (so Windows separators are
-      // escaped in the message text); decode it before comparing paths.
       if (value.startsWith('"') && value.endsWith('"')) {
         try { value = JSON.parse(value) } catch { value = value.slice(1, -1) }
       } else {
@@ -420,9 +381,6 @@ export async function probeFileConflict(ctx, hostRequire) {
             yield* yieldToolCall(callId, 'orchestrator', { role: ROLE, prompt: requesterPrompt, description: 'fcp-requester' })
             return
           }
-          // The parent has received both orchestrator results once it reaches
-          // this branch: both children were still held, so both calls returned
-          // their accepted background receipts rather than terminal results.
           if (state.parentCalls >= 3) parentPastRequester.resolve()
           state.partial.parentReplies = (state.partial.parentReplies ?? 0) + 1
           yield* yieldText(markers.parentReply)
@@ -639,8 +597,6 @@ export async function probeFileConflict(ctx, hostRequire) {
       parentInbox.push({ id: message.id ?? null, source: message.source ?? null, text })
       if (isConflictNotice(message.source, text)) noticeObserved.resolve()
     })
-    // Observe committed parent session messages globally; scope-filtered
-    // dispatch would otherwise hide another session's events from this root.
     offSession = ctx.on('session/event', (session, event) => {
       if (session?.id !== parentSessionId || event?.type !== 'user/message') return
       const source = event.data?.source ?? null
@@ -670,9 +626,6 @@ export async function probeFileConflict(ctx, hostRequire) {
 
     const control = (async () => {
       await requesterAttemptsDone.promise
-      // Snapshot real bytes immediately after the requester's scripted shared
-      // write was denied and its unrelated write finished. The holder is still
-      // held here, so this is the pre-release, pre-final-write file state.
       try {
         state.partial.sharedAfterDeniedAttempts = readFileSync(sharedPath, 'utf8')
         state.partial.unrelatedAfterWrite = readFileSync(unrelatedPath, 'utf8')
@@ -681,7 +634,6 @@ export async function probeFileConflict(ctx, hostRequire) {
       }
       await Promise.race([parentPastRequester.promise, failureSignal.promise])
       await Promise.race([noticeObserved.promise, failureSignal.promise])
-      // Both children must still be live and running at the release boundary.
       const holderAgent = liveAgents.get(state.holder.id) ?? agents.get(state.holder.id)
       const requesterAgent = liveAgents.get(state.requester.id) ?? agents.get(state.requester.id)
       state.partial.holderStatusBeforeRelease = holderAgent?.status ?? null
@@ -736,13 +688,9 @@ export async function probeFileConflict(ctx, hostRequire) {
     }
     const sharedAfterDenied = state.partial.sharedAfterDeniedAttempts
     const unrelatedAfterDenied = state.partial.unrelatedAfterWrite
-    // After the full flow, read final contents for the report. In a failed
-    // early-flow case these may still show the last proven state.
     const finalShared = (() => { try { return readFileSync(sharedPath, 'utf8') } catch (error) { return 'READ_ERROR: ' + errorMessage(error) } })()
     const finalUnrelated = (() => { try { return readFileSync(unrelatedPath, 'utf8') } catch (error) { return 'READ_ERROR: ' + errorMessage(error) } })()
 
-    // Structural checks: two live ordinary write children, created by the
-    // host's real subagent infrastructure under this one parent.
     const holderId = state.holder.id
     const requesterId = state.requester.id
     expect(typeof holderId === 'string' && holderId.length > 0, 'holder child was never started')
@@ -769,8 +717,6 @@ export async function probeFileConflict(ctx, hostRequire) {
     expect(state.holder.firstTools.length > 0 && state.requester.firstTools.length > 0, 'child tool surfaces were not observed')
     expect(state.requester.firstTools.includes('edit') && state.requester.firstTools.includes('write'), 'requester does not expose both edit and write')
 
-    // The two real orchestrator calls returned non-error receipts while their
-    // children were still held, and each call was answered by the mock parent.
     const holderReceipt = orchestratorResult(state.parentInitialCallId)
     const requesterReceipt = orchestratorResult(state.parentRequesterCallId)
     expect(holderReceipt.seen && holderReceipt.isError === false, 'holder orchestrator call did not return a non-error result: ' + JSON.stringify(holderReceipt))
@@ -779,7 +725,6 @@ export async function probeFileConflict(ctx, hostRequire) {
     expect(/accepted/i.test(requesterReceipt.text), 'requester orchestrator receipt was not an accepted background receipt: ' + requesterReceipt.text.slice(0, 400))
     expect(state.parentCalls >= 3, 'parent model did not get past its two orchestrator calls; calls=' + state.parentCalls)
 
-    // Real native tool outcomes, in order.
     expect(holderTool?.callSeen === true && holderTool?.outcome?.isError === false,
       'holder real edit call/result evidence is missing or failed: ' + JSON.stringify(holderTool))
     expect(requesterTools.length === 5, 'requester did not make exactly the five scripted tool calls')
@@ -809,9 +754,6 @@ export async function probeFileConflict(ctx, hostRequire) {
     expect(state.requester.released === true && state.requester.resumed === true && state.requester.readSawHolderContent === true && state.requester.finalIssued === true,
       'requester release/re-read/final sequence did not complete')
 
-    // File-state checks prove the denied calls did not mutate the target and
-    // that the unrelated target stayed writable. The holder was still active
-    // when these snapshots were taken (before release).
     expect(state.holder.holding === true && state.holder.released === true, 'holder was not held then released')
     expect(state.requester.holding === true && state.requester.released === true, 'requester was not held then released')
     expect(sharedAfterDenied === holderContent, 'shared target changed during the denied requester attempts: ' + JSON.stringify(sharedAfterDenied))
@@ -822,8 +764,6 @@ export async function probeFileConflict(ctx, hostRequire) {
     expect(finalShared === requesterFinalContent, 'shared target final content is not the requester final write: ' + JSON.stringify(finalShared))
     expect(finalUnrelated === unrelatedContent, 'unrelated target final content differs: ' + JSON.stringify(finalUnrelated))
 
-    // Release evidence: the holder settled (task finished and lease released)
-    // before the requester was allowed to resume.
     expect(state.holder.released === true && settlements.holder !== null,
       'holder completion did not produce its parent subagent-settled notice before requester release')
     expect(state.requester.released === true && settlements.requester !== null,
@@ -834,8 +774,6 @@ export async function probeFileConflict(ctx, hostRequire) {
     expect(state.partial.holderStatusAfterRelease !== 'running', 'holder was still running after its settlement notice')
     expect(state.partial.requesterStatusAfterRelease !== 'running', 'requester was still running after its settlement notice')
 
-    // Verified parent notice: committed in the real parent session, observed
-    // by the parent model on a later request, metadata-only.
     expect(parentConflictNotices.length === 1,
       'expected exactly one deduplicated conflict notice at the verified parent, saw ' + parentConflictNotices.length + ': ' + JSON.stringify(parentConflictNotices.map(record => ({ seq: record.seq, source: record.source, text: record.text.slice(0, 300) }))))
     const notice = parentConflictNotices[0] ?? null
@@ -872,9 +810,6 @@ export async function probeFileConflict(ctx, hostRequire) {
         'parent notice leaked a child task prompt')
     }
     expect(parentInbox.filter(entry => isConflictNotice(entry.source, entry.text)).length <= 1, 'conflict notice was delivered to the parent inbox more than once')
-    // Non-local providers must never pass. Auxiliary mock-provider requests
-    // (for example a purpose-tagged host helper) are intentionally blocked
-    // off the agent loop and are recorded above; they are not child calls.
     expect(guard.blockedNonLocal === 0, 'probe guard blocked a non-local model request: ' + JSON.stringify(guard))
     expect(guard.allowed >= 13, 'probe guard allowed fewer agent-loop calls than the scripted parent/child steps: ' + JSON.stringify(guard))
     expect(state.modelCalls.every(call => call.sessionId === parentSessionId || call.sessionId === holderId || call.sessionId === requesterId),

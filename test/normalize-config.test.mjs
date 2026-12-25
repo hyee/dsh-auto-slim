@@ -1,9 +1,3 @@
-// Tests for lib/normalize-config.js.
-//
-// Differential checks against upstream/config.js are allowed in tests only
-// (lib/normalize-config.js itself must stay independent of upstream/ and the
-// host). The remaining tests cover preservation of non-upstream config and the
-// no-JSON-copy / fast activeSchemeOf implementation contract.
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -29,11 +23,6 @@ const DEFAULT_ASSIGNMENT = {
   externalTools: 'all',
 }
 
-/**
- * Compare legacy semantics against upstream: drop the appended librarian role
- * from our normalized output and explicitly fill old-role defaults where the
- * new normalizer fills an empty/missing specialists map.
- */
 function oldRoleParityView(config, { fillMissingOldRoles = false } = {}) {
   const view = clone(config)
   for (const scheme of view.schemes) {
@@ -69,7 +58,6 @@ function fullAssignment(overrides = {}) {
   }
 }
 
-/** Upstream-shaped configs (no non-upstream extras) for old-role parity checks. */
 function parityFixtures() {
   return [
     ['empty config', {}],
@@ -274,7 +262,6 @@ test('preserves every existing field of the five legacy roles and appends librar
   }
   const legacyScheme = raw.schemes[0]
   const config = normalizeConfig(raw)
-  // Raw schemes had no factory id, so upstream semantics prepend one.
   assert.equal(config.schemes[0].id, 'default')
   const scheme = config.schemes.find(entry => entry.id === 'legacy')
   assert.equal(scheme, legacyScheme)
@@ -426,7 +413,6 @@ test('preserves non-upstream config and unwired upstream fields in place', () =>
   assert.equal(config, raw)
   assert.equal(config.auto, autoRef)
   assert.equal(config.token, tokenRef)
-  // No factory scheme was supplied, so upstream semantics prepend one.
   assert.equal(config.schemes.length, 2)
   assert.equal(config.schemes[0].id, 'default')
   assert.equal(config.schemes[1], scheme)

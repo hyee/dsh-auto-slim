@@ -1,11 +1,3 @@
-// Entry integration tests for the auto-slim host half.
-//
-// These tests use a fake Cordis context. They verify the entry's wiring: store
-// creation and lifecycle, listener ownership, cleanup, and the notification
-// order that lets an observed model/selection cancel an in-flight selectRoute
-// attempt even when an evidence consumer fails and agent.model.current() has
-// returned to its original value (ABA). They do not boot a real DSH host or a
-// real Agent/Session.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as entry from '../index.js'
@@ -106,7 +98,7 @@ test('creates one lazy same-ctx config store, invalidates it, and disposes it wi
   }
 
   const dispose = entry.apply(host.ctx, config)
-  assert.equal(reads, 0) // apply() never reads config
+  assert.equal(reads, 0)
 
   const store = entry.getConfigStore(host.ctx)
   assert.ok(store)
@@ -116,7 +108,7 @@ test('creates one lazy same-ctx config store, invalidates it, and disposes it wi
   assert.equal(reads, 1)
   assert.equal(first.enabled, false)
   assert.equal(store.revision(), 1)
-  assert.equal(store.current(), first) // cached until invalidated
+  assert.equal(store.current(), first)
   assert.equal(reads, 1)
 
   enabled = true
@@ -133,7 +125,6 @@ test('creates one lazy same-ctx config store, invalidates it, and disposes it wi
   assert.throws(() => store.current(), /disposed/)
   assert.equal(host.listenerCount(), 0)
 
-  // After cleanup the same ctx can host a fresh entry and store.
   const disposeAgain = entry.apply(host.ctx, {})
   const nextStore = entry.getConfigStore(host.ctx)
   assert.ok(nextStore)
@@ -192,9 +183,6 @@ test('model/selection notification cancels an in-flight route despite evidence f
   })
   await started.promise
 
-  // External selection A -> B -> A while validation is still awaiting
-  // resolveCallConfig(). The final current() equals the starting snapshot, so
-  // only the Session model/selection event can reveal the ABA change.
   current = { provider: 'provider-b', model: 'model-b' }
   assert.doesNotThrow(() => host.dispatch('session/event', { id: 'session-aba' }, {
     type: 'model/selection',
@@ -211,8 +199,6 @@ test('model/selection notification cancels an in-flight route despite evidence f
   }))
   assert.deepEqual(agent.model.current(), original)
 
-  // Evidence consumers threw for both events, but the notifications ran first
-  // and the evidence records were still published before each failure.
   assert.deepEqual(host.evidence.map(record => [record.event, record.sessionId]), [
     ['model/selection', 'session-aba'],
     ['model/selection', 'session-aba'],

@@ -1,13 +1,3 @@
-/**
- * Real rc.4 main Auto-effort probe: fixed execution model, judge A -> B,
- * manual takeover, and session-scoped enabled/mainEffort settings on two root
- * sessions (A/B) without writing the global config store. It also checks the
- * public P0-05 host boundary: a plain natural-language request with no
- * ownership entry reaches the local main adapter, while an explicit
- * `agent/pre-step` reject registered only on a separate test agent blocks that
- * agent's first LLM step. That control verifies the host rejection point and
- * its agent scope; it does not implement automatic ownership attribution.
- */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
@@ -277,10 +267,6 @@ export async function probeAuto(ctx, hostRequire) {
     }
     toolVisibility.aInitial = await checkTools('A initial plugin tools', parent, true)
 
-    // P0-05 host boundary control. The plain agent has no ownership entry and
-    // must still reach the local main adapter with an ordinary user message.
-    // Only the separate reject agent has an explicit, agent-scoped pre-step
-    // reject; that listener must block just its own first LLM step.
     {
       const plainSessionId = `auto-probe-plain-${randomUUID()}`
       const rejectSessionId = `auto-probe-reject-${randomUUID()}`
@@ -500,11 +486,15 @@ export async function probeAuto(ctx, hostRequire) {
     const judge = report?.auxiliaryCalls?.byKind?.find(row => row.kind === 'auto-judge')
     expect(stats?.logicalTasks === 3 && stats.applied === 3 && stats.requests === 3,
       `dynamic Auto must confirm all three actual requests including reused headers, saw ${JSON.stringify(stats)}`)
+    expect(stats?.storage === 'persistent' && stats.history === 'retained', 'isolated DSH must open the Auto statistics domain')
+    expect(stats?.matchedRequests === 3 && stats.mismatchedRequests === 0 && stats.unverifiedRequests === 0,
+      'three observed requests must match the selected effort independently of header reuse')
     expect(stats?.byEffort?.find(row => row.status === 'explicit' && row.effort === 'high')?.requests === 2,
       'both same-effort requests must be classified as high')
     expect(judge?.calls === 3 && judge.totalTokens === 6, 'three independent judge calls should account for six tokens')
     expect(report?.rootTotals?.totalTokens === 6, 'the root total must not include judge overhead')
-    usageEvidence = { logicalTasks: stats?.logicalTasks, requests: stats?.requests, high: stats?.byEffort?.find(row => row.effort === 'high')?.requests,
+    usageEvidence = { logicalTasks: stats?.logicalTasks, requests: stats?.requests, matched: stats?.matchedRequests,
+      storage: stats?.storage, high: stats?.byEffort?.find(row => row.effort === 'high')?.requests,
       judgeCalls: judge?.calls, judgeTokens: judge?.totalTokens, rootTokens: report?.rootTotals?.totalTokens }
 
     const beforeManual = calls.length
@@ -615,9 +605,6 @@ export async function probeAuto(ctx, hostRequire) {
       expect(agents.get(parentSessionId) === parent && agents.get(peerSessionId) === peer,
         'agents changed after session settings')
 
-      // B03: while the dynamic Auto judgement is pending, a session-menu write
-      // to a manual tier must discard the stale low result and decide the held
-      // message once under the latest choice, at every observable layer.
       await setAuto(JUDGE_A)
       const b03BeforeFailures = failures.length
       const b03BeforeCalls = calls.length
@@ -715,9 +702,6 @@ export async function probeAuto(ctx, hostRequire) {
         ...(failures.length > b03BeforeFailures ? { failures: failures.slice(b03BeforeFailures) } : {}),
       }
 
-      // B04: after a host-side manual selection takes over, tuning only the
-      // Auto judge timeout must not resume judging. The next real request
-      // stays on the manual tier with the menu still reporting follow.
       await setSession('B04 reset A to dynamic', parentSessionId, { mainEffort: 'dynamic' })
       const b04BeforeFailures = failures.length
       const b04MenuBefore = await readSession('B04 before host manual selection', parentSessionId)

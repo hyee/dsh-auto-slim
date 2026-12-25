@@ -1,10 +1,3 @@
-// Tests for lib/usage.js.
-//
-// Evidence boundary: these tests build synthetic session logs shaped like the
-// DSH 0.3.0-rc.4 public contracts (`Session`, `SessionStore`, `SessionQuery`,
-// `request/header`, `assistant/message`, `assistant/attempt`,
-// `compaction/summary`, `subagent/catalog`). They use a fake host context and
-// never start a real harness, read real sessions, or reach the network.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
@@ -33,8 +26,6 @@ function assistantMessage(seq, usage, text = 'raw-secret-assistant-text') {
       role: 'assistant',
       content: [{ type: 'text', text }],
     },
-    // The embedded stream is replay data. A misleading usage chunk here must
-    // never be counted in addition to the message's own reported usage.
     stream: [{ type: 'chunk', time: T0 + seq, chunk: { type: 'usage', usage: { inputTokens: 9999, outputTokens: 9999 } } }],
     ...(usage === undefined ? {} : { usage }),
   }, { surfaceOp: 'append' })
@@ -148,7 +139,6 @@ function makeHost({ live = [], cold = [] } = {}) {
       },
     },
   }
-  // The rc.4 trusted header source: metadata only, never a log body.
   ctx.sessionPersistence = {
     async stat(id) {
       const live = liveSessions.get(id)
@@ -161,13 +151,6 @@ function makeHost({ live = [], cold = [] } = {}) {
   return { ctx, calls, liveSessions, coldRecords }
 }
 
-/**
- * Attach the DSH 0.3.0-rc.4 `ctx.subagents.listDescendants` contract to a
- * fake host. Like the host walker it reads only parent-owned
- * `subagent/catalog` facts from each parent's own log suffix (live or cold)
- * and never lists the session corpus. `failure` and `entries` let a test
- * simulate an unavailable, diagnostic or malformed listing.
- */
 function attachDescendantLister(host, { failure = false, entries = undefined } = {}) {
   const calls = { listDescendants: 0 }
   const ownEvents = id => {
@@ -227,7 +210,6 @@ function attachDescendantLister(host, { failure = false, entries = undefined } =
   return calls
 }
 
-/** Additive bucket counters; ratios and completeness flags are not additive. */
 const ADDITIVE_KEYS = [
   'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
   'reasoningTokens', 'reasoningReportedCalls',
@@ -251,7 +233,6 @@ const BUCKET_KEYS = [
   'promptTokens', 'cacheHitRateComplete', 'reasoningComplete',
 ]
 
-/** The standalone fixture for the documented 470 + 402 = 872 accounting. */
 function mainFixture() {
   const rootHeader = header('root-1')
   const rootEvents = [
@@ -284,15 +265,12 @@ function mainFixture() {
       step: 1,
       message: { role: 'tool', content: [{ type: 'text', text: 'raw-secret-tool-result' }] },
     }, { surfaceOp: 'append' }),
-    // Durable parent catalog fact; the registry-supplied role still wins.
     catalog(8, 'child-a', 'explorer'),
   ]
 
   const childEvents = [
-    // Inherited fork prefix: its request header and usage must be ignored.
     requestHeader(0, { provider: 'acme', model: 'inherited-model', reasoningEffort: 'none' }),
     assistantMessage(1, { inputTokens: 900, outputTokens: 99 }),
-    // Child-owned suffix starts at seq 2.
     requestHeader(2, { provider: 'acme', model: 'branch-model', reasoningEffort: 'medium' }),
     assistantMessage(3, {
       inputTokens: 100,
@@ -324,8 +302,6 @@ function mainFixture() {
       requestHeader(0, { provider: 'acme', model: 'fork-model', reasoningEffort: 'high' }),
       assistantMessage(1, { inputTokens: 600, outputTokens: 66 }),
     ]),
-    // A real subagent of the excluded side conversation is not on the
-    // root's origin=subagent chain and must not enter the tree.
     coldRecord(header('side-child', { origin: 'subagent', parentSession: 'side-1', isSeeded: false }), [
       requestHeader(0, { provider: 'acme', model: 'side-child-model', reasoningEffort: 'high' }),
       assistantMessage(1, { inputTokens: 300, outputTokens: 33 }),
@@ -338,7 +314,6 @@ function mainFixture() {
   return { root, cold }
 }
 
-/** Role and judge registrations shared by the documented 872 fixture. */
 function registerMainCallbacks(tracker) {
   tracker.onRole({ childId: 'child-a', role: 'explorer', parentId: 'root-1' })
   tracker.onJudge({
@@ -355,7 +330,6 @@ function registerMainCallbacks(tracker) {
     model: 'judge-large',
     usage: { inputTokens: 20, outputTokens: 5 },
   })
-  // Judge usage tied to an excluded (side) session must not leak into the report.
   tracker.onJudge({
     sessionId: 'side-1',
     provider: 'judge-co',
@@ -389,7 +363,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   const host = makeHost({ live: [root], cold })
   const tracker = createUsageTracker(host.ctx, { now: () => T0 })
 
-  // No work happens at construction or registration time.
   assert.deepEqual(host.calls, { get: 0, list: 0, listSessions: 0, readSession: 0, readEvents: 0 })
   tracker.onRole({ childId: 'child-a', role: 'explorer', parentId: 'root-1' })
   tracker.onJudge({
@@ -406,7 +379,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     model: 'judge-large',
     usage: { inputTokens: 20, outputTokens: 5 },
   })
-  // Judge usage tied to an excluded (side) session must not leak into the report.
   tracker.onJudge({
     sessionId: 'side-1',
     provider: 'judge-co',
@@ -482,8 +454,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   assert.equal(report.rootTotals.totalTokens + report.subagentTotals.totalTokens, 872)
   assert.equal(report.totals.totalTokens, 872)
 
-  // Attribution uses the real request header config; inherited prefix,
-  // side, rewind, ordinary fork and unrelated subagents are excluded.
   assert.deepEqual(report.byModel.map(row => row.label), [
     'acme/alpha-model', 'acme/beta-model', 'acme/branch-model',
   ])
@@ -725,7 +695,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     ],
   })
 
-  // Judges are independent rows: their tokens never enter totals or groups.
   assert.deepEqual(report.judges.map(row => row.label), ['judge-co/judge-large', 'judge-co/judge-small'])
   assert.deepEqual(report.judges[0], {
     label: 'judge-co/judge-large',
@@ -768,7 +737,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   assert.equal(report.judges.some(row => row.label === 'judge-co/side-only'), false)
   assert.equal(report.warnings.length, 0)
 
-  // Every group is a regroup of the same raw data, never an extra sum.
   for (const rows of [report.byModel, report.byEffort, report.byAgent, report.byAgentType]) {
     const sums = sumRows(rows)
     for (const key of ADDITIVE_KEYS) {
@@ -784,7 +752,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     for (const effort of row.efforts) {
       assert.deepEqual(Object.keys(effort), ['label', ...BUCKET_KEYS])
     }
-    // The effort split regroups the same calls as its model/agent row.
     const summed = sumRows(row.efforts)
     for (const key of ADDITIVE_KEYS) {
       assert.equal(summed[key], row[key], `${row.label}:${key}`)
@@ -794,8 +761,6 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     assert.deepEqual(Object.keys(row), ['label', ...BUCKET_KEYS, 'unreported'])
   }
 
-  // byAgentType is additive and derived only from trusted roles or canonical
-  // role-name prefixes; the legacy byAgent label semantics stay untouched.
   assert.deepEqual(report.byAgentType.map(row => row.label), ['explorer', 'main'])
   assert.deepEqual(report.byAgentType[0], {
     label: 'explorer',
@@ -819,12 +784,10 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     }
   }
 
-  // Only the tree's own events were opened: root live + child-a cold.
   assert.equal(host.calls.readSession, 1)
   assert.equal(root.reads.length, 1)
   assert.equal(root.reads[0], 0)
 
-  // The result never carries raw message, tool, task, key, or shadow-price data.
   const serialized = JSON.stringify(report)
   for (const secret of [
     'raw-secret', 'secret_tool', 'sk-secret', 'inherited-model', 'side-model', 'rewind-model',
@@ -833,11 +796,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     assert.equal(serialized.includes(secret), false, `report leaked ${secret}`)
   }
 
-  // Manual refresh re-reads current logs; it returns the same current state.
   const again = await tracker.report('root-1', { refresh: true })
   assert.deepEqual(again, report)
   assert.equal(host.calls.readSession, 2)
-  // A live session has no new tail; refresh only bypasses the cold child cache.
   assert.equal(root.reads.length, 1)
   tracker.dispose()
 })
@@ -891,11 +852,8 @@ test('byAgentType keeps canonical roles separate and merges every unclassifiable
   })
   const tracker = createUsageTracker(host.ctx, { now: () => T0 })
   tracker.onRole({ childId: 'c-fixer', role: 'fixer', parentId: 'root-types' })
-  // A matching registration for a non-canonical role is still not a reliable
-  // product role type: it must join `other`, never become a new type row.
   tracker.onRole({ childId: 'c-unknown-reg', role: 'reviewer', parentId: 'root-types' })
   tracker.onRole({ childId: 'c-unknown-role', role: 'custom-role', parentId: 'root-types' })
-  // Wrong-parent registration is ignored; the canonical catalog name derives.
   tracker.onRole({ childId: 'c-wrong-parent', role: 'fixer', parentId: 'other-parent' })
 
   const report = await tracker.report('root-types')
@@ -924,13 +882,11 @@ test('byAgentType keeps canonical roles separate and merges every unclassifiable
   assert.equal(byType.other.outputTokens, 4)
   assert.equal(byType.other.promptTokens, 7)
 
-  // Legacy byAgent keeps its instance/display-name labels and old gap behavior.
   assert.deepEqual(report.byAgent.map(row => row.label), [
     'councillor-alpha', 'custom-role', 'explorer-abcd1234', 'fixer',
     'main', 'oracle', 'reviewer', 'scout', 'subagent',
   ])
 
-  // Every additive counter sums to totals, and every row's efforts sum to it.
   for (const key of ADDITIVE_KEYS) {
     assert.equal(sumRows(report.byAgentType)[key], report.totals[key], key)
   }
@@ -948,7 +904,6 @@ test('byAgentType keeps canonical roles separate and merges every unclassifiable
   assert.equal(report.totals.calls, 9)
   tracker.dispose()
 
-  // A zero-call `other` row survives solely because of its assistant gap.
   const gapHost = makeHost({
     cold: [
       coldRecord(header('root-gap-only'), [
@@ -1034,7 +989,6 @@ test('dataVersion is a stable canonical digest over semantic report fields only'
   assert.match(base.dataVersion, /^[0-9a-f]{64}$/)
   assert.equal(base.generatedAt, T0)
   assert.equal(base.dataVersion, expectedDataVersion(base))
-  // Object key insertion order never changes the canonical digest.
   const reordered = Object.fromEntries(Object.entries(base).reverse().map(([key, value]) => [
     key,
     value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -1043,7 +997,6 @@ test('dataVersion is a stable canonical digest over semantic report fields only'
   ]))
   assert.equal(expectedDataVersion(reordered), base.dataVersion)
 
-  // generatedAt and sessionId are excluded; semantic changes are all included.
   const later = await build({ now: T0 + 5_000 })
   assert.notEqual(later.generatedAt, base.generatedAt)
   assert.equal(later.dataVersion, base.dataVersion)
@@ -1095,7 +1048,6 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
   const small = build(0)
   const large = build(5000)
 
-  // No traversal work happens before the report is requested.
   const smallTracker = createUsageTracker(small.host.ctx, { now: () => T0 })
   assert.equal(small.descendants.listDescendants, 0)
   const smallReport = await smallTracker.report('flat-root')
@@ -1111,18 +1063,14 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
   ])
   assert.deepEqual(smallReport.warnings, [])
   for (const { host, descendants } of [small, large]) {
-    // Neither the cold nor the live corpus listing is needed, and unrelated
-    // sessions are never opened, no matter how many of them exist.
     assert.equal(host.calls.listSessions, 0)
     assert.equal(host.calls.list, 0)
     assert.equal(host.calls.readSession, 1)
     assert.equal(host.calls.readEvents, 1)
-    // One live lookup for the root, one header peek and one load for the child.
     assert.equal(host.calls.get, 3)
     assert.equal(descendants.listDescendants, 1)
   }
 
-  // The next report observes a newly added descendant; the tree is not cached.
   large.root.rawEvents.push(catalog(3, 'late-child', 'reviewer'))
   large.host.coldRecords.set('late-child', coldRecord(
     header('late-child', { origin: 'subagent', parentSession: 'flat-root' }),
@@ -1138,7 +1086,6 @@ test('rc.4 descendant listing avoids whole-corpus enumeration and stays fresh as
     ['main', 10],
     ['reviewer', 3],
   ])
-  // Both cold children are read afresh for the new report; nothing is cached.
   assert.equal(large.host.calls.readSession, 3)
   assert.equal(large.descendants.listDescendants, 2)
   assert.deepEqual(refreshed.warnings, [])
@@ -1170,8 +1117,6 @@ test('descendant listing preserves 470 + 402 = 872, exclusions, retries, cold re
   assert.equal(actual.judges.some(row => row.label === 'judge-co/side-only'), false)
   assert.deepEqual(actual.warnings, [])
 
-  // Only the root live log and the catalog-reachable cold child were opened;
-  // side, rewind, fork, unrelated and side-child sessions were not.
   assert.equal(actualHost.calls.listSessions, 0)
   assert.equal(actualHost.calls.list, 0)
   assert.equal(actualHost.calls.readSession, 1)
@@ -1214,13 +1159,10 @@ test('unusable listings fall back, while valid diagnostics and spoofed links kee
       ['main', 6],
     ], name)
     assert.deepEqual(report.warnings, [], name)
-    // Header discovery read only the two-tree headers; live logs were read once each.
     assert.equal(host.calls.listSessions, 1, name)
     assert.equal(host.calls.readEvents, 2, name)
   }
 
-  // A valid diagnostic row does not force a corpus listing: the real child is
-  // still verified from its durable header and joined normally.
   const diagnostic = build()
   const diagnosticDescendants = attachDescendantLister(diagnostic.host, {
     entries: [{ kind: 'diagnostic', id: 'fallback-child', parentId: 'fallback-root', depth: 1, reason: 'unavailable' }],
@@ -1231,8 +1173,6 @@ test('unusable listings fall back, while valid diagnostics and spoofed links kee
   assert.deepEqual(diagnosticReport.unavailable, [])
   assert.equal(diagnostic.host.calls.listSessions, 0)
 
-  // A catalog row never overrides a durable header that says the session is a
-  // side conversation rather than a real subagent child.
   const spoofed = build()
   spoofed.child.header = header('fallback-child', { origin: 'side', parentSession: 'fallback-root' })
   const spoofedDescendants = attachDescendantLister(spoofed.host)
@@ -1245,8 +1185,6 @@ test('unusable listings fall back, while valid diagnostics and spoofed links kee
   assert.equal(spoofed.host.calls.listSessions, 0)
   assert.deepEqual(spoofed.child.reads, [])
 
-  // External executions hold no local Session: the walker reports them as
-  // leaves and the report skips them without reading or warning.
   const external = build()
   const externalDescendants = attachDescendantLister(external.host, {
     entries: [
@@ -1310,12 +1248,9 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
     cold,
   })
   const tracker = createUsageTracker(host.ctx, { now: () => T0 })
-  // Detached callbacks (no `this`) must work.
   const { onRole, onJudge, report, dispose } = tracker
 
-  // Registered role overrides the catalog name when the parent actually matches.
   onRole({ childId: 'child-beta', role: 'reviewer', parentId: 'S-root' })
-  // A role registered for the wrong parent is ignored; the catalog name stays.
   onRole({ childId: 'grand-1', role: 'fixer', parentId: 'wrong-parent' })
 
   onJudge({
@@ -1331,8 +1266,6 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
   assert.equal(full.subagentTotals.totalTokens, 180)
   assert.equal(full.totals.totalTokens, 200)
 
-  // Council seat labels are the actual role labels; they already include
-  // their own usage and there is no separate council aggregate.
   assert.deepEqual(full.byAgent.map(row => [row.label, row.totalTokens]), [
     ['councillor-alpha', 60],
     ['explorer', 70],
@@ -1364,12 +1297,9 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
   ])
   assert.equal(full.totals.totalTokens + full.judges.reduce((sum, row) => sum + row.totalTokens, 0), 220)
 
-  // Only tree sessions (root cold, child-beta cold, grand-1 cold) were read.
   assert.equal(host.calls.readSession, 3)
   assert.equal(full.warnings.length, 0)
 
-  // Reporting a descendant treats it as the root of its own subtree and only
-  // includes judge usage tied to that subtree.
   const subtree = await report('child-alpha')
   assert.equal(subtree.rootTotals.totalTokens, 60)
   assert.equal(subtree.subagentTotals.totalTokens, 70)
@@ -1383,8 +1313,6 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
   assert.equal(subtree.judges[0].calls, 0)
   assert.equal(subtree.warnings.length, 0)
 
-  // The same council-shared tree through the rc.4 catalog walker: identical
-  // seat/effort/judge attribution without another whole-corpus listing.
   const listSessionsBefore = host.calls.listSessions
   const liveListBefore = host.calls.list
   const descendants = attachDescendantLister(host)
@@ -1406,22 +1334,17 @@ test('log-derived roles, nested descendants, detached callbacks and per-session 
 
 test('attribution gaps, invalid usage, unreadable sessions and unknown roles produce warnings without fabrication', async () => {
   const root = coldRecord(header('root-edge'), [
-    // No preceding header: reported positive usage cannot be attributed.
     assistantMessage(0, { inputTokens: 10, outputTokens: 5 }),
     requestHeader(1, { provider: 'p' }),
     assistantMessage(2, { inputTokens: 5, outputTokens: 5 }),
     requestHeader(3, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
-    // Multiple usage chunks in one attempt: the last chunk is the settlement,
-    // not a sum of both.
     assistantAttempt(4, [
       { inputTokens: 1, outputTokens: 1 },
       { inputTokens: 3, outputTokens: 2 },
     ]),
-    // Invalid usage: missing required counter, then a negative count.
     assistantAttempt(5, [{ outputTokens: 10 }]),
     assistantMessage(6, { inputTokens: -1, outputTokens: 10 }),
     assistantMessage(7, { inputTokens: 0, outputTokens: 10 }),
-    // Compaction summary without a usable route is skipped with a warning.
     compactionSummary(8, { provider: 'p', model: '', usage: { inputTokens: 5, outputTokens: 5 } }),
     compactionSummary(9, { provider: 'p', model: 'cm', usage: { inputTokens: 5, outputTokens: 5 } }),
   ])
@@ -1431,8 +1354,6 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
       assistantMessage(1, { inputTokens: 1, outputTokens: 1 }),
     ]),
-    // Present in the lineage headers but unreadable: warning, no usage, and
-    // the rest of the report still succeeds.
     coldRecord(header('child-missing', { origin: 'subagent', parentSession: 'root-edge' }), []),
   ]
   const host = makeHost({ cold })
@@ -1513,7 +1434,6 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
   assert.equal(JSON.stringify(report).includes('secret-judge-task'), false)
   assert.equal(JSON.stringify(report).includes('corrupt log'), false)
 
-  // Output-only usage yields a null cache-hit rate instead of 0/0.
   const onlyOutput = makeHost({
     live: [liveSession(header('only-output'), [
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
@@ -1526,7 +1446,6 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
   assert.equal(onlyOutputReport.byModel[0].cacheHitRate, null)
   assert.equal(onlyOutputReport.totals.calls, 1)
 
-  // A genuinely empty session reports zero buckets and no rows.
   const empty = makeHost({ live: [liveSession(header('empty'), [])] })
   const emptyReport = await createUsageTracker(empty.ctx).report('empty')
   const { schemaVersion, sessionId, generatedAt, dataVersion, ...emptyBody } = emptyReport
@@ -1613,8 +1532,6 @@ test('a failing session listing keeps live-readable usage and warns instead of t
   ])
   assert.deepEqual(report.warnings, ['SUBTREE_INCOMPLETE'])
 
-  // No sessionQuery mounted at all: live sessions still work without inventing
-  // an incompleteness warning (a live-only composition has no cold corpus).
   const liveOnlyCtx = { sessions: ctx.sessions }
   const liveOnlyTracker = createUsageTracker(liveOnlyCtx)
   liveOnlyTracker.onRole({ childId: 'live-child', role: 'fixer', parentId: 'live-root' })
@@ -1669,15 +1586,12 @@ test('invalid calls throw before reads; feedback stays detached, bounded and saf
   assert.equal(firstJson.includes('secret-task-text'), false)
   assert.equal(firstJson.includes('rawPrompt'), false)
 
-  // Result objects are detached snapshots; mutating one changes nothing.
   first.totals.totalTokens = 999
   first.byAgent.length = 0
   const second = await report('root-v')
   assert.equal(second.totals.totalTokens, 14)
   assert.equal(second.byAgent.length, 2)
 
-  // Dispose clears in-memory role and judge records and makes late callbacks
-  // harmless. Session logs remain readable for a stateless report.
   dispose()
   dispose()
   assert.equal(onJudge({ bad: true }), undefined)

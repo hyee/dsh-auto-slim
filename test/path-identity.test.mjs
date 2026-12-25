@@ -1,5 +1,3 @@
-// Focused unit tests for path identity: win32 spelling kept in `path`,
-// case-folded comparison `key`, UNC recognition, and malformed input guards.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -31,7 +29,6 @@ test('win32 paths keep normalized casing in path and fold only the key', () => {
   assert.equal(absolute.key, nested.key)
   assert.equal(isSameOrDescendant(absolute.key, cwd.key), true)
 
-  // A different spelling of the same directory shares one folded key.
   const otherCasing = makeCwd('c:/work/mixedcase/repo')
   assert.equal(otherCasing.path, "c:\\work\\mixedcase\\repo")
   assert.equal(otherCasing.key, cwd.key)
@@ -105,7 +102,6 @@ test('backslash UNC roots keep case in path and fold the key', () => {
   assert.equal(nested.key, "win32:\\\\fileserver\\teamshare\\mixedcase\\docs\\report.md")
   assert.equal(isSameOrDescendant(nested.key, unc.key), true)
 
-  // The backslash UNC spelling is lexically win32 on every host.
   assert.deepEqual(makeCwd("\\\\FileServer\\TeamShare", 'linux'), {
     style: 'win32',
     path: "\\\\FileServer\\TeamShare\\",
@@ -133,10 +129,8 @@ test('forward-slash UNC is win32 only in a Windows context and POSIX keeps // PO
   assert.deepEqual(canonicalPath('//FileServer/TeamShare/MixedCase', posixCwd, 'linux'), posixShape)
   assert.equal(canonicalPath('//FileServer/TeamShare/MixedCase', undefined, 'linux'), undefined)
 
-  // A win32 cwd already selects Windows semantics for forward-slash input.
   assert.equal(canonicalPath('//FileServer/TeamShare/MixedCase', makeCwd('C:/Work', 'linux'), 'linux').key, windowsUnc.key)
 
-  // The resolver's platform-bound view agrees with the free functions.
   const winResolver = createPathResolver({
     platform: 'win32',
     realpath(path) {
@@ -192,12 +186,10 @@ test('malformed drive and UNC spellings stay rejected without broader guards', (
     assert.equal(canonicalPath(text, undefined, 'win32'), undefined, text)
   }
 
-  // POSIX keeps treating leading slashes as POSIX absolute paths.
   assert.equal(makeCwd('//server', 'linux').path, '/server')
   assert.equal(makeCwd('///server/share', 'linux').path, '/server/share')
   assert.equal(canonicalPath('//server', posixCwd, 'linux').key, 'posix:/server')
 
-  // Existing guards against cwd-less and root-relative spellings are unchanged.
   assert.equal(makeCwd('\\relative'), undefined)
   assert.equal(canonicalPath('\\relative', undefined), undefined)
   assert.equal(canonicalPath('\\relative', posixCwd), undefined)

@@ -14,7 +14,6 @@ import {
   SHELL_TOOL_NAMES,
 } from '../lib/tool-names.js'
 
-/** A fake live PTC-only agent surface: run_code is the only visible entry. */
 function makePtcExec(session, options = {}) {
   const visible = options.visible ?? [{ name: 'run_code' }]
   const bindings = options.bindings ?? [
@@ -304,12 +303,10 @@ test('aggressive self-work requires verified delegation while native substitutio
   const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
   gate.observeUserMessage(session, '实现这个改动')
 
-  // The resolver is wired but could not prove the entry.
   proof = undefined
   assert.equal(gate.check(exec('bash')), undefined)
   assert.match(gate.check(exec('subagent')), /could not be verified/)
 
-  // Verified native ownership keeps the exact original guidance.
   proof = { route: 'native', state: 'own', stale: false }
   const nativeBash = gate.check(exec('bash', { callId: 'c1' }))
   assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active and the user turn has no completed orchestrator delegation yet\./)
@@ -320,7 +317,6 @@ test('aggressive self-work requires verified delegation while native substitutio
   assert.equal(nativeObserved[1].callId, 'c1')
   assert.match(gate.check(exec('subagent')), /call orchestrator with role and a complete prompt/)
 
-  // Verified PTC ownership directs to the SDK binding inside run_code only.
   proof = { route: 'ptc', state: 'own', stale: false }
   const ptcBash = gate.check(exec('bash'))
   assert.match(ptcBash, /aggressive delegation is active/)
@@ -333,13 +329,11 @@ test('aggressive self-work requires verified delegation while native substitutio
   assert.match(ptcNative, /inside run_code, call tools\.orchestrator with role/)
   assert.match(ptcNative, /Do not call an outer orchestrator tool directly/)
 
-  // Do not self-lock the root when Slim cannot verify its own entry.
   proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper' }
   assert.equal(gate.check(exec('bash')), undefined)
   assert.equal(gate.check(exec('edit')), undefined)
   assert.match(gate.check(exec('subagent')), /do not substitute built-in subagent or workflow tools/)
 
-  // A stale held entry keeps the native delegation denial.
   for (const stale of [
     { route: 'native', state: 'own', stale: true },
     { route: 'ptc', state: 'own', stale: true },
@@ -357,8 +351,6 @@ test('aggressive self-work requires verified delegation while native substitutio
     }
   }
 
-  // Missing, same-name conflict and unverified surfaces remain denied with
-  // distinct reasons, no unavailable-entry instruction and no substitution.
   for (const [sample, reason] of [
     [{ route: 'native', state: 'conflict' }, /same-name conflict or is shadowed by a definition this plugin does not own/],
     [{ route: 'ptc', state: 'conflict' }, /same-name conflict or is shadowed by a definition this plugin does not own/],
@@ -380,21 +372,18 @@ test('aggressive self-work requires verified delegation while native substitutio
     }
   }
 
-  // A throwing ownership probe is also unverified, not proof of availability.
   proof = 'throw'
   assert.equal(gate.check(exec('bash')), undefined)
   assert.match(gate.check(exec('subagent')), /could not be verified/)
   proof = { route: 'ptc', state: 'own', stale: false }
   assert.match(gate.check(exec('bash')), /first call tools\.orchestrator/)
 
-  // Ownership is consulted only for denied self-work/native-delegation tools.
   const before = observed.length
   assert.equal(gate.check(exec('read')), undefined)
   assert.equal(gate.check(exec('glob')), undefined)
   assert.equal(gate.check(exec('orchestrator')), undefined)
   assert.equal(gate.check(exec('slim_council')), undefined)
   assert.equal(observed.length, before)
-  // An accepted/completed delegation unlocks without consulting ownership.
   gate.noteDelegationResult(session, { status: 'accepted' })
   assert.equal(gate.check(exec('bash')), undefined)
   assert.equal(observed.length, before)
@@ -428,9 +417,6 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   assert.match(denied, /does not satisfy the aggressive-delegation handoff/)
   const callsAfterDenial = statusCalls
 
-  // The read-only name is naturally allowed by the self-work classifier. Its
-  // call is not a delegation result, grants no state transition, and does not
-  // consult ownership as a special trusted name.
   assert.equal(gate.check(exec('slim_auto_workspace_status', { callId: 'status-call' })), undefined)
   assert.equal(statusCalls, callsAfterDenial)
   assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
@@ -441,8 +427,6 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   denied = gate.check(exec('bash'))
   assert.match(denied, /inside `run_code` call `tools\.slim_auto_workspace_status` with optional `paths`/)
 
-  // A foreign same-name definition, stale held copy, unregistered proof,
-  // unknown/conflicting route, or a throwing proof never earns status advice.
   for (const sample of [
     { route: 'native', state: 'conflict', stale: false, registered: true },
     { route: 'native', state: 'own', stale: true, registered: true },
@@ -458,8 +442,6 @@ test('aggressive shell denials recommend status only with exact verified ownersh
     assert.doesNotMatch(denied, /slim_auto_workspace_status/)
   }
 
-  // Native delegation denials and ordinary read-only calls do not consult or
-  // advertise the status tool.
   statusProof = { route: 'native', state: 'own', stale: false, registered: true }
   const before = statusCalls
   assert.match(gate.check(exec('subagent')), /native delegation|substitute built-in|call .*slim_auto_delegate/i)
@@ -469,7 +451,6 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   assert.doesNotMatch(codeDenied, /slim_auto_workspace_status/)
   assert.equal(statusCalls, before)
 
-  // Council-first still blocks the status name and does not advertise it.
   gate.observeUserMessage(session, '/council review the workspace')
   const councilDenied = gate.check(exec('slim_auto_workspace_status'))
   assert.match(councilDenied, /explicitly requested a council review/)
@@ -515,13 +496,10 @@ test('council-first stops recommending a positively shadowed, stale or missing c
     }
   }
 
-  // Only the positively identified opaque PTC wrapper keeps the legacy
-  // runtime-compatible path because it has no SDK bindings to classify.
   proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper', stale: false, registered: true }
   assert.equal(gate.check(exec('slim_council')), undefined)
   assert.match(gate.check(exec('read')), /Call slim_council now as your first tool call/)
 
-  // Other unverified proofs fail closed without suggesting the council tool.
   for (const sample of [
     { route: 'native', state: 'unknown', stale: false, registered: true },
     { route: 'unknown', state: 'unknown', stale: false, registered: true },
@@ -565,15 +543,11 @@ test('PTC outer transport and council-first policy stay exactly as before with o
   assert.equal(gate.check(ptc), undefined, 'confirmed PTC outer transport is still reachable')
   assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined, 'orchestrator name exemption unchanged')
   assert.equal(ownershipCalls, 0)
-  // An unverified PTC binding does not block ordinary inner self-work.
   assert.equal(gate.check({ ...ptc, name: 'bash' }), undefined)
   assert.equal(ownershipCalls, 1)
 
-  // Opaque wrapper: outer transport still confirmed through the existing raw
-  // registrations fallback, even though ownership is unverified.
   const wrapper = makePtcExec(session, { useRegistrations: true })
   assert.equal(gate.check(wrapper), undefined)
-  // Council-first lock stays identical and short-circuits before ownership.
   gate.observeUserMessage(session, '/council 评审')
   const beforeCouncil = ownershipCalls
   assert.match(gate.check({ ...ptc, name: 'read' }), /^dsh-auto-slim: the user explicitly requested a council review\./)

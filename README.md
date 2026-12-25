@@ -96,7 +96,8 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 - `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册委派入口 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到真实委派的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
 - **派工前只读检查**：主会话可调用 `slim_auto_workspace_status({ paths: ["src/example.js"] })`（PTC 在 `run_code` 内用 `tools.slim_auto_workspace_status`）。它只查询当前经验证的本地工作区，不接收命令或工作目录，不解除 `aggressive` 门控。文件状态与 Auto Slim 在当前进程中可见的任务占用分开报告；空占用不代表没有其他进程或 Shell 在写，未核实或截断也不表示工作树干净。Git 部分仅报告可安全读取的已暂存和未跟踪条目，不运行可能触发 Git 过滤器的未暂存比较；宿主无法完整隔离此读取时（例如 Windows ACL 后端），仍返回可用的路径元数据和任务占用。
 - **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。普通只读角色与议席按已启用工具名限制，假定宿主扩展正确提供对应能力；独立合成器另核验工具定义。
-- **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。追加、续跑、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
+- **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。追加、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
+- **续跑与查状态**：若本轮提供 `slim_auto_resume({ childId, prompt })`，用它增量续跑同一父会话的已核实子代理，沿用角色和原范围，不新建子代理。前次明确失败时先检查已经修改的文件和其他副作用；运行中、已取消、投递或停止未核实的尝试均不续跑。缺结算通知时可按精确 `taskId` 或 `childId` 调用一次 `slim_auto_task_status`（二选一）。PTC 只走已核实的 `tools` 绑定。状态查询不轮询，也不解除积极策略或议会先行约束。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
 - **`childId` 继续工作**：
 
@@ -184,18 +185,22 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 ### Auto Level 与 Auto Token 开销面板
 
-**按 Auto 决策返回档位**按逻辑任务计数，将模型默认单列，不使用最终请求档位替代决策。只显示当前插件进程实际记录过的决策。
+**按 Auto 决策返回档位**和**按主模型合成决策返回档位**都按逻辑任务计数，将模型默认单列，不使用最终请求档位替代决策；主模型合成的决策单列，不混入普通决策行。只显示报告覆盖的记录，不把缺失部分按 0 补算。
 
-- **Auto Level 统计**只在当前插件进程内存有界保留，覆盖选 `dynamic` 的主会话/委派/议会动态任务（主模型合成不另建任务），不从旧日志补算。以真实 `assistant-stream` 开始作请求证据（请求头会被复用不算请求）。
+- **Auto Level 统计**覆盖选 `dynamic` 的主会话、委派与议会动态选择（主模型合成复用主任务，其决策另列于 `bySynthesisEffort`，最近请求带 `phase: 'synthesis'` 标记）；原生 `auto`、手动档、模型默认以及追踪启用前的历史不在覆盖范围，不以旧日志或推断补算。以真实 `assistant-stream` 开始作请求证据（请求头会被复用，不算请求），只记录元数据，**不新增模型调用、不改变流式分块，也不产生额外计费**。
+  - 报告用 `storage`（`persistent` / `memory` / `unavailable`）、`history`（`retained` / `live-only`）、可选 `coverageSince` 与 `incomplete` 说明覆盖。面板分别提示：仅内存（不写入持久历史）、持久历史不可用（无法确认完整性）、观察不完整（仅为已记录部分）、仅本次运行（`live-only`，不补旧历史）。`retained` 只覆盖有界的已保存窗口，**突发崩溃可能丢失尾部写入，无法承诺完整**；`coverageSince` 是覆盖起点。
 
 | 指标 | 读法 |
 | --- | --- |
-| Auto 触发 / 实际应用 / 未确认 | 动态逻辑任务数 / 至少一次带有效请求配置的流开始的任务数 / 两者之差 |
-| 回退 | 至少遇到一次回退原因的任务数（**可与实际应用重叠**） |
-| 实际请求 | 按（请求会话、轮次、步骤、`attemptId`）去重的流开始数（一个任务可有多步，故可大于任务数） |
-| 判断模型调用 | `auto-judge` 已记录调用总数（已上报+未上报+待确认），不是任务数 |
+| Auto 触发 | 动态逻辑任务数（同一任务的复用判断不重复计） |
+| 已读到宿主配置 | 至少一次流开始带有可读请求配置的任务数；**不表示实际请求档位与 Auto 选择严格一致** |
+| 未确认 | 没有读到可读宿主配置的任务数（Auto 触发 − 已读到宿主配置） |
+| 回退 | 至少遇到一次回退原因的任务数（**可与已读到宿主配置重叠**） |
+| 实际请求 | 按（请求会话、轮次、步骤、`attemptId`、观测批次）去重的真实流开始数（一个任务可有多步，故可大于任务数） |
+| 匹配 / 不一致 / 未核实 | 每条实际请求与 Auto 选择的比较结果：一致 / 不一致（`selection-mismatch`）/ 无法核实；三者之和等于实际请求数。旧报告不含这些字段时只显示实际请求数，不补 0 |
+| 判断调用（开销） | `auto-judge` 已记录调用总数（已上报+未上报+待确认），是**单独开销**，不计入任务数或实际请求数；详见下方 Auto Token 开销 |
 
-  “最终档位”只统计实际请求的显式档位或 `model-default`（统一显示模型默认，不猜适配器默认的具体值）/未确认；不一致记 `selection-mismatch`。回退原因按任务数计；最近请求显示最近 12 条（不含提示词与 ID），超容量上限会提示截断。
+  “最终档位”只统计实际请求的显式档位或 `model-default`（统一显示模型默认，不猜适配器默认的具体值）/未确认；不一致记 `selection-mismatch`。回退原因按任务数计；最近请求显示最近 12 条（不含提示词与 ID），合成请求带“合成”标签；超容量上限会提示截断。
 - **Auto Token 开销**：`选档判断`（`auto-judge`）与 `任务便签`（`task-card`）两卡，**只记真正开始的流**（预检跳过不计），按稳定 `callId` 在 `dsh_auto_slim_aux_usage` 逐记录去重（键哈希、不存便签文本），状态从 `pending` 单调升级，冲突重放不覆盖并告警。仅保留最近 4,096 条辅助调用记录，所示开销不是终身累计。
   - 卡片 Token 只汇总已上报；`已记录调用` = 已上报 + 未上报（含非法）+ 待确认 `pending`。它们**不进会话总量或任何会话/议会分组**；算总消耗要把会话总量与 Auto 开销一起核对并留意缺口。旧未分型回调只在兼容表单列。
   - 无 `storageDomain` 用有界内存（4,096 条）并注明；持久域打不开、状态不可信或读取校验失败时标为不可用并警告，单次写入失败或冲突重放则计入未对账并告警，绝不拿部分内存冒充全量；启用记账前的历史标为不可追溯（不当零、不猜补）。
@@ -210,7 +215,8 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 | 会话覆盖 `dsh_auto_slim_sessions` | 存储缺失/打不开可退回进程内存 |
 | 任务与判断账本 `dsh_auto_slim_tasks`（`per-record`） | 只存状态/哈希范围摘要/判断槽；完全无存储服务才内存模式，存储故障则 fail closed |
 | Auto 开销 `dsh_auto_slim_aux_usage`（逐记录） | 只存计数与归属；无设施用有界内存，持久故障标不可用、写入/重放冲突记未对账 |
-| 锁、租约、进度、回执、Auto 统计、跨轮上下文/便签 | **仅进程内存**，不是持久队列 |
+| 锁、租约、进度、回执、跨轮上下文/便签 | **仅进程内存**，不是持久队列 |
+| Auto 统计 `dsh_auto_slim_auto_decisions`（`per-record`，表 `owners`） | 每会话一条计数/状态聚合（无提示词）；合并当前挂载与有界已保存窗口，无持久设施用有界进程内存（`memory`），持久不可用标 `unavailable`；不补旧历史、不承诺突发崩溃尾部 |
 
 ### 旧 JSON 单文件账本迁移（源码仓库内、停机执行）
 
@@ -250,5 +256,5 @@ DSH_HOST_ROOT=F:/dsh npm run check:release
 
 - **P0-05 / S-01 未满足**：没有确定性的自然语言任务归属门控；普通委派靠模型显式调用 `orchestrator`，纯文本直答无法可靠前置拦截；`aggressive` 也有当轮解锁边界。
 - **Observer 工具面窄于定位**：无 `read_image` 与附件转发，图像须能经允许的只读/MCP 工具读取。
-- **无硬超时保证**；跨轮 Auto 上下文只覆盖主会话；锁/进度/回执/Auto 统计/便签多为内存态；`scope` 与租约不是 OS 沙箱。
+- **无硬超时保证**；跨轮 Auto 上下文只覆盖主会话；锁/进度/回执/便签为内存态，Auto 统计仅保留有界已保存窗口（或无持久设施时的内存）且不承诺突发崩溃尾部；`scope` 与租约不是 OS 沙箱。
 - **统计只基于上报**且总览不含 Auto 开销；精确锁定 **DSH `0.3.0-rc.4`** 且按**单进程**协调，宿主权限与沙箱是最终边界。

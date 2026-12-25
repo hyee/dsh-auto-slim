@@ -1,43 +1,3 @@
-/**
- * Real rc.4 collaboration probe. Runs in the isolated smoke child.
- *
- * One real root Agent and one real scoped read-only explorer child are driven
- * through the mounted orchestrator and an in-memory LlmAdapter (no network or
- * external model). The initial ordinary spawn is legacy omitted-intent with
- * explicit waitMode='background' and may return accepted only after the host
- * has verified the child start. The child calls report_to_parent(kind='blocker')
- * while its first turn is still running. When the parent model sees the host
- * agent-message with the child's sender id, it issues a running-child
- * orchestrator steer with explicit `intent: 'append'`. The child is held on an
- * in-memory gate until the parent has acted and the parent receives the queued
- * steer receipt. The real installed progress tracker then records that receipt
- * as queued and verified delivered for the same child and task item while the
- * task is still running; a settled snapshot keeps the completed task and
- * delivered message independent. Receipt evidence is metadata-only and adds
- * neither a parent inbox message nor a parent model wake. The child observes
- * the queued plan update, performs one real read-only read, and finishes; one
- * terminal subagent-settled notice wakes the parent for its final answer.
- *
- * Existing auto-slim/evidence dispatch.requested plus dispatch.phase preflight,
- * start-confirmed and returned records are checked in order for the same
- * task/attempt/child. Metadata is also correlated to the actual parent
- * session and native ToolExecution callId/rootCallId captured from real
- * tools/result events, while an allowlist rejects any other payload fields.
- * Their timestamps describe two observed intervals (startup and return) for
- * this controlled fixture, not performance claims. All scenario transitions
- * use promise gates, host events and watchdog timeouts, never timed sleeps.
- *
- * The real adapter request messages are also sampled for the runtime
- * `subagent:identity` context: the plugin root (all five parent calls) is not
- * advised to send_message to its plugin-owned child, reserves send_message for
- * host-native/unowned agents and retains orchestrator delegation guidance
- * without the shadow alone claiming a route; the
- * ordinary explorer child keeps its identity without the native finish
- * send_message instruction, with final-response and report_to_parent guidance.
- * The root model tools retain a verified ask_user_question definition (the
- * host's registered tool or a probe-only local no-op named fixture) and the
- * read-only plugin child still does not see it.
- */
 import { randomUUID } from 'node:crypto'
 import { realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -50,8 +10,6 @@ const ROLE = 'explorer'
 const REPORT_TOOL = 'report_to_parent'
 const ASK_USER_TOOL = 'ask_user_question'
 const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'orchestrator', 'slim_auto_delegate', 'slim_council', 'run_code']
-// Stable host rc.4 source fragments (dsh-tool-subagent-control) used to tell
-// the original host identity guidance from the plugin-scoped replacement.
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
@@ -200,15 +158,12 @@ function parseOrchestratorReceipt(text) {
     return line === undefined ? null : line.slice(name.length + 2).trim()
   }
   let extras = null
-  // renderResult uses JSON.stringify(value, null, 2); parse the final pretty block
-  // (or a compact tail) rather than assuming one line.
   for (let index = 0; index < lines.length; index += 1) {
     if (!lines[index].trim().startsWith('{')) continue
     try {
       const value = JSON.parse(lines.slice(index).join('\n').trim())
       if (value !== null && typeof value === 'object' && !Array.isArray(value)) { extras = value; break }
     } catch {
-      // Not every diagnostic line is JSON.
     }
   }
   const deliveryStateLine = field('Delivery state')
@@ -410,8 +365,6 @@ export async function probeCollaboration(ctx, hostRequire) {
     if (!llm || !agents || typeof LlmAdapter !== 'function' || typeof createUserMessage !== 'function'
       || typeof isAgentLoopRequest !== 'function') throw new Error('required host services are unavailable')
 
-    // Read the progress projection from the real package installed in this
-    // isolated profile, using the same loaded-entry access as probe-spawn.
     const profileContext = (typeof ctx.get === 'function' ? ctx.get('profileContext') : undefined) ?? ctx.profileContext
     const profileDir = profileContext?.dir
     const pluginEntry = [...ctx.loader.entries()].find(candidate => candidate?.options?.id === 'auto-slim')
@@ -477,7 +430,6 @@ export async function probeCollaboration(ctx, hostRequire) {
         const call = {
           index: callIndex, participant: isParent ? 'parent' : isChild ? 'child' : 'unexpected',
           sessionId, tools, toolsCount: tools.length,
-          // Presence flags sampled from the real adapter request messages only.
           input: modelInputFacts(options?.messages),
         }
         adapterState.modelCalls.push(call)
@@ -583,7 +535,6 @@ export async function probeCollaboration(ctx, hostRequire) {
           return
         }
 
-        // Child model requests: the host may only route the claimed child session here.
         adapterState.childCalls += 1
         call.childCall = adapterState.childCalls
         call.hasInitial = messagesText.includes(markers.initial)
@@ -679,12 +630,6 @@ export async function probeCollaboration(ctx, hostRequire) {
       meta: { cwd: process.cwd() },
     }), CREATE_TIMEOUT_MS, 'collaboration probe parent creation')
     parent = parentHandle.agent
-    // A `userQuestions` service can exist without the host ask tool being
-    // registered (for example, no usable human approval channel in this rc.4
-    // base smoke). Only an actual visible tool definition proves the root
-    // capability; otherwise install a known local no-op named binding before
-    // the first parent model call so root visibility and child absence are
-    // still exercised without any human interaction.
     hostRootAskUserQuestion = askUserDefinitionVisible(parent.ctx.tools, parent)
     hostRegisteredAskUserQuestion = hostRootAskUserQuestion || visibleToolNames(parent.ctx.tools)?.has(ASK_USER_TOOL) === true
     askUserQuestionFixtureInstalled = false
@@ -780,8 +725,6 @@ export async function probeCollaboration(ctx, hostRequire) {
         }
       }
     })
-    // Observe committed session messages globally; scope-filtered dispatch would
-    // otherwise hide the child's session events from the booted root context.
     offSession = ctx.on('session/event', (session, event) => {
       sessionEvents.push({ sessionId: session?.id ?? null, type: event?.type ?? null, seq: event?.seq ?? null })
       recordSessionEvent(session, event)
@@ -792,8 +735,6 @@ export async function probeCollaboration(ctx, hostRequire) {
       pluginEvidence.push(observed)
       observationTimeline.push({ order: observed.observationOrder, kind: 'auto-slim/evidence', record: observed })
     })
-    // Capture the actual host ToolExecution identity for the parent's native
-    // orchestrator calls (never a synthetic request/task id).
     offToolsResult = ctx.on('tools/result', (exec) => {
       try {
         if (exec?.name !== 'orchestrator') return
@@ -806,7 +747,6 @@ export async function probeCollaboration(ctx, hostRequire) {
           rootCallId: typeof exec.rootCallId === 'string' ? exec.rootCallId : null,
         })
       } catch {
-        // Observation only; host result handling must not be affected.
       }
     })
 
@@ -821,7 +761,6 @@ export async function probeCollaboration(ctx, hostRequire) {
     } catch (error) {
       failures.push(`collaboration probe flow: ${errorMessage(error)}`)
     } finally {
-      // Always unblock the held child before cleanup.
       adapterState.aborted = true
       abortGate.resolve()
       planGate.resolve()
@@ -1124,9 +1063,6 @@ export async function probeCollaboration(ctx, hostRequire) {
     expect(adapterState.modelCalls.every(call => call.sessionId === parentSessionId || call.sessionId === adapterState.childId),
       'collaboration probe made a model request outside the two probe sessions')
 
-    // Communication guidance is sampled from the actual request messages sent
-    // to the in-memory adapter. The parent is the plugin root; the child is a
-    // real plugin-dispatched ordinary specialist (explorer).
     const parentModelCalls = adapterState.modelCalls.filter(call => call.participant === 'parent')
     const childModelCalls = adapterState.modelCalls.filter(call => call.participant === 'child')
     expect(parentModelCalls.length > 0 && parentModelCalls.every(call => call.input?.identitySection === true
@@ -1162,11 +1098,6 @@ export async function probeCollaboration(ctx, hostRequire) {
       `collaboration probe scoped read-only child unexpectedly sees ${ASK_USER_TOOL}`)
     expect(askUserQuestionFixtureInvoked === false, 'the probe-only no-op ask_user_question fixture was invoked')
     expect(askUserQuestionFixtureInstalled !== null, 'ask_user_question fixture decision did not run')
-    // waitMode background returns as soon as start is confirmed, so the parent
-    // gets one normal post-result interim turn before the blocker wake. After
-    // that come the post-append turn and exactly one terminal wake. Routine
-    // steer evidence adds no inbox notice or parent-only model turn; the child
-    // still has exactly its report, read, and final steps.
     expect(adapterState.parentCalls === 5 && adapterState.childCalls === 3,
       `collaboration probe model call counts parent=${adapterState.parentCalls} child=${adapterState.childCalls}, expected exactly 5 and 3`)
 

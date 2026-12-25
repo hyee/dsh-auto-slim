@@ -1,25 +1,4 @@
 #!/usr/bin/env node
-/**
- * Real DSH 0.3.0-rc.4 host smoke for dsh-auto-slim.
- *
- * No host install, network, or Web profile is used. The run gets an isolated
- * temp DSH_HOME, DSH_AGENTS_HOME, cwd (workspace), user home, and TMP; only
- * that temp root is removed afterwards.
- *
- * Usage: node scripts/smoke-host.mjs [--host <root>] [--package <dir>] [--keep]
- * Host default: $DSH_HOST_ROOT, then F:/dsh.
- *
- * The local package is linked into a temp profile with @deepseek-ai/dsh-base
- * and mounted by the real host runProfile()/Loader. The child checks the
- * auto-slim entry, dispatches simulated subagent lifecycle events to
- * auto-slim/evidence, updates the temporary entry config through the Loader,
- * runs the real spawn-isolation, main Auto-effort, council, PTC child-surface,
- * real parent/child feedback-plus-steer collaboration, real two-child runtime
- * file-coordination, and route probes, then verifies the mounted task ledger's
- * real storageDomain persistence last
- * (probeLedger closes the plugin-owned singleton, so it runs after the other
- * probes).
- */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -120,14 +99,12 @@ function createSandbox(packageDir, packageName) {
       dsh: { profile: { bundles: [BASE_BUNDLE, packageName] } },
     }, undefined, 2) + '\n')
     writeFileSync(join(profileDir, 'cordis.patch.yml'), '[]\n')
-    // A junction needs no install and no elevation on Windows; POSIX uses a directory link.
     symlinkSync(packageDir, join(profileDir, 'node_modules', packageName), process.platform === 'win32' ? 'junction' : 'dir')
     return { root, home, agentsHome, workspace, userHome, temp, resultPath: join(root, 'result.json') }
   } catch (error) {
     try {
       removeOwnTempRoot(root)
     } catch {
-      // Keep the original sandbox failure as the reported error.
     }
     throw error
   }
@@ -149,8 +126,6 @@ function childEnvironment(sandbox) {
     DSH_SLIM_SMOKE_PROFILE: PROFILE,
     DSH_SLIM_SMOKE_PACKAGE: PACKAGE_NAME,
   }
-  // Keep only the Windows process basics Node needs. API keys and other DSH
-  // variables are intentionally not inherited.
   if (process.platform === 'win32') {
     for (const name of ['SystemRoot', 'SystemDrive', 'ComSpec', 'PATHEXT', 'WINDIR']) {
       if (process.env[name] !== undefined) environment[name] = process.env[name]
@@ -192,7 +167,6 @@ function runHostChild(hostRoot, sandbox) {
   })
 }
 
-/** Remove only a direct child of os.tmpdir() with our prefix and a real directory type. */
 function removeOwnTempRoot(root) {
   const parent = resolve(tmpdir())
   const absolute = resolve(root)
@@ -295,10 +269,6 @@ function inspectLoaded(ctx, packageName) {
   }
 }
 
-/**
- * Reproduce the host's subagent lifecycle broadcast: the scoped carrier keys
- * the audience, and each listener is contained. This never starts a subagent.
- */
 function broadcastSubagentEvent(ctx, carrier, name, info) {
   for (const callback of ctx.events.dispatch('emit', [carrier, name, info])) {
     try {
@@ -311,7 +281,6 @@ function broadcastSubagentEvent(ctx, carrier, name, info) {
   }
 }
 
-/** Dispatch one simulated lifecycle pair and capture the plugin's redacted records. */
 async function probeEvidence(ctx, scopeTarget) {
   const base = {
     runId: 'smoke-simulated-run-1',
@@ -415,14 +384,11 @@ async function runChild(hostRoot) {
     const { runProfile } = await import(pathToFileURL(hostRequire.resolve(`${HOST_PACKAGE}/profile-boot`)).href)
     const { createLaunchEnvironmentSnapshot } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-launch-environment')).href)
     const { scopeTarget } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-scope')).href)
-    // No .env layers: the child starts with a sanitized process environment.
     const environment = createLaunchEnvironmentSnapshot([{ source: 'process', values: {} }])
     const booted = await runProfile({ environment, profile, patchFiles: [], args: [] })
     shutdown = booted.shutdown
     const loaded = inspectLoaded(booted.ctx, packageName)
     const evidenceProbe = await probeEvidence(booted.ctx, scopeTarget)
-    // Host-probe extension point: further probes receive the same booted.ctx
-    // and hostRequire and must contribute to the combined pass below.
     const { probeConfig } = await import('./probe-config.mjs')
     const configProbe = await probeConfig(booted.ctx, hostRequire)
     const { probeSpawn } = await import('./probe-spawn.mjs')
@@ -469,7 +435,6 @@ async function runChild(hostRoot) {
     try {
       await shutdown.shutdown(result.pass ? 0 : 1)
     } catch {
-      // The result is already on disk; shutdown's own failure is not the smoke verdict.
     }
   }
 }

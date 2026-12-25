@@ -1,47 +1,3 @@
-/**
- * Stage 2 isolated real rc.4 delegation-entry acceptance.
- *
- * Runs inside scripts/smoke-host.mjs' isolated child. It uses the real host
- * native root and the official PTC registry root, with a local in-memory model
- * adapter. It never calls a provider, the current GUI, or the deployment
- * profile. Fixture-only changes are confined to dedicated agents/scopes and
- * are restored before the probe returns.
- *
- * Coverage:
- *   - native + official-PTC normal explicit spawn: one request, one real
- *     subagent/start, exact host call-id correlation (inner id for PTC);
- *   - native slim_auto_delegate and its verified official-PTC inner binding: real
- *     model host schemas, trimmed/lowercased role and singleton string scope
- *     normalized into an actual child start, malformed/missing write scope and
- *     legacy control keys refused (no dispatch; structured field when the body
- *     entered), changed-prompt advisory, and explicit legacy intent spawn
- *     eliding only blank childId/replaceMessageId strings and [] pipeline;
- *   - native + PTC P2 historical blank childId / empty pipeline and missing
- *     explicit continue childId (same field/nextAction, no dispatch), then
- *     one minimal ordinary spawn; the PTC program has multiple inner calls and a
- *     caught host guard rejection while its outer run_code still succeeds;
- *   - PTC effective binding missing/conflict fixtures (only the official
- *     registry's binding resolution for one fixture agent is overridden);
- *   - a held declared ToolStep while per-session config removes the entry:
- *     old call rejected as UNKNOWN_TOOL, no replay, existing background task
- *     and progress snapshot unchanged;
- *   - a one-call gated wrapper around real subagents.startActivation shows
- *     P3 dispatch.requested/preflight before the real start and
- *     start-confirmed after it; no duplicate request/start;
- *   - real native and official-PTC model-facing slim_auto_workspace_status:
- *     the actual host schema/SDK expose only optional literal relative paths,
- *     real filesystem/app-layer occupancy metadata is returned (honest
- *     worktree unavailability is allowed), invalid extra keys and traversal
- *     are refused, and queries start no child; under aggressive delegation a
- *     status call is allowed before any handoff while a same-turn pwsh call
- *     stays blocked, an accepted background handoff becomes visible in
- *     occupancy, and the root-only entry is absent from the real child's
- *     model tool list.
- *
- * Every assertion uses host ids/events; PTC ids are compared by equality, not
- * parsed. Fixture overrides are reported in the result so coverage is not
- * overstated.
- */
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -238,7 +194,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     })
   }
 
-  /** Scoped dynamic context name owned by the borrowing-plan notice helper. */
   const DELEGATION_CONTEXT_NAME = 'auto-slim:delegation-feedback'
 
   const FEEDBACK_MARKER = 'Auto Slim runtime feedback:'
@@ -247,7 +202,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   const ADVISORY_MARKER = 'Auto Slim runtime advisory:'
   const ADVISORY_REPEAT_MARKER = 'returned the same deterministic invalid result 3 consecutive times'
 
-  /** Whether model guidance recommends the independently verified slim_auto_delegate entry. */
   function verifiedSlimGuidanceSeen(prompt) {
     return typeof prompt === 'string'
       && /(?:verified[^\n]{0,100}\bslim_auto_delegate\b|\bslim_auto_delegate\b[^\n]{0,100}\bverified\b)/i.test(prompt)
@@ -263,8 +217,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const source = message !== null && typeof message === 'object' ? message.source : undefined
         if (source?.kind !== 'runtime-context' || source?.form !== 'snapshot') continue
         snapshotSeen = true
-        // Only the latest retained snapshot is current; older snapshots stay
-        // in conversation history and must not keep a cleared notice alive.
         nonEmpty = false
         sectionCount = 0
         combined = ''
@@ -291,7 +243,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     }
   }
 
-  /** Runtime-context snapshots observed for one session after an event cursor. */
   function delegationContextSnapshots(sessionId, sinceEventIndex = 0) {
     const result = []
     for (const entry of observed.events.slice(sinceEventIndex)) {
@@ -410,7 +361,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     return true
   }
 
-  /** Validate the real host-projected slim_auto_delegate schema passed to the model. */
   function checkSlimDelegateSchema(tool, label) {
     if (!expect(tool !== undefined && tool !== null && typeof tool === 'object',
       label + ': model host schema omitted slim_auto_delegate')) return
@@ -437,7 +387,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     }
   }
 
-  /** Validate the actual generated PTC SDK block for slim_auto_delegate. */
   function checkSlimDelegateSdk(systemText, label) {
     const match = systemText.match(/^  slim_auto_delegate: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
     const block = match?.[1] ?? ''
@@ -452,7 +401,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     }
   }
 
-  /** Validate the real host-projected root-only workspace status schema. */
   function checkWorkspaceStatusSchema(tool, label) {
     if (!expect(tool !== undefined && tool !== null && typeof tool === 'object',
       label + ': model host schema omitted slim_auto_workspace_status')) return
@@ -481,7 +429,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     }
   }
 
-  /** Validate the actual generated PTC SDK block for slim_auto_workspace_status. */
   function checkWorkspaceStatusSdk(systemText, label) {
     const match = systemText.match(/^  slim_auto_workspace_status: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
     const block = match?.[1] ?? ''
@@ -493,7 +440,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       label + ': PTC slim_auto_workspace_status SDK did not document literal relative paths: ' + JSON.stringify(block))
   }
 
-  /** Validate one real host workspace-status success while allowing honest worktree unavailability. */
   function checkWorkspaceStatusValue(host, label, requestedPaths) {
     if (!expect(host !== undefined && host.isError === false
       && host.value !== null && typeof host.value === 'object' && !Array.isArray(host.value),
@@ -562,7 +508,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     return value
   }
 
-  /** Require a model-visible, body-entered structured INVALID_ARGUMENT result. */
   function checkStructuredInvalid(sessionId, callId, field, label, options = {}) {
     const host = hostResultOf(sessionId, callId)
     const value = host?.value
@@ -585,10 +530,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     return value
   }
 
-  /**
-   * Common host/evidence checks for one real entered delegation call.
-   * layer is 'native' or 'ptc-inner'; resultState is 'returned' normally.
-   */
   function checkEnteredCall(sessionId, callId, rootCallId, layer, evSince, startSince, options = {}) {
     const records = evidenceFor(sessionId, callId, evSince)
     const observedEvents = evidenceOfType(records, 'entry.observed', { callId })
@@ -746,7 +687,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     expect(subagents !== undefined && typeof subagents.startActivation === 'function', 'ctx.subagents.startActivation is unavailable')
     expect(typeof ctx.tools?.guard === 'function', 'ctx.tools.guard is unavailable')
 
-    // Observers subscribed before any fixture agent is created.
     offSessionEvents = addTeardown(ctx.on('session/event', (session, event) => {
       observed.events.push({
         sessionId: session?.id ?? null,
@@ -791,12 +731,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       observed.results.push(record)
     }))
 
-    // One-call delayed-start wrapper around the real host subagent start.
     let delayedWrapper = null
 
-    // Official PTC root on one shared child scope. Only planned parent agents
-    // are bound to it (before the plugin's agent/created listener); native
-    // agents and delegated children keep their own host root behavior.
     ptcKey = { probe: 'delegation-entry-ptc-root', id }
     offPtcBind = addTeardown(ctx.on('agent/created', (payload) => {
       const agent = payload?.agent
@@ -857,7 +793,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     }
 
-    // Local in-memory adapter. No provider credential/network is needed.
     const ProbeAdapter = class DelegationEntryProbeAdapter extends api.LlmAdapter {
       async listModels(provider) {
         return [{ provider, id: MODEL, name: MODEL, description: 'delegation-entry isolated local mock' }]
@@ -903,8 +838,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           yield* handler.fn({ options, call, n, sessionId })
           return
         }
-        // Delegated child turn: deterministic final text keyed by a marker in
-        // its task prompt. A gate can deliberately hold one child running.
         for (const forbidden of forbiddenChildMarkers) {
           if (call.prompt.includes(forbidden)) unexpectedChildCalls.push({ sessionId, forbidden })
         }
@@ -937,7 +870,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       ? addTeardown(adapterHandle)
       : (typeof adapterHandle?.dispose === 'function' ? addTeardown(() => adapterHandle.dispose()) : undefined)
 
-    // ── 1. Native normal explicit spawn ────────────────────────────────
     await scenario('native-normal', async (details) => {
       const sessionId = 'de-entry-native-normal-' + id
       const handle = await createAgent(sessionId, 'native-normal')
@@ -992,7 +924,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 1b. Native slim_auto_delegate contract, normalization, refusals, advisory ──
     await scenario('native-slim-delegate', async (details) => {
       const sessionId = 'de-entry-native-slim-' + id
       const handle = await createAgent(sessionId, 'native-slim')
@@ -1186,10 +1117,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 2. Official PTC normal explicit spawn ──────────────────────────
     await scenario('ptc-normal', async (details) => {
       const sessionId = 'de-entry-ptc-normal-' + id
-      usePtcWrapper = true // Real run_code behind the same get/getAll-only shape as Super Code.
+      usePtcWrapper = true
       plannedPtc.add(sessionId)
       const handle = await createAgent(sessionId, 'ptc-normal')
       const parent = handle.agent
@@ -1279,7 +1209,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 2b. PTC slim_auto_delegate inner binding: schema, normalization, refusals, advisory ──
     await scenario('ptc-slim-delegate', async (details) => {
       const sessionId = 'de-entry-ptc-slim-' + id
       plannedPtc.add(sessionId)
@@ -1551,7 +1480,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 3. Native P2 historical placeholders then minimal correction ───
     await scenario('native-p2', async (details) => {
       const sessionId = 'de-entry-native-p2-' + id
       const handle = await createAgent(sessionId, 'native-p2')
@@ -1628,7 +1556,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 4. PTC P2 + multiple inner ids + caught host guard rejection ───
     await scenario('ptc-p2-multi-caught-guard', async (details) => {
       const sessionId = 'de-entry-ptc-p2-' + id
       plannedPtc.add(sessionId)
@@ -1653,8 +1580,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc p2: tools not PTC-only: ' + JSON.stringify(call.tools))
           state.outerCallId = 'de-ptc-p2-outer-' + randomUUID()
           const guardArgs = { role: 'explorer', intent: 'spawn', prompt: guardPrompt, description: guardDescription }
-          // AgentLoop sends the SDK in system message content, not a top-level
-          // system string. `call.prompt` JSON-escapes its line breaks.
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
           const binding = systemText.match(/^  orchestrator: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)?.[1] ?? ''
@@ -1731,9 +1656,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const guardResult = evidenceOfType(guardRecords, 'entry.result', { callId: guardId })
           expectCount(guardResult, 1, 'ptc p2 guarded entry.result')
           if (guardResult[0] !== undefined) {
-            // The plugin's closed structured-code whitelist cannot label an
-            // unstructured guard denial as blocked; the host proof stays in the
-            // session/tool result, never invented by the evidence channel.
             expect(guardResult[0].layer === 'ptc-inner' && guardResult[0].rootCallId === outerCallId,
               'ptc p2: guarded entry.result layer/root mismatch: ' + evidenceSummary(guardResult[0]))
             expect(guardResult[0].state === 'unknown',
@@ -1801,7 +1723,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 5. PTC effective binding missing (safe fixture on the official root) ──
     await scenario('ptc-missing-binding-fixture', async (details) => {
       const sessionId = 'de-entry-ptc-missing-' + id
       plannedPtc.add(sessionId)
@@ -1839,11 +1760,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             return names.includes('orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
         }, SETTLE_TIMEOUT_MS, 'ptc missing: initial orchestrator and slim_auto_delegate bindings')
-        // The host has no public per-binding withdrawal API. Keep the real
-        // official registry/root and remove the effective binding only for
-        // this fixture Agent in its public bindings view and program lookup.
-        // This drives the real SDK, program bindings, and classifier from one
-        // place while leaving every other Agent's bindings untouched.
         ptcRegistry.bindings = function (scope, toolStep) {
           const list = originalBindings.call(this, scope, toolStep)
           const scopeSession = scope?.session?.id
@@ -1911,7 +1827,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 6. PTC effective binding same-name conflict (safe fixture) ─────
     await scenario('ptc-conflict-binding-fixture', async (details) => {
       const sessionId = 'de-entry-ptc-conflict-' + id
       plannedPtc.add(sessionId)
@@ -1959,11 +1874,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             return names.includes('orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
         }, SETTLE_TIMEOUT_MS, 'ptc conflict: initial orchestrator and slim_auto_delegate bindings')
-        // Same safety boundary as the missing fixture: override only this
-        // fixture Agent's effective public binding view and program lookup in
-        // the real official PTC registry. The classifier's live and pinned
-        // views both resolve the foreign definition, as do the generated SDK
-        // and the actual PTC dispatch pipeline below.
         ptcRegistry.bindings = function (scope, toolStep) {
           const list = originalBindings.call(this, scope, toolStep)
           const scopeSession = scope?.session?.id
@@ -2034,7 +1944,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     })
 
 
-    // ── 6b. Guard-before-body refusal: owned native root ───────────────
     await scenario('guard-before-body-native', async (details) => {
       const sessionId = 'de-entry-guard-native-' + id
       const handle = await createAgent(sessionId, 'guard-native')
@@ -2125,7 +2034,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 6c. Guard-before-body refusal: official PTC inner binding ──────
     await scenario('guard-before-body-ptc', async (details) => {
       const sessionId = 'de-entry-guard-ptc-' + id
       plannedPtc.add(sessionId)
@@ -2228,7 +2136,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 6d. Plain guard fault: unclassified, original result preserved ─
     await scenario('plain-guard-fault-unclassified', async (details) => {
       const sessionId = 'de-entry-guard-fault-' + id
       const handle = await createAgent(sessionId, 'guard-fault')
@@ -2320,7 +2227,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 6e. Repeat identical deterministic invalid calls: advisory at 3 ─
     await scenario('repeated-invalid-advisory', async (details) => {
       const sessionId = 'de-entry-repeat-' + id
       const handle = await createAgent(sessionId, 'repeat-invalid')
@@ -2456,7 +2362,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 7. Held declared tool snapshot + tools change + running task ──
     await scenario('stale-snapshot-running-task', async (details) => {
       const sessionId = 'de-entry-stale-' + id
       const handle = await createAgent(sessionId, 'stale-snapshot')
@@ -2490,8 +2395,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           return
         }
         if (n === 1) {
-          // This model step started before config changes: capture the exact
-          // declared root entries the host's AgentLoop admitted for it.
           const tools = getAgentTools(parent)
           const step = ToolStep.capture(tools, parent)
           state.step2SnapshotDeclarations = step.declarations.map(tool => tool.name)
@@ -2544,7 +2447,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const runningAfterDisable = progressAfterDisable.find(item => item.stage === 'running')
         expect(runningAfterDisable !== undefined, 'stale: running task disappeared after tool surface change')
         const taskEvidenceBeforeStale = observed.evidence.slice(evIndex).filter(record => record.taskId === state.taskId)
-        // Release the held model step so it executes its stale orchestrator call.
         state.step2Release.resolve()
         await waitFor(() => h.calls >= 3, FLOW_TIMEOUT_MS, 'stale: following model step after stale result')
         await idle(parent)
@@ -2590,8 +2492,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         details.childStatusAfterStale = childAfterStale
         details.progressStageAfterStale = afterStaleProgress.find(item => item.stage === 'running')?.stage ?? null
         details.toolChangesAfterDisable = settledChangeCount - beforeChangeCount
-        // Release the held child, let its settlement arrive, then re-enable and
-        // verify a new model step resolves the restored entry without replay.
         childGate.resolve()
         await waitFor(() => observed.ends.some(info => info.parentSessionId === sessionId && info.id === state.childId),
           SETTLE_TIMEOUT_MS, 'stale: held child end after release').catch(() => {})
@@ -2629,13 +2529,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         childGate.resolve()
         state.step2Release.resolve()
         if (settings !== null && settings !== undefined && typeof settings.setSession === 'function') {
-          try { settings.setSession(sessionId, { enabled: true }) } catch { /* session may be leaving */ }
+          try { settings.setSession(sessionId, { enabled: true }) } catch {  }
         }
         await disposeHandle(handles.find(entry => entry.handle === handle))
       }
     })
 
-    // ── 8. Delayed real start using existing P3 evidence ────────────────
     await scenario('delayed-start', async (details) => {
       const sessionId = 'de-entry-delay-' + id
       const handle = await createAgent(sessionId, 'delayed-start')
@@ -2755,7 +2654,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 9. Native workspace status: real schema, metadata, aggressive gate ──
     await scenario('native-workspace-status', async (details) => {
       const sessionId = 'de-entry-native-workspace-status-' + id
       const fixtureDir = 'delegation-entry-workspace-status-' + id
@@ -3016,7 +2914,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 10. Official PTC run_code SDK: read-only workspace status ───────
     await scenario('ptc-workspace-status', async (details) => {
       const sessionId = 'de-entry-ptc-workspace-status-' + id
       const fixtureDir = 'delegation-entry-ptc-workspace-status-' + id

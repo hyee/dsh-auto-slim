@@ -1,39 +1,3 @@
-/**
- * Probe real model routing through a booted DSH 0.3.0-rc.4 profile.
- *
- * `probeRoute(ctx, hostRequire)` runs inside the isolated smoke child after
- * `runProfile()` returns the real host context. It creates one real Session
- * and Agent, registers an in-memory mock LLM adapter for a private provider,
- * and keeps every model call local: an outermost `llm/stream` guard admits
- * only this probe's marked, tool-free Agent requests.
- *
- * Four turns compare model/selection, request/header, llm/stream evidence,
- * the Session log, and the mock adapter's request:
- *
- *   1. probe-a@low   2. probe-a@high
- *   3. probe-b (omitted effort, adapter default medium)
- *   4. probe-b@max (same model, explicit maximum)
- *
- * `selectRoute()` must then reject probe-a@max without evidence, selection
- * event, request, or adapter side effects. Finally, real-Agent concurrency is
- * checked without installing an `agent/request` listener:
- *
- *   - A manual `agent.model.select()` during `selectRoute()` validation makes
- *     the old validation reject `SELECTION_STALE`, leaves the manual value in
- *     force, and produces no adapter request.
- *   - An ABA manual selection (away and back to the same route) must still
- *     reject the paused validation through the Session event before release.
- *   - A manual selection after a step fixed its route does not rewrite that
- *     step and takes effect on the next step.
- *
- * The coordinator under test is the loaded plugin's own exported
- * `selectRoute()`, read from its loader entry, so this probe calls the same
- * module instance that registers the `auto-slim/evidence` observers.
- * The stage-4 default mainEffort is dynamic; the probe forces `follow` for
- * its fixed-route turns and restores the caller's value in finally.
- *
- * The returned JSON report carries `pass`, `failures`, and per-phase evidence.
- */
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 
@@ -62,10 +26,6 @@ const DISPOSE_TIMEOUT_MS = 5_000
 const MAX_BLOCKED_SAMPLES = 5
 const GUARD_CHECK_PROVIDER = 'probe-guard-check'
 const GUARD_CHECK_MODEL = 'probe-guard-check-model'
-// The shared auto-slim/evidence channel also carries entry.* diagnostics (for
-// example an unbound entry.surface while a request header is assembled). The
-// probe asserts only these route facts, so keep just those records in
-// emission order; their count and timing are what the route checks inspect.
 const ROUTE_EVIDENCE_EVENTS = new Set(['model/selection', 'request/header', 'llm/stream'])
 
 function errorMessage(error) {
@@ -74,7 +34,6 @@ function errorMessage(error) {
   return typeof error.message === 'string' ? `${code}${error.message}` : String(error)
 }
 
-/** Keep only the public route fields a route source can supply. */
 function projectRoute(source) {
   if (source === null || typeof source !== 'object') return undefined
   const { provider, model, reasoningEffort } = source
@@ -123,7 +82,6 @@ async function withTimeout(promise, milliseconds, label) {
   }
 }
 
-/** Hold the mock adapter's stream open, keeping one step in flight. */
 function createStreamGate() {
   const entered = Promise.withResolvers()
   const resume = Promise.withResolvers()
@@ -135,11 +93,6 @@ function createStreamGate() {
   }
 }
 
-/**
- * Pause `selectRoute()` inside its own `resolveCallConfig()` call. The wrapper
- * drops the validation signal: after release the old candidate would succeed
- * on its own, so only the stale-selection check can reject it.
- */
 function pausableLlm(llm) {
   const entered = Promise.withResolvers()
   const resume = Promise.withResolvers()
@@ -157,7 +110,6 @@ function pausableLlm(llm) {
   }
 }
 
-/** A terminal failure stream: the request never reaches an adapter or network. */
 function blockedStream(reason, options) {
   const provider = typeof options?.provider === 'string' ? options.provider : 'unknown'
   const model = typeof options?.model === 'string' ? options.model : 'unknown'
@@ -237,8 +189,6 @@ export async function probeRoute(ctx, hostRequire) {
   if (ctx.loader === undefined || ctx.loader === null || typeof ctx.loader.entries !== 'function') {
     throw new TypeError('probeRoute: ctx.loader.entries() is required to read the loaded auto-slim plugin')
   }
-  // Take the coordinator from the same loaded module that owns the observers;
-  // a second import of lib/select-route.js would be a different module instance.
   const pluginEntry = [...ctx.loader.entries()].find(entry => entry.options?.id === 'auto-slim')
   const selectRoute = pluginEntry?.moduleNamespace?.selectRoute
   if (typeof selectRoute !== 'function') {
@@ -294,9 +244,6 @@ export async function probeRoute(ctx, hostRequire) {
       throw new Error('ctx.agents with create() is unavailable; the Agent loop is not mounted')
     }
 
-    // The stage-4 default mainEffort is dynamic. Keep this route probe's
-    // fixed explicit/default effort assertions by forcing follow for its real
-    // turns, then restore the caller's value in finally.
     const getConfigStore = pluginEntry?.moduleNamespace?.getConfigStore
     if (typeof getConfigStore !== 'function') {
       throw new Error('probeRoute: the loaded auto-slim plugin does not export getConfigStore()')
@@ -314,9 +261,6 @@ export async function probeRoute(ctx, hostRequire) {
     check(pluginEntry.fiber?.uid === pluginFiberUid, 'probe-route: mainEffort update remounted the plugin')
     check(getConfigStore(pluginEntry.fiber.ctx) === configStore, 'probe-route: mainEffort update replaced the config store')
 
-    // Outermost guard: only this probe's tool-free main turns may reach an
-    // adapter. Every real provider route and every auxiliary call is refused
-    // here, before any downstream listener or provider can observe it.
     offGuard = ctx.on('llm/stream', (options, next) => {
       const provider = typeof options?.provider === 'string' ? options.provider : ''
       const hasPurpose = typeof options?.purpose === 'string' && options.purpose.length > 0
@@ -396,14 +340,11 @@ export async function probeRoute(ctx, hostRequire) {
       return { paused, attempt: settle(selectRoute({ agent, llm: paused.llm, selection })) }
     }
 
-    // Pin the title so the base profile does not schedule an auxiliary title
-    // request. If the service is absent, no automatic title provider exists.
     const sessionTitle = serviceOf(ctx, 'sessionTitle')
     if (typeof sessionTitle?.rename === 'function') {
       try { sessionTitle.rename(session, 'probe route'); titlePinned = true } catch (error) { failures.push(`probe-route: could not pin the session title: ${errorMessage(error)}`) }
     }
 
-    // Confirm the route contract before any turn is driven.
     for (const model of [MODEL_A, MODEL_B]) {
       try {
         preflight.catalog[model] = await llm.isModelInCatalog(MOCK_PROVIDER, model)
@@ -490,7 +431,6 @@ export async function probeRoute(ctx, hostRequire) {
     expectRoute(afterUnsupported.current, expectedOldRoute, 'probe-a@max rejection left agent.model.current()')
     expectRoute(afterUnsupported.header, expectedOldRoute, 'probe-a@max rejection left the Session header')
 
-    // A manual host selection during validation must win over the old check.
     const candidate = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'high' }
     const manualSelection = { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'high' }
     const raceBaseline = snapshot()
@@ -527,9 +467,6 @@ export async function probeRoute(ctx, hostRequire) {
     expectRoute(afterRace.current, manualSelection, 'stale selection agent.model.current()')
     expectRoute(afterRace.header, expectedOldRoute, 'stale selection Session header')
 
-    // ABA: a manual selection away from and back to the current value must
-    // still reject the paused validation through the Session event, before
-    // the wrapper is released; a late write cannot resurrect stale intent.
     const abaBaseline = snapshot()
     const abaInitial = abaBaseline.current
     expectRoute(abaBaseline.current, manualSelection, 'ABA selection baseline current')
@@ -555,7 +492,6 @@ export async function probeRoute(ctx, hostRequire) {
     try {
       await withTimeout(abaAttempt, RACE_TIMEOUT_MS, 'ABA validation after release')
     } catch {
-      // The pre-release timeout above already records that the rejection was late.
     }
     const afterAba = snapshot()
     const abaRecords = evidence.slice(abaBaseline.evidence)
@@ -582,8 +518,6 @@ export async function probeRoute(ctx, hostRequire) {
     expectRoute(afterAba.current, abaInitial, 'ABA selection agent.model.current()')
     expectRoute(afterAba.header, expectedOldRoute, 'ABA selection Session header')
 
-    // A step that already fixed its route keeps it; the manual selection made
-    // while it runs applies to the next step. No agent/request rewrite.
     const inFlightRoute = snapshot().current
     const laterSelection = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }
     const inFlightGate = createStreamGate()
@@ -632,8 +566,6 @@ export async function probeRoute(ctx, hostRequire) {
       },
     }
 
-    // Prove the outer guard is live without risking a real provider: this
-    // route has no adapter, so even a broken guard can only fail locally.
     let guardFinish
     let guardError
     try {
@@ -657,8 +589,6 @@ export async function probeRoute(ctx, hostRequire) {
   } catch (error) {
     failures.push(`probe-route: ${errorMessage(error)}`)
   } finally {
-    // Release any paused mock stream before disposing the Agent so cleanup
-    // cannot wait on a gate that no longer has a waiter.
     for (const gate of gates) gate.release()
     if (agentHandle !== undefined) {
       try {

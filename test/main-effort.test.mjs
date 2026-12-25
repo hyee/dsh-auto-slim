@@ -1,8 +1,3 @@
-// Unit tests for lib/main-effort.js.
-//
-// These tests use independent fake host/agent/llm/config-store surfaces. They
-// do not touch a real DSH runtime or the network. resolveEffort is injected so
-// these tests stay stable while lib/effort.js grows stage-2 dynamic judgment.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mountMainEffort } from '../lib/main-effort.js'
@@ -124,7 +119,6 @@ function createSessionStore(initial = {}, { manualFollow = true } = {}) {
     },
     write(sessionId, patch) {
       const next = { ...(overrides.get(sessionId) ?? {}), ...patch }
-      // Match the real session store: an explicit enable starts dynamic Auto.
       if (patch.enabled === true && patch.mainEffort === undefined) next.mainEffort = 'dynamic'
       overrides.set(sessionId, next)
       if (patch.mainEffort !== undefined || patch.enabled === true) manualSessions.delete(sessionId)
@@ -709,7 +703,6 @@ test('a cancelled turn keeps held follow-ups when the host kept its inbox', asyn
   const resolver = createResolver(options => selectionFromRoute(options, 'max'))
   const dispose = mount(host, store, { resolveEffort: resolver })
   host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
-  // Simulate keepInbox: the host inbox still holds pending input after the stop.
   fixture.agent.inbox = { nextTurn: [userMessage('kept in host')], nextStep: [] }
 
   fixture.agent.followup(userMessage('held follow-up'))
@@ -750,8 +743,6 @@ test('dynamic Auto is not cut off before its own timeout fallback can settle', a
   host.ctx.llm = createLlm()
   const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 100 } })
   const fixture = createAgent(host)
-  // The effort module may resolve a configured fallback slightly after its
-  // internal timeout; this controller's safety bound must not pre-empt it.
   const resolver = createResolver(options => new Promise((resolve) => {
     setTimeout(() => resolve(selectionFromRoute(options, 'high')), 125)
   }))
@@ -1153,7 +1144,6 @@ test('a session-menu change during the synchronous model.select commit is not re
   const originalSelect = fixture.agent.model.select
   fixture.agent.model.select = function selectAtBoundary(next) {
     const result = originalSelect.call(this, next)
-    // A menu write racing exactly with the committed selection.
     store.write('session-a', { mainEffort: 'low' })
     return result
   }
@@ -1310,7 +1300,6 @@ test('session manual takeover survives tuning and global defaults until this ses
   fixture.agent.model.select(manual)
   assert.deepEqual(store.manualCalls(), ['session-a'])
 
-  // Global parameter tuning and default changes are not a session takeover.
   store.setGlobal({ auto: { mode: 'model', judgeModel: 'model', timeoutMs: 7000, failure: 'default' } })
   store.setGlobal({ enabled: false, mainEffort: 'max' })
   store.setGlobal({ enabled: true, mainEffort: 'dynamic' })
@@ -1321,7 +1310,6 @@ test('session manual takeover survives tuning and global defaults until this ses
   assert.deepEqual(fixture.selections, [manual])
   assert.deepEqual(store.manualCalls(), ['session-a'])
 
-  // Explicitly choosing a manual level in this session takes effect at once.
   store.write('session-a', { mainEffort: 'max' })
   fixture.agent.followup(userMessage('explicit max'))
   await until(() => fixture.delivered.length === 2, 'explicit session max was not applied')
@@ -1332,7 +1320,6 @@ test('session manual takeover survives tuning and global defaults until this ses
     reasoningEffort: 'max',
   })
 
-  // Take over again, then switch this session off and on to restore Auto.
   fixture.agent.model.select(manual)
   assert.equal(store.manualCalls().length, 2)
   store.write('session-a', { enabled: false })
@@ -1710,8 +1697,6 @@ test('an external host selection stops only that Agent and re-enabling clears it
     reasoningEffort: 'high',
   }])
 
-  // A manual takeover leaves the switch itself on; turning it off and on is
-  // the explicit re-enable that clears the stopped state for this session.
   store.write('session-a', { enabled: false })
   store.write('session-a', { enabled: true })
   a.agent.followup(userMessage('A3'))
@@ -1941,7 +1926,6 @@ test('request-time effort revalidation marks failures visible and never selects 
     reasoningEffort: 'auto',
   }])
 
-  // A model switch re-validates before the next request and surfaces failure.
   unsupported = true
   fixture.agent.followup(userMessage('after model switch'))
   await until(() => fixture.delivered.length === 2, 'the failed message was not delivered')
@@ -2588,7 +2572,6 @@ test('task-card updates run once at a completed turn end only with model mode an
   await waitFor(() => cards.length === 1, 'the task-card update was not started')
   const call = cards[0]
   assert.equal(call.llm, llm)
-  // Pass the task target route; updateTaskCard itself resolves config.auto.judgeModel.
   assert.deepEqual(call.route, { provider: 'provider-a', model: 'model-a' })
   assert.equal(call.config, store.get())
   assert.equal(call.previousCard, undefined)
@@ -3011,4 +2994,40 @@ test("main Auto binds only delivered dynamic work and keeps retry evidence on it
   agent.followup(userMessage("new manual request"))
   start("manual", 4)
   assert.deepEqual(tracker.report(agent.session.id), report)
+})
+
+test('main Auto ignores a start from a different Agent object with the same session id', async t => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic' })
+  const fixture = createAgent(host, { sessionId: 'session-shared' })
+  const { agent } = fixture
+  const tracker = createAutoDecisionTracker(host.ctx)
+  t.after(tracker.dispose)
+  t.after(mount(host, store, {
+    autoUsage: tracker,
+    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, 'high'), reasonCode: 'local' })),
+  }))
+  host.emit('agent/created', { agent })
+  const requestHeader = () => ({ config: agent.model.current() })
+  agent.session.requestHeader = requestHeader
+  const start = (target, attemptId, turn) => host.emit('agent/assistant-stream', {
+    agent: target, frame: { type: 'start', turn, step: 1, attemptId },
+  })
+
+  agent.followup(userMessage('Analyze the slow application'))
+  await until(() => fixture.delivered.length === 1)
+  start(agent, 'actual', 1)
+  const bound = tracker.report(agent.session.id)
+  assert.deepEqual(bound.recentRequests.map(row => row.attemptId), ['actual'])
+
+  const other = { id: 'session-shared', session: { id: 'session-shared', requestHeader } }
+  start(other, 'other-agent', 2)
+  assert.deepEqual(tracker.report(agent.session.id), bound,
+    'a different Agent object sharing the session id must not consume the binding')
+
+  start(agent, 'actual-again', 2)
+  const report = tracker.report(agent.session.id)
+  assert.deepEqual(report.recentRequests.map(row => row.attemptId), ['actual', 'actual-again'])
+  assert.deepEqual([report.logicalTasks, report.applied, report.requests], [1, 1, 2])
 })

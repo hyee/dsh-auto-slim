@@ -1,12 +1,9 @@
-// Standalone, browser-safe settings draft logic. The Classic build embeds this
-// self-contained factory; do not add imports or depend on its outer scope.
 export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
   const list = value => Array.isArray(value) ? value : []
   const copyJson = value => JSON.parse(JSON.stringify(value))
   const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
   const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-  // Only project editable fields. Older snapshots can omit the newer groups.
   function draftOf(raw) {
     const schemes = copyJson(list(raw.schemes))
     if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
@@ -34,7 +31,6 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     if (value === null || typeof value !== 'object') return false
     const proto = Object.getPrototypeOf(value)
     if (Array.isArray(value)) return Array.isArray(proto)
-    // Plain records may come from the host or an isolated client realm.
     return proto === null || (Object.getPrototypeOf(proto) === null &&
       Object.getOwnPropertyDescriptor(proto, 'constructor')?.value?.name === 'Object')
   }
@@ -47,8 +43,6 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     return keys.length === others.length && keys.every((key, i) => key === others[i] && sameValue(a[key], b[key]))
   }
 
-  // Updaters are pure. Copy one parent per path segment, and only compare
-  // the replaced value or ancestors on the way back to an unmodified branch.
   function replaceAt(current, base, path, offset, update) {
     if (offset === path.length) {
       const next = typeof update === 'function' ? update(current) : update
@@ -58,8 +52,6 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     const key = path[offset]
     if (!isContainer(current)) return current
     const array = Array.isArray(current), owns = Object.hasOwn(current, key)
-    // A legacy record can lack a leaf (e.g. a preset name), but never
-    // synthesize missing parent branches or sparse array entries.
     if (!owns && (array || offset + 1 !== path.length)) return current
     const previous = owns ? current[key] : undefined
     const original = isContainer(base) && Object.hasOwn(base, key) ? base[key] : undefined
@@ -114,8 +106,6 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
       let { specialists } = scheme
       for (const role of roles) {
         const assignment = specialists[role]
-        // Preserve untouched legacy roles as stored, including omitted fields.
-        // Missing roles get defaults on the next schemes write, not on load.
         const next = original?.[role] && sameValue(assignment, before?.[role]) ? original[role] :
           assignment.externalTools === 'all' ? assignment : { ...assignment, externalTools: cleanIds(assignment.externalTools) }
         if (assignment === next) continue
@@ -128,11 +118,9 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
 
   function operations(base, draft, dirty, stored) {
     const changes = []
-    // Keep the existing top-level operation order and payload shape.
     for (const field of Object.keys(base)) {
       if (!dirty.has(field)) continue
       let value = draft[field]
-      // Do not materialize an implicit opt-out when editing another Auto setting on older hosts.
       if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) {
         const { taskCard, ...withoutTaskCard } = value
         value = withoutTaskCard
@@ -140,7 +128,6 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
       if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
       if (field === 'schemes') value = schemesForSave(base, value, stored)
       assertJson(value)
-      // ConfigForm.mutate owns a copy when it queues these operations.
       changes.push({ op: 'set', path: [field], value })
     }
     return changes

@@ -1,7 +1,3 @@
-// Unit/integration tests for lib/usage-api.js: fake fetch-route registration,
-// query validation, error sanitization, refresh and request-signal forwarding,
-// abort cancellation into a real tracker, root-failure short codes, no-store
-// headers, and disposal. They touch no network, host, or real session data.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -261,7 +257,6 @@ test('a client abort reaches a real tracker report and leaves no partial usage',
   assert.equal(abortedText.includes('session-abort'), false)
   assert.equal(abortedText.includes('aborted'), false)
 
-  // The aborted read did not advance the cursor or fold its events.
   const report = await tracker.report('session-abort')
   assert.equal(report.totals.totalTokens, 2)
   assert.equal(report.totals.calls, 1)

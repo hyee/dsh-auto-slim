@@ -1,9 +1,3 @@
-// Unit tests for lib/auto.js (stage-2 dynamic effort).
-//
-// These use fake LLM services only. They cover config defaults, local rules,
-// judge route resolution, strict judge output parsing, timeout/cancellation,
-// usage reporting, failure fallbacks, and the bounded parent-scoped decision
-// cache.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -686,7 +680,7 @@ test('a judge timeout aborts the call, falls back with a reason, and caches the 
   assert.match(first.reason, /timed out after 100 ms/)
   assert.equal(prepareCount, 1)
   assert.equal(prepareSignal.aborted, true)
-  assert.equal(judged.length, 0) // The prepared stream never began.
+  assert.equal(judged.length, 0)
   assert.equal(Date.now() - started < 5000, true)
 
   const secondJudged = []
@@ -750,7 +744,7 @@ test('caller cancellation aborts the judge, propagates, and the consumed task is
     return true
   })
   assert.equal(firstSignal.aborted, true)
-  assert.equal(judged.length, 0) // The prepared stream never began.
+  assert.equal(judged.length, 0)
 
   const second = await resolveDynamicEffort(base)
   assert.equal(second.effort, undefined)
@@ -940,8 +934,6 @@ test('the ledger-less consumed set is bounded and refuses new judgements instead
   assert.match(overflow.reason, /reached its capacity/i)
   assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
 
-  // The first key is no longer in the 64-entry outcome cache, but its consumed
-  // marker prevents a second judge call and the configured policy is still honored.
   const first = await run('consumed-0')
   assert.equal(first.effort, undefined)
   assert.match(first.reason, /already attempted/i)

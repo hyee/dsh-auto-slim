@@ -1,11 +1,3 @@
-// Execution-level tests for lib/council.js.
-//
-// These cover the public `council.execute()` entry: bounded, event-driven
-// admission waits, per-seat task/attempt identity, preserved attempt raw
-// output, diagnostics, synthesis input limits, and the real task ledger.
-// Fake host services simulate subagent capacity and lifecycle events; the real
-// in-memory task registry and real task-ledger module are used. No DSH host,
-// real child, network, or real model is started.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
@@ -14,6 +6,24 @@ import { createTaskRegistry } from '../lib/task-registry.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 
 const CWD = '/repo'
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function withTimeout(promise, label, milliseconds = 2000) {
+  let timer
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: timed out after ${milliseconds} ms`)), milliseconds)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
 
 function seat(overrides = {}) {
   return { enabled: true, model: 'inherit', effort: 'default', prompt: '', ...overrides }
@@ -65,9 +75,6 @@ function sameSelection(left, right) {
     && (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null)
 }
 
-// Give a fake parent Agent the live shape used by the synthesis-effort
-// controller: mutable AgentModel with durable model/selection events and a
-// running turn status.
 function makeRunnable(env, options = {}) {
   const selection = options.selection ?? { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
   const parent = env.parent
@@ -382,6 +389,8 @@ function createEnvironment({
   collectEvents = false,
   onProgress,
   trackAuto = false,
+  autoUsage = undefined,
+  councilOptions = undefined,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const snapshot = config ?? councilSnapshot()
@@ -413,9 +422,10 @@ function createEnvironment({
   if (typeof wrapLedger === 'function' && activeLedger !== undefined) {
     activeLedger = wrapLedger(activeLedger)
   }
-  const autoUsage = trackAuto ? createAutoDecisionTracker(ctx, { coverage: ['council'] }) : undefined
+  const tracker = autoUsage ?? (trackAuto ? createAutoDecisionTracker(ctx, { coverage: ['council'] }) : undefined)
   const council = createCouncil(ctx, baseStore, registry, {
-    ...(autoUsage === undefined ? {} : { autoUsage }),
+    ...(councilOptions ?? {}),
+    ...(tracker === undefined ? {} : { autoUsage: tracker }),
     ...(onJudge === undefined ? {} : { onJudge }),
     ...(onRole === undefined ? {} : { onRole }),
     ...(recordEvent === undefined ? {} : { recordEvent }),
@@ -435,13 +445,102 @@ function createEnvironment({
     events,
     ctx,
     council,
-    autoUsage,
+    autoUsage: tracker,
     ledger: activeLedger,
     diagnostics,
   }
 }
 
-// ── bounded, event-driven admission ────────────────────────────────────────
+function createPendingCancellationEnvironment() {
+  const started = deferred()
+  const terminal = deferred()
+  const teardown = deferred()
+  const records = { begins: [], observes: [] }
+  const control = {
+    started,
+    terminal,
+    teardown,
+    records,
+    captured: undefined,
+    childId: undefined,
+    disposeCalls: 0,
+  }
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    createLedger: true,
+    collectEvents: true,
+    wrapLedger: real => captureLedger(real, records),
+    councilOptions: { cancelGraceMs: 20 },
+    host: {
+      start(spec, tools) {
+        if (!spec.prompt[0].text.includes('Council seat alpha')) {
+          return settledActivation(spec.childId, 'BETA OK')
+        }
+        control.childId = spec.childId
+        control.captured = tools
+        tools.manual()
+        tools.startEvent()
+        control.started.resolve()
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          dispose() {
+            control.disposeCalls += 1
+            return teardown.promise
+          },
+        }
+      },
+    },
+  })
+  return { env, control }
+}
+
+function createAutoUsageStub() {
+  const calls = { trigger: [], noteDecision: [], bindSession: [], markIncomplete: [] }
+  const bindings = new Map()
+  return {
+    api: {
+      trigger(info) {
+        calls.trigger.push({ ...info })
+      },
+      noteDecision(info) {
+        calls.noteDecision.push({ ...info })
+      },
+      bindSession(requestSessionId, info) {
+        calls.bindSession.push({ requestSessionId, ...info })
+        const binding = { ...info, released: false, previous: bindings.get(requestSessionId) }
+        bindings.set(requestSessionId, binding)
+        return () => {
+          binding.released = true
+          if (bindings.get(requestSessionId) !== binding) return
+          let previous = binding.previous
+          while (previous?.released) previous = previous.previous
+          if (previous === undefined) bindings.delete(requestSessionId)
+          else bindings.set(requestSessionId, previous)
+        }
+      },
+      markIncomplete(sessionId) {
+        calls.markIncomplete.push(sessionId)
+      },
+    },
+    calls,
+    active(requestSessionId) {
+      const binding = bindings.get(requestSessionId)
+      return binding === undefined ? undefined : {
+        sessionId: binding.sessionId,
+        taskId: binding.taskId,
+        scope: binding.scope,
+        phase: binding.phase,
+        reason: binding.reason,
+        selection: binding.selection,
+      }
+    },
+  }
+}
+
 
 test('admission wait is bounded: an occupied tree yields explicit start failures without retry or synthesis', async () => {
   const env = createEnvironment({
@@ -593,8 +692,6 @@ test('a seat whose retry is never admitted keeps its failed attempt and blocks s
       start(spec) {
         const text = spec.prompt[0].text
         if (text.includes('Council seat alpha')) {
-          // First alpha child fails quickly, then beta takes the only slot and
-          // runs past alpha's admission deadline.
           return delayedActivation(spec.childId, 'ALPHA FIRST RAW', 5, 'error')
         }
         if (text.includes('Council seat beta')) {
@@ -706,7 +803,6 @@ test('the default admission wait is large and invalid values fail before any chi
   assert.equal(invalid.registry.calls.reserve.length, 0)
 })
 
-// ── attempt history and identity ───────────────────────────────────────────
 
 test('each attempt keeps its raw output and failure state in the tool result and synthesis input', async () => {
   let alphaCalls = 0
@@ -853,7 +949,6 @@ test('diagnostics record verified lifecycle evidence with stable identity and ne
   assert.equal(env.diagnostics.some(event => 'message' in event || 'text' in event), false)
 })
 
-// ── synthesis input limit ──────────────────────────────────────────────────
 
 test('an over-limit synthesis input is refused explicitly and never truncated', async () => {
   const start = spec => {
@@ -919,7 +1014,6 @@ test('an over-limit synthesis input is refused explicitly and never truncated', 
   assert.equal(completed.text, 'SYNTHESIS')
 })
 
-// ── task ledger and shared main-task budget ────────────────────────────────
 
 test('a real task ledger owns seat and synthesizer attempt ids and emits no duplicate lifecycle evidence', async () => {
   let alphaCalls = 0
@@ -1032,8 +1126,6 @@ test('a real ledger permits one retry after a pre-dispatch failure and records b
     const recordedAlpha = env.diagnostics.filter(event =>
       event.type === 'task.recorded' && event.taskId === alpha.taskId)
     assert.deepEqual(recordedAlpha.map(event => event.attemptId), ['a1', 'a2'])
-    // Pre-dispatch failures never fabricate child start/terminal evidence:
-    // the ledger records them as gated dispositions only.
     const gatedAlpha = env.diagnostics.filter(event =>
       event.type === 'dispatch.gated' && event.taskId === alpha.taskId)
     assert.deepEqual(gatedAlpha.map(event => [event.attemptId, event.reason]), [
@@ -1204,7 +1296,107 @@ test('main synthesis reuses the main task id and its ledger judge budget across 
   }
 })
 
-// ── replay fencing for one stable call identity ────────────────────────────
+test('main synthesis passes Auto telemetry through council execution and restores the earlier main Auto binding', async () => {
+  const mainTasks = new WeakMap()
+  const auto = createAutoUsageStub()
+  const snapshot = councilSnapshot({
+    useMain: true,
+    synthesizer: null,
+    mainEffort: 'dynamic',
+    seats: { gamma: seat({ enabled: false }) },
+    auto: { mode: 'local' },
+  })
+  const env = createEnvironment({
+    config: snapshot,
+    mainTasks,
+    autoUsage: auto.api,
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, spec.prompt[0].text.includes('Council seat') ? 'SEAT OK' : 'unused')
+      },
+    },
+  })
+  const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' } })
+  mainTasks.set(env.parent, 'main-task-1')
+  const owner = env.parent.session.id
+  const mainSelection = { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
+  auto.api.trigger({ sessionId: owner, taskId: 'main-task-1', scope: 'main' })
+  auto.api.noteDecision({ sessionId: owner, taskId: 'main-task-1', scope: 'main', reason: 'judge', selection: mainSelection })
+  const stopMain = auto.api.bindSession(owner, {
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    reason: 'judge',
+    selection: mainSelection,
+  })
+  const mainCalls = {
+    trigger: auto.calls.trigger.length,
+    noteDecision: auto.calls.noteDecision.length,
+    bindSession: auto.calls.bindSession.length,
+  }
+
+  const result = await env.council.execute(env.parent, { question: 'Architecture redesign synthesis' })
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(result.synthesisEffort.selection.reasoningEffort, 'max')
+  assert.equal(runnable.current.reasoningEffort, 'max')
+  assert.equal(env.host.starts.length, 2, 'main synthesis starts no extra child request')
+  assert.equal(env.llm.calls.prepareCall.length, 0, 'local dynamic resolution starts no judge request')
+  assert.deepEqual(auto.calls.trigger.slice(mainCalls.trigger), [{
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    phase: 'synthesis',
+  }])
+  assert.deepEqual(auto.calls.noteDecision.slice(mainCalls.noteDecision), [{
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    phase: 'synthesis',
+    reason: 'local',
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
+  }])
+  assert.deepEqual(auto.calls.bindSession.slice(mainCalls.bindSession), [{
+    requestSessionId: owner,
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    phase: 'synthesis',
+    reason: 'local',
+    agent: env.parent,
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
+  }])
+  assert.deepEqual(auto.active(owner), {
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    phase: 'synthesis',
+    reason: 'local',
+    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
+  })
+  const logicalIds = new Set([
+    ...auto.calls.trigger,
+    ...auto.calls.noteDecision,
+    ...auto.calls.bindSession,
+  ].map(entry => entry.taskId))
+  assert.deepEqual([...logicalIds], ['main-task-1'])
+  assert.equal(auto.calls.markIncomplete.length, 0)
+  assert.equal(auto.calls.bindSession.length, mainCalls.bindSession + 1)
+
+  runnable.turnStopping()
+  assert.equal(runnable.current.reasoningEffort, 'low')
+  assert.deepEqual(auto.active(owner), {
+    sessionId: owner,
+    taskId: 'main-task-1',
+    scope: 'main',
+    phase: undefined,
+    reason: 'judge',
+    selection: mainSelection,
+  })
+  stopMain()
+  assert.equal(auto.active(owner), undefined)
+  assert.equal(env.events.total(), 0)
+})
+
 
 test('replaying a recorded council call with the same callId neither restarts seats nor synthesizes again', async () => {
   const env = createEnvironment({
@@ -1246,7 +1438,6 @@ test('replaying a recorded council call with the same callId neither restarts se
       1,
     )
 
-    // A different callId under the same rootCallId is a new meeting.
     const fresh = await env.council.execute(env.parent, { question: 'replay question' }, undefined, {
       callId: 'call-B',
       rootCallId: 'root-1',
@@ -1419,7 +1610,6 @@ test('a call that never admitted a seat still fences its callId against replay',
   }
 })
 
-// ── real start followed by a rejected startActivation ──────────────────────
 
 test('a start rejection after a real start is unreconciled, never retried and never synthesized', async () => {
   const scenarios = [
@@ -1479,7 +1669,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       assert.equal(typeof alpha.childId, 'string', variant)
       assert.equal(beta.status, 'completed', variant)
 
-      // No retry of the ambiguous start and no synthesis.
       assert.equal(
         env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length,
         1,
@@ -1491,7 +1680,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
         variant,
       )
 
-      // Admission blocks replay without asserting durable startup before real evidence.
       const alphaObserves = records.observes.filter(entry => entry.taskId === alpha.taskId)
       assert.deepEqual(
         alphaObserves.map(entry => entry.state),
@@ -1505,8 +1693,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       }
       assert.equal(records.begins.filter(entry => entry.taskId === alpha.taskId).length, 1, variant)
 
-      // No terminal child evidence was fabricated, and the started child keeps
-      // its registry identity, claim and active task lock.
       assert.equal(
         env.diagnostics.some(event => event.type === 'attempt.terminal' && event.taskId === alpha.taskId),
         false,
@@ -1523,7 +1709,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       assert.equal(typeof activeTaskId, 'string', variant)
       assert.equal(env.registry.inner.lookup(alpha.childId).taskId, activeTaskId, variant)
 
-      // The durable admission/reconciliation state refuses the same callId on replay.
       const replay = await env.council.execute(
         env.parent,
         { question: `start reject ${variant}` },
@@ -1538,9 +1723,6 @@ test('a start rejection after a real start is unreconciled, never retried and ne
         variant,
       )
 
-      // The claim and active task lock stay retained across replay refusal and
-      // are released only by a matching end for the observed run or by council
-      // dispose.
       const label = `${variant}/${release}`
       if (release === 'matching-end') {
         if (variant === 'late-start') {
@@ -1633,6 +1815,191 @@ test('cancellation racing a real start uses the same unreconciled guard', async 
   }
 })
 
+test('unconfirmed council cancellation reconciles the original result and disposal without an end event', async () => {
+  const { env, control } = createPendingCancellationEnvironment()
+  const controller = new AbortController()
+  const execution = env.council.execute(env.parent, { question: 'late proof without an end event' }, controller.signal)
+  await withTimeout(control.started.promise, 'late proof start')
+  controller.abort()
+  const result = await withTimeout(execution, 'late proof bounded return')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  const observed = () => control.records.observes.filter(entry => entry.taskId === alpha.taskId)
+
+  assert.equal(result.status, 'aborted')
+  assert.equal(alpha.status, 'unverified')
+  assert.equal(alpha.code, 'CANCEL_CONFIRMATION_FAILED')
+  assert.equal(alpha.started, true)
+  assert.equal(alpha.verifiedTerminal, false)
+  assert.equal(alpha.childId, control.childId)
+  assert.equal(control.disposeCalls, 1)
+  const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+  assert.equal(typeof activeTaskId, 'string')
+  assert.deepEqual(observed().map(entry => entry.state), ['admitted', 'dispatched', 'running', 'unreconciled'])
+  assert.equal(observed().at(-1).reason, 'cancel-unconfirmed')
+
+  control.terminal.resolve({ output: [{ type: 'text', text: 'late completion' }], stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(env.registry.inner.activeTaskIdOf(control.childId), activeTaskId)
+  assert.deepEqual(observed().map(entry => entry.state), ['admitted', 'dispatched', 'running', 'unreconciled'])
+
+  control.teardown.resolve()
+  await waitFor(() => env.registry.inner.activeTaskIdOf(control.childId) === undefined, 'late proof release')
+  assert.deepEqual(
+    observed().map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'unreconciled', 'cancelled'],
+  )
+  assert.equal(observed().at(-1).reason, 'aborted')
+  assert.equal(observed().at(-1).childId, control.childId)
+  assert.deepEqual(
+    env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+    ['aborted'],
+  )
+  assert.deepEqual(env.registry.calls.forget, [])
+  assert.equal(control.disposeCalls, 1)
+  assert.equal(env.events.total(), 0)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(observed().filter(entry => entry.state === 'cancelled').length, 1)
+  assert.equal(env.registry.calls.finish.filter(entry => entry.id === activeTaskId).length, 1)
+  assert.equal(control.disposeCalls, 1)
+  await env.council.dispose()
+  await env.ledger.close()
+})
+
+test('a rejected council result or disposal is reconciled only by exact lifecycle evidence', async () => {
+  for (const rejection of ['result', 'dispose']) {
+    const { env, control } = createPendingCancellationEnvironment()
+    const controller = new AbortController()
+    const execution = env.council.execute(env.parent, { question: `rejected ${rejection}` }, controller.signal)
+    await withTimeout(control.started.promise, `rejected ${rejection} start`)
+    controller.abort()
+    const result = await withTimeout(execution, `rejected ${rejection} bounded return`)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const observed = () => control.records.observes.filter(entry => entry.taskId === alpha.taskId)
+    const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+    assert.equal(typeof activeTaskId, 'string', rejection)
+
+    if (rejection === 'result') {
+      control.terminal.reject(new Error('late result lost'))
+      control.teardown.resolve()
+    } else {
+      control.terminal.resolve({ output: [], stopReason: 'aborted' })
+      control.teardown.reject(new Error('late teardown failed'))
+    }
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(env.registry.inner.activeTaskIdOf(control.childId), activeTaskId, rejection)
+    assert.deepEqual(
+      observed().map(entry => entry.state),
+      ['admitted', 'dispatched', 'running', 'unreconciled'],
+      rejection,
+    )
+
+    control.captured.endEvent('aborted')
+    await waitFor(
+      () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
+      `rejected ${rejection} lifecycle release`,
+    )
+    assert.deepEqual(
+      observed().map(entry => entry.state),
+      ['admitted', 'dispatched', 'running', 'unreconciled', 'cancelled'],
+      rejection,
+    )
+    assert.equal(observed().at(-1).reason, 'aborted', rejection)
+    assert.deepEqual(
+      env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+      ['aborted'],
+      rejection,
+    )
+    assert.equal(control.disposeCalls, 1, rejection)
+    assert.equal(env.events.total(), 0, rejection)
+    await env.council.dispose()
+    await env.ledger.close()
+  }
+})
+
+test('a terminal end and late settlement race only once for an unconfirmed council cancellation', async () => {
+  for (const winner of ['end', 'proof']) {
+    const { env, control } = createPendingCancellationEnvironment()
+    const controller = new AbortController()
+    const execution = env.council.execute(env.parent, { question: `race ${winner}` }, controller.signal)
+    await withTimeout(control.started.promise, `race ${winner} start`)
+    controller.abort()
+    const result = await withTimeout(execution, `race ${winner} bounded return`)
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const observed = () => control.records.observes.filter(entry => entry.taskId === alpha.taskId)
+    const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+    const terminal = { output: [{ type: 'text', text: 'late completion' }], stopReason: 'completed' }
+
+    if (winner === 'end') {
+      control.captured.endEvent('completed')
+      control.terminal.resolve(terminal)
+      control.teardown.resolve()
+    } else {
+      control.terminal.resolve(terminal)
+      control.teardown.resolve()
+      await waitFor(() => observed().some(entry => entry.state === 'cancelled'), 'proof first terminal')
+      control.captured.endEvent('completed')
+    }
+    await waitFor(
+      () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
+      `race ${winner} release`,
+    )
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(
+      observed().map(entry => entry.state),
+      ['admitted', 'dispatched', 'running', 'unreconciled', 'cancelled'],
+      winner,
+    )
+    assert.equal(observed().filter(entry => entry.state === 'cancelled').length, 1, winner)
+    assert.deepEqual(
+      env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+      ['aborted'],
+      winner,
+    )
+    assert.equal(control.disposeCalls, 1, winner)
+    assert.equal(env.events.total(), 0, winner)
+    await env.council.dispose()
+    await env.ledger.close()
+  }
+})
+
+test('wrong lifecycle identities never reconcile an unconfirmed council cancellation', async () => {
+  const { env, control } = createPendingCancellationEnvironment()
+  const controller = new AbortController()
+  const execution = env.council.execute(env.parent, { question: 'wrong identities' }, controller.signal)
+  await withTimeout(control.started.promise, 'wrong identities start')
+  controller.abort()
+  const result = await withTimeout(execution, 'wrong identities bounded return')
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  const observed = () => control.records.observes.filter(entry => entry.taskId === alpha.taskId)
+  const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+  const base = ['admitted', 'dispatched', 'running', 'unreconciled']
+
+  control.captured.endEvent('completed', { runId: 'wrong-run' })
+  control.captured.endEvent('completed', { parentSessionId: 'other-parent' })
+  control.captured.endEvent('completed', { id: 'other-child' })
+  control.captured.endEvent('running')
+  control.captured.endEvent(undefined)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.registry.inner.activeTaskIdOf(control.childId), activeTaskId)
+  assert.deepEqual(observed().map(entry => entry.state), base)
+
+  control.captured.endEvent('aborted')
+  await waitFor(
+    () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
+    'matching lifecycle release',
+  )
+  assert.deepEqual(observed().map(entry => entry.state), [...base, 'cancelled'])
+  assert.equal(observed().at(-1).reason, 'aborted')
+  assert.deepEqual(
+    env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+    ['aborted'],
+  )
+  assert.equal(control.disposeCalls, 1)
+  assert.equal(env.events.total(), 0)
+  await env.council.dispose()
+  await env.ledger.close()
+})
+
 test('changing the selected first seat cannot reopen a callId: the run fence uses a seat-independent slot', async () => {
   const records = { begins: [], observes: [] }
   const env = createEnvironment({
@@ -1674,8 +2041,6 @@ test('changing the selected first seat cannot reopen a callId: the run fence use
     const firstSlotTaskId = beta.taskId
     assert.notEqual(gamma.taskId, firstSlotTaskId)
 
-    // Replay the same callId with a selection whose first seat was never
-    // dispatched by the earlier meeting.
     const replay = await env.council.execute(
       env.parent,
       { question: 'slot fence', seats: ['alpha', 'delta'] },
@@ -1686,15 +2051,12 @@ test('changing the selected first seat cannot reopen a callId: the run fence use
     assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
     assert.equal(replay.councilRunId, first.councilRunId)
     assert.equal(env.host.starts.length, 3)
-    // The guard attempt is always the same seat-independent slot task; the
-    // real role of this call's first seat is what the ledger is asked to store.
     const slotBegin = records.begins.filter(entry => entry.requestId === 'call-slot').slice(-1)[0]
     assert.equal(slotBegin.taskId, firstSlotTaskId)
     assert.equal(slotBegin.role, 'councillor-alpha')
     assert.equal(env.diagnostics.filter(event => event.type === 'task.recorded').length, 3)
     assert.equal(env.diagnostics.filter(event => event.type === 'child.started').length, 3)
 
-    // A genuinely new callId can hold a meeting with the changed selection.
     const fresh = await env.council.execute(
       env.parent,
       { question: 'slot fence', seats: ['alpha', 'delta'] },
@@ -1729,7 +2091,6 @@ test('createCouncil validates optional diagnostics, ledger and main-task options
   )
 })
 
-// ── supplementary progress signals (capacity waits and pre-ledger failures) ──
 
 function waitFor(predicate, label = 'condition', timeoutMs = 1000) {
   const deadline = Date.now() + timeoutMs
@@ -1786,8 +2147,6 @@ test('onProgress reports real capacity waits and dequeue starts, never a fabrica
     assert.equal(event.attempt, 1)
     assert.equal(typeof event.taskId, 'string')
   }
-  // Non-first queued seats already carry their final logical task identity
-  // although no ledger attempt exists for them yet.
   for (const id of ['alpha', 'beta', 'gamma']) {
     const seatResult = result.seats.find(entry => entry.id === id)
     const seatEvents = progress.filter(event => event.role === `councillor-${id}`)
@@ -1819,7 +2178,6 @@ test('onProgress emits nothing for immediate admission and ledger-owned lifecycl
     assert.equal(env.diagnostics.some(event => event.type === 'task.recorded'), true)
     assert.equal(env.diagnostics.some(event => event.type === 'attempt.terminal'), true)
 
-    // A replay is a ledger gate, not a new progress event over the active task.
     const replay = await env.council.execute(env.parent, { question: 'immediate admission' }, undefined, execInfo)
     assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
     assert.equal(progress.length, 0)
@@ -2046,9 +2404,6 @@ test('onProgress identifies independent synthesizer capacity refusal with role c
 
 test('onProgress closes a retry admission timeout that has no new ledger attempt', { timeout: 5000 }, async (t) => {
   const progress = []
-  // Hold beta's activation open and fire the admission deadline explicitly:
-  // alpha's retry must wait behind beta and then time out, rather than racing
-  // a short delayed alpha failure against a wall-clock deadline.
   const pendingTimers = new Map()
   t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
     const handle = { unref() {} }
@@ -2106,7 +2461,6 @@ test('onProgress closes a retry admission timeout that has no new ledger attempt
     pendingTimers.delete(deadlineHandle)
     deadline.callback()
     await alphaFailed
-    // Alpha's retry timed out while beta still holds the only capacity permit.
     betaTools.endEvent('completed')
     settleBeta({ output: [{ type: 'text', text: 'BETA OK' }], stopReason: 'completed' })
     const result = await execution
@@ -2123,9 +2477,6 @@ test('onProgress closes a retry admission timeout that has no new ledger attempt
     const betaEvents = progress.filter(event => event.role === 'councillor-beta')
     assert.deepEqual(betaEvents.map(event => [event.stage, event.attempt]), [['waiting', 1], ['starting', 1]])
     assert.equal(betaEvents.every(event => event.taskId === beta.taskId), true)
-    // The retry never opened a ledger attempt, so only the supplementary
-    // progress signal can close its wait; the public timed-out gate diagnostic
-    // remains unchanged and carries no attempt 2 identity.
     assert.equal(env.diagnostics.some(event => event.attemptId === 'a2'), false)
     assert.equal(
       env.diagnostics.some(event => event.type === 'dispatch.gated'
@@ -2260,7 +2611,6 @@ test('a ledger dispatch refusal with unconfirmed disposal retains the seat claim
   assert.ok(env.registry.calls.finish.some(entry => entry.status === 'aborted'))
 })
 
-// ── synthetic host call ids anchor the real model step ─────────────────────
 
 test('council replay identity: synthetic fallback ids use the anchored host step while opaque and stepless ids stay legacy', async () => {
   let boundary = { kind: 'start', seq: 10 }
@@ -2347,8 +2697,6 @@ test('council replay identity: synthetic fallback ids use the anchored host step
       assert.equal(secondBegins.some(input => firstBegins.some(other => other.taskId === input.taskId)), false)
       assert.equal(env.host.starts.length, startsBefore + 6)
 
-      // The exact same observed ToolStep object keeps its first anchored
-      // identity even after the committed boundary moved on: replay is fenced.
       boundary = { kind: 'start', seq: seq + 77 }
       const replay = await env.council.execute(parent, args, undefined, { ...variant.ids, toolStep: stepA })
       assert.equal(replay.status, 'failed', `${variant.name} replay: ${JSON.stringify(replay)}`)
@@ -2363,8 +2711,6 @@ test('council replay identity: synthetic fallback ids use the anchored host step
       seq += 100
     }
 
-    // Opaque provider trace ids are not repeatable synthetic fallbacks: their
-    // historical ids stay step-free even with a supplied host step.
     boundary = { kind: 'start', seq: 5000 }
     const opaqueArgs = { callId: 'opaque-call-id', rootCallId: 'opaque-root-id' }
     const opaqueStarts = env.host.starts.length
@@ -2381,8 +2727,6 @@ test('council replay identity: synthetic fallback ids use the anchored host step
     assert.equal(opaqueReplay.councilRunId, opaqueFirst.councilRunId)
     assert.equal(env.host.starts.length, opaqueStarts + 3)
 
-    // A synthetic fallback id without any host step keeps the legacy run id
-    // and still fences its own replay exactly as before.
     boundary = { kind: 'start', seq: 6000 }
     const steplessArgs = { callId: 'call-55', rootCallId: 'call-55' }
     const steplessStarts = env.host.starts.length
@@ -2451,8 +2795,6 @@ test('council step identity falls back per actual host ToolStep when no valid op
     assert.equal(begins[0].requestId, stableTaskId('council-request', 'parent-1', 'call-0', 'local:1'))
     assert.equal(env.host.starts.length, 3)
 
-    // A distinct actual step object gets its own local identity even under
-    // the same repeatable synthetic call id and closed/absent boundary.
     const second = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepB })
     assert.equal(second.status, 'completed')
     assert.equal(second.councilRunId, stableTaskId('council-run', 'parent-1', 'call-0', 'local:2'))
@@ -2460,7 +2802,6 @@ test('council step identity falls back per actual host ToolStep when no valid op
     assert.equal(begins[3].requestId, stableTaskId('council-request', 'parent-1', 'call-0', 'local:2'))
     assert.equal(env.host.starts.length, 6)
 
-    // The exact step object is cached in the WeakMap: replay still fences.
     const replay = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepA })
     assert.equal(replay.status, 'failed')
     assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
@@ -2470,8 +2811,6 @@ test('council step identity falls back per actual host ToolStep when no valid op
     assert.equal(replayBegin.taskId, begins[0].taskId)
     assert.equal(env.host.starts.length, 6)
 
-    // An invalid/negative seq or a throwing host projection is never trusted
-    // as a committed step boundary; each actual step still gets a safe token.
     boundary = { kind: 'start', seq: -1 }
     const third = await env.council.execute(parent, args, undefined, { callId: 'call-0', rootCallId: 'call-0', toolStep: stepC })
     assert.equal(third.status, 'completed')

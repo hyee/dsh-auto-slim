@@ -1,4 +1,3 @@
-// Classic DSH Web module, served as-is. The marked settings block is generated.
 window.__ModuleLoader__.load({
   id: 'dsh-auto-slim',
   factory(require) {
@@ -305,17 +304,26 @@ window.__ModuleLoader__.load({
       rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
       autoStatistics: ['Auto Level 统计', 'Auto Level statistics'],
-      autoTriggered: ['Auto 触发', 'Auto triggers'], autoApplied: ['实际应用', 'Confirmed applications'],
+      autoTriggered: ['Auto 触发', 'Auto triggers'], autoApplied: ['已读到宿主配置', 'Host config observed'],
       autoFallback: ['回退', 'Fallbacks'], autoUnconfirmed: ['未确认', 'Unconfirmed'],
-      autoJudgeCalls: ['判断模型调用', 'Judge model calls'], autoFinalEfforts: ['最终档位', 'Final effort levels'],
+      autoJudgeCalls: ['判断调用（开销）', 'Judge calls (overhead)'], autoFinalEfforts: ['最终档位', 'Final effort levels'],
       autoFallbackReasons: ['回退原因', 'Fallback reasons'], autoModelDefault: ['模型默认', 'Model default'],
-      autoStatsNote: ['按逻辑任务计数，复用判断不重复计入。最终档位只采用宿主确认的实际请求；模型默认不是具体档位。', 'Counts logical tasks without recounting reused decisions. Final effort levels use confirmed host requests only; model default is not a specific level.'],
-      autoStatsEmpty: ['暂无可追溯的 Auto 记录。', 'No traceable Auto decisions yet.'],
+      autoStatsNote: ['按逻辑任务计数（复用判断不重复计入）；“已读到宿主配置”只表示有可读的请求配置，不保证档位严格匹配；判断调用是单独开销。最终档位只采用宿主确认的实际请求，模型默认不是具体档位。', 'Counts logical tasks without recounting reused decisions. Host config observed means a readable request config existed, not a strict tier match. Judge calls are separate overhead. Final effort levels use confirmed host requests only; model default is not a specific level.'],
+      autoStatsEmpty: ['暂未观察到实际请求或回退明细。', 'No observed request or fallback details yet.'],
+      autoDecisionsEmpty: ['暂无已记录的 Auto 决策。', 'No Auto decisions recorded yet.'],
+      autoStatsUnknown: ['当前会话没有观察记录，Auto 计数未知，不按 0 计。', 'No observation was recorded for this session; Auto counts are unknown, not zero.'],
       autoRecent: ['最近 Auto 请求', 'Recent Auto requests'], autoRound: ['轮次 {0} · 步骤 {1}', 'Turn {0} · Step {1}'],
       autoRequests: ['实际请求', 'Observed requests'], autoDecisionSource: ['覆盖范围', 'Coverage'],
       autoMain: ['主会话', 'Main session'], autoDelegation: ['普通委派', 'Delegation'], autoCouncil: ['议会', 'Council'],
-      autoBounded: ['统计仅保留当前插件进程中的近期记录；不会补算冷历史。', 'Only recent records in this plugin process are retained; older history is not reconstructed.'],
-      autoTruncated: ['较早的记录已超出统计保留上限。', 'Earlier records exceeded the retention limit.'],
+      autoBounded: ['仅当前运行：只显示本插件挂载期间观察到的 Auto 记录；不补算更早历史。', 'Live-only: shows only Auto observations from this plugin mount; earlier history is not reconstructed.'],
+      autoRetained: ['保留的历史仅覆盖有界的已保存窗口；突发崩溃可能丢失尾部，无法承诺完整。', 'Retained history covers only a bounded saved window; an abrupt crash may drop the latest tail, so completeness is not guaranteed.'],
+      autoIncomplete: ['部分 Auto 观察不完整或缺失，以下仅为已记录部分，不代表完整计数。', 'Some Auto observations are incomplete or missing; the figures below cover recorded data only, not complete counts.'],
+      autoCoverageSince: ['覆盖自 {0}', 'Coverage since {0}'],
+      autoReportMemory: ['Auto 记录仅保存在内存中，不写入持久历史；仅显示当前进程的记录。', 'Auto records are memory-only and not persisted; only this process’s records are shown.'],
+      autoReportUnavailable: ['Auto 持久历史不可用，无法确认记录完整性；以下仅为已观察部分。', 'Auto persisted history is unavailable, so completeness cannot be confirmed; the figures below are only what was observed.'],
+      autoMatched: ['匹配', 'Matched'], autoMismatched: ['不一致', 'Mismatched'], autoUnverified: ['未核实', 'Unverified'],
+      autoRequestsHint: ['一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较：匹配、不一致或未核实。', 'One task can produce multiple observed request starts (stream starts); each request is compared with Auto’s choice, the tier Auto selected: matched, mismatched or unverified.'],
+      autoTruncated: ['已达到保留上限；部分记录未计入。', 'The retention limit was reached; some records are not counted.'],
       autoReasonOther: ['其他 / 未记录', 'Other / not recorded'],
       autoReasonLocal: ['本地规则', 'Local rules'], autoReasonJudge: ['模型判断', 'Model judgement'],
       autoReasonReuse: ['复用判断', 'Reused judgement'], autoReasonUnsupported: ['档位不受支持', 'Unsupported level'],
@@ -335,7 +343,10 @@ window.__ModuleLoader__.load({
       autoNoStats: ['无法读取 Auto Level 统计。', 'Auto Level statistics are unavailable.'],
       autoAuxiliary: ['Auto Token 开销', 'Auto token overhead'],
       autoDecisionLevels: ['按 Auto 决策返回档位', 'By Auto decision level'],
-      autoDecisionLevelsNote: ['按任务计数，不按请求次数；不代表宿主最终使用的档位。只统计插件本次运行记录。', 'Counts tasks, not requests or the levels actually used. Only decisions recorded since the plugin started are included.'],
+      autoDecisionLevelsNote: ['按任务计数，不按请求次数；不代表宿主最终使用的档位。覆盖范围以 Auto 统计所示为准。', 'Counts tasks, not requests or the levels actually used. Coverage follows the Auto statistics.'],
+      autoSynthesisLevels: ['按主模型合成决策返回档位', 'By synthesis decision level'],
+      autoSynthesisLevelsNote: ['主模型合成决策单独按任务计数，与普通 Auto 决策分列；不代表请求最终档位。覆盖范围同 Auto 统计。', 'Main-synthesis decisions are counted separately from regular Auto decisions, by task and not by final request tier. Coverage follows Auto statistics.'],
+      autoSynthesis: ['合成', 'Synthesis'],
       autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
       autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
       autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
@@ -358,15 +369,10 @@ window.__ModuleLoader__.load({
     }
     const dictionary = i => Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, v[i]]))
 
-    // The shell owns theme, typography, scrolling and module stylesheet eviction.
     if (typeof document !== 'undefined' && !document.querySelector('style[data-plugin-css="dsh-auto-slim/settings.css"]')) {
       const style = document.createElement('style')
       style.setAttribute('data-plugin', 'dsh-auto-slim')
       style.setAttribute('data-plugin-css', 'dsh-auto-slim/settings.css')
-      // Inferred root cause of the "model test" hover flicker: the sticky footer grew
-      // whenever hover/focus help appeared, pushing the hovered button under the pointer
-      // and looping pointerover/out. The footer>.help rule floats the help above the
-      // footer without changing its height; keep that help out of normal flow.
       style.textContent = `
 .das{--accent:var(--dsw-alias-state-business-primary,#385be8);--line:var(--dsw-alias-border-l2,#878fa333);--muted:var(--dsw-alias-label-secondary,#6a7281);--base:var(--dsw-alias-bg-layer-2,Canvas);--soft:color-mix(in srgb,var(--accent) 8%,transparent);container-type:inline-size;color:var(--dsw-alias-label-primary,CanvasText);font:inherit;font-size:14px;line-height:1.5;overflow-wrap:anywhere;padding-block:8px;min-width:0}
 .das *{box-sizing:border-box;min-width:0}.das :is(h2,h3,p,fieldset){margin:0}.das h2{font-size:18px;font-weight:600}.das h3{font-size:14px;font-weight:550}.das small,.das .note,.das label{font-size:12px;color:var(--muted)}
@@ -403,7 +409,6 @@ window.__ModuleLoader__.load({
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
-/* Settings use the host's flat card material and stay readable in the ~564px options column. */
 .das.settings.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding-block:8px}
 .das.settings .panel{background:var(--dsw-alias-settings-card-fill,var(--base));background-image:none;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--line));border-radius:var(--dsw-radius-xl,16px);padding:12px 14px}
 .das.settings .panel.stack{gap:10px}
@@ -589,15 +594,12 @@ window.__ModuleLoader__.load({
     const title = (s, t) => s.name || (s.id === 'default' ? t('factory') : s.id)
 
     // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)
-    // Standalone, browser-safe settings draft logic. The Classic build embeds this
-    // self-contained factory; do not add imports or depend on its outer scope.
     function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
       const list = value => Array.isArray(value) ? value : []
       const copyJson = value => JSON.parse(JSON.stringify(value))
       const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
       const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-      // Only project editable fields. Older snapshots can omit the newer groups.
       function draftOf(raw) {
         const schemes = copyJson(list(raw.schemes))
         if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
@@ -625,7 +627,6 @@ window.__ModuleLoader__.load({
         if (value === null || typeof value !== 'object') return false
         const proto = Object.getPrototypeOf(value)
         if (Array.isArray(value)) return Array.isArray(proto)
-        // Plain records may come from the host or an isolated client realm.
         return proto === null || (Object.getPrototypeOf(proto) === null &&
           Object.getOwnPropertyDescriptor(proto, 'constructor')?.value?.name === 'Object')
       }
@@ -638,8 +639,6 @@ window.__ModuleLoader__.load({
         return keys.length === others.length && keys.every((key, i) => key === others[i] && sameValue(a[key], b[key]))
       }
 
-      // Updaters are pure. Copy one parent per path segment, and only compare
-      // the replaced value or ancestors on the way back to an unmodified branch.
       function replaceAt(current, base, path, offset, update) {
         if (offset === path.length) {
           const next = typeof update === 'function' ? update(current) : update
@@ -649,8 +648,6 @@ window.__ModuleLoader__.load({
         const key = path[offset]
         if (!isContainer(current)) return current
         const array = Array.isArray(current), owns = Object.hasOwn(current, key)
-        // A legacy record can lack a leaf (e.g. a preset name), but never
-        // synthesize missing parent branches or sparse array entries.
         if (!owns && (array || offset + 1 !== path.length)) return current
         const previous = owns ? current[key] : undefined
         const original = isContainer(base) && Object.hasOwn(base, key) ? base[key] : undefined
@@ -705,8 +702,6 @@ window.__ModuleLoader__.load({
           let { specialists } = scheme
           for (const role of roles) {
             const assignment = specialists[role]
-            // Preserve untouched legacy roles as stored, including omitted fields.
-            // Missing roles get defaults on the next schemes write, not on load.
             const next = original?.[role] && sameValue(assignment, before?.[role]) ? original[role] :
               assignment.externalTools === 'all' ? assignment : { ...assignment, externalTools: cleanIds(assignment.externalTools) }
             if (assignment === next) continue
@@ -719,11 +714,9 @@ window.__ModuleLoader__.load({
 
       function operations(base, draft, dirty, stored) {
         const changes = []
-        // Keep the existing top-level operation order and payload shape.
         for (const field of Object.keys(base)) {
           if (!dirty.has(field)) continue
           let value = draft[field]
-          // Do not materialize an implicit opt-out when editing another Auto setting on older hosts.
           if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) {
             const { taskCard, ...withoutTaskCard } = value
             value = withoutTaskCard
@@ -731,7 +724,6 @@ window.__ModuleLoader__.load({
           if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
           if (field === 'schemes') value = schemesForSave(base, value, stored)
           assertJson(value)
-          // ConfigForm.mutate owns a copy when it queues these operations.
           changes.push({ op: 'set', path: [field], value })
         }
         return changes
@@ -742,8 +734,6 @@ window.__ModuleLoader__.load({
     const { fresh, cleanIds, draftOf, updateDraft, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs })
     // END GENERATED settings-draft
 
-    // Never render arbitrary input, even strings inside recognized fields. Only
-    // counts, boolean switches and known enum values leave this local preview.
     function preview(text) {
       if (text.length > 131072) return null
       try {
@@ -768,8 +758,6 @@ window.__ModuleLoader__.load({
 
     const providerOf = (catalog, route) => catalog.groups.find(g => g.id === route?.provider)
     const modelOf = (catalog, route) => providerOf(catalog, route)?.models.find(m => m.id === route?.model)
-    // rc.4 exposes adapter-owned {id, name} entries per exact provider/model.
-    // For a moving parent we can only offer the union, never the host default.
     const levels = model => list(model?.reasoning?.efforts).filter(e => typeof e?.id === 'string' && e.id && !effortModes.includes(e.id) && e.id !== 'follow')
     const needsLevels = a => a.model !== 'inherit' || !effortModes.includes(a.effort)
     const effortLabel = (t, id, name) => id === 'auto' ? `${t('native')} · auto` : name || id
@@ -842,11 +830,8 @@ window.__ModuleLoader__.load({
         routes.forEach((route, i) => {
           const effort = i ? route.effort : a.effort
           const reason = routeError(catalog, route, effort)
-          // Never persist half-built model references, even in another preset.
           if (reason && (active || reason === 'incomplete')) issues.push({ scheme, role, i, reason })
           if (route && route !== 'inherit' && route.provider && route.model) {
-            // Same provider+model at a different effort is a legitimate retry
-            // policy; only an exact provider/model/effort triple is duplicate.
             const key = JSON.stringify([route.provider, route.model, effort])
             if (seenRoutes.has(key)) issues.push({ scheme, role, i, reason: 'duplicateFallback' })
             else seenRoutes.add(key)
@@ -898,12 +883,6 @@ window.__ModuleLoader__.load({
         && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck))
     }
 
-    // DSH 0.3 registers this namespace as `remote.models`; DSH 0.4 uses
-    // `remote:models` and temporarily normalizes the legacy spelling. Resolve
-    // it on demand through ctx.get() instead of a static associated-service
-    // inject, so one Client bundle works before and after that compatibility
-    // layer is removed. `modelDirectories` still gates activation on the
-    // namespace being present.
     function modelCatalogOf(ctx) {
       for (const key of ['remote:models', 'remote.models']) {
         try {
@@ -911,7 +890,6 @@ window.__ModuleLoader__.load({
           if (service !== null && (typeof service === 'object' || typeof service === 'function')
             && typeof service.catalog === 'function') return service
         } catch {
-          // Try the other version's spelling.
         }
       }
       return undefined
@@ -996,13 +974,13 @@ window.__ModuleLoader__.load({
       }
       async function save() {
         if (!draft || saving || disposed) return
-        publish() // recheck the revision even when a mirror notification was delayed
+        publish()
         if (snapshot.conflict || !snapshot.writable || snapshot.issues.length) return
         const generation = epoch
         saving = true
         publish()
         let ok = false
-        try { ok = await form.mutate(operations(base, draft, dirtyFields, form.getSnapshot().value), revision) } catch { /* redacted */ }
+        try { ok = await form.mutate(operations(base, draft, dirtyFields, form.getSnapshot().value), revision) } catch {  }
         if (generation !== epoch || disposed) return
         saving = false
         if (ok) clear()
@@ -1052,7 +1030,7 @@ window.__ModuleLoader__.load({
         ++epoch
         ++request
         saving = wanted = false
-        waiting = true // the settings provider reloads this namespace on connection/reset
+        waiting = true
         projectedHost = projection = undefined
         clear()
         notice = 'reset'
@@ -1127,7 +1105,6 @@ window.__ModuleLoader__.load({
         editMany(current => {
           let index = current.schemes.length
           while (current.schemes.some(s => s.id === `preset-${index}`)) index++
-          // A duplicate can share immutable assignments until either preset is edited.
           const source = schemeOf(current)
           const next = clone ? { ...source } : { specialists: Object.fromEntries(roles.map(id => [id, fresh()])) }
           next.id = `preset-${index}`
@@ -1391,8 +1368,6 @@ window.__ModuleLoader__.load({
                 update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })))))
     }
 
-    // The help line, validation errors and translated buttons may wrap independently.
-    // Reserve the actual sticky height for Tab navigation, including after a resize.
     function measureFooter(element) {
       if (!element || typeof ResizeObserver === 'undefined') return
       const section = element.closest('.das.settings')
@@ -1572,7 +1547,6 @@ window.__ModuleLoader__.load({
             button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue, ...describe(t(saveHint)) }))))
     }
 
-    // Use one reserved line block outside every disclosure, never a floating layer over a control.
     function helpTarget(target) {
       const field = target?.closest?.('[aria-description],label,option[title]')
       return field?.tagName === 'LABEL' ? field.control : field
@@ -1605,8 +1579,6 @@ window.__ModuleLoader__.load({
       }, page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions, hint }) : h('p', { role: 'status' }, t(page.status)))
     }
 
-    // Root menu and detail pane are separate mounts. Share only the session's
-    // confirmed overrides and in-flight write; never submit a settings draft.
     const effortPane = 'auto-slim-effort'
     const sessionRequestDeadlineMs = 15_000
     function sessionOptions(id, page) {
@@ -1669,7 +1641,6 @@ window.__ModuleLoader__.load({
           mounts++
           if (!detail || state.epoch !== epoch || !state.value) void request(epoch)
           return () => {
-            // An accepted POST can outlive a pane. Do not race it with a new GET.
             if (!--mounts && state.busy === 'sessionLoading') {
               active?.abort()
               active = null
@@ -1753,9 +1724,6 @@ window.__ModuleLoader__.load({
       return role === 'council' ? t('synthesis') : `${t('seatName')} ${role.slice('councillor-'.length)}`
     }
 
-    // conversation.view mounts only the selected tab. Usage is read once when
-    // the view opens or its session/epoch changes; only the manual refresh
-    // button asks the host to recount. Nothing here polls or listens for focus.
     const breakdowns = ['byModel', 'byAgent', 'byEffort']
     const usageTimeoutMs = 13000
     const formatters = new Map()
@@ -1770,7 +1738,7 @@ window.__ModuleLoader__.load({
       let tag = 'en-US'
       try {
         if (typeof t === 'function' && typeof t('localeTag') === 'string') tag = t('localeTag')
-      } catch { /* fall back to en-US */ }
+      } catch {  }
       let entry = formatters.get(tag)
       if (!entry) {
         const options = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }
@@ -1793,8 +1761,6 @@ window.__ModuleLoader__.load({
     }
     const formatTime = (ms, t) => finiteNumber(ms) && ms > 0 && ms <= 8640000000000000 ? formatsFor(t).date.format(new Date(ms)) : '—'
 
-    // Completeness follows the server's reported-call counters. Older reports
-    // that predate a counter are derived conservatively: missing never means 0.
     function promptInfo(bucket) {
       const keys = ['inputTokens', 'cacheRead', 'cacheWrite']
       const present = keys.filter(key => finiteNumber(bucket?.[key]))
@@ -1837,8 +1803,6 @@ window.__ModuleLoader__.load({
       const raw = bucket?.cacheHitRate
       const validRate = finiteNumber(raw) && raw >= 0 && raw <= 1
       const hasPrompt = finiteNumber(promptTokens) && promptTokens > 0
-      // Use the server's explicit sample size, even if write coverage differs.
-      // Keep the old rendering for legacy reports.
       if (complete && hasPrompt && validRate && (sample === null || sample === calls)) {
         return { state: 'full', value: raw, read, write, calls, sample, noPrompt: false }
       }
@@ -1872,8 +1836,6 @@ window.__ModuleLoader__.load({
       const cacheWrite = cacheInfo(bucket, 'cacheWrite')
       const rate = hitRateInfo(bucket)
       const reasoning = reasoningInfo(bucket)
-      // Table cells keep only a short marker; the old full hint stays available
-      // for KeyStats (non-rate cells) and for the explanatory title / aria text.
       const marked = (cell, title) => ({ ...cell, mark: t('partialShort'), markTitle: title })
       const cacheCell = (info, coverageKey) => {
         if (info.state === 'unreported') return { text: t('unreported'), tone: 'muted' }
@@ -2050,8 +2012,6 @@ window.__ModuleLoader__.load({
         ['outputTokens', view.outputTokens],
         ['reasoningTokens', view.reasoningTokens],
       ]
-      // No stacked .cell-hint here: coverage is a short inline marker whose
-      // title / aria-label keeps the full wording (the old hints stay on view).
       return cells.map(([metric, cell]) => h('td', { key: metric, className: 'num', 'data-metric': metric },
         metric === 'cacheHitRate'
           ? h(RateMeter, { t, rate: view.rate })
@@ -2165,7 +2125,6 @@ window.__ModuleLoader__.load({
       const councils = group === 'byAgentType' ? list(data.council).filter(item => councilRoles.includes(item?.label)) : []
       const drillDown = group === 'byAgentType' && onlyCouncil
       const source = drillDown ? 'council' : group === 'byAgentType' ? (hasAgentTypes ? 'byAgentType' : 'byAgent') : group
-      // The council drill-down only ever shows confirmed council roles; free-text names never qualify.
       const selected = drillDown ? councils : list(data[source])
       const models = prepareModels(selected, { source, group, t, query: text, withEfforts: true })
       const topKey = models[0]?.key
@@ -2205,6 +2164,14 @@ window.__ModuleLoader__.load({
         h(DimensionTable, { t, group: 'judges', source: 'judges', label: t('judges'), models, topKey: null, query: '', toggled: {}, onToggle: () => {} }))
     }
     const usageCount = count => Number.isSafeInteger(count) && count >= 0 ? count : null
+    const autoStatsUnknown = data => {
+      if (!data || (data.storage !== 'unavailable' && data.incomplete !== true)) return false
+      if (typeof data.coverageSince === 'string' && data.coverageSince.length > 0) return false
+      if ([data.logicalTasks, data.applied, data.unconfirmed, data.fallbacks, data.requests,
+        data.matchedRequests, data.mismatchedRequests, data.unverifiedRequests].some(value => usageCount(value) > 0)) return false
+      return !['byEffort', 'byFallback', 'byDecisionEffort', 'bySynthesisEffort', 'recentRequests']
+        .some(key => Array.isArray(data[key]) && data[key].length > 0)
+    }
     const autoScopeLabels = new Map([['main', 'autoMain'], ['delegation', 'autoDelegation'], ['council', 'autoCouncil']])
     const autoReasonLabels = new Map([
       ['local', 'autoReasonLocal'], ['judge', 'autoReasonJudge'],
@@ -2222,6 +2189,8 @@ window.__ModuleLoader__.load({
     function AutoStatistics({ data, auxiliary, t }) {
       const f = formatsFor(t).number
       const count = value => usageCount(value) === null ? '—' : f.format(value)
+      const unknown = autoStatsUnknown(data)
+      const observedCount = value => unknown ? '—' : count(value)
       const effort = item => item?.status === 'model-default' ? t('autoModelDefault')
         : item?.status === 'explicit' && typeof item.effort === 'string' && item.effort ? item.effort : t('autoUnconfirmed')
       const reason = value => t(autoReasonLabels.get(value) ?? (typeof value === 'string' && value.startsWith('judge-failure:') ? 'autoReasonJudgeUnusable'
@@ -2232,26 +2201,48 @@ window.__ModuleLoader__.load({
       const judgeCalls = judgeCounts.every(value => value !== null) ? judgeCounts.reduce((total, value) => total + value, 0) : null
       const stats = [['autoTriggered', data.logicalTasks], ['autoApplied', data.applied],
         ['autoUnconfirmed', data.unconfirmed], ['autoFallback', data.fallbacks], ['autoRequests', data.requests], ['autoJudgeCalls', judgeCalls]]
+      const requestCounts = [data.matchedRequests, data.mismatchedRequests, data.unverifiedRequests].map(usageCount)
+      const hasRequestCounts = !unknown && requestCounts.every(value => value !== null)
+      const sinceValue = typeof data.coverageSince === 'string' ? Date.parse(data.coverageSince) : NaN
+      const since = Number.isFinite(sinceValue) ? formatTime(sinceValue, t) : null
+      const storageNote = data.storage === 'memory' ? 'autoReportMemory' : data.storage === 'unavailable' ? 'autoReportUnavailable' : null
+      const historyNote = data.history === 'live-only' ? 'autoBounded' : data.history === 'retained' ? 'autoRetained' : null
       const finalEfforts = list(data.byEffort)
       const fallbackReasons = list(data.byFallback)
       const recent = list(data.recentRequests).slice(-12).reverse()
+      const coverageNotes = [
+        since && note(fill(t('autoCoverageSince'), since)),
+        data.incomplete === true && note(t('autoIncomplete')),
+        storageNote && note(t(storageNote)),
+        historyNote && note(t(historyNote)),
+        data.truncated === true && note(t('autoTruncated')),
+      ].filter(Boolean)
       const termList = (items, label, value) => h('dl', { className: 'metrics' }, items.map((item, index) =>
         h('div', { key: index }, h('dt', null, label(item)), h('dd', null, count(value(item))))))
       return h('section', { className: 'panel stack', 'aria-label': t('autoStatistics'), 'data-auto-statistics': '' },
         h('div', { className: 'view-head' }, h('h3', null, t('autoStatistics')),
           scopes.length > 0 && h('small', null, `${t('autoDecisionSource')}：${scopes.join(' · ')}`)),
-        h('dl', { className: 'stats' }, stats.map(([key, value]) => h('div', { className: 'stat', key, 'data-stat': key },
-          h('dt', null, t(key)), h('dd', null, count(value))))),
+        unknown && note(t('autoStatsUnknown')),
+        ...coverageNotes,
+        h('dl', { className: 'stats' }, stats.map(([key, value]) => h('div', { className: 'stat', key, 'data-stat': key,
+          ...(key === 'autoRequests' && hasRequestCounts ? { title: t('autoRequestsHint') } : {}) },
+          h('dt', null, t(key)), h('dd', null, key === 'autoJudgeCalls' ? count(value) : observedCount(value),
+            key === 'autoRequests' && hasRequestCounts && h('small', { 'data-request-match': '' },
+            `${t('autoMatched')} ${count(requestCounts[0])} · ${t('autoMismatched')} ${count(requestCounts[1])} · ${t('autoUnverified')} ${count(requestCounts[2])}`))))),
         note(t('autoStatsNote')),
-        data.history === 'live-only' && note(t('autoBounded')),
-        data.truncated === true && note(t('autoTruncated')),
-        !finalEfforts.length && !fallbackReasons.length && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
+        note(t('autoRequestsHint')),
+        !unknown && !finalEfforts.length && !fallbackReasons.length && !recent.length
+          && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
         (finalEfforts.length > 0 || fallbackReasons.length > 0) && h('div', { className: 'split-grid' },
           finalEfforts.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
           fallbackReasons.length > 0 && h('div', null, h('h4', null, t('autoFallbackReasons')), termList(fallbackReasons, item => reason(item.reason), item => item.tasks))),
         recent.length > 0 && h('details', { className: 'dim-more' }, h('summary', null, t('autoRecent')),
           h('dl', { className: 'metrics' }, recent.map((item, index) => h('div', { key: index },
-            h('dt', null, [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), fill(t('autoRound'), count(item.turn), count(item.step))].join(' · ')),
+            h('dt', null, item.phase === 'synthesis'
+              ? [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ',
+                h('span', { className: 'row-meta', 'data-phase': 'synthesis' }, t('autoSynthesis')), ' · ',
+                fill(t('autoRound'), count(item.turn), count(item.step))]
+              : [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ', fill(t('autoRound'), count(item.turn), count(item.step))]),
             h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
     }
     function AutoAuxiliary({ data, decisions, t }) {
@@ -2259,8 +2250,17 @@ window.__ModuleLoader__.load({
       const f = formatsFor(t).number
       const count = value => usageCount(value) === null ? '—' : f.format(value)
       const labels = [['auto-judge', 'autoJudge'], ['task-card', 'autoTaskCard']]
-      const decisionLevels = list(decisions?.byDecisionEffort).filter(item => usageCount(item?.tasks) > 0
-        && (item.status === 'model-default' || (item.status === 'explicit' && typeof item.effort === 'string' && item.effort.length > 0)))
+      const eligibleDecision = item => usageCount(item?.tasks) > 0
+        && (item.status === 'model-default' || (item.status === 'explicit' && typeof item.effort === 'string' && item.effort.length > 0))
+      const decisionLevels = list(decisions?.byDecisionEffort).filter(eligibleDecision)
+      const synthesisLevels = list(decisions?.bySynthesisEffort).filter(eligibleDecision)
+      const hasSynthesisLevels = Array.isArray(decisions?.bySynthesisEffort)
+      const decisionsUnknown = autoStatsUnknown(decisions)
+      const decisionsEmpty = decisions == null ? note(t('autoNoStats'))
+        : decisionsUnknown ? note(t('autoStatsUnknown'))
+          : h('p', { className: 'empty-note' }, t('autoDecisionsEmpty'))
+      const decisionRows = rows => h('dl', { className: 'metrics' }, rows.map((item, index) => h('div', { key: index },
+        h('dt', null, item.status === 'model-default' ? t('autoModelDefault') : item.effort), h('dd', null, count(item.tasks)))))
       const storageNote = data.storage === 'memory' ? 'autoMemory' : data.storage === 'unavailable' ? 'autoUnavailable' : null
       return h('section', { className: 'panel stack', 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
         h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('judgeNote'))),
@@ -2281,9 +2281,11 @@ window.__ModuleLoader__.load({
         h('div', { className: 'stack', 'data-auto-decision-levels': '' },
           h('h4', null, t('autoDecisionLevels')),
           note(t('autoDecisionLevelsNote')),
-          decisionLevels.length ? h('dl', { className: 'metrics' }, decisionLevels.map((item, index) => h('div', { key: index },
-            h('dt', null, item.status === 'model-default' ? t('autoModelDefault') : item.effort), h('dd', null, count(item.tasks)))))
-            : h('p', { className: 'empty-note' }, t('autoStatsEmpty'))),
+          decisionLevels.length ? decisionRows(decisionLevels) : decisionsEmpty),
+        hasSynthesisLevels && h('div', { className: 'stack', 'data-auto-synthesis-levels': '' },
+          h('h4', null, t('autoSynthesisLevels')),
+          note(t('autoSynthesisLevelsNote')),
+          synthesisLevels.length ? decisionRows(synthesisLevels) : decisionsEmpty),
         data.history === 'untraceable' && note(t('autoHistory')),
         storageNote && note(t(storageNote)),
         usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
@@ -2298,8 +2300,6 @@ window.__ModuleLoader__.load({
         data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto }),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
-    // Keep the statistics subtree mounted (and unrendered) when a refresh only
-    // reports a new generatedAt for the same data version.
     const StableReport = typeof React.memo === 'function'
       ? React.memo(ReportView, (previous, next) => previous.data === next.data && previous.t === next.t && previous.locale === next.locale)
       : ReportView

@@ -1,8 +1,3 @@
-// Package maintenance tests: publish scope, runtime dependency boundaries,
-// host entry Config/apply wiring, script wiring, and the explicit host gate's
-// skip/fail behavior. They never boot DSH, install dependencies, or touch a
-// real host; only host peers and runtime factories are substituted for the
-// entry checks.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -18,7 +13,6 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const RUN_HOST_TEST = join(ROOT, 'scripts', 'run-host-test.mjs')
 
-/** Import specifiers from static import/export-from and dynamic import only. */
 function importSpecifiers(source) {
   const patterns = [
     /^\s*import\s+(?:[^'"]*?\sfrom\s*)?['"]([^'"]+)['"]/gm,
@@ -84,9 +78,6 @@ function resetStubState() {
   stubState.conflicts = []
 }
 
-// The host provides schemastery at runtime; this generic chainable stub lets
-// the entry and future Config additions execute without installing or
-// resolving host packages.
 const SCHEMA_STUB = `
 const makeNode = (kind, payload) => {
   const node = { kind, payload, calls: [] }
@@ -414,8 +405,6 @@ function loadHostEntry() {
         },
       })
       try {
-        // Load the public host plugin entry through the package manifest
-        // (`exports["."]` / main), exactly as the host resolves it.
         return await import('dsh-auto-slim')
       } finally {
         hooks.deregister()
@@ -429,7 +418,6 @@ function findLocalSchemastery() {
   try {
     return import.meta.resolve('@deepseek-ai/schemastery')
   } catch {
-    // The host peer is not installed in this package; fall back to the local host.
   }
   for (const host of [process.env.DSH_HOST_ROOT, 'F:/dsh']) {
     if (typeof host !== 'string' || host.trim() === '') continue
@@ -578,7 +566,6 @@ test('publishes only runtime files and keeps private, host engine, MIT license a
     assert.equal(files.includes(required), true, `files must include ${required}`)
   }
   for (const entry of files) {
-    // The unwired upstream baseline, tests, and local scripts are not shipped.
     assert.equal(/^(?:upstream|test|scripts)\/?/.test(entry), false, `files must not include ${entry}`)
     assert.equal(existsSync(join(ROOT, entry)), true, `files entry must exist: ${entry}`)
   }
@@ -971,7 +958,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   const autoUsage = mainEffortCall.options.autoUsage
   assert.equal(dispatcherCall.options.autoUsage, autoUsage)
   assert.equal(councilCall.options.autoUsage, autoUsage)
-  assert.equal(stubState.calls.createUsageTracker.options.reportAuto, autoUsage.report)
+  assert.equal(stubState.calls.createUsageTracker.options.reportAuto, autoUsage.readReport)
   assert.equal(councilCall.options.onProgress, onProgress)
   assert.equal(councilCall.options.onMessageProgress, undefined)
   const mountCall = stubState.calls.mountOrchestrator
@@ -1035,7 +1022,6 @@ test('host diagnostics publish whitelisted events and report only real config re
   const store = hostEntry.getConfigStore(host.ctx)
   const recordEvent = stubState.calls.createTaskLedger.options.recordEvent
   assert.equal(typeof recordEvent, 'function')
-  // Creating and wiring the plugin must not read config, so nothing committed.
   assert.deepEqual(host.evidence, [])
 
   assert.equal(store.current().enabled, false)
@@ -1050,8 +1036,6 @@ test('host diagnostics publish whitelisted events and report only real config re
     at: firstAt,
   })
 
-  // A clean re-read and an invalidation without a read are not commits; a new
-  // effective revision publishes exactly one config.committed event.
   store.current()
   store.invalidate()
   assert.equal(store.revision(), 1)
@@ -1124,8 +1108,6 @@ test('host diagnostics publish whitelisted events and report only real config re
   assert.equal(host.evidence[4].record.taskId, 'task-3')
   assert.equal(JSON.stringify(host.evidence).includes(secret), false)
 
-  // A failing evidence consumer cannot break diagnostics callers or a config
-  // commit; later commits still publish once the consumer recovers.
   host.setEvidenceFailure(true)
   assert.doesNotThrow(() => recordEvent({ type: 'task.recorded', taskId: 'task-4' }))
   store.invalidate()
@@ -1140,8 +1122,6 @@ test('host diagnostics publish whitelisted events and report only real config re
   assert.equal(host.evidence[5].record.type, 'config.committed')
   assert.equal(host.evidence[5].record.revision, 4)
 
-  // Entry evidence adds only host identifiers and a closed layer enum to the
-  // existing diagnostic whitelist; payload/error fields stay dropped.
   recordEvent({
     type: 'entry.result',
     sessionId: 'sess-1',
@@ -1208,7 +1188,6 @@ test('a rejected promise returned by ctx.emit is handled, not left as an unhandl
     host.setEvidenceRejects(false)
   }
 
-  // Once the async consumer recovers, later diagnostics still flow normally.
   recordEvent({ type: 'task.recorded', taskId: 'task-recovered' })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(host.evidence.length, 2)
@@ -1378,7 +1357,6 @@ test('runtime code stays in index.js and lib/ and imports no unwired upstream ba
   for (const file of runtimeFiles) {
     const source = readFileSync(join(ROOT, file), 'utf8')
     for (const specifier of importSpecifiers(source)) {
-      // Only real import/export statements count; attribution comments may name upstream/.
       assert.equal(/(?:^|\/)upstream(?:\/|$)/.test(specifier), false, `${file} imports ${specifier}`)
       if (file === 'index.js') {
         assert.equal(specifier.startsWith('./lib/'), true, `index.js import ${specifier} must resolve under lib/`)
@@ -1395,16 +1373,13 @@ test('scripts wire unit tests, regression/perf selections and the gated host che
   assert.match(scripts['test:host'], /scripts\/run-host-test\.mjs/)
   assert.equal(existsSync(RUN_HOST_TEST), true)
 
-  // Regression covers both documented failure modes and subagent lifecycle observation.
   assert.match(scripts['test:regression'], /test\/select-route\.test\.mjs/)
   assert.match(scripts['test:regression'], /test\/config-snapshot\.test\.mjs/)
   assert.match(scripts['test:regression'], /test\/subagent-events\.test\.mjs/)
 
-  // test:perf is a read-count/invalidation selection, not a timing benchmark.
   assert.match(scripts['test:perf'], /test\/config-snapshot\.test\.mjs/)
   assert.doesNotMatch(scripts['test:perf'], /bench/i)
 
-  // check runs the automatic unit tests and the gated host smoke.
   assert.match(scripts.check, /(?:npm test|node --test)/)
   assert.match(scripts.check, /(?:run-host-test\.mjs|test:host)/)
   assert.match(scripts.check, /&&/)

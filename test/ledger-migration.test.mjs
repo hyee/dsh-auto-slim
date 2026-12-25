@@ -23,7 +23,6 @@ function legacy(tasks) {
 }
 
 async function fixture(document) {
-  // Own task-generated temp path only; intentionally leave evidence in the OS temp directory.
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-ledger-migration-test-')))
   const source = join(root, SOURCE)
   if (document !== undefined) {

@@ -1,7 +1,3 @@
-/**
- * Probe in-place volatile config updates through a real DSH 0.3.0-rc.4 Loader.
- * Runs in the isolated child; the plugin owns the store and its disposal.
- */
 import assert from 'node:assert/strict'
 const HOST_VERSION = '0.3.0-rc.4'
 const ENTRY_ID = 'auto-slim'
@@ -105,7 +101,6 @@ export async function probeConfig(ctx, hostRequire) {
     try {
       unsubscribe?.()
     } catch {
-      // The plugin owns the store; a failed unsubscribe is not a probe verdict.
     }
     if (changed) {
       try {

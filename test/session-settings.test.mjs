@@ -1,6 +1,3 @@
-// Unit tests for lib/session-settings.js: per-session isolation and defaults,
-// manual-takeover lifetime, subscription behavior, validation, lifecycle
-// cleanup, and the owner-only session route. No network, host, or disk access.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -143,7 +140,6 @@ test('isolates session switches and effort, keeps disabled values, and forces dy
   assert.equal(base.current(), globalBefore)
   assert.equal(base.revision(), 0)
 
-  // Enabling wrote an explicit dynamic choice; B still follows the global value.
   base.update({ mainEffort: 'low' })
   assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'dynamic' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'low' })
@@ -177,14 +173,12 @@ test('subscribeSession reports only session writes, isolates failures, and stops
   assert.deepEqual(seen.map(([id]) => id), ['A', 'B'])
   assert.deepEqual(settings.getSession('A'), { enabled: false, mainEffort: 'dynamic' })
 
-  // Manual takeover and global-only changes do not publish to subscribers.
   settings.setManual('A')
   const afterManual = seen.length
   base.update({ mainEffort: 'high' })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
   assert.equal(seen.length, afterManual)
 
-  // Rewriting the same stored value is not a session change.
   settings.setSession('B', { mainEffort: 'high' })
   assert.equal(seen.length, afterManual)
 
@@ -245,8 +239,6 @@ test('manual takeover survives tuning and global defaults until this session exp
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'low' })
   assert.deepEqual(seen, [])
 
-  // Parameter tuning, unrelated settings, other sessions and global defaults
-  // must not lift A's manual takeover.
   const tuned = [
     { auto: { mode: 'local', judgeModel: 'model', timeoutMs: 7000, failure: 'local' } },
     { auto: { mode: 'local', judgeModel: 'model', timeoutMs: 7000, failure: 'default' } },
@@ -266,20 +258,16 @@ test('manual takeover survives tuning and global defaults until this session exp
   base.update({ enabled: true, mainEffort: 'dynamic' })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
 
-  // Another session's write does not lift A; B's explicit override survives
-  // global default changes.
   settings.setSession('B', { mainEffort: 'max' })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
   assert.deepEqual(seen, [['B', { enabled: true, mainEffort: 'max' }]])
   base.update({ mainEffort: 'min' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'max' })
 
-  // An explicit in-session reselect immediately wins over manual takeover.
   assert.deepEqual(settings.setSession('A', { mainEffort: 'high' }), { enabled: true, mainEffort: 'high' })
   assert.deepEqual(seen.at(-1), ['A', { enabled: true, mainEffort: 'high' }])
   assert.equal(settings.effectiveConfig('A').mainEffort, 'high')
 
-  // Disabling keeps manual takeover; explicitly enabling this session clears it.
   settings.setManual('A')
   assert.equal(settings.getSession('A').mainEffort, 'follow')
   assert.deepEqual(settings.setSession('A', { enabled: false }), { enabled: false, mainEffort: 'follow' })
@@ -287,8 +275,6 @@ test('manual takeover survives tuning and global defaults until this session exp
   assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
   assert.equal(settings.getSession('A').mainEffort, 'dynamic')
 
-  // A session without a stored effort stays manual across global defaults and
-  // only resumes after its own explicit choice.
   settings.setManual('C')
   assert.equal(settings.getSession('C').mainEffort, 'follow')
   base.update({ mainEffort: 'low' })
@@ -310,13 +296,11 @@ test('explicit session writes take over a manual state and survive only their ow
   assert.deepEqual(settings.setSession('B', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'dynamic' })
 
-  // Disabling retains the manual choice; the next explicit enable resets it.
   settings.setManual('C')
   assert.deepEqual(settings.setSession('C', { enabled: false }), { enabled: false, mainEffort: 'follow' })
   assert.deepEqual(settings.getSession('C'), { enabled: false, mainEffort: 'follow' })
   assert.deepEqual(settings.setSession('C', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
 
-  // Another session's write must not clear D's manual state.
   settings.setSession('D', { mainEffort: 'max' })
   settings.setManual('D')
   settings.setSession('E', { enabled: false })
@@ -394,8 +378,6 @@ test('a global read failure aborts session writes before they commit', () => {
   assert.throws(() => settings.effectiveConfig('A'), /SECRET_CONFIG/)
   assert.throws(() => settings.setSession('A', { enabled: false }), /SECRET_CONFIG/)
 
-  // setManual keeps working when the snapshot cannot be read; the takeover
-  // persists until this session is explicitly rewritten.
   settings.setManual('B')
   read = () => ({ enabled: true, mainEffort: 'dynamic' })
   assert.deepEqual(settings.getSession('A'), before)
@@ -480,8 +462,6 @@ test('registers one owner-only GET/POST route and reads and writes one session',
   assert.deepEqual(await other.json(), { enabled: true, mainEffort: 'high' })
   assert.equal(base.current().mainEffort, 'high')
 
-  // The HTTP bridge builds Request URLs on an internal origin while the
-  // browser's Origin and Host headers carry the real authority.
   const bridged = await handle(new Request(`http://dsh.internal${SESSION_API_PATH}?sessionId=session-1`, {
     method: 'POST',
     headers: {
@@ -765,7 +745,6 @@ test('a newer POST supersedes a request still awaiting effort validation', async
   assert.deepEqual(await responseA.json(), { error: 'stale_selection' })
   assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'low' })
 
-  // The stale request's intent is gone; a later write still works.
   const next = await post('session-1', 'max')
   assert.equal(next.status, 200)
   assert.deepEqual(await next.json(), { enabled: true, mainEffort: 'max' })
@@ -887,7 +866,6 @@ test('write-intent tokens are per-session and released on commit, manual takeove
   const second = settings.beginSessionWrite('A')
   assert.equal(settings.isSessionWriteCurrent('A', first), false)
   assert.equal(settings.isSessionWriteCurrent('A', second), true)
-  // Releasing an old token must not clear the newer intent.
   settings.releaseSessionWrite('A', first)
   assert.equal(settings.isSessionWriteCurrent('A', second), true)
 
@@ -955,7 +933,6 @@ test('setManual loads a cold durable row and preserves its overrides when persis
   const settings = createSessionSettings(base, { storageDomain: storage.facility })
   await settings.ready()
 
-  // Do not warm the cache with a read before the host records its takeover.
   settings.setManual('session-1')
   assert.deepEqual(settings.getSession('session-1'), { enabled: false, mainEffort: 'follow' })
   await settings.disposeSessions()
@@ -1026,16 +1003,13 @@ test('persists session overrides across plugin restart and awaits durable HTTP w
   assert.deepEqual(storage.records.get('session-1'), {
     schema: 1, sessionId: 'session-1', enabled: false,
   })
-  // A second write builds on the persisted entry instead of resetting it.
   assert.deepEqual(await first.setSessionPersisted('session-1', { mainEffort: 'low' }), {
     enabled: false, mainEffort: 'low',
   })
-  // Another session stays on the global default.
   assert.deepEqual(first.getSession('session-2'), { enabled: true, mainEffort: 'high' })
   await first.disposeSessions()
   assert.equal(storage.stats.closes, 1)
 
-  // A fresh plugin instance sees the durable off state despite global enabled=true.
   const restarted = createSessionSettings(base, { storageDomain: storage.facility })
   await restarted.ready()
   assert.deepEqual(restarted.getSession('session-1'), { enabled: false, mainEffort: 'low' })
@@ -1097,7 +1071,6 @@ test('a manual takeover during table.put discards the stale durable write and ke
     body: JSON.stringify({ enabled: false }),
   }))
   await entered.promise
-  // The host records a manual takeover while the durable write is in flight.
   settings.setManual('session-1')
   assert.deepEqual(settings.getSession('session-1'), { enabled: true, mainEffort: 'follow' })
   gate.resolve()
@@ -1184,8 +1157,6 @@ test('a newer POST during table.put wins over the stale durable write and report
   const first = post({ enabled: false })
   await entered.promise
   const second = post({ mainEffort: 'max' })
-  // Let the second handler read its body and capture the newer write intent
-  // before the first durable put is allowed to finish.
   await new Promise(resolve => setImmediate(resolve))
   gate.resolve()
   const [one, two] = await Promise.all([first, second])

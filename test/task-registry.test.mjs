@@ -1,5 +1,3 @@
-// Unit tests for task reservations, ownership lookup, and the ToolGuard.
-// No DSH host, Agent, Session, filesystem I/O, or network is involved.
 import assert from 'node:assert/strict'
 import {
   existsSync,
@@ -112,7 +110,6 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
   const disjoint = reserveFor(registry, { role: 'oracle', prompt: 'Docs task', scope: ['/repo/docs'] })
   assert.notEqual(disjoint.id, first.id)
 
-  // Duplicate paths within one reservation are deduped/pruned without conflicts.
   const fresh = createTaskRegistry()
   const deduped = fresh.reserve({
     parentId: 'parent-1',
@@ -309,7 +306,6 @@ test('claim registers reserved ownership and lookup stays stable without implyin
   selection.provider = 'MUTATED_AFTER_CLAIM'
   assert.equal(registry.lookup('child-1').selection.provider, 'mock-provider')
 
-  // claim does not finish the task: scopes stay reserved.
   assert.throws(
     () => reserveFor(registry, { role: 'oracle', prompt: 'Another', scope: ['/repo/src/other.js'] }),
     /overlap/i,
@@ -535,7 +531,6 @@ test('guard permits active parent writes while inspectScopeCalls audits them wit
     undefined,
   )
 
-  // A relative target resolves from the agent cwd or the reservation cwd fallback.
   assert.equal(
     registry.guard(execFor('write', { file_path: 'src/a.js' }, 'parent-1', undefined)),
     undefined,
@@ -573,7 +568,6 @@ test('inspectScopeCalls parses apply_patch targets, including moves, deletions, 
     )),
     undefined,
   )
-  // In-scope update/add/delete/move patches produce no advisory finding.
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
     patch('*** Begin Patch\n*** Update File: src/a.js\n@@\n-a\n+b\n*** End Patch'),
     patch('*** Begin Patch\n*** Add File: /repo/src/new.js\n+x\n*** End Patch'),
@@ -594,7 +588,6 @@ test('inspectScopeCalls parses apply_patch targets, including moves, deletions, 
     { outOfScopePaths: ['/repo/docs/old.md'], ambiguousWriteTools: [], shellTools: [] },
   )
 
-  // A move checks both its source and destination identities.
   assert.deepEqual(
     inspectScopeCalls(scopeKeys, '/repo', [
       patch('*** Begin Patch\n*** Update File: docs/a.md\n*** Move to: /repo/src/moved.js\n*** End Patch'),
@@ -614,7 +607,6 @@ test('inspectScopeCalls parses apply_patch targets, including moves, deletions, 
     { outOfScopePaths: ['/repo/docs/b.md'], ambiguousWriteTools: [], shellTools: [] },
   )
 
-  // Malformed or unresolvable patches are reported as ambiguous tools instead of guessed.
   for (const input of [
     '*** Begin Patch\n*** Update File:\n*** End Patch',
     '*** Begin Patch\n*** Move to:\n*** End Patch',
@@ -914,7 +906,6 @@ test('D1: reservations dedupe by task, role, and scope from actual arguments onl
   const first = registry.reserve(base)
   assert.equal(registry.reserve({ ...base, scope: ['src'] }).id, first.id)
 
-  // The registered scope follows actual arguments, not the prompt prose.
   const parentExec = file => execFor('write', { file_path: file }, 'parent-1', '/repo')
   assert.equal(registry.guard(parentExec('/repo/src/a.js')), undefined)
   assert.equal(registry.guard(parentExec('/repo/docs/a.js')), undefined)
@@ -948,8 +939,6 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
   const { registry, handle } = setupGuard()
   const before = registry.lookup('child-1')
 
-  // Skills loaded before or after the reservation, plus conflicting guidance
-  // telling the main model to do the work itself, cannot change the record.
   const fresh = createTaskRegistry()
   assert.equal(
     fresh.guard(execFor('skill', { name: 'dsh-super-code' }, 'parent-1')),
@@ -970,8 +959,6 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
   }
   assert.deepEqual(registry.lookup('child-1'), before)
 
-  // Conflicting skill advice neither blocks runtime tools nor alters the
-  // registered scope used for advisory auditing and SCOPE_CONFLICT.
   assert.equal(
     registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
     undefined,
@@ -1006,7 +993,6 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
     error => error.code === 'CHILD_TASK_ACTIVE',
   )
 
-  // Only the explicit terminal call releases the lock.
   assert.equal(handle.finish('completed'), true)
   assert.equal(
     registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')),
@@ -1025,8 +1011,6 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   const registry = createTaskRegistry()
   const task = reserveFor(registry)
 
-  // Reserved without a claim: the overlapping scope is already conflict-locked,
-  // while no child ownership exists yet.
   assert.equal(registry.lookup(task.id), undefined)
   assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.throws(
@@ -1035,7 +1019,6 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   )
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
-  // Claiming does not mean started or completed: the scope stays conflict-locked.
   claimFor(registry, task, 'child-1')
   assert.notEqual(registry.lookup('child-1'), undefined)
   assert.equal(registry.activeTaskIdOf('child-1'), task.id)
@@ -1053,7 +1036,6 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
     error => error.code === 'SCOPE_CONFLICT',
   )
 
-  // Explicit failure releases the conflict lock and keeps ended ownership for continuation only.
   assert.equal(task.finish('failed'), true)
   assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.notEqual(registry.lookup('child-1'), undefined)
@@ -1063,7 +1045,6 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   assert.equal(afterFailure.finish('completed'), true)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
-  // An unstarted reservation forgotten is discarded, not completed.
   const second = reserveFor(registry)
   claimFor(registry, second, 'child-2')
   assert.equal(registry.forget('child-2'), true)
@@ -1082,7 +1063,6 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   const afterForget = reserveFor(registry, { role: 'oracle', prompt: 'After forget', scope: ['/repo/src/x.js'] })
   assert.equal(afterForget.finish('completed'), true)
 
-  // An explicit user abort releases the conflict lock and retains the ended child.
   const third = reserveFor(registry)
   claimFor(registry, third, 'child-3')
   assert.equal(third.finish('aborted'), true)
@@ -1099,7 +1079,6 @@ test('D5: no reservation and missing scope never create global conflicts or audi
   assert.equal(fresh.guard(execFor('bash', { command: 'rm -rf /tmp/x' }, 'parent-1')), undefined)
   assert.equal(fresh.guard(execFor('skill', { name: 'dsh-super-code' }, 'parent-1')), undefined)
 
-  // Explicit task with empty scope: no overlap check and no audit findings anywhere.
   const emptyScopeTask = reserveFor(fresh, { role: 'explorer', prompt: 'Read and report', scope: [] })
   claimFor(fresh, emptyScopeTask, 'empty-child', { role: 'explorer' })
   assert.deepEqual(emptyScopeTask.scopeKeys, [])
@@ -1124,7 +1103,6 @@ test('D5: no reservation and missing scope never create global conflicts or audi
   assert.equal(disjointAfterEmpty.finish('completed'), true)
   assert.equal(emptyScopeTask.finish('completed'), true)
 
-  // Missing scope registers the same empty-scope behavior.
   const missingScopeTask = fresh.reserve({
     parentId: 'parent-1',
     role: 'explorer',
@@ -1148,7 +1126,6 @@ test('D5: no reservation and missing scope never create global conflicts or audi
   assert.equal(scopedAlongside.finish('completed'), true)
   assert.equal(missingScopeTask.finish('completed'), true)
 
-  // A scoped task conflicts only on overlapping active scopes and audits only its own paths.
   const scoped = createTaskRegistry()
   const handle = reserveFor(scoped)
   claimFor(scoped, handle, 'child-1')
@@ -1288,11 +1265,9 @@ test('guard blocks same-tree name and session message bypasses without affecting
     /blocked native send_message/i,
   )
 
-  // A colliding name in another tree is unaffected; a globally unique childId is not.
   assert.equal(send('parent-2', 'agent-1'), undefined)
   assert.match(send('parent-2', 'child-1'), /blocked native send_message/i)
 
-  // The independent-session messaging tool cannot bypass the same ownership check.
   assert.match(
     registry.guard(execFor('session_send_message', { session_id: 'child-1', message: 'hi' }, 'parent-1')),
     /blocked session_send_message.*orchestrator.*childId "child-1"/i,
@@ -1302,7 +1277,6 @@ test('guard blocks same-tree name and session message bypasses without affecting
     undefined,
   )
 
-  // A registered child with an inconsistent parentSession cannot message siblings either.
   assert.match(
     registry.guard(execFor(
       'send_message',
@@ -1372,7 +1346,6 @@ test('logical task identity, normalized scope keys, and reserve status stay sepa
   })
   assert.deepEqual(registry.identityOf('child-logical'), { taskId: 'logical-task-1', stage: '0' })
   assert.equal(registry.activeTaskIdOf('child-logical'), first.handle.id)
-  // Existing lookup ownership stays in the execution-lock namespace.
   assert.equal(registry.lookup('child-logical').taskId, first.handle.id)
 
   assert.equal(first.handle.finish('completed'), true)
@@ -1464,7 +1437,6 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
   const parentExec = (name, args) => execFor(name, args, 'parent-1')
   const childExec = (name, args) => execFor(name, args, 'child-1', '/repo', { parentSession: 'parent-1' })
 
-  // The continuation returns a task handle and inherits the original scope.
   const resumed = registry.resume('child-1', {
     parentId: 'parent-1',
     role: 'fixer',
@@ -1484,8 +1456,6 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     taskId: resumed.id,
   })
 
-  // Runtime tools remain available during the continuation; the inherited
-  // scope drives advisory auditing and SCOPE_CONFLICT.
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/docs/a.js' })), undefined)
   assert.equal(registry.guard(childExec('write', { file_path: '/repo/src/a.js' })), undefined)
@@ -1499,7 +1469,6 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     error => error.code === 'SCOPE_CONFLICT',
   )
 
-  // Finishing releases the execution locks but keeps the long-term identity.
   assert.equal(resumed.finish('completed'), true)
   assert.equal(resumed.finish('failed'), false)
   assert.deepEqual(registry.lookup('child-1'), {
@@ -1513,7 +1482,6 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
   assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/a.js' })), undefined)
   assert.equal(registry.guard(parentExec('bash', { command: 'ls' })), undefined)
 
-  // Omitting the scope inherits the original authorization as well.
   const again = registry.resume('child-1', {
     parentId: 'parent-1',
     role: 'fixer',
@@ -1570,7 +1538,6 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
     ['src/deep'],
   ]) {
     if (scope[0] === 'src/deep') {
-      // A narrowed path inside the original scope is still accepted after a finish.
       const allowed = registry.resume('child-1', {
         parentId: 'parent-1',
         role: 'fixer',
@@ -1595,13 +1562,11 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
         return true
       },
     )
-    // A refused widening leaves the registered identity and no active lock.
     assert.deepEqual(registry.lookup('child-1'), before)
     assert.equal(registry.activeTaskIdOf('child-1'), undefined)
     assert.equal(registry.guard(parentExec('write', { file_path: '/repo/src/deep/a.js' })), undefined)
   }
 
-  // An originally unscoped child may be narrowed for one continuation.
   const unscoped = createTaskRegistry()
   const broad = unscoped.reserve({
     parentId: 'parent-1',
@@ -1653,7 +1618,6 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
     return true
   })
 
-  // The first task is still active: a continuation cannot run concurrently.
   expectCode('CHILD_TASK_ACTIVE', () => registry.resume('child-1', resumeInput))
   assert.deepEqual(registry.lookup('child-1'), {
     childId: 'child-1',
@@ -1691,7 +1655,6 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
   assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
 
-  // An unstarted claim that was forgotten cannot be resumed as a continuation.
   const pending = reserveFor(registry, { role: 'oracle', prompt: 'Pending task.', scope: ['/repo/docs'] })
   registry.claim('child-pending', {
     parentId: 'parent-1',
@@ -1707,7 +1670,6 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
   }))
   assert.equal(pending.finish('aborted'), false)
 
-  // A continuation that never started can still be released before sending.
   const cancellable = registry.resume('child-1', {
     ...resumeInput,
     prompt: 'Cancel before sending.',
@@ -1886,7 +1848,6 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
     const normalized = resolvePhysicalPath(join(real, 'src'), root).key
     assert.deepEqual(handle.scopeKeys, [normalized], label)
 
-    // The same physical directory registered through either entry conflicts.
     assert.throws(
       () => registry.reserve({
         parentId: 'parent-2',
@@ -1922,8 +1883,6 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
     const parent = (file, cwd = root) => execFor('write', { file_path: file }, 'parent-1', cwd)
     const child = (name, args, cwd = real) => execFor(name, args, 'child-1', cwd, { parentSession: 'parent-1' })
 
-    // The guard abstains on writes; advisory auditing treats alias and real
-    // paths as the same physical directory.
     assert.equal(registry.guard(parent(join(real, 'src', 'a.js'))), undefined, label)
     assert.equal(registry.guard(parent(join(alias, 'src', 'a.js'))), undefined, label)
     assert.equal(registry.guard(child('write', { file_path: join(real, 'src', 'a.js') })), undefined, label)
@@ -1933,7 +1892,6 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
       { name: 'write', arguments: { file_path: join(real, 'src', 'a.js') } },
       { name: 'write', arguments: { file_path: join(alias, 'src', 'a.js') } },
     ]), undefined, label)
-    // Relative targets resolve through the real or aliased cwd to the same scope.
     assert.equal(inspectScopeCalls(handle.scopeKeys, real, [
       { name: 'write', arguments: { file_path: join('src', 'relative.js') } },
       { name: 'write', arguments: { file_path: join('src', 'via-alias.js') } },
@@ -1943,7 +1901,6 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
       { name: 'write', arguments: { file_path: join('src', 'via-alias.js') } },
     ]), undefined, label)
 
-    // Adjacent prefixes and other directories stay outside the scope.
     assert.deepEqual(inspectScopeCalls(handle.scopeKeys, root, [
       { name: 'write', arguments: { file_path: join(real, 'src2', 'a.js') } },
       { name: 'write', arguments: { file_path: join(real, 'docs', 'a.js') } },
@@ -1992,7 +1949,6 @@ test('B02: links cannot smuggle a child write outside the scope or bypass confli
   const parent = file => execFor('write', { file_path: file }, 'parent-1', root)
   const child = file => execFor('write', { file_path: file }, 'child-1', root, { parentSession: 'parent-1' })
 
-  // A link inside the scope that points outside cannot carry a child write out.
   assert.equal(registry.guard(child(join(linkOut, 'escape.js'))), undefined)
   assert.equal(registry.guard(parent(join(linkOut, 'escape.js'))), undefined)
   assert.deepEqual(inspectScopeCalls(handle.scopeKeys, root, [
@@ -2004,7 +1960,6 @@ test('B02: links cannot smuggle a child write outside the scope or bypass confli
     shellTools: [],
   })
 
-  // A link outside the scope that points inside is still inside the scope.
   assert.equal(registry.guard(child(join(linkIn, 'inside.js'))), undefined)
   assert.equal(registry.guard(parent(join(linkIn, 'inside.js'))), undefined)
   assert.equal(
@@ -2020,8 +1975,6 @@ test('B02: links cannot smuggle a child write outside the scope or bypass confli
     },
   )
 
-  // A scope reached through a link resolves to the physical target and
-  // conflicts with an overlapping reservation at that target.
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
@@ -2032,7 +1985,6 @@ test('B02: links cannot smuggle a child write outside the scope or bypass confli
     }),
     error => error.code === 'SCOPE_CONFLICT',
   )
-  // A scope through the escaping link resolves outside and is disjoint from src.
   const disjoint = registry.reserve({
     parentId: 'parent-2',
     role: 'oracle',
@@ -2068,7 +2020,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   const parent = (name, args) => execFor(name, args, 'parent-1', root)
   const child = (name, args) => execFor(name, args, 'child-1', root, { parentSession: 'parent-1' })
 
-  // Neither the nested directories nor the file exist yet.
   const newFile = join(src, 'newdir', 'deep', 'new.js')
   assert.equal(registry.guard(child('write', { file_path: newFile })), undefined)
   assert.equal(registry.guard(parent('write', { file_path: newFile })), undefined)
@@ -2087,7 +2038,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
     error => error.code === 'SCOPE_CONFLICT',
   )
 
-  // Adjacent same-prefix directories do not overlap.
   const sibling = join(root, 'src2', 'a.js')
   assert.deepEqual(
     inspectScopeCalls(handle.scopeKeys, root, [{ name: 'write', arguments: { file_path: sibling } }]),
@@ -2107,7 +2057,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   })
   assert.equal(disjoint.finish('completed'), true)
 
-  // Applying a move checks both the source and destination identities.
   assert.equal(
     registry.guard(child('apply_patch', {
       input: patchFileLine('Update', join(src, 'a.js'), join(src, 'newdir', 'moved.js')),
@@ -2161,8 +2110,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
     undefined,
   )
 
-  // An existing regular file cannot be an ancestor directory. The host would
-  // reject the path; its identity cannot be confirmed so auditing reports ambiguity.
   const notDirectory = join(src, 'file.txt')
   writeFileSync(notDirectory, 'not a directory')
   const throughFile = join(notDirectory, 'child.js')
@@ -2190,7 +2137,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
     /scope path is ambiguous/i,
   )
 
-  // A dangling link cannot be treated as a new child of its lexical parent.
   const missingTarget = join(root, 'missing-target')
   mkdirSync(missingTarget, { recursive: true })
   const dangling = join(src, 'dangling')
@@ -2211,7 +2157,6 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
     )
   }
 
-  // On Windows a missing drive root has no existing ancestor to confirm.
   if (process.platform === 'win32') {
     let missingDrive
     for (const letter of 'ZYXWVUTSRQPONMLKJIHG') {
@@ -2282,7 +2227,6 @@ test('B02: a continuation keeps the original physical scope after a link is reta
     return
   }
 
-  // The original authorization is the physical directory, not the mutable link.
   assert.throws(
     () => registry.resume('child-1', {
       parentId: 'parent-1',
@@ -2322,8 +2266,6 @@ test('B02: a continuation keeps the original physical scope after a link is reta
     ]),
     { outOfScopePaths: [otherPath], ambiguousWriteTools: [], shellTools: [] },
   )
-  // The retargeted alias resolves into another physical directory: it
-  // conflicts with a reservation at that directory, not the original scope.
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
@@ -2369,8 +2311,6 @@ test('B07: shell/terminal tools are permitted at runtime and reported as advisor
     assert.equal(registry.guard(child(name, args)), undefined, name)
   }
 
-  // Reporting does not depend on the command text: benign and destructive
-  // commands produce the same advisory findings because commands are never inspected.
   assert.deepEqual(
     inspectScopeCalls(handle.scopeKeys, '/repo', [
       { name: 'bash', arguments: { command: 'ls /repo/src' } },
@@ -2402,8 +2342,6 @@ test('B07: shell/terminal tools are permitted at runtime and reported as advisor
     },
   )
 
-  // Normal read-only tools are ignored, while writes outside the scope are
-  // permitted at runtime and reported for post-run auditing.
   for (const [name, args] of [
     ['read', { file_path: '/repo/src/a.js' }],
     ['glob', { pattern: 'src/**' }],
@@ -2426,11 +2364,9 @@ test('B07: shell/terminal tools are permitted at runtime and reported as advisor
     { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] },
   )
 
-  // Unrelated sessions and an unrelated parent are unaffected.
   assert.equal(registry.guard(execFor('bash', { command: 'ls' }, 'unrelated-agent')), undefined)
   assert.equal(registry.guard(execFor('pwsh', { command: 'Get-ChildItem' }, 'parent-2')), undefined)
 
-  // A child without an explicit scope is unaffected and has no audit findings.
   const unscoped = createTaskRegistry()
   const task = unscoped.reserve({
     parentId: 'parent-1',
@@ -2455,7 +2391,6 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
   const write = (file, name = 'write') => ({ name, arguments: { file_path: file } })
   const patch = body => ({ name: 'apply_patch', arguments: { input: body } })
 
-  // Every write-tool alias targeting the declared scope produces no finding.
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
     write('/repo/src/a.js', 'write'),
     write('src/b.js', 'edit'),
@@ -2468,7 +2403,6 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
     patch('*** Begin Patch\n*** Add File: /repo/src/new.js\n+x\n*** End Patch'),
   ]), undefined)
 
-  // Read-only, unrelated, and malformed call entries are ignored.
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
     { name: 'read', arguments: { file_path: '/repo/docs/a.md' } },
     { name: 'glob', arguments: { pattern: '**/*' } },
@@ -2479,7 +2413,6 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
     { name: '' },
   ]), undefined)
 
-  // Out-of-scope absolute, relative, traversal, and apply_patch targets are reported once, sorted.
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
     write('/repo/docs/a.md'),
     write('docs/b.md', 'edit'),
@@ -2494,7 +2427,6 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
     shellTools: [],
   })
 
-  // Malformed write arguments become ambiguous tool findings.
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
     { name: 'write', arguments: null },
     { name: 'edit', arguments: {} },
@@ -2507,7 +2439,6 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
     shellTools: [],
   })
 
-  // Shell findings and out-of-scope writes can be reported together.
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
     { name: 'bash', arguments: { command: 'ls' } },
     { name: 'pwsh', arguments: { command: 'Get-ChildItem' } },
@@ -2522,12 +2453,10 @@ test('inspectScopeCalls covers write aliases, ignored tools, and empty scopes wi
     shellTools: ['bash', 'pwsh', 'shell', 'terminal', 'terminal_exec'],
   })
 
-  // Empty or invalid scopes and call lists yield no advisory findings.
   assert.equal(inspectScopeCalls([], '/repo', [write('/repo/docs/a.md'), { name: 'bash' }]), undefined)
   assert.equal(inspectScopeCalls(undefined, '/repo', [write('/repo/docs/a.md')]), undefined)
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', []), undefined)
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', null), undefined)
-  // A missing cwd leaves relative targets ambiguous instead of guessing.
   assert.deepEqual(inspectScopeCalls(scopeKeys, undefined, [write('src/a.js')]), {
     outOfScopePaths: [],
     ambiguousWriteTools: ['write'],
@@ -2539,7 +2468,6 @@ test('inspectScopeCalls parses JSON string arguments and reports malformed JSON 
   const { handle } = setupGuard()
   const scopeKeys = handle.scopeKeys
 
-  // JSON string arguments match observed DSH tool/call event payloads.
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', [
     { name: 'write', arguments: JSON.stringify({ file_path: '/repo/src/a.js' }) },
   ]), undefined)
@@ -2555,7 +2483,6 @@ test('inspectScopeCalls parses JSON string arguments and reports malformed JSON 
     ambiguousWriteTools: [],
     shellTools: [],
   })
-  // JSON string arguments for shell tools are still reported as shell calls.
   assert.deepEqual(
     inspectScopeCalls(scopeKeys, '/repo', [{ name: 'bash', arguments: JSON.stringify({ command: 'ls' }) }]),
     { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: ['bash'] },
@@ -2565,7 +2492,6 @@ test('inspectScopeCalls parses JSON string arguments and reports malformed JSON 
     { outOfScopePaths: [], ambiguousWriteTools: [], shellTools: ['bash'] },
   )
 
-  // Malformed JSON, non-object JSON, and blank strings are ambiguous write arguments.
   for (const args of ['{bad json', 'null', '[]', '42', '"text"', '', '   ']) {
     assert.deepEqual(
       inspectScopeCalls(scopeKeys, '/repo', [{ name: 'write', arguments: args }]),
@@ -2590,8 +2516,6 @@ test('inspectScopeCalls reuses a caller-supplied resolution cache across calls a
   const [[cacheKey, resolved]] = cache
   assert.equal(resolved.key, 'posix:/repo/src/live.js')
 
-  // Replacing the cached identity proves the next call reads the Map instead
-  // of resolving the raw target against the filesystem again.
   cache.set(cacheKey, { style: 'posix', path: '/cached/sentinel.js', key: 'posix:/cached/sentinel.js' })
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [write('src/live.js')], cache), {
     outOfScopePaths: ['/cached/sentinel.js'],
@@ -2600,8 +2524,6 @@ test('inspectScopeCalls reuses a caller-supplied resolution cache across calls a
   })
   assert.equal(cache.size, 1)
 
-  // The same raw target under another cwd gets a distinct key and leaves the
-  // first cwd's cached identity untouched.
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/other', [write('src/live.js')], cache), {
     outOfScopePaths: ['/other/src/live.js'],
     ambiguousWriteTools: [],
@@ -2623,13 +2545,11 @@ test('inspectScopeCalls bounds a caller-supplied cache and still resolves target
     cache.set(`prefilled:${index}`, undefined)
   }
 
-  // One slot remains: a new resolved target fills it to the cap.
   assert.equal(inspectScopeCalls(scopeKeys, '/repo', [write('src/fits.js')], cache), undefined)
   assert.equal(cache.size, MAX_RESOLVED_CACHE_ENTRIES)
   const filledKey = [...cache.keys()][cache.size - 1]
   assert.equal(cache.get(filledKey).key, 'posix:/repo/src/fits.js')
 
-  // Existing entries are still served at capacity.
   cache.set(filledKey, { style: 'posix', path: '/cached/full-hit.js', key: 'posix:/cached/full-hit.js' })
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [write('src/fits.js')], cache), {
     outOfScopePaths: ['/cached/full-hit.js'],
@@ -2637,8 +2557,6 @@ test('inspectScopeCalls bounds a caller-supplied cache and still resolves target
     shellTools: [],
   })
 
-  // New targets still resolve for this invocation, including repeated ones,
-  // but the caller's Map must not grow beyond the cap.
   assert.deepEqual(inspectScopeCalls(scopeKeys, '/repo', [
     write('docs/overflow.js'),
     write('docs/overflow.js'),
@@ -2650,7 +2568,6 @@ test('inspectScopeCalls bounds a caller-supplied cache and still resolves target
   assert.equal(cache.size, MAX_RESOLVED_CACHE_ENTRIES)
   assert.equal(cache.get(filledKey).key, 'posix:/cached/full-hit.js')
 
-  // An unconfirmable target is memoized as undefined rather than dropped.
   const unresolved = new Map()
   assert.deepEqual(inspectScopeCalls(scopeKeys, undefined, [write('src/no-cwd.js')], unresolved), {
     outOfScopePaths: [],
@@ -2726,18 +2643,15 @@ test('runtime write coordination denies declared conflicts while preserving same
   const notify = notice => notices.push(notice)
   const write = (childId, file, tool = 'write', onConflict = notify) => runtimeWrite(registry, childId, file, { tool, onConflict })
 
-  // Same-owner repeats and overlapping own targets are allowed and never notify.
   assert.equal(write('owner-child', '/repo/src/a.js'), undefined)
   assert.equal(write('owner-child', '/repo/src/a.js'), undefined)
   assert.equal(write('owner-child', '/repo/src/sub/b.js'), undefined)
   assert.equal(notices.length, 0)
 
-  // An unrelated task may write its own or disjoint discovered targets.
   assert.equal(write('other-child', '/repo/docs/a.js'), undefined)
   assert.equal(write('other-child', '/repo/elsewhere/discovered.js'), undefined)
   assert.equal(notices.length, 0)
 
-  // Overlap with another active reservation is denied even before it writes.
   const denyWrite = write('other-child', '/repo/src/a.js')
   assert.equal(typeof denyWrite, 'string')
   assert.match(denyWrite, /do not retry/i)
@@ -2758,7 +2672,6 @@ test('runtime write coordination denies declared conflicts while preserving same
     tool: 'write',
   }])
 
-  // Native edit uses the same structured conflict notice path.
   const denyEdit = write('other-child', '/repo/src/b.js', 'edit')
   assert.match(denyEdit, /blocked edit write to \/repo\/src\/b\.js/)
   assert.equal(notices.length, 2)
@@ -2773,12 +2686,10 @@ test('runtime write coordination denies declared conflicts while preserving same
     tool: 'edit',
   })
 
-  // Parent and unclaimed/unrelated agents are unchanged and never notified.
   assert.equal(write('parent-1', '/repo/src/a.js'), undefined)
   assert.equal(write('stranger', '/repo/src/a.js'), undefined)
   assert.equal(notices.length, 2)
 
-  // Explicit finish releases the declaration and lease; the target is allowed again.
   assert.equal(owner.finish('completed'), true)
   assert.equal(write('other-child', '/repo/src/a.js'), undefined)
   assert.equal(notices.length, 2)
@@ -2810,7 +2721,6 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
     tool: 'write',
   }])
 
-  // Same attempt/file/blocking owner is deduplicated across repeats, aliases, and no-callback calls.
   assert.equal(typeof write('child-b', shared), 'string')
   assert.equal(typeof write('child-b', '/repo/shared/../shared/discovered.js'), 'string')
   assert.equal(typeof runtimeWrite(registry, 'child-b', shared), 'string')
@@ -2818,7 +2728,6 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
   assert.equal(write('child-a', shared), undefined)
   assert.equal(notices.length, 1)
 
-  // Write-capable reserve sees the lease; read-only reservations keep scope-only semantics.
   for (const scope of [['/repo/shared'], [shared]]) {
     assert.throws(
       () => reserveFor(registry, { prompt: `Conflicting scoped fixer ${scope[0]}.`, scope }),
@@ -2834,7 +2743,6 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
   })
   assert.equal(oracle.finish('completed'), true)
 
-  // An ended unscoped child cannot resume into a leased target, but may inherit its empty scope.
   const seed = reserveFor(registry, { prompt: 'Resumable unscoped.', scope: [] })
   claimFor(registry, seed, 'child-r')
   assert.equal(seed.finish('completed'), true)
@@ -2874,7 +2782,6 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
     tool: 'write',
   })
 
-  // Rollback releases leases taken by the continuation attempt.
   assert.equal(write('child-r', '/repo/rollback/one.js'), undefined)
   assert.throws(
     () => reserveFor(registry, { prompt: 'Rollback lease witness.', scope: ['/repo/rollback'] }),
@@ -2886,7 +2793,6 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
   const afterRollback = reserveFor(registry, { prompt: 'After rollback lease release.', scope: ['/repo/rollback'] })
   assert.equal(afterRollback.finish('completed'), true)
 
-  // Finish releases the original lease; the next writer can take it.
   assert.equal(a.finish('completed'), true)
   assert.equal(write('child-b', shared), undefined)
   assert.equal(notices.length, 2)
@@ -2921,7 +2827,6 @@ test('forget and dispose release runtime target leases and stop notices', () => 
   const next = reserveFor(registry, { prompt: 'After forget release.', scope: ['/repo/forget'] })
   assert.equal(next.finish('completed'), true)
 
-  // Dispose clears leases/notices and turns the guard into a no-op.
   const disposable = createTaskRegistry()
   const holder = reserveFor(disposable, { prompt: 'Disposable holder.', scope: ['/repo/src'] })
   claimFor(disposable, holder, 'child-holder')
@@ -3011,7 +2916,6 @@ test('runtime target leases follow physical aliases, Windows case, and fresh jun
     assert.equal(notices.length, 1)
   }
 
-  // Retarget the junction: each call resolves fresh and the old lease stays conservative.
   const second = join(root, 'second')
   const secondShared = join(second, 'shared')
   mkdirSync(secondShared, { recursive: true })
@@ -3104,14 +3008,11 @@ test('runtime conflict notices are deduplicated per attempt/file/owner and bound
     assert.equal(notice.tool, 'write')
     assert.match(notice.path, /^\/repo\/src\//)
   }
-  // The oldest dedup entry was evicted by the bound, so it notifies once more.
   assert.match(deny('/repo/src/a.js'), /blocked/)
   assert.equal(notices.length, 2 + MAX_CONFLICT_NOTICES + 6)
-  // An immediately remembered entry stays deduplicated, including another tool name.
   assert.match(deny('/repo/src/a.js'), /blocked/)
   assert.match(deny('/repo/src/a.js', 'edit'), /blocked/)
   assert.equal(notices.length, 2 + MAX_CONFLICT_NOTICES + 6)
-  // A throwing observer cannot turn a conflict denial into an exception or generic text.
   const thrown = runtimeWrite(registry, 'caller-child', '/repo/src/observer-throws.js', {
     onConflict: () => { throw new Error('observer failed') },
   })
@@ -3142,12 +3043,10 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
   assert.equal(runtimeWrite(registry, 'owner-child', locked, { onConflict: notify }), undefined)
   assert.equal(notices.length, 0)
 
-  // Read-only and non-active/unclaimed callers stay unchanged.
   assert.equal(runtimeWrite(registry, 'child-o', locked, { onConflict: notify }), undefined)
   assert.equal(runtimeWrite(registry, 'parent-1', locked, { onConflict: notify }), undefined)
   assert.equal(runtimeWrite(registry, 'ghost-agent', locked, { onConflict: notify }), undefined)
 
-  // Shell, apply_patch, broader aliases, non-file_path args, padded whitespace, and invalid targets stay unchanged.
   assert.equal(registry.guard(execFor('bash', { command: 'echo x > /repo/shared/locked.js' }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
   assert.equal(registry.guard(execFor('apply_patch', { input: '*** Begin Patch\n*** Update File: /repo/shared/locked.js\n-x\n+y\n*** End Patch' }, 'child-b', '/repo', { parentSession: 'parent-1' }), notify), undefined)
   for (const name of ['write_file', 'edit_file', 'create_file', 'replace_in_file', 'multi_edit', 'notebook_edit']) {
@@ -3159,7 +3058,6 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
   assert.equal(runtimeWrite(registry, 'child-b', ` ${locked}`, { onConflict: notify }), undefined)
   assert.equal(runtimeWrite(registry, 'child-b', `${locked} `, { onConflict: notify }), undefined)
   assert.equal(runtimeWrite(registry, 'child-b', '/repo/shared/bad\u0000.js', { onConflict: notify }), undefined)
-  // An invalid live header cwd is not replaced by a guessed fixed cwd for relative targets.
   assert.equal(registry.guard({
     name: 'write',
     arguments: { file_path: 'shared/locked.js' },
@@ -3167,12 +3065,10 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
   }, notify), undefined)
   assert.equal(notices.length, 0)
 
-  // A contradictory parentSession keeps the existing identity denial with no notice or lease.
   const mismatch = registry.guard(execFor('write', { file_path: locked }, 'child-b', '/repo', { parentSession: 'wrong-parent' }), notify)
   assert.match(mismatch, /parentSession|identity claim/i)
   assert.equal(notices.length, 0)
 
-  // With no cwd exposed by the header, relative targets use the documented fixed delegation cwd.
   const fallback = registry.guard({
     name: 'write',
     arguments: { file_path: 'shared/locked.js' },
@@ -3191,7 +3087,6 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
     tool: 'write',
   })
 
-  // None of the excluded calls took a lease: after the owner releases, a scoped reservation fits.
   assert.equal(owner.finish('completed'), true)
   const witness = registry.reserve({
     parentId: 'parent-3',
@@ -3201,7 +3096,6 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
     cwd: '/repo',
   })
   registry.claim('child-c', { parentId: 'parent-3', role: 'fixer', selection: SELECTION, taskId: witness.id })
-  // Ended owner identity is inert even against another active reservation.
   assert.equal(runtimeWrite(registry, 'owner-child', locked, { onConflict: notify }), undefined)
   assert.equal(notices.length, 1)
   assert.equal(runtimeWrite(registry, 'child-b', '/repo/shared/elsewhere.js', { onConflict: notify }), undefined)
@@ -3225,10 +3119,8 @@ test('runtime write coordination excludes remote execution hosts without leasing
     ...execFor('write', { file_path: file }, 'child-b', '/repo', header),
     host: { id: 'remote-host-1' },
   })
-  // A remote target overlapping a local lease is outside local coordination.
   assert.equal(registry.guard(remoteExec(local), notify), undefined)
   assert.equal(notices.length, 0)
-  // Remote calls take no local lease: a local reservation of the remote-only path still succeeds.
   assert.equal(registry.guard(remoteExec('/repo/remote-only/artifact.js'), notify), undefined)
   const scoped = registry.reserve({
     parentId: 'parent-3',
@@ -3238,11 +3130,9 @@ test('runtime write coordination excludes remote execution hosts without leasing
     cwd: '/repo',
   })
   assert.equal(scoped.finish('completed'), true)
-  // Existing identity verification still applies to remote calls.
   const mismatch = registry.guard(remoteExec(local, { parentSession: 'wrong-parent' }), notify)
   assert.match(mismatch, /parentSession|identity claim/i)
   assert.equal(notices.length, 0)
-  // A remote unconfirmable/local-only path is likewise untouched without probes or guesses.
   assert.equal(registry.guard(remoteExec('Q:/unconfirmable/remote.js'), notify), undefined)
   assert.equal(notices.length, 0)
   assert.equal(a.finish('completed'), true)
@@ -3265,7 +3155,6 @@ test('runtime coordination prefers the live projected working directory and neve
   })
   const exec = (agent, file) => ({ name: 'write', arguments: { file_path: file }, agent })
 
-  // Live cwd is /repo/src while header cwd is /repo: relative a.js targets the owner's reservation.
   const liveAgent = agentWithService({
     get(session) {
       observedSession = session
@@ -3287,24 +3176,20 @@ test('runtime coordination prefers the live projected working directory and neve
     tool: 'write',
   })
 
-  // A throwing live getter is authoritative: no fallback to header (/repo) or fixed cwd.
   const throwingAgent = agentWithService({
     get() { throw new Error('working directory unavailable') },
   })
   assert.equal(registry.guard(exec(throwingAgent, 'a.js'), notify), undefined)
   assert.equal(notices.length, 1)
 
-  // An invalid relative live cwd and a malformed service are likewise not replaced by a guess.
   const invalidAgent = agentWithService({ get() { return 'relative/live-cwd' } })
   assert.equal(registry.guard(exec(invalidAgent, 'a.js'), notify), undefined)
   const malformedAgent = agentWithService({})
   assert.equal(registry.guard(exec(malformedAgent, 'a.js'), notify), undefined)
   assert.equal(notices.length, 1)
-  // None of those failed reads recorded a lease under the header/fixed guessed path.
   const noGuessLease = reserveFor(registry, { prompt: 'No guessed lease.', scope: ['/repo/a.js'] })
   assert.equal(noGuessLease.finish('completed'), true)
 
-  // Compatibility without a live service: validated header cwd resolves relative targets.
   const headerOnlyAgent = {
     id: 'child-b',
     session: { header: { cwd: '/repo/src', parentSession: 'parent-1' } },
@@ -3314,7 +3199,6 @@ test('runtime coordination prefers the live projected working directory and neve
   assert.equal(notices.length, 2)
   assert.equal(notices[1].path, '/repo/src/header-relative.js')
 
-  // With neither live service nor header cwd, the documented fixed delegation cwd applies.
   const fixedOnlyAgent = {
     id: 'child-b',
     session: { header: { parentSession: 'parent-1' } },
@@ -3350,7 +3234,6 @@ test('runtime notices omit an unclaimed owner child and re-notify when the block
   })
   assert.equal('ownerChildId' in notices[0], false)
 
-  // A new blocking owner for the same attempt/file is a distinct notice.
   assert.equal(unclaimed.finish('completed'), true)
   const claimed = reserveFor(registry, { prompt: 'Claimed replacement blocker.', scope: ['/repo/src'] })
   claimFor(registry, claimed, 'owner-child-2')
@@ -3400,12 +3283,11 @@ test('root-to-child message denial names role, childId, prompt and explicit inte
   assert.match(sessionDenial, /intent "append" if the child is running/)
   assert.match(sessionDenial, /tools\.orchestrator inside run_code/)
 
-  // Allow/deny predicates are unchanged: the child may report upward, while
-  // a sibling, non-parent, or unrelated target keeps its original outcome.
   assert.equal(registry.guard(execFor('send_message', { agent: 'parent-1', message: 'report' }, 'child-1', '/repo', { parentSession: 'parent-1' })), undefined)
   const sibling = registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'child-oracle', '/repo', { parentSession: 'parent-1' }))
   assert.match(sibling, /blocked native send_message/)
   assert.match(sibling, /not a verified direct parent/)
+  assert.match(sibling, /Nothing was sent.*report_to_parent.*decision_needed/)
   assert.equal(/registered role/.test(sibling), false)
   assert.equal(/intent "append"/.test(sibling), false)
   assert.match(registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'parent-2')), /blocked native send_message/)
@@ -3431,7 +3313,6 @@ test('trusted requestId keys active registry reservations by request identity wh
   assert.equal(distinct.created, true, 'distinct trusted calls with identical payload never coalesce')
   assert.notEqual(distinct.handle.id, first.handle.id)
 
-  // Legacy calls without a trusted request id retain prompt-digest/scope dedup.
   const legacy = registry.reserveWithStatus(base)
   assert.equal(legacy.created, true)
   const legacyDup = registry.reserveWithStatus({ ...base, scope: [] })
@@ -3550,7 +3431,6 @@ test('occupancy query reports same-root reserved and claimed reservations and ex
     assert.equal(serialized.includes(forbidden), false, 'leaked ' + forbidden)
   }
 
-  // Finishing a task removes its metadata and its path matches.
   assert.equal(reserved.finish('failed'), true)
   result = query(['src/a.js', 'docs/b.js'])
   assert.deepEqual(result.reservations, [
@@ -3596,7 +3476,6 @@ test('occupancy query discloses same-root reservations only when they occupy the
   assert.equal(JSON.stringify(result).includes(outside.id), false)
   assert.equal(JSON.stringify(result).includes('/elsewhere'), false)
 
-  // An unrelated root sees only redacted overlap for these same-root tasks.
   result = registry.inspectWorkspaceOccupancy({ parentId: 'parent-2', cwd: '/repo', paths: ['src/a.js'] })
   assert.deepEqual(result.reservations, [])
   assert.deepEqual(result.paths[0].matches, [])
@@ -3648,7 +3527,6 @@ test('occupancy query redacts other-root reservations to boolean overlap by kind
     assert.equal(serialized.includes(secret), false, 'leaked ' + secret)
   }
 
-  // From the other root's view the disclosure flips symmetrically.
   const foreignView = registry.inspectWorkspaceOccupancy({
     parentId: foreignParent,
     cwd: '/repo',
@@ -3670,7 +3548,6 @@ test('occupancy query redacts other-root reservations to boolean overlap by kind
     assert.equal(foreignSerialized.includes(secret), false, 'leaked ' + secret)
   }
 
-  // Unrelated roots receive neither metadata nor identity strings.
   const stranger = registry.inspectWorkspaceOccupancy({
     parentId: 'unrelated-parent',
     cwd: '/repo',
@@ -3685,7 +3562,6 @@ test('occupancy query redacts other-root reservations to boolean overlap by kind
   ])
   assert.equal(JSON.stringify(stranger).includes('task-'), false)
 
-  // Root membership follows the existing claim chain: a claimed child shares its parent's root.
   const viaChild = registry.inspectWorkspaceOccupancy({
     parentId: 'own-child',
     cwd: '/repo',
@@ -3707,7 +3583,6 @@ test('occupancy query reports scope and lease matches separately without mutatin
   assert.deepEqual(result.paths[1].matches, [])
   assert.deepEqual(result.paths[1].otherRootOverlap, { scope: false, lease: false })
 
-  // Querying is read-only: a scope reservation at a queried path is still possible.
   result = query(['probe/a.js'])
   assert.equal(result.paths[0].status, 'checked')
   assert.deepEqual(result.paths[0].matches, [])
@@ -3716,7 +3591,6 @@ test('occupancy query reports scope and lease matches separately without mutatin
 
   const before = registry.lookup('child-occ')
   const identityBefore = registry.identityOf('child-occ')
-  // Allowed guarded writes outside the declared scope and inside it record leases.
   assert.equal(runtimeWrite(registry, 'child-occ', '/repo/generated/out.js'), undefined)
   assert.equal(runtimeWrite(registry, 'child-occ', '/repo/src/new.js'), undefined)
   assert.deepEqual(registry.lookup('child-occ'), before)
@@ -3734,7 +3608,6 @@ test('occupancy query reports scope and lease matches separately without mutatin
   assert.deepEqual(registry.lookup('child-occ'), before)
   assert.deepEqual(registry.identityOf('child-occ'), identityBefore)
 
-  // Overlap semantics match the guard: a requested ancestor directory overlaps a file scope.
   const leafRegistry = createTaskRegistry()
   const leaf = leafRegistry.reserve({
     parentId: 'parent-1',
@@ -3748,7 +3621,6 @@ test('occupancy query reports scope and lease matches separately without mutatin
     { owner: 'own', kind: 'scope', taskId: leaf.id, role: 'oracle', phase: 'reserved' },
   ])
 
-  // Finishing releases both the reservation and its leases.
   assert.equal(handle.finish('completed'), true)
   result = query(['src/new.js', 'generated/out.js'])
   assert.deepEqual(result.reservations, [])

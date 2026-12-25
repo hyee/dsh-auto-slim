@@ -1,11 +1,3 @@
-// Unit tests for lib/effort.js.
-//
-// These use fake LLM and parent surfaces only. They cover default (omitted
-// effort, no default pinning), inherit (resolved parent effort, route intent
-// agreement, missing/unsupported fallback with reason, no maxTokens), manual
-// effort (including native 'auto'), error distinctions, dynamic selection and
-// its judge-route/caching boundaries, cancellation, and in-flight catalog
-// sharing.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveEffort } from '../lib/effort.js'
@@ -115,7 +107,6 @@ function createParent({ header, current } = {}) {
   return { parent, reads }
 }
 
-/** Any access to this parent is a bug for modes that must not read it. */
 const untouchedParent = new Proxy({}, {
   get(_target, property) {
     throw new Error(`resolveEffort must not read parent.${String(property)}`)
@@ -287,7 +278,6 @@ test('inherit copies the parent resolved header effort, not its intent label or 
   assert.equal(Object.hasOwn(resolveCalls[0].config, 'maxTokens'), false)
   assert.equal(reads.select, 0)
 
-  // A new call reads the parent's header again instead of caching an answer.
   const next = createParent({
     header: { provider: P, model: M, reasoningEffort: 'max' },
     current: { provider: P, model: M },

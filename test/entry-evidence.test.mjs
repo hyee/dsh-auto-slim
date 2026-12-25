@@ -1,5 +1,3 @@
-// Entry-evidence observer tests. They use deterministic fake host events only:
-// no DSH boot, no subagent, no filesystem or clock dependency beyond Date.now.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createEntryEvidence, ENTRY_EVIDENCE_LIMIT } from '../lib/entry-evidence.js'
@@ -215,17 +213,14 @@ test('subscribing mid-call and seeing only the outer result is unknown, not no-c
   assert.equal(host.recorded[0].reason, 'start-not-observed')
   assert.equal(host.recorded[0].layer, 'ptc-outer')
 
-  // A start of a different outer call id is not proof for this settlement.
   startOuter(host, 'outer-other')
   host.emit('tools/result', outerExec('outer-midcall-2'), { isError: false, content: [] })
   assert.equal(host.recorded.at(-1).state, 'unknown')
 
-  // A session tool/call for a non-transport tool never opens an outer scope.
   host.emit('session/event', { id: 'session-1' }, { type: 'tool/call', data: { callId: 'outer-native-start', name: 'orchestrator' } })
   host.emit('tools/result', outerExec('outer-native-start'), { isError: false, content: [] })
   assert.equal(host.recorded.at(-1).state, 'unknown')
 
-  // An inconsistent outer rootCallId is not a trustworthy scope boundary.
   startOuter(host, 'outer-inconsistent')
   host.emit('tools/result', outerExec('outer-inconsistent', 'other-root'), { isError: false, content: [] })
   assert.equal(host.recorded.filter(event => event.type === 'entry.observation').length, 3)
@@ -312,10 +307,8 @@ test('multiple inner calls in one run_code keep distinct actual call ids and res
 test('bound overflow never turns evidence into a no-call claim', () => {
   const host = createHost()
   const observer = createEntryEvidence(host.ctx, { recordEvent: host.recordEvent, maxTracked: 2 })
-  // Fill calledRoots with two roots seen only through inner orchestrator results.
   host.emit('tools/result', innerExec('r1:ptc:1', 'r1'), { isError: false })
   host.emit('tools/result', innerExec('r2:ptc:1', 'r2'), { isError: false })
-  // The third called root cannot be remembered: observation becomes lossy.
   host.emit('tools/result', innerExec('r3:ptc:1', 'r3'), { isError: false })
   assert.equal(observer.snapshot().overflowed, true)
   startOuter(host, 'r4')
@@ -325,8 +318,6 @@ test('bound overflow never turns evidence into a no-call claim', () => {
   assert.equal(observation.state, 'unknown')
   assert.equal(observation.reason, 'observation-incomplete')
 
-  // A new observer with maxTracked 2 loses the third outer start (no start
-  // record) and must report unknown, never no-call.
   const host2 = createHost()
   const observer2 = createEntryEvidence(host2.ctx, { recordEvent: host2.recordEvent, maxTracked: 2 })
   startOuter(host2, 's1')
@@ -383,13 +374,11 @@ test('entered and result identities require actual valid host ids and the orches
   for (const exec of invalid) assert.equal(observer.entered(exec), false)
   assert.equal(host.recorded.length, 0)
 
-  // A malformed result event is ignored; non-delegation names are ignored.
   host.emit('tools/result', { name: 'orchestrator', callId: 'bad id', rootCallId: 'bad id' }, { isError: true })
   host.emit('tools/result', { name: 'read', callId: 'read-call', rootCallId: 'read-call' }, { isError: false })
   host.emit('tools/result', null, { isError: false })
   assert.equal(host.recorded.length, 0)
 
-  // rootCallId is required and is never synthesised from callId.
   host.emit('tools/result', { name: 'orchestrator', callId: 'missing-root' }, { isError: false })
   assert.equal(host.recorded.length, 0)
   observer.dispose()
@@ -410,7 +399,6 @@ test('surface proofs are optional, flattened route/state and never blame without
   assert.equal(observer.noteSurface({ route: 'native', state: 'own' }), true)
   assert.equal(host.recorded.length, 1, 'duplicate surface proof is deduplicated')
 
-  // The attribution owner's short 'ptc' route normalizes to the inner layer.
   assert.equal(observer.noteSurface({ route: 'ptc', state: 'own' }), true)
   assert.equal(host.recorded.at(-1).layer, 'ptc-inner')
   assert.equal(host.recorded.at(-1).state, 'own')
@@ -422,17 +410,14 @@ test('surface proofs are optional, flattened route/state and never blame without
     type: 'entry.surface', layer: 'ptc-inner', state: 'conflict',
     callId: 'outer:ptc:1', rootCallId: 'outer', at: host.recorded.at(-1).at,
   })
-  // Invalid ids are omitted rather than fabricated; the root-level proof is kept.
   assert.equal(observer.noteSurface({ route: 'native', state: 'missing', callId: 'bad id', rootCallId: 'bad id' }), true)
   assert.equal(host.recorded.at(-1).state, 'missing')
   assert.equal(Object.hasOwn(host.recorded.at(-1), 'callId'), false)
   assert.equal(Object.hasOwn(host.recorded.at(-1), 'rootCallId'), false)
-  // `stale` only exists when the trusted owner says held/current differ.
   assert.equal(observer.noteSurface({ route: 'native', state: 'own', stale: true }), true)
   assert.equal(host.recorded.at(-1).state, 'stale')
   assert.equal(JSON.stringify(host.recorded).includes('SECRET_METADATA'), false)
   const surfaceRecords = host.recorded.length
-  // A non-boolean stale value is ignored (state 'own' was already emitted).
   assert.equal(observer.noteSurface({ route: 'native', state: 'own', stale: 'yes' }), true)
   assert.equal(host.recorded.length, surfaceRecords)
   observer.dispose()
@@ -503,7 +488,6 @@ test('same call and root ids in two sessions never cross-prove body entry, start
   ])
   assert.equal(results.length, 2, 'result dedupe is scoped by session')
 
-  // A start observed in session-1 cannot prove session-2's no-call.
   startOuter(host, 'shared-outer', 'session-1')
   host.emit('tools/result', outerExec('shared-outer', 'shared-outer', 'session-2'), { isError: false })
   assert.equal(host.recorded.at(-1).sessionId, 'session-2')
@@ -513,7 +497,6 @@ test('same call and root ids in two sessions never cross-prove body entry, start
   assert.equal(host.recorded.at(-1).sessionId, 'session-1')
   assert.equal(host.recorded.at(-1).state, 'no-call')
 
-  // An inner orchestrator call seen in session-1 cannot make session-2 "called".
   startOuter(host, 'shared-outer-2', 'session-1')
   host.emit('tools/result', innerExec('shared-outer-2:ptc:1', 'shared-outer-2', 'session-1'), { isError: true })
   host.emit('tools/result', outerExec('shared-outer-2', 'shared-outer-2', 'session-2'), { isError: false })
@@ -523,14 +506,12 @@ test('same call and root ids in two sessions never cross-prove body entry, start
   assert.equal(host.recorded.at(-1).sessionId, 'session-1')
   assert.equal(host.recorded.at(-1).state, 'called')
 
-  // Same inner ids in another session are neither deduped nor treated as entered.
   host.emit('tools/result', innerExec('shared-outer-2:ptc:1', 'shared-outer-2', 'session-2'), { isError: false })
   const session2Inner = host.recorded.at(-1)
   assert.equal(session2Inner.type, 'entry.result')
   assert.equal(session2Inner.sessionId, 'session-2')
   assert.equal(session2Inner.state, 'unknown')
 
-  // Missing session evidence records nothing and cannot claim no-call.
   host.emit('tools/result', { name: 'orchestrator', callId: 'no-session', rootCallId: 'no-session' }, { isError: false })
   assert.equal(host.recorded.some(event => event.callId === 'no-session'), false)
   host.emit('session/event', null, { type: 'tool/call', data: { callId: 'outer-no-session', name: 'run_code' } })

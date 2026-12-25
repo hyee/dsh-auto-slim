@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-/** Isolated migration/restart/rollback acceptance against the installed rc.4 storage services. */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, stat } from 'node:fs/promises'
@@ -131,7 +130,6 @@ async function diskSnapshot(root) {
 
 async function runParent(host) {
   const work = await mkdtemp(join(tmpdir(), 'dsh-ledger-migration-probe-'))
-  // Keep private synthetic artifacts; never touch an actual profile or remove a directory.
   const storage = join(work, 'storages')
   const rollback = join(work, 'rollback-storages')
   await mkdir(storage)
@@ -168,8 +166,6 @@ async function runParent(host) {
 const { values } = parseArgs({ options: { host: { type: 'string' }, stage: { type: 'string' }, root: { type: 'string' } } })
 if (typeof values.host !== 'string' || !isAbsolute(values.host)) throw new Error('--host must be an explicitly configured absolute installation path')
 if (values.stage !== undefined) {
-  // Only internal child processes spawned with an owned fixture use --stage.
-  // No CLI path may accidentally apply to someone else's storage.
   if (process.env.DSH_LEDGER_PROBE_ROOT !== values.root) throw new Error('internal migration probe stage requires its fixture marker')
   await runChild(values.stage, resolve(values.host), values.root)
 } else {

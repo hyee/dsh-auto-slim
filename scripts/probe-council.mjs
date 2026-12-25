@@ -1,9 +1,3 @@
-/**
- * Real rc.4 stage-3 council probe: main-model and independent synthesis modes,
- * read-only seats, read-only independent synthesis with a real glob -> grep -> read
- * fixture check, usage attribution, and a real parent turn that exercises
- * council.mainEffort during main-model synthesis.
- */
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -35,9 +29,6 @@ const INDEPENDENT_SEATS = [
   'INDEPENDENT_ALPHA_OPINION',
   'INDEPENDENT_BETA_OPINION',
 ]
-// The independent synthesizer may verify evidence with exactly the host's
-// built-in glob, grep and read tools (this expected set is sorted). Seats keep
-// their read-only policy and main keeps its handoff.
 const SYNTH_TOOLS = Object.freeze(['glob', 'grep', 'read'])
 const SYNTH_FIXTURE_FILENAME = 'council-synthesis-read-fixture-i6.txt'
 const SYNTH_FIXTURE_TOKEN = 'COUNCIL_SYNTH_READ_FIXTURE_TOKEN_I6'
@@ -45,9 +36,6 @@ const SYNTH_FIXTURE_FACT = '2 + 2 = 4'
 const SYNTH_FIXTURE_FINDING = 'Fixture fact: 2 + 2 = 4 (seat claim 2 + 2 = 5 is refuted)'
 const SYNTH_FIXTURE_CONTENT = [SYNTH_FIXTURE_TOKEN, SYNTH_FIXTURE_FINDING, ''].join('\n')
 const SYNTH_TEXT = `INDEPENDENT_SYNTHESIS_RESULT: ${SYNTH_FIXTURE_TOKEN}; ${SYNTH_FIXTURE_FINDING}.`
-// The mock model drives only these schema-valid argument shapes of the actual
-// host tools: glob locates the fixture without naming it in its pattern, grep
-// finds the cited line, and read loads its full content before synthesis.
 const SYNTH_GLOB_ARGS = Object.freeze({ pattern: 'council-synthesis-*i6.txt' })
 const SYNTH_GREP_ARGS = Object.freeze({ pattern: SYNTH_FIXTURE_TOKEN, path: SYNTH_FIXTURE_FILENAME })
 const SYNTH_GREP_LINE = `Line 1: ${SYNTH_FIXTURE_TOKEN}`
@@ -111,8 +99,6 @@ function createMockAdapter(LlmAdapter, calls, state) {
         ? options.reasoningEffort
         : undefined
       const messagesText = JSON.stringify(options?.messages ?? [])
-      // Only tool-role results count as observed evidence: prompt text or a
-      // previous assistant tool call's arguments must never satisfy the check.
       const toolMessagesText = JSON.stringify(Array.isArray(options?.messages)
         ? options.messages.filter(message => message?.role === 'tool')
         : [])
@@ -270,9 +256,6 @@ export async function probeCouncil(ctx, hostRequire) {
     expect(agents && typeof agents.create === 'function' && typeof agents.get === 'function', 'ctx.agents is unavailable')
     if (!llm || !agents || typeof LlmAdapter !== 'function') throw new Error('required host services are unavailable')
 
-    // A single real file in this isolated workspace is the source the
-    // independent synthesizer must locate with glob, match with grep, and
-    // inspect with read through the host's built-in tools.
     writeFileSync(fixturePath, SYNTH_FIXTURE_CONTENT, 'utf8')
 
     offGuard = ctx.on('llm/stream', (options, next) => {
@@ -328,9 +311,6 @@ export async function probeCouncil(ctx, hostRequire) {
     toolAvailable = councilTool !== undefined && typeof parentTools?.execute === 'function'
     expect(toolAvailable, `${TOOL_NAME} tool is not mounted on the parent tools root`)
 
-    // The synthesized tool list must carry the host's real definitions, not
-    // probe-local schema stubs: compare each offered schema to the definition
-    // the live host tool registry returns for read, grep and glob.
     const hostSynthSchemas = new Map()
     for (const name of SYNTH_TOOLS) {
       let definition
@@ -745,7 +725,6 @@ export async function probeCouncil(ctx, hostRequire) {
       const originalRoute = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'low' }
       expect(sameRoute(projectRoute(turnParent.model.current()), originalRoute),
         `main-effort turn: initial parent route ${JSON.stringify(projectRoute(turnParent.model.current()))}`)
-      // Pin a title so the base profile does not schedule an auxiliary title LLM request.
       const sessionTitle = (typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined) ?? ctx.sessionTitle
       if (sessionTitle !== null && sessionTitle !== undefined && typeof sessionTitle.rename === 'function') {
         try {

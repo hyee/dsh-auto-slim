@@ -1,10 +1,3 @@
-// Unit tests for lib/select-route.js.
-//
-// These use fake Agent/LLM surfaces only. They cover copying the selection,
-// the catalog -> resolveCallConfig -> select order, strict rejection without
-// select, cancellation, concurrent latest-wins validation, external selection
-// staleness, session notifications (including ABA and self-commit), in-flight
-// catalog sharing, and the pre-preparation request contract.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { notifyModelSelection, selectRoute } from '../lib/select-route.js'
@@ -72,7 +65,6 @@ function createLiveAgent({ sessionId, current, notifyOnSelect = false } = {}) {
   }
 }
 
-/** Let queued promise reactions run until a condition holds, then assert it. */
 async function until(predicate, message) {
   for (let turn = 0; turn < 100 && !predicate(); turn++) await Promise.resolve()
   assert.equal(predicate(), true, message)
@@ -614,7 +606,6 @@ test('a notification caused by the route own committing selection does not cance
   assert.deepEqual(live.selected, [candidate])
   assert.deepEqual(live.agent.model.current(), candidate)
 
-  // Settled tasks leave no notification state behind.
   notifyModelSelection('missing-session')
   notifyModelSelection(undefined)
   notifyModelSelection('session-self')
@@ -749,7 +740,6 @@ test('cancelling the only catalog waiter drops the pending check for the next ca
   assert.equal(resolveCalls.length, 1)
   assert.deepEqual(liveB.selected, [candidate])
 
-  // The abandoned query settling later must not affect the completed new call.
   gates[0].resolve(true)
   await Promise.resolve()
   assert.deepEqual(liveA.selected, [])

@@ -1,8 +1,3 @@
-// Council drill-down tests for lib/usage.js through the public usage route.
-//
-// Evidence boundary: synthetic logs shaped like the DSH 0.3.0-rc.4 public
-// contracts only (`Session` headers, `request/header`, `assistant/message`,
-// `subagent/catalog`). No real session, host, model or network is touched.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createUsageTracker } from '../lib/usage.js'
@@ -118,24 +113,19 @@ function buildCouncilFixture() {
   }
   const records = [
     root,
-    // Same trusted role across a retry: the two real children aggregate.
     childRecord('seat-a', rootId, [
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'medium' }),
       assistantMessage(1, { inputTokens: 40, outputTokens: 20 }),
       missingUsageMessage(2),
     ]),
-    // Reported zero usage is a real report (calls > 0), distinct from a gap.
     childRecord('seat-a2', rootId, [
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'medium' }),
       assistantMessage(1, { inputTokens: 0, outputTokens: 0 }),
     ]),
-    // Only a missing-usage assistant message: zero calls but an observed gap.
     childRecord('seat-b', rootId, [
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'low' }),
       missingUsageMessage(1),
     ]),
-    // Display-name impostors without a trusted registration, plus one wrong
-    // registration per forged category.
     childRecord('fake-gamma', rootId, [
       requestHeader(0, { provider: 'p', model: 'm' }),
       assistantMessage(1, { inputTokens: 7, outputTokens: 3 }),
@@ -152,7 +142,6 @@ function buildCouncilFixture() {
       requestHeader(0, { provider: 'p', model: 'm' }),
       assistantMessage(1, { inputTokens: 3, outputTokens: 3 }),
     ]),
-    // Registered but with no events at all: no report and no gap, so no row.
     childRecord('empty-seat', rootId, []),
     childRecord('synth', rootId, [
       requestHeader(0, { provider: 'p', model: 'm' }),
@@ -174,8 +163,6 @@ function buildCouncilFixture() {
   tracker.onRole({ childId: 'empty-seat', role: 'councillor-epsilon', parentId: rootId })
   tracker.onRole({ childId: 'synth', role: 'council', parentId: rootId })
   tracker.onRole({ childId: 'zeta', role: 'councillor-zeta', parentId: rootId })
-  // Judge rows are tied to the same tree but must stay out of council buckets
-  // and out of the seats' unreported counters.
   tracker.onJudge({
     sessionId: 'seat-a',
     provider: 'judge-p',
@@ -197,9 +184,6 @@ test('council rows trust only registered roles whose parent matches the durable 
 
   const report = await tracker.report(rootId)
 
-  // Only registered trusted roles are grouped: forged catalog names, a wrong
-  // parent registration, ordinary roles, an unknown councillor seat and a
-  // registered seat with no events never fabricate a council row.
   assert.deepEqual(report.council, [
     {
       label: 'council',
@@ -310,10 +294,6 @@ test('council rows trust only registered roles whose parent matches the durable 
     }
   }
 
-  // byAgent keeps its existing label rules (display names still fall back),
-  // which is exactly why council cannot be inferred from those labels. The
-  // spoofed names produce byAgent rows with the same strings but no council
-  // attribution, while trusted roles win for registered children.
   assert.deepEqual(report.byAgent.map(row => [row.label, row.totalTokens, row.calls]), [
     ['council', 11, 2],
     ['councillor-alpha', 60, 2],
@@ -324,10 +304,6 @@ test('council rows trust only registered roles whose parent matches the durable 
     ['main', 15, 1],
   ])
 
-  // byAgentType uses only canonical trusted roles or canonical catalog names.
-  // The forged council name derives `council`; the real registered synthesizer
-  // upgrades that row's source to registered. The non-canonical zeta role and
-  // non-canonical catalog names fall into the single additive `other` row.
   assert.deepEqual(report.byAgentType.map(row => [
     row.label, row.roleSource, row.calls, row.totalTokens, row.unreported,
   ]), [
@@ -354,8 +330,6 @@ test('council rows trust only registered roles whose parent matches the durable 
     assert.equal(summed, report.totals[key], `byAgentType:${key}`)
   }
 
-  // Council is a drill-down over already counted session usage: it never adds
-  // to the totals, and byAgent still sums to the same bucket.
   assert.equal(report.rootTotals.totalTokens, 15)
   assert.equal(report.subagentTotals.totalTokens, 99)
   assert.equal(report.totals.totalTokens, 114)
@@ -366,15 +340,12 @@ test('council rows trust only registered roles whose parent matches the durable 
   assert.equal(councilSum, 63)
   assert.equal(report.totals.totalTokens + councilSum, 177)
 
-  // Judges remain separate: same tree, different totals, own unreported count.
   assert.deepEqual(report.judges.map(row => [row.label, row.totalTokens, row.calls, row.unreported]), [
     ['judge-p/judge-m', 152, 2, 1],
   ])
   assert.equal(report.council.find(row => row.label === 'councillor-alpha').unreported, 1)
   assert.equal(report.council.find(row => row.label === 'councillor-beta').unreported, 1)
 
-  // Read scope did not grow: root + ten included children (beta included with
-  // its gap, empty-seat included with no events), one header listing.
   assert.equal(host.calls.listSessions, 1)
   assert.equal(host.calls.readSession, 11)
   assert.equal(host.calls.readIds.includes('fake-gamma'), true)
@@ -426,8 +397,6 @@ test('registered seats with missing or unreadable logs stay safely classified', 
 
   const report = await tracker.report(rootId)
 
-  // A registration never fabricates zero-usage council rows; the existing
-  // safe classification (unavailable reasons + warning) carries the evidence.
   assert.deepEqual(report.council, [])
   assert.deepEqual(report.unavailable, [
     {
@@ -452,7 +421,6 @@ test('registered seats with missing or unreadable logs stay safely classified', 
   assert.deepEqual(report.byAgent.map(row => [row.label, row.totalTokens]), [['main', 15]])
   assert.equal(report.range.assistantWithoutUsage, 0)
   assert.deepEqual(report.warnings, ['SESSION_UNREADABLE'])
-  // The missing log is never opened and the corrupt one only once.
   assert.deepEqual(host.calls.readIds, [rootId, 'seat-unreadable'])
   assert.equal(host.calls.listSessions, 1)
   const serialized = JSON.stringify(report)
@@ -489,8 +457,6 @@ test('evicted role registrations are not reused as stale council attribution', a
 
   const report = await tracker.report(rootId)
 
-  // seat-a still falls back to its catalog display name in byAgent, but its
-  // evicted registration cannot produce a council row.
   assert.deepEqual(report.byAgent.map(row => [row.label, row.totalTokens]), [
     ['councillor-alpha', 10],
     ['councillor-beta', 8],
@@ -542,9 +508,7 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
       header: header(rootId),
       events: [
         requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
-        // Explicit zero cache fields are reported values.
         assistantMessage(1, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }),
-        // Partial: cacheRead explicit zero, cacheWrite absent.
         assistantMessage(2, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }),
         catalog(3, 'seat-cache', 'councillor-alpha'),
         catalog(4, 'seat-cache-2', 'spoof-alpha'),
@@ -552,9 +516,7 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     },
     childRecord('seat-cache', rootId, [
       requestHeader(0, { provider: 'p', model: 'm', reasoningEffort: 'high' }),
-      // Like the independent synthesizer example: only input/output reported.
       assistantMessage(1, { inputTokens: 2, outputTokens: 1 }),
-      // Partial: cacheRead reported, cacheWrite absent.
       assistantMessage(2, { inputTokens: 3, outputTokens: 2, cacheReadTokens: 4 }),
       missingUsageMessage(3),
     ]),
@@ -620,7 +582,6 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
   assert.deepEqual(body.rootTotals, rootBucket)
   assert.deepEqual(body.subagentTotals, seatBucket)
   assert.deepEqual(body.totals, totalBucket)
-  // Without a reported read, the call contributes to totals but not to the ratio.
   assert.equal(body.rootTotals.cacheHitRate, 0)
   assert.equal(body.rootTotals.cacheReadReportedCalls, 2)
   assert.equal(body.rootTotals.cacheWriteReportedCalls, 1)
@@ -656,7 +617,6 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     unreported: 1,
   }])
 
-  // Every group row carries both counts; explicit zeros counted, omissions not.
   for (const row of [
     body.byModel[0],
     ...body.byModel[0].efforts,

@@ -1,4 +1,3 @@
-// Unit tests for lib/child-lifecycle.js shared cancellation helpers.
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
@@ -7,6 +6,7 @@ import {
   confirmedNotStartedCode,
   createRetainedChildWatch,
   discardActivation,
+  holdUnconfirmedChild,
   observeChildLifecycle,
   stopActivation,
 } from '../lib/child-lifecycle.js'
@@ -84,7 +84,6 @@ test('awaitActivation bounds cancellation when both result and dispose never set
 })
 
 test('awaitActivation marks cancellation unconfirmed on rejection or timeout without hanging', async () => {
-  // Rejected result with a settled disposal is unconfirmed without waiting for grace.
   {
     let disposed = 0
     const activation = {
@@ -102,7 +101,6 @@ test('awaitActivation marks cancellation unconfirmed on rejection or timeout wit
     assert.equal(outcome.resultError.message, 'result lost')
   }
 
-  // A rejecting disposal while the result hangs is bounded and unconfirmed.
   {
     const activation = {
       childId: 'child-1',
@@ -121,7 +119,6 @@ test('awaitActivation marks cancellation unconfirmed on rejection or timeout wit
     assert.equal(outcome.disposeError.message, 'teardown failed')
   }
 
-  // A resolved terminal result cannot hide a disposal that never settles.
   {
     const activation = {
       childId: 'child-1',
@@ -141,7 +138,6 @@ test('awaitActivation marks cancellation unconfirmed on rejection or timeout wit
     assert.equal(outcome.result.stopReason, 'aborted')
   }
 
-  // Confirmed cancellation stays successful and disposes exactly once.
   {
     let disposed = 0
     const activation = {
@@ -305,7 +301,7 @@ test('retained watcher requires an ordered exact native terminal pair and observ
   const identity = { id: 'child-1', parentSessionId: 'parent-1', runId: 'run-1' }
   const seen = []
   const end = (stopReason, overrides) => emitter.emit('subagent/end', { ...identity, stopReason, ...overrides })
-  end('completed') // A pre-start end is not retroactively matched.
+  end('completed')
   const watch = createRetainedChildWatch(observation, 'parent-1', reason => {
     seen.push(reason)
     observation.dispose()
@@ -329,10 +325,145 @@ test('retained watcher requires an ordered exact native terminal pair and observ
   assert.deepEqual(emitter.eventNames(), [])
 })
 
+test('a resolved malformed cancellation result remains unconfirmed', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  for (const result of [undefined, { stopReason: 'running' }, { get stopReason() { throw Error('unreadable') } }]) {
+    const outcome = await awaitActivation({ result: Promise.resolve(result), async dispose() {} }, controller.signal)
+    assert.equal(outcome.unconfirmed, true)
+    assert.equal(outcome.timedOut, false)
+    assert.equal(await outcome.lateProof, undefined)
+  }
+})
+
 test('a rejected disposal with no rejection detail is still unconfirmed', async () => {
   const controller = new AbortController()
   controller.abort()
   const outcome = await awaitActivation({ result: Promise.resolve({ stopReason: 'aborted' }),
     dispose: () => Promise.reject(undefined) }, controller.signal)
   assert.equal(outcome.unconfirmed, true)
+})
+
+test('awaitActivation lateProof waits for both original settlements and a recognized terminal result', async () => {
+  {
+    const terminal = deferred()
+    const teardown = deferred()
+    let disposeCalls = 0
+    const activation = {
+      childId: 'child-1',
+      result: terminal.promise,
+      dispose() {
+        disposeCalls += 1
+        return teardown.promise
+      },
+    }
+    const controller = new AbortController()
+    const waiting = awaitActivation(activation, controller.signal, { graceMs: 10 })
+    controller.abort()
+    const outcome = await waiting
+    assert.equal(outcome.unconfirmed, true)
+    assert.equal(outcome.timedOut, true)
+    let proofResolved = false
+    void outcome.lateProof.then(() => { proofResolved = true })
+    terminal.resolve({ output: [], stopReason: 'completed' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(proofResolved, false, 'the terminal result alone is not the late proof')
+    teardown.resolve()
+    assert.equal(await outcome.lateProof, 'completed')
+    assert.equal(disposeCalls, 1)
+  }
+  for (const variant of ['nonterminal', 'result-rejected', 'dispose-rejected']) {
+    const terminal = deferred()
+    const teardown = deferred()
+    const activation = {
+      childId: 'child-1',
+      result: terminal.promise,
+      dispose: () => teardown.promise,
+    }
+    const controller = new AbortController()
+    const waiting = awaitActivation(activation, controller.signal, { graceMs: 5 })
+    controller.abort()
+    const outcome = await waiting
+    if (variant === 'nonterminal') {
+      terminal.resolve({ output: [], stopReason: 'running' })
+      teardown.resolve()
+    } else if (variant === 'result-rejected') {
+      terminal.reject(new Error('result lost'))
+      teardown.resolve()
+    } else {
+      terminal.resolve({ output: [], stopReason: 'completed' })
+      teardown.reject(new Error('teardown failed'))
+    }
+    assert.equal(await outcome.lateProof, undefined, variant)
+  }
+})
+
+test('awaitActivation, stopActivation and discardActivation share one disposal call', async () => {
+  let calls = 0
+  const activation = {
+    result: Promise.resolve({ output: [], stopReason: 'aborted' }),
+    dispose() {
+      calls += 1
+      return Promise.resolve()
+    },
+  }
+  const controller = new AbortController()
+  const waiting = awaitActivation(activation, controller.signal, { graceMs: 10 })
+  controller.abort()
+  const outcome = await waiting
+  assert.equal(outcome.aborted, true)
+  assert.equal(outcome.unconfirmed, false)
+  assert.equal(calls, 1)
+  assert.deepEqual(await stopActivation(activation, { graceMs: 10 }), { confirmed: true, timedOut: false })
+  assert.deepEqual(await discardActivation(activation, { graceMs: 10 }), { confirmed: true, timedOut: false })
+  assert.equal(calls, 1)
+})
+
+test('holdUnconfirmedChild persists terminal state before unlocking and retains the lock on refusal', async () => {
+  for (const refused of [false, true]) {
+    const emitter = new EventEmitter()
+    const ctx = { on(name, listener) {
+      emitter.on(name, listener)
+      return () => emitter.off(name, listener)
+    } }
+    const observation = observeChildLifecycle(ctx, 'child-1')
+    const pendingRetentions = new Set()
+    const writes = []
+    const unlocked = []
+    const write = deferred()
+    holdUnconfirmedChild({
+      childId: 'child-1',
+      parentId: 'parent-1',
+      observation,
+      pendingRetentions,
+      observe(state, extra) {
+        writes.push({ state, ...extra })
+        return write.promise.then(() => !refused)
+      },
+      onStarted() {},
+      releaseLock(status, forget) {
+        unlocked.push({ status, forget })
+      },
+      proof: Promise.resolve('completed'),
+      cancelled: true,
+      durable: true,
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes, [{ state: 'cancelled', childId: 'child-1', reason: 'aborted' }])
+    assert.deepEqual(unlocked, [], 'the lock waits for the terminal write')
+    write.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    if (refused) {
+      assert.deepEqual(unlocked, [])
+      assert.equal(pendingRetentions.size, 1)
+      const entry = [...pendingRetentions][0]
+      await entry.dispose()
+      assert.deepEqual(unlocked, [{ status: 'aborted', forget: false }])
+      assert.equal(pendingRetentions.size, 0)
+    } else {
+      assert.deepEqual(unlocked, [{ status: 'aborted', forget: false }])
+      assert.equal(pendingRetentions.size, 0)
+    }
+    assert.deepEqual(emitter.eventNames(), [])
+  }
 })

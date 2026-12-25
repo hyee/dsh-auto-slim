@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Reproducible microbenchmark for physical path identity resolution.
-// Usage: node scripts/bench-path-identity.mjs [iterations]
-// Uses a temporary directory on this machine only; never touches user files.
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, lstatSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -54,7 +51,6 @@ try {
     measure('missing 5 levels deep', missingDeep),
   ]
 
-  // Count filesystem probes made by the exact resolver algorithm on each case.
   const counts = { realpath: 0, lstat: 0, stat: 0 }
   const instrumented = createPathResolver({
     platform: process.platform,
@@ -74,7 +70,6 @@ try {
     instrumented.resolve(input, root)
     probes[label] = { ...counts }
   }
-  // Batch duplicate targets: the same lexical target repeated in one audit.
   const duplicateCount = 250
   const calls = Array.from({ length: duplicateCount }, (_, index) => ({
     name: 'write',

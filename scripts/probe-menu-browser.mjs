@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Manual rc.4 browser check. Pipe ONE private loopback login URL on stdin;
-// never pass it in argv. No stored browser profile, traces, screenshots or logs.
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -32,14 +30,13 @@ export function loginURL() {
 }
 
 function loadChromium() {
-  // Prevent Playwright debug output from echoing navigation arguments.
   delete process.env.DEBUG
   delete process.env.PWDEBUG
   const require = createRequire(import.meta.url)
   const candidates = [process.env.PLAYWRIGHT_CORE_PATH, 'playwright-core', 'playwright',
     'F:/nodejs/node_modules/zcode-app-cli/node_modules/playwright-core']
   for (const name of candidates.filter(Boolean)) {
-    try { return require(name).chromium } catch { /* try the next local install */ }
+    try { return require(name).chromium } catch {  }
   }
   throw new Error()
 }
@@ -66,8 +63,6 @@ export async function openBlankSession(page, report) {
   report.stage = 'blank-session'
   const blank = page.locator(hero)
   const id = () => blank.getAttribute('data-conversation-session')
-  // New Session may first show a workspace-less home. Use the workspace's
-  // own New Session action, not a session tree row or the workspace picker.
   const unbound = page.locator('[data-conversation-variant="main"][data-content-phase="hero"]:not([data-conversation-session]):visible')
   await blank.or(unbound).waitFor()
   if (await unbound.isVisible()) {
@@ -102,8 +97,6 @@ async function probe(page, url) {
   const isTarget = u => u.origin === origin && u.pathname === endpoint && !!session &&
     u.searchParams.getAll('sessionId').length === 1 && u.searchParams.get('sessionId') === session
 
-  // Pass through the real host. Refuse unrelated destinations and any write
-  // other than the one session field the current UI action should submit.
   await context.routeWebSocket(u => u.origin !== 'ws://127.0.0.1:4080', socket => socket.close())
   await context.route('**/*', route => {
     const req = route.request()
@@ -130,8 +123,6 @@ async function probe(page, url) {
   session = opened.session
   report.stage = 'model-trigger'
   await page.locator(trigger).waitFor()
-  // rc.4 can reuse the automatic startup blank for New Session. Never open
-  // a sidebar history row, and stop on any transition away from the hero.
   async function verifyBlank() {
     check(session === await id())
     report.tokenTab = await page.getByRole('tab', { name: /^(?:Token 用量|Tokens)$/i }).count() > 0
@@ -200,8 +191,6 @@ async function probe(page, url) {
   }
   report.stage = 'initial-get'
   const original = await open()
-  // An explicit enable always resets the effort. Don't risk losing a saved
-  // adapter level if the original selector is hidden or no longer supports it.
   if (!policy.includes(original.mainEffort)) {
     report.stage = 'restore-preflight'
     check(original.enabled)

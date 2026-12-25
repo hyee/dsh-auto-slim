@@ -1,19 +1,4 @@
 #!/usr/bin/env node
-/**
- * Run the real-host smoke test only when a DSH host root is explicitly
- * configured with --host or DSH_HOST_ROOT. With neither, print SKIP and exit
- * 0 by default, or fail with --require-host. A configured host's smoke failure
- * always exits non-zero, never SKIP.
- *
- * Usage:
- *   node scripts/run-host-test.mjs [--require-host] [--host <dsh-install-root>] [--keep]
- *   DSH_HOST_ROOT=F:/dsh node scripts/run-host-test.mjs --require-host
- *   npm run test:host -- --require-host --host F:/dsh
- *
- * --keep retains the isolated smoke profile for inspection.
- * --host overrides DSH_HOST_ROOT; an explicitly blank value is an error.
- * The host root contains node_modules/@deepseek-ai/dsh, e.g. F:/dsh.
- */
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'

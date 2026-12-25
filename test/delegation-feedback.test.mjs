@@ -1,6 +1,3 @@
-// Standalone delegation-feedback observer tests: fake rc.4 events only, no
-// filesystem, fake-model host, timers or network. Sentinels below must never
-// appear in a status notice or metadata snapshot.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -252,11 +249,9 @@ test('attribution needs the name plus exact owned definition or origin chain; fo
   assert.equal(fb.status(a), '', 'a result without the actual Agent object is not attributed')
   assert.equal(fb.snapshot().preEntryNotices, 0)
 
-  // Exact definition.
   host.emit('tools/result', execFor(a), hostFailure())
   assert.ok(fb.status(a).includes('did not enter the Auto Slim plugin and started no Auto Slim task.'))
 
-  // Host-derived copies are ours only through their origin chain.
   const chain = { name: ORCHESTRATOR, origin: { name: ORCHESTRATOR, origin: owned } }
   host.emit('tools/result', execFor(b, { definition: chain }), hostFailure('APPROVAL_REJECTED'))
   assert.ok(fb.status(b).includes('APPROVAL_REJECTED'))
@@ -291,7 +286,6 @@ test('pre-entry feedback identifies only allowlisted structured codes and never 
     for (const word of ['ToolGuard', 'super-code', 'bypass']) assert.equal(text.includes(word), false)
   }
 
-  // A structured code outside the allowlist is never copied into state/status.
   host.emit('tools/result', execFor(a), hostFailure('SECRET_POLICY_CODE'))
   let text = fb.status(a)
   assert.ok(text.includes('the cause is unclassified'))
@@ -300,7 +294,6 @@ test('pre-entry feedback identifies only allowlisted structured codes and never 
   assert.equal(text.includes(SECRET_HOST), false)
   assert.equal(text.includes('bypass'), false)
 
-  // Text that merely looks like a structured code is never parsed.
   host.emit('tools/result', execFor(a), {
     isError: true,
     content: [{ type: 'text', text: 'denied: INVALID_ARGS APPROVAL_REJECTED SECRET_PLAIN' }],
@@ -312,7 +305,6 @@ test('pre-entry feedback identifies only allowlisted structured codes and never 
   assert.equal(text.includes('APPROVAL_REJECTED'), false)
   assert.equal(text.includes('SECRET_PLAIN'), false)
 
-  // An unmarked non-error is not a pre-entry failure: ignore it and keep state.
   const snapshot = fb.snapshot()
   host.emit('tools/result', execFor(a), successResult())
   assert.equal(fb.status(a), text)
@@ -341,14 +333,12 @@ test('the marker uses the actual execution object: clones are pre-entry; marked 
   host.emit('tools/result', clone, hostFailure())
   assert.ok(fb.status(a).includes('did not enter the Auto Slim plugin'), 'a non-identical copy carries no marker')
 
-  // A marked failing call does not clear a pending pre-entry notice.
   const failed = execFor(a)
   fb.markEntered(failed)
   host.emit('tools/result', failed, hostFailure())
   assert.ok(fb.status(a).includes('did not enter the Auto Slim plugin'))
   assert.equal(fb.status(b), '', 'per-Agent state is isolated')
 
-  // A success that is only a copy (not the marked object) does not clear it.
   const realSuccess = execFor(a)
   fb.markEntered(realSuccess)
   host.emit('tools/result', { ...realSuccess }, successResult())
@@ -356,7 +346,6 @@ test('the marker uses the actual execution object: clones are pre-entry; marked 
   host.emit('tools/result', realSuccess, successResult())
   assert.equal(fb.status(a), '', 'verified successful owned call clears the pending notice')
 
-  // A success for another Agent cannot clear this Agent's pending notice.
   host.emit('tools/result', execFor(a), hostFailure())
   assert.notEqual(fb.status(a), '')
   emitMarkedSuccess(fb, host, b)
@@ -417,8 +406,6 @@ test('host INVALID_ARGS repeats both the pre-entry notice and one advisory; othe
   assert.equal(fb.status(a), both)
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // A plain host denial has no deterministic invalid code: only one
-  // unclassified notice, never a repetition advisory.
   const b = agent('host-plain')
   for (let index = 0; index < 4; index += 1) {
     host.emit('tools/result', execFor(b, { arguments: args }), hostFailure())
@@ -429,7 +416,6 @@ test('host INVALID_ARGS repeats both the pre-entry notice and one advisory; othe
   assert.equal(plain.includes(DELEGATION_FEEDBACK_REPEAT_PREFIX), false)
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // Structured approval codes are allowlisted pre-entry causes, not invalid input.
   const c = agent('host-approval')
   for (let index = 0; index < 4; index += 1) {
     host.emit('tools/result', execFor(c, { arguments: args }), hostFailure('APPROVAL_REJECTED'))
@@ -454,7 +440,6 @@ test('changed result and a verified success reset the streak; prompt-only rewrit
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX), 'a prompt-only rewrite keeps the same structured invalid key')
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // Same arguments, changed result: reset and count the new result separately.
   const changed = invalidResult({ message: `${SECRET_RESULT} a different deterministic message` })
   emitInternalInvalid(fb, host, a, { args: argsTwo, result: changed })
   assert.equal(fb.status(a), '')
@@ -464,7 +449,6 @@ test('changed result and a verified success reset the streak; prompt-only rewrit
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 2)
 
-  // A verified successful owned call clears the warning and streak.
   emitMarkedSuccess(fb, host, a)
   assert.equal(fb.status(a), '')
   emitInternalInvalid(fb, host, a)
@@ -475,8 +459,6 @@ test('changed result and a verified success reset the streak; prompt-only rewrit
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 3)
 
-  // A non-invalid internal failure is a changed result: it resets the streak
-  // but it is never itself a tracked deterministic invalid input.
   const b = agent('other-failure')
   for (let index = 0; index < 4; index += 1) emitInternalInvalid(fb, host, b, { result: otherFailureResult('DISPATCH_FAILED') })
   assert.equal(fb.status(b), '')
@@ -492,8 +474,6 @@ test('changed result and a verified success reset the streak; prompt-only rewrit
   assert.ok(fb.status(b).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 4)
 
-  // A marked host error resets an existing invalid streak and does not
-  // become a pre-entry notice (the body was entered).
   const c = agent('marked-error-reset')
   for (let index = 0; index < 3; index += 1) emitInternalInvalid(fb, host, c)
   assert.ok(fb.status(c).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
@@ -581,7 +561,6 @@ test('genuine user turns clear only that Agent and reset its streak; synthetic m
   assert.equal(fb.noteUserTurn(b.session), true)
   assert.equal(fb.status(b), '')
 
-  // A warning and its streak reset on a genuine user turn too.
   for (let index = 0; index < 3; index += 1) emitInternalInvalid(fb, host, a)
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   host.emit('session/event', a.session, userMessageEvent('next user turn'))
@@ -592,13 +571,11 @@ test('genuine user turns clear only that Agent and reset its streak; synthetic m
   emitInternalInvalid(fb, host, a)
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
 
-  // The post-commit session/event fallback also accepts an image-only human message.
   host.emit('tools/result', execFor(a), hostFailure())
   assert.notEqual(fb.status(a), '')
   host.emit('session/event', a.session, { type: 'user/message', data: imageOnlyHumanMessage() })
   assert.equal(fb.status(a), '')
 
-  // The manual convenience accepts the actual Agent object as well as its Session.
   host.emit('tools/result', execFor(a), hostFailure())
   assert.notEqual(fb.status(a), '')
   assert.equal(fb.noteUserTurn(a), true)
@@ -649,9 +626,6 @@ test('functional invalid identity ignores per-call host metadata and synthetic u
       isError: false,
       value,
       content,
-      // Host rc.4 repeat-tool-reminder adds a fresh user-role context with a
-      // random id on the third identical model-direct call; meta/extra fields
-      // simulate other per-call transport metadata.
       additionalContexts: [{
         id: `reminder-${index}`,
         role: 'user',
@@ -664,7 +638,6 @@ test('functional invalid identity ignores per-call host metadata and synthetic u
     host.emit('tools/result', exec, result)
     if (index < 2) {
       assert.equal(fb.status(a), '', 'no advisory before the threshold')
-      // Synthetic user-role snapshots/notices between the calls must not reset the streak.
       host.emit('session/event', a.session, userMessageEvent('runtime context', { kind: 'runtime-context', form: 'snapshot' }))
       host.emit('session/event', a.session, userMessageEvent('repeat reminder', { kind: 'repeat-tool-reminder', form: 'notice' }))
     }
@@ -676,7 +649,6 @@ test('functional invalid identity ignores per-call host metadata and synthetic u
   assert.equal(warning.includes('SECRET_REMINDER'), false)
   assert.equal(warning.includes('per-call-'), false)
 
-  // Fresh transport metadata on a further identical functional result keeps the single advisory.
   const extraExec = execFor(a, { arguments: args })
   fb.markEntered(extraExec)
   host.emit('tools/result', extraExec, {
@@ -690,7 +662,6 @@ test('functional invalid identity ignores per-call host metadata and synthetic u
   assert.equal(fb.status(a), warning)
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // The stable rendered correction is part of the functional result: changing it resets.
   const changedExec = execFor(a, { arguments: args })
   fb.markEntered(changedExec)
   host.emit('tools/result', changedExec, {
@@ -722,7 +693,6 @@ test('host INVALID_ARGS keeps structured code and message hints but ignores tran
   assert.equal(both.includes('SECRET_HOST_REMINDER'), false)
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // Changed structured host hints/message are a changed functional result.
   const changed = hostArgsError()
   changed.error = { ...changed.error, message: `invalid arguments: ${SECRET_HOST} changed hint` }
   changed.content = [{ type: 'text', text: `Error: invalid arguments: ${SECRET_HOST} changed hint` }]
@@ -764,8 +734,6 @@ test('PTC origin-derived inner calls attribute; outer run_code is ignored; a lat
   const warning = fb.status(a)
   assert.ok(warning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
 
-  // The outer run_code execution succeeds after the program caught the
-  // failures. It is not an owned call and must not clear or alter the warning.
   const outerSuccess = { isError: false, content: [{ type: 'text', text: 'SECRET_PTC_OUTPUT' }], value: 'SECRET_PTC_OUTPUT' }
   host.emit('tools/result', {
     name: 'run_code',
@@ -777,7 +745,6 @@ test('PTC origin-derived inner calls attribute; outer run_code is ignored; a lat
   }, outerSuccess)
   assert.equal(fb.status(a), warning)
 
-  // A later valid inner call in that same outer program clears the stale warning.
   const valid = innerExec(a, 3)
   fb.markEntered(valid)
   host.emit('tools/result', valid, successResult())
@@ -792,8 +759,6 @@ test('PTC origin-derived inner calls attribute; outer run_code is ignored; a lat
   }, outerSuccess)
   assert.equal(fb.status(a), '')
 
-  // An outer run_code error (even with an allowlisted host code) is never
-  // taken as a pre-entry failure of the inner orchestrator binding.
   host.emit('tools/result', {
     name: 'run_code',
     definition: runCodeDefinition,
@@ -846,7 +811,6 @@ test('listener faults are contained, results are unmodified, and only the three 
   assert.equal(frozenResult.value.code, 'INVALID_ARGUMENT')
   assert.equal(fb.status(a), '')
 
-  // The helper returns nothing from the observer and adds no other event hooks.
   assert.deepEqual(host.listenerNames(), ['agent/inbox/claimed', 'session/event', 'tools/result'])
   fb.dispose()
 })
@@ -907,22 +871,17 @@ test('agent/inbox/claimed clears the actual claimed agent immediately, including
   assert.notEqual(pendingA, '')
   assert.notEqual(pendingB, '')
 
-  // A structurally similar Agent copy is not the actual claimed agent.
   host.emit('agent/inbox/claimed', { agent: { ...a }, message: humanMessage('copy claim'), turn: 1 })
   assert.equal(fb.status(a), pendingA)
   assert.equal(fb.status(b), pendingB)
 
-  // Claiming for another actual agent clears only that agent.
   host.emit('agent/inbox/claimed', { agent: b, message: humanMessage('other claim'), turn: 1 })
   assert.equal(fb.status(b), '')
   assert.equal(fb.status(a), pendingA)
 
-  // The host-verified payload clears the actual agent immediately, before any
-  // prompt build or runtime-context status read.
   host.emit('agent/inbox/claimed', { agent: a, message: humanMessage('new human turn'), turn: 2 })
   assert.equal(fb.status(a), '', 'claimed human message resets immediately')
 
-  // Image-only genuine human message: no text block, still resets.
   host.emit('tools/result', execFor(a), hostFailure())
   assert.notEqual(fb.status(a), '')
   host.emit('agent/inbox/claimed', { agent: a, message: imageOnlyHumanMessage(), turn: 3 })
@@ -961,7 +920,6 @@ test('claimed synthetic notices never reset; genuine claims reset the invalid st
   })
   assert.equal(fb.status(a), warning, 'a non-user role must not reset the advisory')
 
-  // A genuine human claim clears the warning and its streak.
   host.emit('agent/inbox/claimed', { agent: a, message: humanMessage('genuine human text'), turn: 2 })
   assert.equal(fb.status(a), '')
   emitInternalInvalid(fb, host, a)
@@ -970,7 +928,6 @@ test('claimed synthetic notices never reset; genuine claims reset the invalid st
   emitInternalInvalid(fb, host, a)
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
 
-  // Image-only claimed message resets a warning and its streak too.
   host.emit('agent/inbox/claimed', { agent: a, message: imageOnlyHumanMessage(), turn: 3 })
   assert.equal(fb.status(a), '')
   emitInternalInvalid(fb, host, a)
@@ -1016,13 +973,10 @@ test('legacy orchestrator structured INVALID_ARGUMENT groups prompt-only rewrite
   assert.equal(warning.includes(SECRET_ARGS), false)
   for (const prompt of prompts) assert.equal(warning.includes(prompt), false)
 
-  // A continuing prompt-only rewrite keeps the same single advisory.
   emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'fourth task wording', childId: '' }, result: childError })
   assert.equal(fb.status(a), warning)
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // A verified successful (corrected) call clears immediately; the next
-  // invalid call starts a fresh streak instead of inheriting the old one.
   emitMarkedSuccess(fb, host, a)
   assert.equal(fb.status(a), '')
   emitInternalInvalid(fb, host, a, { args: { role: 'fixer', prompt: 'fresh invalid attempt', childId: '' }, result: childError })
@@ -1053,8 +1007,6 @@ test('legacy pipeline and scope INVALID_ARGUMENT results group prompt-only rewri
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // A changed stage prompt shape (missing prompt) is a different malformed
-  // shape: it clears the warning and starts a new group.
   const missingStagePrompt = { prompt: 'top four', pipeline: [{ role: 'fixer', prompt: 'stage' }, { role: 'explorer' }] }
   emitInternalInvalid(fb, host, a, { args: missingStagePrompt, result: pipelineError })
   assert.equal(fb.status(a), '', 'a changed pipeline stage shape resets the warning')
@@ -1101,7 +1053,6 @@ test('slim_auto_delegate malformed role, prompt, scope and legacy argument error
   assert.ok(roleWarning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 1)
   for (const prompt of rolePrompts) assert.equal(roleWarning.includes(prompt), false)
-  // Blank role and non-blank role are different malformed shapes.
   emitSlim(roleAgent, { role: 'not-a-role', prompt: 'role task four' }, roleError)
   assert.equal(fb.status(roleAgent), '', 'non-blank role shape is distinct from blank role')
   assert.equal(fb.snapshot().warningsIssued, 1)
@@ -1153,7 +1104,6 @@ test('slim_auto_delegate malformed role, prompt, scope and legacy argument error
   const legacyWarning = fb.status(legacyAgent)
   assert.ok(legacyWarning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 4)
-  // A different malformed legacy intent shape resets the group.
   emitSlim(legacyAgent, { role: 'fixer', prompt: 'legacy task four', intent: 7 }, legacyError)
   assert.equal(fb.status(legacyAgent), '')
   assert.equal(fb.snapshot().warningsIssued, 4)
@@ -1232,8 +1182,6 @@ test('structured grouping includes operation intent and falls back conservativel
   assert.ok(fb.status(a).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 1)
 
-  // A structured field without a reliable nextAction keeps full identity:
-  // prompt rewrites are different identities there.
   const b = agent('missing-next-action')
   const noNextAction = invalidResult({ field: 'scope', nextAction: undefined })
   for (const prompt of ['fallback one', 'fallback two', 'fallback three']) {
@@ -1249,7 +1197,6 @@ test('structured grouping includes operation intent and falls back conservativel
   assert.ok(fb.status(b).startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
   assert.equal(fb.snapshot().warningsIssued, 2)
 
-  // A result without a structured field also keeps full identity.
   const c = agent('missing-field')
   const noField = invalidResult({ field: undefined })
   for (const prompt of ['no field one', 'no field two', 'no field three']) {
@@ -1258,7 +1205,6 @@ test('structured grouping includes operation intent and falls back conservativel
   assert.equal(fb.status(c), '')
   assert.equal(fb.snapshot().warningsIssued, 2)
 
-  // The structured contract needs field and nextAction; message is optional.
   const d = agent('no-message')
   const noMessage = {
     isError: false,

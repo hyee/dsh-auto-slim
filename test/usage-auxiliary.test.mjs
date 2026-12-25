@@ -18,7 +18,6 @@ function context(facility) {
     async readEvents() { return [] },
   }))
   return {
-    // Optional Cordis services are discovered by get() on rc.4.
     get storageDomain() { throw new Error('storageDomain is not a required inject') },
     get: name => name === 'storageDomain' ? facility : undefined,
     sessions: { get: id => live.find(s => s.header.id === id), list: () => live },

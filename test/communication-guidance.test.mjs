@@ -6,7 +6,6 @@ import {
   registerCommunicationContext,
 } from '../lib/communication-guidance.js'
 
-// Exact rc.4 native context text used only as the fake host's baseline.
 const NATIVE_MESSAGE = 'To message other agents, use send_message({ agent: "<agent-name>", message: "..." }).'
 const NATIVE_FINISH = 'When you finish, use send_message to send a self-contained result to the agent that delegated you. Message any agent as soon as a finding changes what it should do next; sending a message does not end your turn.'
 const NATIVE_LIST = 'Use list_agents({}) to find your collaborator agents and their names.'
@@ -59,8 +58,6 @@ function assertCompleteArgs(guidance) {
   assert.ok(guidance.includes('or turn an explicit append or continuation into a new delegation'))
 }
 
-// Minimal model of the rc.4 SystemPrompt scoped layers and admission refresh.
-// The native provider lives globally; per-agent scoped entries shadow a name.
 function createHost() {
   const globalDefinitions = new Map()
   const layers = new Map()
@@ -184,8 +181,6 @@ function createHost() {
     }
   }
 
-  // Mirrors rc.4 refreshContext: accepted contexts are refreshed from the
-  // effective providers; required missing entries are restored in order.
   function refreshContext(assembly, agent) {
     const scope = agent.scopeKey
     const providers = merged(scope)
@@ -393,7 +388,6 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const unavailableText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text
   assert.equal(unavailableText, fallbackText)
 
-  // The provider ignores assembly-only fields such as toolStep.
   route = COMMUNICATION_ROUTES.NATIVE
   const definition = host.definitionsFor(parent)[0]
   const directWithoutContext = definition.text()
@@ -494,7 +488,8 @@ test('ordinary and council modes use fixed static text and preserve native ident
   assert.ok(ordinaryGuidance.includes('Acceptance only means queued, not read or complete'))
   assert.ok(ordinaryGuidance.includes('does not replace your final response'))
   assert.ok(ordinaryGuidance.includes('grants no permission'))
-  assert.ok(ordinaryGuidance.includes('Do not use send_message for parent feedback or your final result.'))
+  assert.ok(ordinaryGuidance.includes('Do not use send_message for parent feedback, your final result, or to contact another Auto Slim child, including a sibling.'))
+  assert.ok(ordinaryGuidance.includes('coordinate scope and dependencies using report_to_parent with kind decision_needed'))
   assert.ok(ordinaryGuidance.includes('If send_message is available, it is only for other host-native or unowned agents'))
   assert.ok(ordinaryGuidance.includes('If list_agents is available, use list_agents({})'))
   assert.ok(!ordinaryGuidance.includes('When you finish, use send_message'))
@@ -693,7 +688,6 @@ test('unsupported APIs, modes and identities fail closed with a reason and no sh
     assert.doesNotThrow(() => result.dispose())
   }
 
-  // The service can be reached through ctx.get only (Cordis context proxy).
   {
     const definitions = []
     const namesCalls = []
@@ -730,7 +724,6 @@ test('unsupported APIs, modes and identities fail closed with a reason and no sh
     assert.equal(namesCalls[0], agent)
     result.dispose()
   }
-  // A throwing ctx.get falls back to the direct service property.
   {
     let registered
     const systemPrompt = {

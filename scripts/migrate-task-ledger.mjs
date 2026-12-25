@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-/**
- * Offline, one-way migration of the rc.4 JSON task ledger.
- * Stop DSH and other writers before applying. The lock only coordinates this
- * CLI, not running hosts or any other process that writes to this storage.
- * The original and all recovery artifacts are deliberately retained.
- */
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -30,7 +24,6 @@ function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-// Native FS messages include paths, potentially a record's raw safe key.
 function diagnostic(error) {
   return typeof error?.errno === 'number' ? `filesystem operation failed (${error.code})` : error.message
 }
@@ -39,8 +32,6 @@ function hasExactly(value, keys) {
   return isObject(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
 }
 
-// JSON.parse already validated the grammar. Scan its lexical tokens to catch
-// duplicate object keys that it would silently collapse, including JSON escapes.
 function rejectDuplicateMembers(text) {
   const scopes = []
   let previous
@@ -145,8 +136,6 @@ async function writeExclusive(path, data) {
 }
 
 async function syncDirectory(path) {
-  // Node cannot open directories for fsync on Windows. Every data file is
-  // synced; directory entries get an additional sync where Node supports it.
   if (process.platform === 'win32') return
   const dir = await open(path, 'r')
   try {
@@ -173,7 +162,6 @@ async function verifyStaged(table, plan) {
   }
 }
 
-/** Validate a user-selected root; only apply after the operator confirms it is offline. */
 export async function migrateTaskLedger({ storageRoot, apply = false, offline = false } = {}) {
   if (typeof storageRoot !== 'string' || !isAbsolute(storageRoot)
     || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(storageRoot))) {
@@ -196,8 +184,6 @@ export async function migrateTaskLedger({ storageRoot, apply = false, offline = 
   const records = plan.length
   if (!apply) return { mode: 'dry-run', records, source, target }
 
-  // The lock stays even on error, so a second invocation cannot accidentally
-  // publish over incomplete work. No migration path deletes any artifacts.
   try {
     await writeExclusive(lock, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n')
   } catch (error) {
@@ -236,9 +222,6 @@ export async function migrateTaskLedger({ storageRoot, apply = false, offline = 
       throw new Error('legacy single-layout ledger changed after validation; not publishing')
     }
     await verifyAbsent(target, targetExists)
-    // One same-filesystem rename publishes the full tree. On POSIX the
-    // no-overwrite check relies on the supported offline, single-writer
-    // contract (the lock excludes any other invocation of this CLI).
     await rename(staging, target)
     published = true
     await syncDirectory(root)

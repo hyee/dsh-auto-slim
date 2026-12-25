@@ -1,28 +1,3 @@
-/**
- * Real rc.4 host probe for the persistent task ledger.
- *
- * Runs inside the isolated smoke child against the booted profile's real
- * `ctx.storageDomain` and the mounted plugin instance (`getTaskLedger`). The
- * ledger module is imported through the isolated profile's package link and
- * must be the same module instance the plugin loaded; importing the probe
- * workspace's copy would silently test different code and detach the event
- * sink from the mounted singleton.
- * It never creates a storage service: when the host lacks the domain form or
- * its json backend the probe reports that explicitly and fails instead of
- * substituting an in-memory facility.
- *
- * The probe verifies one-shot judge budget persistence:
- *   - the reservation (`pending`) is durable before the judge callback runs;
- *   - the finished outcome is stored in the declared domain record;
- *   - closing the plugin ledger releases the domain and singleton;
- *   - rebuilding and judging the same taskId returns the cached result without
- *     calling the judge again, even when the requested revision changes.
- *   - attempt diagnostics carry the contract's `state`, and a planned attempt
- *     loaded after close/reopen is reported as unreconciled without a
- *     fabricated terminal state.
- * A second invalid judge outcome checks that the raw value is not copied into
- * events, the record, or the on-disk unit (redacted diagnostic evidence).
- */
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
@@ -61,7 +36,6 @@ function validAt(value) {
 }
 
 function readPersisted(home, taskId) {
-  // A legacy unit is migration input, not proof that a new write reached disk.
   const path = join(home, 'storages', DOMAIN, TABLE, `${taskId}.json`)
   if (!existsSync(path)) return { exists: false }
   const text = readFileSync(path, 'utf8')
@@ -325,14 +299,12 @@ export async function probeLedger(ctx, hostRequire) {
     try {
       offEvidence?.()
     } catch {
-      // A probe-side teardown hiccup must not hide the recorded verdict.
     }
     for (const instance of [rebuilt, ledger]) {
       if (instance !== undefined) {
         try {
           await instance.close()
         } catch {
-          // The host's own teardown still owns the storage facility.
         }
       }
     }

@@ -17,8 +17,6 @@ const catalog = { ok: true, value: {
   ] }], failures: [], routableProviders: ['p', 'q'],
 } }
 
-// Minimal synchronous function-component renderer. Re-render explicitly after
-// each action. All changes go through the actual settings slot and controls.
 function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.models', ...globals } = {}) {
   let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
@@ -103,7 +101,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
     directories: new Map(),
     menu(sessionId, detail = false, locked = false, language = 'en') {
       nodes = []
-      cursor = 100 // model menu is a separate mounted component
+      cursor = 100
       const entry = detail ? pane : menu
       const injected = entry.options.inject(sessionId)
       host.menuView = entry.component({ ...injected, sessionId, locked, t: k => dictionaries[language][k], reportFailure: message => host.failures.push(message),
@@ -719,7 +717,6 @@ test('settings explain preset edits, trusted services, local preview, refresh an
 
 const descendants = tree => typeof tree === 'object' ? [tree, ...tree.children.flatMap(descendants)] : []
 
-// What is available without opening any disclosures or the native option picker?
 function readingView(node) {
   if (typeof node !== 'object') return String(node)
   if (node.tag === 'option' || node.hidden) return ''
@@ -767,7 +764,7 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   assert.match(first, /MCP.*可信只读服务.*网页检索/)
   assert.match(first, /提示词.*权限/)
   host.render()
-  host.click('Fixer · fixer') // disable, do not erase its configuration or hide the instructions
+  host.click('Fixer · fixer')
   host.render()
   host.expand(2)
   const writing = textOf(host.render())
@@ -1047,7 +1044,7 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   host.change('Preset name', 'Build')
   host.expand(0)
   host.render()
-  await setImmediate() // the RPC crosses the VM's Promise realm
+  await setImmediate()
   host.render()
   host.change('Routing', 'fixed')
   host.change('Provider', 'p')
@@ -1072,7 +1069,6 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
   assert.equal(host.page().issues.length, 0)
-  // Same provider and model as the primary at a different effort is a distinct retry route.
   host.change('Provider', 'p', 3)
   host.change('Model', 'b', 3)
   assert.equal(host.page().issues.length, 0)
@@ -1427,7 +1423,6 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   }
   assert.equal(host.find('button', 'Add fallback · 3/3').disabled, true)
   assert.equal(host.page().issues.length, 0)
-  // Same provider and model as the primary at a different effort stays a distinct fallback.
   host.change('Provider', 'p', 3)
   host.change('Model', 'b', 3)
   assert.equal(host.page().issues.length, 0)
@@ -2075,11 +2070,18 @@ test('usage shows Auto triggers, actual requests, fallback reasons and separate 
     'Auto Level statistics text precedes Auto token overhead text')
   const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
   const text = textOf(panel)
-  assert.match(text, /Auto triggers4Confirmed applications3Unconfirmed1Fallbacks1Observed requests6Judge model calls3/)
+  assert.match(text, /Auto triggers4Host config observed3Unconfirmed1Fallbacks1Observed requests6Judge calls \(overhead\)3/)
+  assert.match(text, /Host config observed means a readable request config existed, not a strict tier match/)
+  assert.match(text, /Judge calls are separate overhead/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount; earlier history is not reconstructed/)
+  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-request-match')).length, 0)
+  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
+  assert.doesNotMatch(text, /Matched |Mismatched |Unverified |Coverage since|incomplete or missing|memory-only|bounded saved window|persisted history is unavailable/)
   assert.match(text, /Final effort levelshigh4Model default1Unconfirmed1/)
   assert.match(text, /Fallback reasonsJudgement timed out1/)
   assert.match(text, /Turn 5 · Step 1high · Judgement timed out/)
-  assert.match(text, /Earlier records exceeded the retention limit/)
+  assert.match(text, /The retention limit was reached; some records are not counted/)
+  assert.doesNotMatch(text, /Earlier records exceeded/)
   assert.doesNotMatch(text, /INTERNAL_ID/)
   const overhead = textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary')))
   assert.match(overhead, /Effort judgementTotal tokens99Recorded calls3Not reported1Usage pending0/)
@@ -2087,11 +2089,257 @@ test('usage shows Auto triggers, actual requests, fallback reasons and separate 
   const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
   assert.match(textOf(decisions), /By Auto decision level.*medium2Model default1/)
   assert.doesNotMatch(textOf(decisions), /high4/)
+  assert.doesNotMatch(textOf(decisions), /Only decisions recorded since/)
   assert.match(overhead, /cannot be reconstructed and is not counted as zero/)
   assert.doesNotMatch(overhead, /Judge R|Judge U/)
   assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
   assert.match(findNode(view, n => hasClass(n, 'rate-meter')).title, /Sample 1 \/ 5$/)
   assert.equal(host.requests.length, 1)
+})
+
+test('usage shows Auto request match counts, retained coverage warnings and synthesis decisions separately', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const data = usageReport()
+  data.auto = {
+    history: 'retained', storage: 'persistent', coverageSince: '2026-01-02T03:04:05.000Z',
+    incomplete: true, coverage: ['main', 'delegation', 'council'],
+    logicalTasks: 5, applied: 4, unconfirmed: 1, fallbacks: 2, requests: 7,
+    matchedRequests: 4, mismatchedRequests: 1, unverifiedRequests: 2,
+    byEffort: [{ status: 'explicit', effort: 'high', requests: 4 }, { status: 'explicit', effort: 'medium', requests: 2 },
+      { status: 'unconfirmed', requests: 1 }],
+    byDecisionEffort: [
+      { status: 'explicit', effort: 'medium', tasks: 2 }, { status: 'model-default', tasks: 1 },
+      { status: 'explicit', effort: '', tasks: 3 }, { status: 'explicit', effort: 'low', tasks: 0 }, { status: 'unconfirmed', tasks: 4 },
+    ],
+    bySynthesisEffort: [
+      { status: 'explicit', effort: 'high', tasks: 2 }, { status: 'model-default', tasks: 1 },
+      { status: 'explicit', effort: '', tasks: 3 }, { status: 'explicit', effort: 'low', tasks: 0 }, { status: 'unconfirmed', tasks: 4 },
+    ],
+    byFallback: [{ reason: 'judge-failure:timeout', tasks: 1 }],
+    recentRequests: [
+      { scope: 'main', turn: 4, step: 1, status: 'explicit', effort: 'medium', reason: 'judge' },
+      { scope: 'main', phase: 'synthesis', turn: 5, step: 2, status: 'explicit', effort: 'high',
+        reason: 'judge-failure:timeout', taskId: 'INTERNAL_ID' },
+    ],
+    truncated: false,
+  }
+  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
+    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 0 },
+  ] }
+  host.requests[0].reply(data)
+  await setImmediate()
+  const view = host.usage('A')
+  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  const text = textOf(panel)
+  assert.match(text, /Auto triggers5Host config observed4Unconfirmed1Fallbacks2Observed requests7Matched 4 · Mismatched 1 · Unverified 2Judge calls \(overhead\)3/)
+  assert.match(findNode(panel, n => n['data-stat'] === 'autoRequests').title, /compared with Auto’s choice/)
+  assert.match(text, /Host config observed means a readable request config existed, not a strict tier match/)
+  assert.match(text, /Judge calls are separate overhead/)
+  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse(data.auto.coverageSince))}`))
+  assert.match(text, /bounded saved window; an abrupt crash may drop the latest tail, so completeness is not guaranteed/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.doesNotMatch(text, /memory-only|persisted history is unavailable|Live-only/)
+  const recent = findNode(panel, n => n.tag === 'details')
+  assert.equal(textOf(findNode(recent, n => n['data-phase'] === 'synthesis')), 'Synthesis')
+  assert.equal(findAllNodes(recent, n => n['data-phase'] === 'synthesis').length, 1)
+  assert.match(textOf(recent), /Main session · Synthesis · Turn 5 · Step 2high · Judgement timed out/)
+  assert.match(textOf(recent), /Main session · Turn 4 · Step 1medium · Model judgement/)
+  assert.doesNotMatch(textOf(recent), /INTERNAL_ID/)
+  const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
+  assert.equal(textOf(findNode(decisions, n => n.tag === 'dl' && hasClass(n, 'metrics'))), 'medium2Model default1')
+  const synthesis = findNode(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels'))
+  assert.match(textOf(synthesis), /By synthesis decision level/)
+  assert.match(textOf(synthesis), /Main-synthesis decisions are counted separately from regular Auto decisions/)
+  assert.equal(textOf(findNode(synthesis, n => n.tag === 'dl' && hasClass(n, 'metrics'))), 'high2Model default1')
+  assert.doesNotMatch(textOf(view), /INTERNAL_ID/)
+  const zh = textOf(host.usage('A', 'zh'))
+  assert.match(zh, /Auto 触发5已读到宿主配置4未确认1回退2实际请求7匹配 4 · 不一致 1 · 未核实 2判断调用（开销）3/)
+  assert.match(zh, /已读到宿主配置.*不保证档位严格匹配/)
+  assert.ok(zh.includes(`覆盖自 ${stampOf(Date.parse(data.auto.coverageSince), 'zh-CN')}`))
+  assert.match(zh, /突发崩溃可能丢失尾部，无法承诺完整/)
+  assert.match(zh, /部分 Auto 观察不完整或缺失/)
+  assert.match(zh, /按主模型合成决策返回档位.*high2模型默认1/)
+  assert.match(zh, /主会话 · 合成 · 轮次 5 · 步骤 2/)
+  assert.equal(host.requests.length, 1)
+})
+
+test('usage distinguishes absent Auto request details from explicit zeros and surfaces memory and unavailable coverage', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const data = usageReport()
+  const auto = { history: 'live-only', storage: 'memory', incomplete: false, coverage: ['main'], logicalTasks: 1, applied: 0,
+    unconfirmed: 1, fallbacks: 0, requests: 1, byEffort: [], byFallback: [], byDecisionEffort: [], recentRequests: [] }
+  host.requests[0].reply({ ...data, auto })
+  await setImmediate()
+  let panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
+  let text = textOf(panel)
+  assert.match(text, /Auto records are memory-only and not persisted; only this process’s records are shown/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.doesNotMatch(text, /Matched|Mismatched|Unverified|Coverage since|bounded saved window|incomplete or missing|persisted history is unavailable/)
+  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
+  assert.equal(findNode(panel, n => n['data-stat'] === 'autoRequests').title, undefined)
+  assert.match(textOf(host.usage('A', 'zh')), /Auto 记录仅保存在内存中，不写入持久历史；仅显示当前进程的记录.*仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
+  host.usage('A')
+
+  const unavailable = host.click('Refresh usage')
+  const missing = { ...auto, history: 'retained', storage: 'unavailable', incomplete: true, coverageSince: '2026-03-04T05:06:07.000Z' }
+  host.requests[1].reply({ ...data, auto: missing })
+  await unavailable
+  panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
+  text = textOf(panel)
+  assert.match(text, /Auto persisted history is unavailable, so completeness cannot be confirmed/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.match(text, /bounded saved window; an abrupt crash may drop the latest tail/)
+  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse(missing.coverageSince))}`))
+  assert.doesNotMatch(text, /memory-only|Live-only|Matched|Mismatched|Unverified/)
+  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
+  const zh = textOf(host.usage('A', 'zh'))
+  assert.match(zh, /Auto 持久历史不可用，无法确认记录完整性；以下仅为已观察部分/)
+  assert.match(zh, /部分 Auto 观察不完整或缺失/)
+  assert.match(zh, /突发崩溃可能丢失尾部，无法承诺完整/)
+  assert.ok(zh.includes(`覆盖自 ${stampOf(Date.parse(missing.coverageSince), 'zh-CN')}`))
+  host.usage('A')
+
+  const explicitZero = host.click('Refresh usage')
+  const zeros = { ...missing, storage: 'persistent', incomplete: false, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0 }
+  host.requests[2].reply({ ...data, auto: zeros })
+  await explicitZero
+  panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
+  text = textOf(panel)
+  assert.match(text, /Observed requests0Matched 0 · Mismatched 0 · Unverified 0/)
+  assert.match(text, /bounded saved window/)
+  assert.doesNotMatch(text, /incomplete or missing|persisted history is unavailable|memory-only|Live-only/)
+  assert.equal(host.requests.length, 3)
+})
+
+test('usage marks unobserved Auto counters unknown when coverage is unavailable and explains coverage before them', async t => {
+  const host = fixture(t)
+  const data = usageReport()
+  data.auto = {
+    history: 'retained', storage: 'unavailable', incomplete: true, truncated: true,
+    coverage: ['main'],
+    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], recentRequests: [],
+  }
+  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
+    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
+  ] }
+  host.usage('A')
+  host.requests[0].reply(data)
+  await setImmediate()
+  const view = host.usage('A')
+  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  assert.deepEqual(statsOf(panel), {
+    autoTriggered: '—', autoApplied: '—', autoUnconfirmed: '—', autoFallback: '—',
+    autoRequests: '—', autoJudgeCalls: '4',
+  })
+  const text = textOf(panel)
+  const counters = text.indexOf('Auto triggers')
+  assert.ok(counters > 0)
+  assert.match(text, /No observation was recorded for this session; Auto counts are unknown, not zero/)
+  assert.match(text, /One task can produce multiple observed request starts \(stream starts\); each request is compared with Auto’s choice, the tier Auto selected: matched, mismatched or unverified/)
+  assert.match(text, /The retention limit was reached; some records are not counted/)
+  assert.doesNotMatch(text, /Earlier records exceeded/)
+  assert.ok(text.indexOf('No observation was recorded for this session') < counters)
+  assert.ok(text.indexOf('Some Auto observations are incomplete or missing') < counters)
+  assert.ok(text.indexOf('Auto persisted history is unavailable') < counters)
+  assert.ok(text.indexOf('bounded saved window') < counters)
+  assert.ok(text.indexOf('The retention limit was reached') < counters)
+  assert.doesNotMatch(text, /Auto triggers0|Host config observed0|Observed requests0|Matched 0|Mismatched 0|Unverified 0/)
+  assert.doesNotMatch(text, /No observed request or fallback details yet|No Auto decisions recorded yet/)
+  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
+  const overhead = findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))
+  assert.match(textOf(overhead), /Effort judgementTotal tokens99Recorded calls4Not reported1Usage pending1/)
+  assert.doesNotMatch(textOf(overhead), /No Auto decisions recorded yet/)
+  const zh = textOf(host.usage('A', 'zh'))
+  assert.match(zh, /一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较/)
+  assert.match(zh, /当前会话没有观察记录，Auto 计数未知，不按 0 计/)
+  assert.equal(host.requests.length, 1)
+})
+
+test('usage keeps explicit zero Auto counts for proven coverage and separates empty observed details, decisions and unavailable statistics', async t => {
+  const host = fixture(t)
+  const data = usageReport()
+  const auto = {
+    history: 'retained', storage: 'persistent', incomplete: false, truncated: false,
+    coverage: ['main'],
+    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+  }
+  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
+    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
+  ] }
+  host.usage('A')
+  host.requests[0].reply({ ...data, auto, auxiliaryCalls: auxiliary })
+  await setImmediate()
+  let view = host.usage('A')
+  let panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  assert.deepEqual(statsOf(panel), {
+    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
+    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
+  })
+  let text = textOf(panel)
+  assert.match(text, /Retained history covers only a bounded saved window/)
+  assert.match(text, /No observed request or fallback details yet/)
+  assert.match(text, /One task can produce multiple observed request starts/)
+  assert.doesNotMatch(text, /No observation was recorded|No Auto decisions recorded yet|incomplete or missing|persisted history is unavailable/)
+  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 1)
+  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
+  assert.doesNotMatch(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No observed request or fallback details yet/)
+
+  let refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, auxiliaryCalls: auxiliary, auto: { ...auto, history: 'live-only', storage: 'memory' } })
+  await refresh
+  view = host.usage('A')
+  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  assert.equal(statsOf(panel).autoRequests, '0Matched 0 · Mismatched 0 · Unverified 0')
+  text = textOf(panel)
+  assert.match(text, /Auto records are memory-only and not persisted/)
+  assert.match(text, /No observed request or fallback details yet/)
+  assert.doesNotMatch(text, /No observation was recorded|incomplete or missing|persisted history is unavailable/)
+
+  refresh = host.click('Refresh usage')
+  host.requests[2].reply({ ...data, auxiliaryCalls: auxiliary,
+    auto: { ...auto, storage: 'unavailable', incomplete: true, coverageSince: '2026-04-05T06:07:08.000Z' } })
+  await refresh
+  view = host.usage('A')
+  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  assert.equal(statsOf(panel).autoTriggered, '0')
+  assert.equal(statsOf(panel).autoRequests, '0Matched 0 · Mismatched 0 · Unverified 0')
+  text = textOf(panel)
+  assert.match(text, /Auto persisted history is unavailable/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse('2026-04-05T06:07:08.000Z'))}`))
+  assert.match(text, /No observed request or fallback details yet/)
+  assert.doesNotMatch(text, /No observation was recorded|No Auto decisions recorded yet/)
+
+  refresh = host.click('Refresh usage')
+  const legacy = {
+    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+  }
+  host.requests[3].reply({ ...data, auxiliaryCalls: auxiliary, auto: legacy })
+  await refresh
+  view = host.usage('A')
+  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  assert.deepEqual(statsOf(panel), {
+    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
+    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
+  })
+  text = textOf(panel)
+  assert.match(text, /No observed request or fallback details yet/)
+  assert.doesNotMatch(text, /No observation was recorded|persisted history is unavailable|memory-only|incomplete or missing|bounded saved window/)
+  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
+  const zh = textOf(host.usage('A', 'zh'))
+  assert.match(zh, /一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较/)
+  assert.match(zh, /暂未观察到实际请求或回退明细/)
+  assert.match(zh, /暂无已记录的 Auto 决策/)
+  assert.equal(host.requests.length, 4)
 })
 
 test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
@@ -3319,7 +3567,6 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   assert.equal(styles.length, 1)
   const rules = parseCssRules(styles[0])
 
-  // Wide-screen usage page and note caps; other max-width rules are out of scope.
   const usage = cssRule(rules, '.das.usage')
   assert.equal(usage['max-width'], '1200px')
   assert.equal(usage.padding, '22px clamp(14px,3.2%,36px) 40px')

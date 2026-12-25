@@ -1,8 +1,3 @@
-// Unit tests for lib/council.js.
-//
-// Evidence boundary: fake Cordis host services simulate real subagent
-// start/end events and capacity accounting; the real in-memory task registry
-// and real roles/effort modules are used. No DSH host or subagent is started.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil, isInternalSelection } from '../lib/council.js'
@@ -83,9 +78,6 @@ function sameSelection(left, right) {
     && (left.reasoningEffort ?? null) === (right.reasoningEffort ?? null)
 }
 
-// Give a fake parent Agent the live shape used by the synthesis-effort
-// controller: mutable AgentModel with durable model/selection events and a
-// running turn status.
 function makeRunnable(env, options = {}) {
   const selection = options.selection ?? { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
   const status = Object.hasOwn(options, 'status') ? options.status : 'running'
@@ -922,8 +914,6 @@ test('invalid council receipts refuse synthesis and retain uncertain reservation
       const label = `${useMain ? 'main' : 'independent'}/${variant}`
       const result = await env.council.execute(env.parent, { question: `phantom ${label}` })
 
-      // Failure is reported honestly; no branch may present this as a completed
-      // council or a ready_for_main result.
       assert.equal(result.status, 'failed', label)
       assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED', label)
       assert.equal(result.text, undefined, label)
@@ -992,8 +982,6 @@ test('independent mode synthesizes with one valid seat, preserves failures, and 
   assert.match(synthPrompt, /Only one valid seat result is available/i)
   assert.match(synthPrompt, /No verified analysis/i)
   assert.match(synthPrompt, /with only the host `read`, `grep`, and `glob` tools/)
-  // Raw text of failed attempts is retained (never truncated or discarded) and
-  // explicitly labelled as an unverified failed attempt.
   assert.ok(synthPrompt.includes('failed alpha'))
   assert.match(synthPrompt, /Raw output of this failed or unverified attempt/i)
   const claimRoles = env.registry.calls.claim.map(entry => entry.role)
@@ -1267,8 +1255,6 @@ test('per-role dynamic effort receives onJudge with the parent session id and th
   assert.equal(env.llm.calls.prepareCall.length, 1)
   assert.equal(env.llm.calls.streams.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
-  // The judge receives a bounded summary derived from the seat prompt, not
-  // the raw seat guidance or full task text.
   assert.ok(judgeTask.includes('Council seat alpha'))
   assert.ok(judgeTask.length <= 250)
   assert.equal(judgeTask.includes('ALPHA DYNAMIC GUIDE'), false)
@@ -1489,8 +1475,6 @@ test('mainEffort dynamic resolves the synthesis task through resolveEffort and a
   assert.equal(typeof judgeCalls[0].taskId, 'string')
   assert.equal(env.llm.calls.prepareCall.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
-  // The main-synthesis judge shares the main task's budget and sees only the
-  // bounded summary of the synthesis task, never raw seat/question material.
   assert.ok(judgeTask.includes('Synthesize the council results yourself'))
   assert.equal(judgeTask.includes('Dynamic main effort question'), false)
   assert.equal(judgeTask.includes('Seat alpha'), false)
@@ -1872,7 +1856,6 @@ test('council: an invalid activation handle after a real start keeps the claim a
         childId = spec.childId
         captured = tools
         tools.startEvent()
-        // Missing dispose(): the host wrapper returns it, and the handle is invalid.
         return { childId: spec.childId, result: new Promise(() => {}) }
       },
     },

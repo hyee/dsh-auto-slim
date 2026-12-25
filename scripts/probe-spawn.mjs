@@ -1,27 +1,8 @@
-/**
- * Real rc.4 spawn-isolation probe. Runs in the isolated smoke child.
- * Hot-updates explicit explorer routes through the Loader and configures
- * model="inherit" oracle/designer roles with manual effort and prompt markers,
- * plus librarian's allowed model-visible tools, then starts real `spawn` and
- * `orchestrator` children from one parent session. It verifies per-role
- * routing, tool policy (including the model-visible `report_to_parent`
- * feedback tool on ordinary specialist children) and prompt isolation, checks
- * cancellation with a paused mock stream, and verifies the loaded plugin's public progress
- * snapshot for a real in-flight then completed child in an isolated parent
- * session. A real failed local child also exercises exactly one sanitized
- * ambiguity notice in the parent model request, with no retry or fallback.
- * All model calls are local. The actual adapter request messages are
- * also sampled for the runtime `subagent:identity` context: verified plugin
- * children keep their identity but not the native finish `send_message` line,
- * with plugin final-response/report_to_parent guidance; direct host-native
- * children keep the original host guidance. Claimed writer model tools omit
- * `ask_user_question` while the root retains the actual registered host tool
- * or, when the base host mounts none, a probe-only local no-op named fixture.
- */
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'spawn-probe'
@@ -49,18 +30,16 @@ const PROGRESS_STAGES = new Set([
 ])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
 const READONLY_TOOLS = ['read', 'glob', 'grep']
-// Ordinary specialist children also expose the plugin-provided, model-visible
-// feedback tool. It is not a host-read or writable capability and must never
-// appear on roots, council seats, or a synthesizer.
 const FEEDBACK_TOOL = 'report_to_parent'
 const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
 const ASK_USER_TOOL = 'ask_user_question'
-// Stable host rc.4 source fragments (dsh-tool-subagent-control) used to tell
-// the original host identity guidance from the plugin-scoped replacement.
+const RESUME_TOOL = 'slim_auto_resume'
+const TASK_STATUS_TOOL = 'slim_auto_task_status'
+const RESUME_STATUS_NEXT_ACTION = 'Call slim_auto_resume with exactly this childId and a new prompt. It continues the same settled child using the registered role and original write scope; it never appends to a running child or starts a new child.'
+const ACTIVE_STATUS_NEXT_ACTION = 'A local execution lock is held for this child. Wait for the current run to settle and for completion evidence; slim_auto_resume cannot append to or reopen it. Use the existing orchestrator only when an explicit append is appropriate.'
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
-// Stable plugin role-prompt fragment: ordinary children finish with a final answer.
 const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_auto_delegate', 'slim_council']
 const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
@@ -69,7 +48,6 @@ const ROLE_PROMPT_KEYS = {
   designer: { own: ['designerGuide', 'designerTask'], foreign: ['oracleGuide', 'oracleTask'] },
 }
 
-/** Run the live host ToolGuard chain without executing any tool. */
 function checkToolGuard(agent, name, args) {
   const tools = agent?.ctx?.tools
   if (typeof tools?.checkGuards !== 'function') {
@@ -265,7 +243,6 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: messageText.includes(forbidden),
         promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
-        // Presence flags sampled from the real adapter request messages only.
         input: modelInputFacts(options?.messages),
         ...(options?.sessionId === ambiguityFixture.parentId ? {
           ambiguity: {
@@ -288,7 +265,6 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         throw error
       }
       if (gate?.finishFailure !== undefined && options?.sessionId === gate.sessionId) {
-        // rc.4 converts a stream finish failure to turn/end.reason.error.
         yield { type: 'finish', reason: { kind: 'error', failure: gate.finishFailure } }
         return
       }
@@ -338,6 +314,7 @@ export async function probeSpawn(ctx, hostRequire) {
   let cancellation = null
   let orchestratorCancellation = null
   let continuation = null
+  let resumeScenario = null
   let progress = null
   let parentHandle
   let progressParentHandle
@@ -532,8 +509,6 @@ export async function probeSpawn(ctx, hostRequire) {
         expect(tools.length > 0 && toolsOutsideAllowed.length === 0,
           `${label}: model-visible tools outside allowed list ${JSON.stringify(toolsOutsideAllowed)} (all=${JSON.stringify(tools)})`)
         if (hostTools !== undefined) {
-          // report_to_parent is plugin-provided for ordinary children; it is not
-          // inherited from the parent root's host-visible tool set.
           const fabricatedTools = tools.filter(name => name !== FEEDBACK_TOOL && !hostTools.has(name))
           const missingAllowed = allowedTools.filter(name => hostTools.has(name) && !tools.includes(name))
           expect(fabricatedTools.length === 0, `${label}: tools are not host-visible ${JSON.stringify(fabricatedTools)}`)
@@ -591,11 +566,6 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(!hostTools.has(FEEDBACK_TOOL),
         `parent root unexpectedly exposes the child-only feedback tool ${FEEDBACK_TOOL}`)
     }
-    // A `userQuestions` service can exist without the host ask tool being
-    // registered (for example, no usable human approval channel in this rc.4
-    // base smoke). Only an actual visible tool definition proves the root
-    // capability; otherwise install a known local no-op named binding before
-    // any child request so writer-tool quarantine is still exercised.
     hostRootAskUserQuestion = askUserDefinitionVisible(parentTools, parent)
     hostRegisteredAskUserQuestion = hostRootAskUserQuestion || visibleToolNames(parentTools)?.has(ASK_USER_TOOL) === true
     askUserQuestionFixtureInstalled = false
@@ -789,8 +759,6 @@ export async function probeSpawn(ctx, hostRequire) {
         expect(entry?.available === true && entry?.denied === false,
           `${label}: ${description} expected allowed (not blocked by the plugin guard), got ${guardText(entry)}`)
       }
-      // Scope is coordination and audit only: the plugin guard must not block
-      // file writes or shell/terminal tools for the scoped child or the parent.
       expectAllowed(matrix.child.writeInside, 'child write inside scope')
       expectAllowed(matrix.child.writeOutside, 'child write outside scope')
       expectAllowed(matrix.child.writeInsideRelative, 'child relative write inside scope')
@@ -882,6 +850,8 @@ export async function probeSpawn(ctx, hostRequire) {
           status: result?.status ?? null,
           code: result?.code ?? null,
           childId: result?.childId ?? null,
+          taskId: typeof result?.taskId === 'string' ? result.taskId : null,
+          attemptId: typeof result?.attemptId === 'string' ? result.attemptId : null,
           messageId: result?.messageId ?? null,
           selection: result?.selection === undefined ? null : (projectRoute(result.selection) ?? null),
           error: outcome?.error === undefined ? null : errorMessage(outcome.error),
@@ -981,8 +951,6 @@ export async function probeSpawn(ctx, hostRequire) {
       let streamAbortedWhilePaused = null
       try {
         if (options.abortAfterStart === true) {
-          // The mock cannot finish while gated. Wait for host cancellation to
-          // reach that stream before allowing its generator to return.
           if (runStart === undefined || child === undefined || gate.streamSignal?.aborted !== false) {
             throw new Error(`${label}: no live, unaborted host child stream to cancel`)
           }
@@ -1272,8 +1240,6 @@ export async function probeSpawn(ctx, hostRequire) {
     await spawnAndInspect('b', routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' })
     await runOrchestrator('b', { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, { readOnly: true })
 
-    // Follow-main roles share this parent session: they inherit MODEL_A from
-    // parent.model.current(); oracle/designer also carry prompt markers.
     for (const [role, effort, prompt] of [
       ['oracle', 'low', probeMarkers.oracleGuide],
       ['designer', 'high', probeMarkers.designerGuide],
@@ -1311,7 +1277,6 @@ export async function probeSpawn(ctx, hostRequire) {
     expect(orchestratorExecutions.every(execution => execution.parentSessionId === parentSessionId),
       'orchestrator children did not all share the parent session')
 
-    // ── Continuation, effort change, and two-round guard probes ─────────────
     mkdirSync(join(process.cwd(), 'src'), { recursive: true })
     mkdirSync(join(process.cwd(), 'other'), { recursive: true })
     const hostSelectionLow = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW }
@@ -1606,6 +1571,314 @@ export async function probeSpawn(ctx, hostRequire) {
     }
     continuation = { hostEffortChange, b05Continuation, scopedContinuation }
 
+    {
+      const resumeFailureMark = failures.length
+      const statusSummary = view => view === null || typeof view !== 'object' ? null : {
+        status: view.status ?? null,
+        verified: view.verified === true,
+        lock: view.lock ?? null,
+        availability: view.availability ?? null,
+        ledger: view.ledger ?? null,
+        taskId: view.taskId ?? null,
+        childId: view.childId ?? null,
+        role: view.role ?? null,
+      }
+      const report = {
+        pass: false,
+        childId: null,
+        taskId: null,
+        role: SCOPED_ROLE,
+        scope: ['src'],
+        initialRunId: null,
+        resumedRunId: null,
+        initialAttemptId: null,
+        resumedAttemptId: null,
+        childLiveBeforeResume: null,
+        sessionIds: [],
+        resumedModelCalls: null,
+        status: { before: null, active: null, after: null },
+        statusBeforeMatchesAfter: false,
+        scopeConflict: null,
+        receipt: null,
+        error: null,
+      }
+      let resumeGate
+      try {
+        const resumeTool = parentTools?.get(RESUME_TOOL, parent) ?? parentTools?.get(RESUME_TOOL)
+        const statusTool = parentTools?.get(TASK_STATUS_TOOL, parent) ?? parentTools?.get(TASK_STATUS_TOOL)
+        if (resumeTool === undefined || statusTool === undefined
+          || typeof resumeTool.execute !== 'function' || typeof statusTool.execute !== 'function') {
+          throw new Error('slim_auto_resume or slim_auto_task_status is not mounted on the parent tools root')
+        }
+        const callRootTool = async (label, name, args) => {
+          const pending = parentTools.execute({
+            calls: [{ type: 'tool-call', id: `${label}-${randomUUID()}`, name, arguments: JSON.stringify(args) }],
+            signal: new AbortController().signal,
+            agent: parent,
+          }).then(value => ({ value }), error => ({ error }))
+          pendingToolExecutions.push(pending)
+          const outcome = await withTimeout(pending, TURN_TIMEOUT_MS, `resume probe ${label}`)
+          if (outcome?.error !== undefined) throw new Error(`${label} tool execute failed: ${errorMessage(outcome.error)}`)
+          const result = outcome?.value?.results?.[0]?.result
+          if (result === undefined) throw new Error(`${label} returned no tool result`)
+          if (result.isError === true) throw new Error(`${label} tool error: ${errorMessage(result.error)}`)
+          return result.value
+        }
+        const assignment = await setAssignment(SCOPED_ROLE, {
+          model: { provider: MOCK_PROVIDER, model: MODEL_A },
+          effort: EFFORT_LOW,
+          fallbacks: [],
+        })
+        expect(assignment?.model?.provider === MOCK_PROVIDER && assignment?.model?.model === MODEL_A
+          && assignment?.effort === EFFORT_LOW
+          && Array.isArray(assignment?.fallbacks) && assignment.fallbacks.length === 0,
+          'resume probe: fixer role assignment was not applied')
+        const expectedRoute = { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW }
+        const first = await runOrchestratorRound('resume-initial', {
+          role: SCOPED_ROLE,
+          prompt: 'Resume probe initial scoped fix in src. Reply with ok.',
+          description: 'spawn-probe-resume-initial',
+          scope: ['src'],
+        }, { expectedRoute })
+        const childId = typeof first.childId === 'string' && first.childId.length > 0 ? first.childId : null
+        const initialRunId = typeof first.runId === 'string' && first.runId.length > 0 ? first.runId : null
+        report.childId = childId
+        if (first.gateEntered !== true || childId === null || initialRunId === null || first.outcome?.status !== 'completed') {
+          throw new Error(`initial scoped dispatch did not complete on a verified child (${JSON.stringify({ gateEntered: first.gateEntered === true, status: first.outcome?.status ?? null, error: first.error ?? null })})`)
+        }
+        report.initialRunId = initialRunId
+        report.initialAttemptId = typeof first.outcome.attemptId === 'string' ? first.outcome.attemptId : null
+        const liveBefore = agents.get(childId)
+        report.childLiveBeforeResume = liveBefore !== undefined && liveBefore !== null
+        if (liveBefore !== undefined && liveBefore !== null) {
+          expect(liveBefore?.session?.id === childId,
+            `resume probe: live child before resume has session id ${JSON.stringify(liveBefore?.session?.id ?? null)}`)
+        }
+        const firstStarts = rawEventsFor(childId, 'subagent/start')
+        const firstEnds = rawEventsFor(childId, 'subagent/end')
+        expect(firstStarts.length === 1 && firstEnds.length === 1
+          && firstStarts[0]?.runId === initialRunId && firstEnds[0]?.runId === initialRunId
+          && firstEnds[0]?.stopReason === 'completed',
+          `resume probe: initial lifecycle for the child was not one completed run (${JSON.stringify({ starts: firstStarts.length, ends: firstEnds.length, stopReason: firstEnds[0]?.stopReason ?? null })})`)
+        const firstCall = calls.find(call => call.sessionId === childId)
+        if (firstCall !== undefined) {
+          requirePluginChildInput('resume initial', firstCall)
+          recordClaimedWriterTools('resume initial', SCOPED_ROLE, firstCall.tools)
+        } else {
+          expect(false, 'resume probe: initial child model call was not recorded')
+        }
+        const before = await callRootTool('resume-status-before', TASK_STATUS_TOOL, { childId })
+        report.status.before = statusSummary(before)
+        const taskId = typeof before?.taskId === 'string' && before.taskId.length > 0 ? before.taskId : null
+        report.taskId = taskId
+        const expectedSettled = taskId === null ? null : {
+          status: 'settled',
+          verified: true,
+          lock: 'free',
+          availability: 'available',
+          ledger: 'succeeded',
+          taskId,
+          childId,
+          role: SCOPED_ROLE,
+          nextAction: RESUME_STATUS_NEXT_ACTION,
+        }
+        expect(first.outcome?.taskId === taskId
+          && typeof first.outcome?.attemptId === 'string' && first.outcome.attemptId.length > 0
+          && expectedSettled !== null && isDeepStrictEqual(before, expectedSettled),
+          `resume probe: status before manual resume was ${JSON.stringify(before ?? null)} (initial=${JSON.stringify({ taskId: first.outcome?.taskId ?? null, attemptId: first.outcome?.attemptId ?? null })})`)
+        if (expectedSettled === null || before?.status !== 'settled' || before?.lock !== 'free') {
+          throw new Error('status before manual resume is not settled with a free lock')
+        }
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        resumeGate = {
+          skipSessionId: parentSessionId,
+          sessionId: undefined,
+          streamSignal: undefined,
+          entered: entered.promise,
+          awaitRelease: release.promise,
+          markEntered(sessionId, signal) {
+            resumeGate.sessionId = sessionId
+            resumeGate.streamSignal = signal
+            entered.resolve()
+          },
+          release: release.resolve,
+        }
+        gates.push(resumeGate)
+        gateQueue.push(resumeGate)
+        const resumeLifecycleMark = rawLifecycle.length
+        const resumeAdapterMark = calls.length
+        const resumeExecute = parentTools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: `slim-resume-${randomUUID()}`,
+            name: RESUME_TOOL,
+            arguments: JSON.stringify({
+              childId,
+              prompt: 'Resume probe increment continuing the bounded fix in src. Reply with ok.',
+            }),
+          }],
+          signal: new AbortController().signal,
+          agent: parent,
+        }).then(value => ({ value }), error => ({ error }))
+        pendingToolExecutions.push(resumeExecute)
+        try {
+          await withTimeout(entered.promise, TURN_TIMEOUT_MS, 'resume child request gate')
+        } catch (error) {
+          const settled = await settleWithin(resumeExecute, 0)
+          const result = settled.settled ? settled.value?.value?.results?.[0]?.result?.value : undefined
+          throw new Error(`resumed child request did not reach the mock stream (${errorMessage(error)}; tool=${JSON.stringify(result ?? null)})`)
+        }
+        dropGate(resumeGate)
+        expect(resumeGate.sessionId === childId && resumeGate.streamSignal?.aborted === false,
+          `resume probe: stream gate paused ${JSON.stringify(resumeGate.sessionId ?? null)}, expected the existing child`)
+        const activeDeadline = Date.now() + TURN_TIMEOUT_MS
+        let active
+        for (;;) {
+          active = await callRootTool('resume-status-active', TASK_STATUS_TOOL, { childId })
+          if (active?.status === 'pending' && active?.lock === 'held' && active?.ledger === 'pending') break
+          if (Date.now() >= activeDeadline) break
+          await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
+        }
+        report.status.active = statusSummary(active)
+        const expectedActive = {
+          status: 'pending',
+          verified: false,
+          lock: 'held',
+          availability: 'blocked',
+          ledger: 'pending',
+          taskId,
+          childId,
+          role: SCOPED_ROLE,
+          nextAction: ACTIVE_STATUS_NEXT_ACTION,
+        }
+        expect(isDeepStrictEqual(active, expectedActive),
+          `resume probe: in-flight status was ${JSON.stringify(active ?? null)}`)
+        const scopeConflict = await probeActiveScopeConflict('resume retained scope', {
+          role: SCOPED_ROLE,
+          prompt: 'Overlapping scope probe while the resumed child is active. Reply with ok.',
+          description: 'spawn-probe-resume-scope-conflict',
+          scope: ['src/probe-resume-conflict.js'],
+        })
+        report.scopeConflict = {
+          status: scopeConflict.status,
+          code: scopeConflict.code,
+          adapterCalls: scopeConflict.adapterCalls,
+        }
+        expect(scopeConflict.status === 'failed' && scopeConflict.code === 'SCOPE_CONFLICT'
+          && scopeConflict.adapterCalls === 0
+          && /requested scope overlaps another active delegation/i.test(scopeConflict.message ?? ''),
+          `resume probe: retained scope did not reject an overlapping active delegation (${JSON.stringify(scopeConflict)})`)
+        release.resolve()
+        const resumeOutcome = await withTimeout(resumeExecute, TURN_TIMEOUT_MS, 'resume probe tool result')
+        const resumeResult = resumeOutcome?.error === undefined ? resumeOutcome?.value?.results?.[0]?.result : undefined
+        if (resumeOutcome?.error !== undefined) throw new Error(`slim_auto_resume tool execute failed: ${errorMessage(resumeOutcome.error)}`)
+        if (resumeResult === undefined) throw new Error('slim_auto_resume returned no tool result')
+        if (resumeResult.isError === true) throw new Error(`slim_auto_resume tool error: ${errorMessage(resumeResult.error)}`)
+        const receipt = resumeResult.value
+        report.receipt = receipt === null || typeof receipt !== 'object' ? null : {
+          status: receipt.status ?? null,
+          role: receipt.role ?? null,
+          childId: receipt.childId ?? null,
+          taskId: receipt.taskId ?? null,
+          attemptId: receipt.attemptId ?? null,
+          selection: projectRoute(receipt.selection) ?? null,
+        }
+        report.resumedAttemptId = typeof receipt?.attemptId === 'string' ? receipt.attemptId : null
+        expect(receipt?.status === 'accepted' && receipt?.role === SCOPED_ROLE && receipt?.childId === childId
+          && receipt?.taskId === taskId
+          && typeof receipt?.attemptId === 'string' && receipt.attemptId.length > 0
+          && report.initialAttemptId !== null && receipt.attemptId !== report.initialAttemptId
+          && sameRoute(projectRoute(receipt?.selection), expectedRoute),
+          `resume probe: unexpected resume receipt ${JSON.stringify(report.receipt)}`)
+        let secondStart
+        let secondEnd
+        try {
+          secondStart = await waitFor(() => rawLifecycle.slice(resumeLifecycleMark)
+            .find(item => item.event === 'subagent/start' && item.childId === childId), TURN_TIMEOUT_MS, 'resume raw subagent/start')
+          secondEnd = await waitFor(() => rawLifecycle.slice(resumeLifecycleMark)
+            .find(item => item.event === 'subagent/end' && item.childId === childId && item.runId === secondStart.runId), TURN_TIMEOUT_MS, 'resume raw subagent/end')
+        } catch (error) {
+          throw new Error(`resumed run lifecycle did not settle (${errorMessage(error)})`)
+        }
+        report.resumedRunId = secondStart.runId ?? null
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'resume probe parent idle')
+        const pluginStart = await waitFor(() => pluginEventsFor(childId, 'subagent/start')
+          .find(item => item.runId === secondStart.runId), TURN_TIMEOUT_MS, 'resume plugin subagent/start')
+        const pluginEnd = await waitFor(() => pluginEventsFor(childId, 'subagent/end')
+          .find(item => item.runId === secondStart.runId), TURN_TIMEOUT_MS, 'resume plugin subagent/end')
+        const settledDeadline = Date.now() + TURN_TIMEOUT_MS
+        let after
+        for (;;) {
+          after = await callRootTool('resume-status-after', TASK_STATUS_TOOL, { childId })
+          if (after?.status === 'settled' && after?.lock === 'free' && after?.ledger === 'succeeded') break
+          if (Date.now() >= settledDeadline) break
+          await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
+        }
+        report.status.after = statusSummary(after)
+        report.statusBeforeMatchesAfter = isDeepStrictEqual(before, after)
+        expect(isDeepStrictEqual(after, expectedSettled),
+          `resume probe: status after manual resume was ${JSON.stringify(after ?? null)}`)
+        expect(report.statusBeforeMatchesAfter,
+          `resume probe: status before and after manual resume differ (${JSON.stringify({ before, after })})`)
+        const resumedStarts = rawLifecycle.slice(resumeLifecycleMark)
+          .filter(item => item.parentSessionId === parentSessionId && item.event === 'subagent/start')
+        const resumedEnds = rawLifecycle.slice(resumeLifecycleMark)
+          .filter(item => item.parentSessionId === parentSessionId && item.event === 'subagent/end' && item.runId === secondStart.runId)
+        const resumedCalls = calls.slice(resumeAdapterMark)
+        const childResumedCalls = resumedCalls.filter(call => call.sessionId === childId)
+        const otherResumedCalls = resumedCalls.filter(call => call.sessionId !== childId && call.sessionId !== parentSessionId)
+        const sessionIds = [...new Set([
+          ...resumedStarts.map(item => item.childId),
+          ...resumedEnds.map(item => item.childId),
+          ...childResumedCalls.map(call => call.sessionId),
+        ])].sort()
+        report.sessionIds = sessionIds
+        report.resumedModelCalls = {
+          child: childResumedCalls.length,
+          parent: resumedCalls.length - childResumedCalls.length - otherResumedCalls.length,
+          other: otherResumedCalls.length,
+        }
+        expect(resumedStarts.length === 1 && resumedStarts[0].childId === childId
+          && resumedStarts[0].parentSessionId === parentSessionId
+          && resumedStarts[0].provider === 'spawn' && resumedStarts[0].local === true
+          && resumedStarts[0].runId === secondStart.runId && secondStart.runId !== initialRunId
+          && resumedEnds.length === 1 && resumedEnds[0].childId === childId
+          && secondEnd?.childId === childId && secondEnd?.runId === secondStart.runId
+          && secondEnd?.stopReason === 'completed',
+          `resume probe: resumed lifecycle did not create one new completed epoch on the existing child (${JSON.stringify({ initialRunId, secondStart, secondEnd, starts: resumedStarts.length, ends: resumedEnds.length })})`)
+        expect(pluginStart?.parentSessionId === parentSessionId && pluginEnd?.parentSessionId === parentSessionId
+          && pluginEnd?.stopReason === 'completed',
+          'resume probe: plugin lifecycle evidence did not mirror the resumed run on the existing child')
+        expect(childResumedCalls.length === 1 && otherResumedCalls.length === 0
+          && sessionIds.length === 1 && sessionIds[0] === childId,
+          `resume probe: resumed adapter calls were ${JSON.stringify(resumedCalls.map(call => ({ sessionId: call.sessionId ?? null, ...(projectRoute(call) ?? {}) })))}, expected one child request on the existing session`)
+        const resumedCall = childResumedCalls[0]
+        if (resumedCall !== undefined) {
+          expectRoute(projectRoute(resumedCall), expectedRoute, 'resume actual request')
+          expect(resumedCall.tools.includes(FEEDBACK_TOOL),
+            `resume probe: resumed child tools ${JSON.stringify(resumedCall.tools)} are missing ${FEEDBACK_TOOL}`)
+          requirePluginChildInput('resume', resumedCall)
+          recordClaimedWriterTools('resume', SCOPED_ROLE, resumedCall.tools)
+        }
+        const liveAfter = agents.get(childId)
+        if (liveAfter !== undefined && liveAfter !== null) {
+          expect(liveAfter?.session?.id === childId,
+            `resume probe: live child after resume has session id ${JSON.stringify(liveAfter?.session?.id ?? null)}`)
+        }
+      } catch (error) {
+        report.error = errorMessage(error)
+        failures.push(`resume probe: ${report.error}`)
+      } finally {
+        if (resumeGate !== undefined) {
+          dropGate(resumeGate)
+          resumeGate.release()
+        }
+      }
+      report.pass = report.error === null && failures.length === resumeFailureMark
+      resumeScenario = report
+    }
+
     const cancelController = new AbortController()
     const entered = Promise.withResolvers()
     const release = Promise.withResolvers()
@@ -1671,9 +1944,6 @@ export async function probeSpawn(ctx, hostRequire) {
     const cancelDetails = orchestratorCancellation.cancellationEvidence
     const lifecycle = cancelDetails?.lifecycleForParent ?? []
     const adapterCalls = cancelDetails?.adapterCallsSinceStart ?? []
-    // rc.4 can surface caller abort in the host tool envelope before the
-    // dispatcher emits its terminal evidence. Require both layers, matching
-    // the terminal event to the dispatched child and attempt.
     const outcome = orchestratorCancellation.outcome
     const observed = orchestratorCancellation.pluginEvidence ?? []
     const dispatches = observed.filter(item => item.type === 'child.started')
@@ -1694,9 +1964,6 @@ export async function probeSpawn(ctx, hostRequire) {
       && adapterCalls.length === 1 && adapterCalls[0].sessionId === orchestratorCancellation.childId
       && adapterCalls[0].model === MODEL_B, 'orchestrator cancel: unexpected raw lifecycle or additional/fallback adapter request')
 
-    // Run a separate ordinary background delegation against the same primary
-    // and distinct fallback. Do not prompt this fresh parent: only the real
-    // settlement delivery may wake its model.
     ambiguity = { pass: false, parentSessionId: ambiguityFixture.parentId, checks: {} }
     const ambiguityFailures = failures.length
     const checkAmbiguity = (name, condition, detail) => {
@@ -1878,6 +2145,7 @@ export async function probeSpawn(ctx, hostRequire) {
     orchestratorCancellation,
     ambiguity: ambiguity ?? null,
     continuation,
+    resume: resumeScenario,
     progress,
     communication: {
       rootAskUserQuestion: {

@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// Read-only rc.4 browser check for the auto-slim observation UI.
-// Pipe ONE private loopback login URL on stdin; never pass it in argv.
-// This visits only a freshly created blank session. It never opens a history
-// row, sends a prompt, writes auto-slim state, or saves a profile, trace,
-// screenshot or log. The progress dock was intentionally removed, so this
-// check asserts it is absent and never polled; data-populated Token usage or
-// settings UI and host conversation history need an active session/profile and
-// are deliberately not exercised here. One manual read-only progress API GET
-// and bundle markers only prove endpoint/bundle facts, not a rendered UI.
 import { check, hero, loginURL, launchProbe, openBlankSession, origin } from './probe-menu-browser.mjs'
 
 const progressEndpoint = '/api/dsh-auto-slim/progress'
@@ -71,9 +62,6 @@ async function probe(page, url) {
   let target
   let manual = false
 
-  // The page may talk only to the target loopback host. With the dock removed
-  // the client must not poll: the only allowed auto-slim read is the explicit
-  // probe GET below for the fresh blank session, after its id is known.
   await context.routeWebSocket(u => {
     if (u.origin === 'ws://127.0.0.1:4080') return false
     report.blockedOrigin++
@@ -131,8 +119,6 @@ async function probe(page, url) {
   report.coverageMounted = await page.locator(coverage).count()
   report.councilMounted = await page.locator(council).count()
 
-  // The UI never polls progress after the dock removal, so issue the one real
-  // read-only request here with the page's own authenticated fetch.
   report.stage = 'real-api'
   manual = true
   let api
@@ -169,9 +155,6 @@ async function probe(page, url) {
   report.apiEmpty = api.empty
   check(report.apiStatus === 200 && report.apiJson && report.apiIdentity && report.apiEmpty)
 
-  // A blank hero cannot mount the data UI. Confirm the browser received the
-  // current bundle: settings/usage markers are present and the removed progress
-  // dock marker is gone, without claiming anything rendered.
   report.stage = 'bundle'
   const bundle = await page.evaluate(async () => {
     const inspect = async (url) => {
@@ -215,8 +198,6 @@ async function probe(page, url) {
   check(await id() === session)
   report.stage = 'checks'
   check(report.blank)
-  // The host may omit an empty composer slot entirely; either way no Auto Slim
-  // entry or progress node may be mounted.
   check(report.dockEntry === 0)
   check(report.progressMounted === 0)
   check(report.progressRows === 0)

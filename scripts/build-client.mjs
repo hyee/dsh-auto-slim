@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Replace only the generated settings block; the remaining Classic entry is hand-written.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { Script } from 'node:vm'
 

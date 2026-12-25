@@ -1,5 +1,3 @@
-# The dsh-auto-slim bundle patch: one Loader row for the entry id `auto-slim`,
-# which must match the `name` exported by index.js.
 - insert:
     - id: auto-slim
       name: 'dsh-auto-slim'

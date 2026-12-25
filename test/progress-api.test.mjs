@@ -1,6 +1,3 @@
-// Unit tests for lib/progress-api.js: exact GET route registration, strict
-// session-id validation, read-only snapshots, no-store responses, field
-// projection, sanitized failures and disposal. No host or real data is used.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {

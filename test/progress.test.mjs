@@ -1,10 +1,3 @@
-// Progress snapshot core tests.
-//
-// The tracker consumes only the dispatcher/council pre-attempt signal contract
-// and the task ledger's private progress facts. These tests drive the public
-// tracker surface (onProgress, onLedgerEvent, snapshot, getProgressTracker)
-// with direct private facts plus the real host event subscription. They never
-// boot a host or touch real session data.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SAFE_REASON_CODES, createProgressTracker, getProgressTracker } from '../lib/progress.js'
@@ -95,7 +88,6 @@ test('snapshot is session-isolated, read-only, and reports only real queue phase
     { id, role: 'explorer', stage: 'starting', attempt: 1, waited: true },
   ])
 
-  // A returned snapshot is a copy: mutating it cannot corrupt the tracker.
   const copy = tracker.snapshot('s1')
   copy.items.push({ id: 'forged', role: 'explorer', stage: 'running' })
   copy.items[0].stage = 'completed'
@@ -123,7 +115,6 @@ test('ledger states, real judge usage and a matched host start drive the stages'
   assert.deepEqual(itemOf(tracker, 's1', taskId), {
     id: taskId, role: 'fixer', stage: 'judging', attempt: 1, judged: true,
   })
-  // A judge for an unrelated task never creates a delegation item.
   tracker.onLedgerEvent(judge(digest('not-delegated')))
   assert.equal(tracker.snapshot('s1').items.length, 1)
 
@@ -135,10 +126,8 @@ test('ledger states, real judge usage and a matched host start drive the stages'
   tracker.onLedgerEvent(state(taskId, {
     attemptId: 'a1', attempt: 1, state: 'dispatched', childId: 'child-1',
   }))
-  // The activation handle alone is not startup proof.
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'starting')
 
-  // A start for another parent or another child is not this attempt's proof.
   host.emit('subagent/start', { id: 'child-1', parentSessionId: 'other', runId: 'run-0' })
   host.emit('subagent/start', { id: 'child-2', parentSessionId: 's1', runId: 'run-0' })
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'starting')
@@ -151,7 +140,6 @@ test('ledger states, real judge usage and a matched host start drive the stages'
   }))
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'running')
 
-  // Auxiliary "starting" can never pull a confirmed run backwards.
   tracker.onProgress({ parentId: 's1', taskId, role: 'fixer', stage: 'starting', attempt: 1 })
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'running')
 
@@ -162,7 +150,6 @@ test('ledger states, real judge usage and a matched host start drive the stages'
     id: taskId, role: 'fixer', stage: 'completed', attempt: 1, judged: true,
   })
 
-  // A late judge or stale old-attempt state cannot reopen a finished attempt.
   tracker.onLedgerEvent(judge(taskId))
   tracker.onLedgerEvent(state(taskId, {
     attemptId: 'a0', attempt: 1, state: 'failed', reason: 'child-error',
@@ -183,7 +170,6 @@ test('continuation is not retry or fallback and never reuses the previous start'
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'running')
   tracker.onLedgerEvent(state(taskId, { state: 'succeeded', childId: 'child-x' }))
 
-  // The same logical task continues on the same child with a new request.
   tracker.onLedgerEvent(begin(taskId, {
     attemptId: 'a2', attempt: 2, continuation: true,
   }))
@@ -194,7 +180,6 @@ test('continuation is not retry or fallback and never reuses the previous start'
   tracker.onLedgerEvent(state(taskId, {
     attemptId: 'a2', attempt: 2, state: 'admitted',
   }))
-  // The accepted continuation still has no start evidence.
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'starting')
   tracker.onLedgerEvent(state(taskId, {
     attemptId: 'a2', attempt: 2, state: 'dispatched', childId: 'child-x',
@@ -202,7 +187,6 @@ test('continuation is not retry or fallback and never reuses the previous start'
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'starting',
     'the earlier run start must not prove the continuation started')
 
-  // Replaying the previous run start is ignored too.
   host.emit('subagent/start', { id: 'child-x', parentSessionId: 's1', runId: 'run-1' })
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'starting')
 
@@ -242,7 +226,6 @@ test('expert retries are fallbacks with a 1-based index while councillor retries
   }))
   assert.equal(itemOf(tracker, 's1', expertTask).fallbackIndex, 2)
 
-  // A continuation of that successful fallback keeps the candidate identity.
   tracker.onLedgerEvent(begin(expertTask, {
     attemptId: 'a4', attempt: 4, continuation: true,
   }))
@@ -268,7 +251,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
   const host = createHostContext()
   const tracker = createProgressTracker(host.ctx)
 
-  // The council pre-opens the first seat attempt, then that real wait begins.
   const firstSeat = digest('first-seat')
   tracker.onLedgerEvent(begin(firstSeat, { role: 'councillor-beta' }))
   tracker.onProgress({
@@ -283,7 +265,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
   assert.deepEqual(itemOf(tracker, 's1', firstSeat), {
     id: firstSeat, role: 'councillor-beta', stage: 'starting', attempt: 1, waited: true,
   })
-  // The ledger admission and terminal states end the wait.
   tracker.onLedgerEvent(state(firstSeat, {
     role: 'councillor-beta', state: 'admitted',
   }))
@@ -291,7 +272,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
     id: firstSeat, role: 'councillor-beta', stage: 'starting', attempt: 1, waited: true,
   })
 
-  // The first seat's queue times out; the ledger closes the pre-opened attempt.
   tracker.onProgress({
     parentId: 's1', taskId: firstSeat, role: 'councillor-beta', stage: 'waiting', attempt: 1,
   })
@@ -307,7 +287,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
     waited: true,
   })
 
-  // A failed first attempt, a real second wait, then the second attempt.
   const secondSeat = digest('second-wait')
   tracker.onLedgerEvent(begin(secondSeat, { role: 'councillor-alpha' }))
   tracker.onLedgerEvent(state(secondSeat, {
@@ -338,7 +317,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
     waited: true,
   })
 
-  // A pre-attempt admission failure with no ledger attempt is still shown.
   const early = digest('early-failure')
   tracker.onProgress({
     parentId: 's1', taskId: early, role: 'designer', stage: 'failed', reasonCode: 'CAPACITY_UNAVAILABLE',
@@ -347,7 +325,6 @@ test('waiting overlays show for pre-opened attempts and yield to persisted ledge
     id: early, role: 'designer', stage: 'failed', reasonCode: 'CAPACITY_UNAVAILABLE',
   })
 
-  // Auxiliary failure for an already confirmed active attempt is ignored.
   const active = digest('aux-active')
   tracker.onLedgerEvent(begin(active))
   tracker.onLedgerEvent(state(active, { state: 'admitted' }))
@@ -384,7 +361,6 @@ test('duplicate refusals keep confirmed state while a reopened unreconciled gate
     }, reason)
   }
 
-  // After a terminal state the same refusals still cannot overwrite it.
   tracker.onLedgerEvent(state(taskId, { state: 'succeeded', childId: 'child-d' }))
   tracker.onLedgerEvent({
     type: 'attempt.gate',
@@ -392,7 +368,6 @@ test('duplicate refusals keep confirmed state while a reopened unreconciled gate
   })
   assert.equal(itemOf(tracker, 's1', taskId).stage, 'completed')
 
-  // Reopen: the ledger reports a persisted unfinished attempt as unreconciled.
   const reopened = digest('reopened')
   tracker.onLedgerEvent({
     type: 'attempt.gate',
@@ -411,7 +386,6 @@ test('duplicate refusals keep confirmed state while a reopened unreconciled gate
     attempt: 1,
     reasonCode: 'started-before-reject',
   })
-  // A stale unreconciled gate for an older attempt cannot replace a newer one.
   tracker.onLedgerEvent(begin(reopened, {
     attemptId: 'a2', attempt: 2, retry: true, role: 'explorer',
   }))
@@ -439,7 +413,6 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   assert.deepEqual(itemOf(tracker, 's1', notStarted), {
     id: notStarted, role: 'fixer', stage: 'failed', attempt: 1, reasonCode: 'persistence',
   })
-  // The unpersisted later state never becomes authoritative.
   tracker.onLedgerEvent(state(notStarted, { state: 'succeeded', childId: 'child-n' }))
   assert.equal(itemOf(tracker, 's1', notStarted).stage, 'failed')
 
@@ -463,7 +436,6 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   assert.equal(itemOf(tracker, 's1', started).stage, 'unreconciled',
     'a persistence-degraded item is never revived by a host start')
 
-  // An attempt-creation persistence failure degrades to a failed item.
   const neverCreated = digest('persist-create')
   tracker.onLedgerEvent({
     type: 'attempt.gate',
@@ -532,7 +504,6 @@ test('retention is bounded per session and the whole tracker stays bounded', () 
   assert.deepEqual(items.map(item => item.id), [t5, t4, t3])
   assert.deepEqual(items.map(item => item.stage), ['waiting', 'waiting', 'completed'])
 
-  // Newer sessions evict the least recently updated session bucket.
   tracker.onProgress({ parentId: 's2', taskId: digest('s2-task'), role: 'fixer', stage: 'waiting' })
   assert.equal(tracker.snapshot('s1').items.length, 3)
   tracker.onProgress({ parentId: 's3', taskId: digest('s3-task'), role: 'fixer', stage: 'waiting' })
@@ -568,12 +539,10 @@ test('unvalidated raw task ids are never echoed, and unsafe extra fields are dro
   assert.equal(tracker.snapshot('s1').items.length, 1)
   assert.equal(tracker.snapshot('s1').items[0].id, item.id, 'the opaque id is stable')
 
-  // A stable digest id passes through unchanged.
   const hashed = digest('public-id')
   tracker.onLedgerEvent(begin(hashed))
   assert.equal(itemOf(tracker, 's1', hashed).id, hashed)
 
-  // A secret-looking reason code is not a known safe short code.
   const failed = digest('unsafe-reason')
   tracker.onProgress({
     parentId: 's1', taskId: failed, role: 'explorer', stage: 'failed',
@@ -582,7 +551,6 @@ test('unvalidated raw task ids are never echoed, and unsafe extra fields are dro
   assert.equal(itemOf(tracker, 's1', failed).stage, 'failed')
   assert.equal(Object.hasOwn(itemOf(tracker, 's1', failed), 'reasonCode'), false)
 
-  // Invalid roles, stages, and hostile property getters are ignored.
   tracker.onProgress({ parentId: 's1', taskId: digest('bad-role'), role: 'tool/call', stage: 'running' })
   tracker.onProgress({ parentId: 's1', taskId: digest('bad-stage'), role: 'explorer', stage: 'tool/call' })
   const hostile = {}
@@ -674,7 +642,6 @@ test('the real task ledger and progress tracker project a verified delegation en
       id: taskId, role: 'explorer', stage: 'completed', attempt: 1, judged: true,
     }])
 
-    // A continuation on the same child needs its own fresh run start.
     assert.deepEqual(await ledger.beginAttempt({
       taskId, requestId: 'req-2', parentId, role: 'explorer', revision: 1,
       scopeKeys: ['/private/secret.ts'], stage: 'continue', continuation: true,
@@ -712,7 +679,6 @@ test('a pre-opened council seat leaves its real waiting overlay on the ledger te
   const parentId = 'parent-seat'
   const taskId = stableTaskId('council-seat-first')
   try {
-    // The council pre-opens the first selected seat's attempt before its queue.
     assert.deepEqual(await ledger.beginAttempt({
       taskId, requestId: 'req-seat', parentId, role: 'councillor-alpha',
       scopeKeys: [], stage: 'council-seat:alpha',
@@ -724,7 +690,6 @@ test('a pre-opened council seat leaves its real waiting overlay on the ledger te
       id: taskId, role: 'councillor-alpha', stage: 'waiting', attempt: 1, waited: true,
     }])
 
-    // The queue times out; council records the pre-opened attempt's terminal.
     assert.equal(await ledger.observe({
       taskId, attemptId: 'a1', state: 'failed', reason: 'ADMISSION_TIMEOUT',
     }), true)
@@ -792,7 +757,6 @@ test('a replayed request never rewrites the real role, waiting layer, or reconci
       id: taskId, role, stage: 'waiting', attempt: 1, waited: true,
     })
 
-    // Replaying the same logical task under another role is refused while active.
     assert.deepEqual(await ledger.beginAttempt({
       taskId, requestId: 'req-replay', parentId, role: 'councillor-alpha', scopeKeys: [],
     }), { ok: false, reason: 'attempt-active' })
@@ -821,13 +785,11 @@ test('a replayed request never rewrites the real role, waiting layer, or reconci
       id: taskId, role, stage: 'unreconciled', attempt: 1, reasonCode: 'started-before-reject', waited: true,
     })
 
-    // A late matching start cannot revive an unreconciled attempt.
     host.emit('subagent/start', {
       id: childId, parentSessionId: parentId, runId: 'run-replay-2', provider: 'spawn', local: true,
     })
     assert.equal(itemOf(tracker, parentId, taskId).stage, 'unreconciled')
 
-    // A replay from another session and role is refused without attaching there.
     assert.deepEqual(await ledger.beginAttempt({
       taskId, requestId: 'req-other', parentId: otherParent, role: 'councillor-alpha', scopeKeys: [],
     }), { ok: false, reason: 'unreconciled' })
@@ -836,7 +798,6 @@ test('a replayed request never rewrites the real role, waiting layer, or reconci
       id: taskId, role, stage: 'unreconciled', attempt: 1, reasonCode: 'started-before-reject', waited: true,
     })
 
-    // Only the same persisted attempt's terminal fact reconciles the item.
     assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'succeeded', childId }), true)
     assert.deepEqual(itemOf(tracker, parentId, taskId), {
       id: taskId, role, stage: 'completed', attempt: 1, waited: true,
@@ -897,8 +858,6 @@ test('a reopened progress tracker restores only the persisted attempt identity',
       items: [{ id: taskId, role, stage: 'completed', attempt: 1 }],
     })
 
-    // A persisted attempt with no parent or role cannot be attached to the
-    // refused request's session.
     const orphanTask = stableTaskId('missing-identity')
     assert.deepEqual(await ledger.beginAttempt({
       taskId: orphanTask, requestId: 'm1', scopeKeys: [],
@@ -983,14 +942,12 @@ test('unnumbered early failures never replace a confirmed outcome while a number
       id: failedTask, role, stage: 'failed', attempt: 1, reasonCode: 'preflight-failed',
     })
 
-    // Unnumbered early refusals must not replace the confirmed failed attempt.
     tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'failed', reasonCode: 'NO_CAPACITY' })
     tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'cancelled', reasonCode: 'aborted' })
     assert.deepEqual(itemOf(tracker, parentId, failedTask), {
       id: failedTask, role, stage: 'failed', attempt: 1, reasonCode: 'preflight-failed',
     })
 
-    // A legitimate numbered second wait still appears and can settle.
     tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'waiting', attempt: 2 })
     assert.deepEqual(itemOf(tracker, parentId, failedTask), {
       id: failedTask, role, stage: 'waiting', attempt: 2, waited: true,
@@ -1005,7 +962,6 @@ test('unnumbered early failures never replace a confirmed outcome while a number
     assert.deepEqual(itemOf(tracker, parentId, failedTask), {
       id: failedTask, role, stage: 'failed', attempt: 2, reasonCode: 'NO_CAPACITY', waited: true,
     })
-    // A later unnumbered refusal cannot replace the numbered second outcome.
     tracker.onProgress({ parentId, taskId: failedTask, role, stage: 'failed', reasonCode: 'CAPACITY_UNAVAILABLE' })
     assert.deepEqual(itemOf(tracker, parentId, failedTask), {
       id: failedTask, role, stage: 'failed', attempt: 2, reasonCode: 'NO_CAPACITY', waited: true,
@@ -1065,7 +1021,6 @@ test('quiet delivery receipts are session-scoped, metadata-only, idempotent and 
     assert.equal(serialized.includes(secret), false, secret)
   }
 
-  // Task transitions never rewrite receipts, and receipts do not create tasks.
   tracker.onProgress({ parentId: 's1', taskId: rawTaskId, role: 'fixer', stage: 'starting' })
   snapshot = tracker.snapshot('s1')
   assert.equal(snapshot.items[0].stage, 'starting')
@@ -1079,7 +1034,6 @@ test('quiet delivery receipts are session-scoped, metadata-only, idempotent and 
   assert.deepEqual(tracker.snapshot('s0').items, [])
   assert.deepEqual(tracker.snapshot('s0').messages.map(message => message.messageId), ['solo'])
 
-  // Terminal delivery is immutable: duplicate, late, regressive and conflicting signals are ignored.
   tracker.onMessageProgress({ ...base, state: 'delivered', at: 1700000001000 })
   const delivered = tracker.snapshot('s1').messages[0]
   assert.deepEqual(delivered, {
@@ -1092,7 +1046,6 @@ test('quiet delivery receipts are session-scoped, metadata-only, idempotent and 
   }
   assert.equal(tracker.snapshot('s1').items[0].stage, 'starting')
 
-  // Non-terminal ambiguity may resolve to delivered or not_delivered, never back to queued.
   const second = { ...base, messageId: 'm2', childId: 'child-2', state: 'queued', at: 10 }
   tracker.onMessageProgress(second)
   tracker.onMessageProgress({ ...second, state: 'unconfirmed', at: 11 })
@@ -1115,7 +1068,6 @@ test('quiet delivery receipts are session-scoped, metadata-only, idempotent and 
     }, state)
   }
 
-  // Cross-owner reuse of a message id is rejected in every session and for every mismatched field.
   tracker.onMessageProgress({ ...base, parentId: 's2', state: 'delivered', at: 30 })
   assert.deepEqual(tracker.snapshot('s2'), { sessionId: 's2', items: [] })
   tracker.onMessageProgress({ ...base, taskId: digest('other-task'), state: 'delivered', at: 30 })
@@ -1126,7 +1078,6 @@ test('quiet delivery receipts are session-scoped, metadata-only, idempotent and 
   ])
   assert.equal(tracker.snapshot('s1').messages.every(message => message.itemId === item.id), true)
 
-  // Malformed and hostile input never creates or changes a receipt.
   const stable = tracker.snapshot('s1')
   const malformed = [
     null, undefined, [], 'm4',
@@ -1173,7 +1124,6 @@ test('quiet receipts stay bounded per session and across sessions and clear on d
   assert.deepEqual(tracker.snapshot('s1'), { sessionId: 's1', items: [] })
   assert.deepEqual(tracker.snapshot('s2').messages.map(message => message.messageId), ['m4'])
   assert.deepEqual(tracker.snapshot('s3').messages.map(message => message.messageId), ['m5'])
-  // Receipts alone never manufacture task items.
   for (const sessionId of ['s1', 's2', 's3']) assert.deepEqual(tracker.snapshot(sessionId).items, [])
 
   tracker.dispose()

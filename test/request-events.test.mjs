@@ -1,10 +1,3 @@
-// Tests for lib/request-events.js.
-//
-// Evidence boundary: these tests replay the three DSH 0.3.0-rc.4 payload
-// shapes against a fake Cordis context (listener ownership and a waterfall
-// chain only). They do not run the real LLM runtime, session store, or a
-// live scoped dispatch. Real Cordis registration, waterfall, and scope
-// dispatch are verified separately against a live Cordis context.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { watchRequests } from '../lib/request-events.js'
@@ -17,7 +10,6 @@ function frozen(value) {
   return value
 }
 
-/** Minimal stand-in for the parts of Cordis the watcher relies on. */
 function createHost() {
   const listeners = new Map()
   return {
@@ -29,7 +21,6 @@ function createHost() {
         return () => set.delete(listener)
       },
     },
-    /** Run the registered llm/stream waterfall hooks around one terminal. */
     stream(options, terminal) {
       const hooks = [...(listeners.get('llm/stream') ?? [])]
       let index = 0
@@ -39,7 +30,6 @@ function createHost() {
       }
       return next()
     },
-    /** Dispatch one session log event to the registered listeners. */
     sessionEvent(session, event) {
       for (const listener of [...(listeners.get('session/event') ?? [])]) listener(session, event)
     },
@@ -49,14 +39,12 @@ function createHost() {
     names() {
       return [...listeners.keys()].sort()
     },
-    /** What Cordis does to `ctx.on` hooks when the owning plugin fiber disposes. */
     unloadFiber() {
       for (const set of listeners.values()) set.clear()
     },
   }
 }
 
-/** A model stream that would notice if the observer consumed it. */
 function createStreamSpy() {
   const spy = {
     iterated: 0,
@@ -150,11 +138,8 @@ test('llm/stream omits absent sessionId and reasoningEffort and emits every call
     return createStreamSpy()
   }
 
-  // A hand-built call without sessionId and without an effort.
   host.stream({ provider: 'p1', model: 'm1', messages: [] }, terminal)
-  // Blank strings are "not provided", not data to forward.
   host.stream({ provider: 'p2', model: 'm2', sessionId: '', reasoningEffort: '' }, terminal)
-  // The same route called twice is two actual calls, so two observations.
   host.stream({ provider: 'p1', model: 'm1', sessionId: 's1' }, terminal)
 
   assert.equal(terminalCalls, 3)
@@ -188,7 +173,6 @@ test('llm/stream observation failures never change next() or the returned stream
   assert.equal(terminalCalls, 1)
   assert.equal(seen.length, 1)
 
-  // A hostile options object is contained before next() as well.
   const throwing = { get provider() { throw new Error('hostile getter') }, model: 'm2' }
   const stream2 = createStreamSpy()
   let terminalCalls2 = 0
@@ -200,7 +184,6 @@ test('llm/stream observation failures never change next() or the returned stream
   assert.equal(terminalCalls2, 1)
   assert.equal(seen.length, 1)
 
-  // A malformed route still reaches the adapter, and nothing is emitted.
   let terminalCalls3 = 0
   host.stream({ provider: '', model: 'm3' }, () => {
     terminalCalls3 += 1
@@ -322,7 +305,6 @@ test('session log events with malformed or unknown payloads are ignored', () => 
   for (const [eventSession, event] of cases) host.sessionEvent(eventSession, event)
   assert.deepEqual(seen, [])
 
-  // A non-string effort is omitted rather than forwarded.
   host.sessionEvent(session, { type: 'model/selection', data: { provider: 'p', model: 'm', reasoningEffort: 7 } })
   assert.deepEqual(seen, [{ event: 'model/selection', sessionId: 'session-log', provider: 'p', model: 'm' }])
 })

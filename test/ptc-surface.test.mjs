@@ -1,8 +1,3 @@
-// Unit tests for effective tool ownership classification (stage 2).
-// Only host registry identities count: the resolved native definition (or a
-// host origin copy), or the official PTC program entry plus effective bindings.
-// Names, registration flags, raw registrations behind opaque wrappers and
-// permission/approval state are never treated as ownership proof.
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
@@ -124,8 +119,6 @@ test('native ownership requires the exact resolved definition or a host origin c
   })
   assert.deepEqual(calls.map(entry => entry[0]), ['getAll', 'get'])
   assert.equal(typeof tools.register, 'undefined')
-  // The same resolution is owned even if our registration flag says otherwise:
-  // registration and effective ownership are reported separately.
   const notFlagged = classifyToolOwnership({
     tools, agent, name: ORCHESTRATOR, owned, registered: false,
   })
@@ -141,7 +134,6 @@ test('native ownership requires the exact resolved definition or a host origin c
   assert.equal(derivesFromOwnedDefinition(copy, owned), true)
   assert.equal(derivesFromOwnedDefinition(owned, owned), true)
   assert.equal(derivesFromOwnedDefinition({ name: ORCHESTRATOR }, owned), false)
-  // Cyclic or overly deep origin chains never loop forever and never grant ownership.
   const cyclic = { name: ORCHESTRATOR }
   cyclic.origin = cyclic
   assert.equal(derivesFromOwnedDefinition(cyclic, owned), false)
@@ -217,7 +209,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   const foreign = { name: ORCHESTRATOR, execute() {} }
   const agent = { id: 'root-step' }
   const step = stepFor(agent, [named('read'), owned])
-  // Current live resolution is still ours: verified from the captured step.
   const fresh = classifyToolOwnership({
     tools: nativeSurface({ resolved: owned }).tools,
     agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
@@ -227,8 +218,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   assert.equal(fresh.source, 'native-step-declarations')
   assert.equal(fresh.stale, false)
 
-  // The surface was replaced after the step captured our definition: the
-  // step holds a stale ownership.
   const replaced = classifyToolOwnership({
     tools: nativeSurface({ resolved: foreign }).tools,
     agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
@@ -238,8 +227,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   assert.equal(replaced.capturedStep, true)
   assert.equal(replaced.stale, true)
 
-  // A foreign declaration captured by the step is a conflict for that step,
-  // even if the live registry now resolves our definition.
   const capturedForeign = classifyToolOwnership({
     tools: nativeSurface({ resolved: owned }).tools,
     agent, name: ORCHESTRATOR, owned, registered: true, toolStep: stepFor(agent, [foreign]),
@@ -248,7 +235,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   assert.equal(capturedForeign.capturedStep, true)
   assert.equal(capturedForeign.stale, true)
 
-  // The entry was added after the step snapshot: the step never declared it.
   const late = classifyToolOwnership({
     tools: nativeSurface({ resolved: owned }).tools,
     agent, name: ORCHESTRATOR, owned, registered: true, toolStep: stepFor(agent, [named('read')]),
@@ -257,7 +243,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   assert.equal(late.capturedStep, true)
   assert.equal(late.stale, true)
 
-  // A held foreign definition on the orchestrator call is never ours.
   const heldForeign = classifyToolOwnership({
     tools: nativeSurface({ resolved: owned }).tools,
     agent, name: ORCHESTRATOR, owned, registered: true, heldDefinition: foreign,
@@ -265,7 +250,6 @@ test('a captured native step uses its declared definitions and detects a stale h
   assert.equal(heldForeign.state, 'own')
   assert.equal(heldForeign.stale, true)
 
-  // A toolStep captured by another Agent is ignored.
   const otherAgentStep = stepFor({ id: 'someone-else' }, [owned])
   const ignored = classifyToolOwnership({
     tools: nativeSurface({ resolved: foreign }).tools,
@@ -286,7 +270,6 @@ test('PTC ownership requires the official program entry and the effective bindin
     source: 'ptc-live-bindings', capturedStep: false, stale: false,
     transport: 'run_code', identity: 'direct',
   })
-  // Host-derived binding copies are accepted only through their origin chain.
   const copy = { name: ORCHESTRATOR, origin: owned }
   const viaOrigin = classifyToolOwnership({
     tools: ptcSurface({ liveBindings: [copy] }).tools,
@@ -294,7 +277,6 @@ test('PTC ownership requires the official program entry and the effective bindin
   })
   assert.equal(viaOrigin.state, 'own')
   assert.equal(viaOrigin.identity, 'origin')
-  // No registration flag is inferred from ownership.
   assert.equal(classifyToolOwnership({
     tools: verified.tools, agent: verified.agent, name: ORCHESTRATOR, owned, registered: false,
   }).registered, false)
@@ -367,8 +349,6 @@ test('opaque PTC wrappers stay unknown and never use raw registrations as SDK pr
   assert.equal(registrationsTouched, 0, 'raw registrations are not ownership/SDK proof')
   assert.equal(opaque.calls.some(entry => entry[0] === 'bindings'), false)
 
-  // Even with a captured outer step the opaque binding surface stays unknown;
-  // outer declarations only ever contained the program entry.
   const step = stepFor(opaque.agent, [opaque.runCode])
   const withStep = classifyToolOwnership({
     tools: opaque.tools, agent: opaque.agent, name: ORCHESTRATOR, owned,
@@ -379,8 +359,6 @@ test('opaque PTC wrappers stay unknown and never use raw registrations as SDK pr
   assert.equal(withStep.stale, false)
   assert.equal(registrationsTouched, 0)
 
-  // The existing gate compatibility check (raw registrations fallback for
-  // plain wrapper roots) is unchanged; ownership guidance never sees it.
   assert.equal(isPtcOnlyTransportRoot({
     ctx: {
       get: name => (name === 'tools' ? opaque.tools : undefined),
@@ -399,8 +377,6 @@ test('official run_code verifies a Super Code-style wrapper without accepting fi
     output: { schema: { type: 'json' } }, async execute() { throw new Error('verification must not execute the binding') } })
   const owned = def(), foreign = def()
   let selected = owned, raw = owned
-  // As in Super Code, the visible wrapper delegates to the official program
-  // and sees filtered definitions, while raw registrations may still list ours.
   program.include({ get: name => name === ORCHESTRATOR ? selected : undefined, getAll: () => selected ? [selected] : [] })
   const root = { get: program.get.bind(program), getAll: program.getAll.bind(program) }
   const agent = { session: { id: 'wrapped' } }
@@ -432,8 +408,6 @@ test('captured PTC steps use pinned bindings and compare them with the live surf
   assert.equal(fresh.capturedStep, true)
   assert.equal(fresh.stale, false)
 
-  // The registry was replaced after the step pinned our binding: the pinned
-  // effective binding is still what this step holds, and it is now stale.
   state.liveBindings = [foreign]
   const stale = classifyToolOwnership({
     tools, agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
@@ -442,8 +416,6 @@ test('captured PTC steps use pinned bindings and compare them with the live surf
   assert.equal(stale.source, 'ptc-step-bindings')
   assert.equal(stale.stale, true)
 
-  // The plugin registered after the step pinned its bindings: that step has
-  // no effective orchestrator binding even though the live list now has ours.
   const later = ptcSurface({ liveBindings: [named('read')] })
   const laterStep = stepFor(later.agent, [later.runCode])
   assert.equal(classifyToolOwnership({
@@ -459,7 +431,6 @@ test('captured PTC steps use pinned bindings and compare them with the live surf
   assert.equal(addedMidStep.capturedStep, true)
   assert.equal(addedMidStep.stale, true)
 
-  // A step that never declared the outer program entry cannot use programs.
   const noProgram = classifyToolOwnership({
     tools, agent, name: ORCHESTRATOR, owned, registered: true, toolStep: stepFor(agent, [named('read')]),
   })
@@ -510,7 +481,6 @@ test('unreadable selected roots and malformed definitions stay unknown, not fals
   })
   assert.equal(malformedDefinition.state, 'unknown')
 
-  // An origin getter that throws must not grant ownership or escape.
   const hostile = { name: ORCHESTRATOR }
   Object.defineProperty(hostile, 'origin', { get() { throw new Error('origin unavailable') } })
   assert.equal(derivesFromOwnedDefinition(hostile, owned), false)
@@ -521,8 +491,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   const agent = { id: 'root-unknown' }
   const nativeStep = stepFor(agent, [named('read'), owned])
 
-  // Throwing live registry: unknown, not stale even though the held step and
-  // the execution's captured definition were ours.
   for (const thrown of [new Error('adapter exploded'), unavailableError()]) {
     const live = nativeSurface({ getAllThrows: thrown })
     const proof = classifyToolOwnership({
@@ -535,8 +503,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
     assert.equal(proof.stale, false, 'unknown live ownership is never reported stale')
   }
 
-  // PTC root whose live bindings are readable and ours, but whose pinned
-  // step view throws: effective ownership is unknown, never stale.
   const partial = ptcSurface({ liveBindings: [owned] })
   const officialRoot = partial.root
   const original = officialRoot.bindings
@@ -554,8 +520,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   assert.equal(pinnedUnknown.stale, false)
   officialRoot.bindings = original
 
-  // Opaque wrapper plus a captured bare run_code step and a held definition:
-  // still unknown, never stale, never a native missing entry.
   const opaque = ptcSurface({ bindings: false })
   const opaqueStep = stepFor(opaque.agent, [opaque.runCode])
   const opaqueProof = classifyToolOwnership({
@@ -568,8 +532,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   assert.equal(opaqueProof.capturedStep, false)
   assert.equal(opaqueProof.stale, false)
 
-  // Unreadable live surface with an obsolete bare run_code step: unknown, not
-  // a native "held missing" definition.
   const broken = nativeSurface({ getAllThrows: new Error('no surface') })
   const obsoleteStep = stepFor(agent, [{ name: 'run_code' }])
   const brokenProof = classifyToolOwnership({
@@ -582,10 +544,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   assert.equal(brokenProof.capturedStep, false)
   assert.equal(brokenProof.stale, false)
 
-  // Obsolete real PTC step (outer declarations are only run_code) while the
-  // current trusted selection is native: route change is positively known,
-  // so the held step is stale, but its effective state is unknown rather
-  // than a native missing orchestrator definition.
   const liveNative = nativeSurface({ resolved: owned })
   const obsoleteOverNative = classifyToolOwnership({
     tools: liveNative.tools, agent, name: ORCHESTRATOR, owned, registered: true,
@@ -600,8 +558,6 @@ test('unknown live surfaces never become stale, and a bare run_code step is not 
   assert.notEqual(obsoleteOverNative.route, 'native')
   assert.notEqual(obsoleteOverNative.state, 'missing')
 
-  // If the native registry becomes unreadable there is no positive current
-  // route evidence, so even the obsolete step is not reported stale.
   const unreadableNative = nativeSurface({ getAllThrows: new Error('lost') })
   const notStale = classifyToolOwnership({
     tools: unreadableNative.tools, agent, name: ORCHESTRATOR, owned, registered: true,
@@ -619,7 +575,6 @@ test('a same-origin PTC binding replacement is stale and an unchanged copy is no
   const surface = ptcSurface({ liveBindings: [first] })
   const step = stepFor(surface.agent, [surface.runCode])
 
-  // Live-only classification is unchanged: a derived copy is own/origin.
   const liveOnly = classifyToolOwnership({
     tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned, registered: true,
   })
@@ -627,8 +582,6 @@ test('a same-origin PTC binding replacement is stale and an unchanged copy is no
   assert.equal(liveOnly.identity, 'origin')
   assert.equal(liveOnly.stale, false)
 
-  // The step pinned the same derived copy the live surface resolves. The
-  // original resolution is unchanged, so it is own and not stale.
   const unchanged = classifyToolOwnership({
     tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
     registered: true, toolStep: step,
@@ -639,9 +592,6 @@ test('a same-origin PTC binding replacement is stale and an unchanged copy is no
     transport: 'run_code', identity: 'origin',
   })
 
-  // The live binding becomes a different copy of the same own definition.
-  // It is still ours, but the exact reference pinned by the step is no longer
-  // the one the host would admit.
   surface.state.liveBindings = [second]
   const replaced = classifyToolOwnership({
     tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
@@ -654,13 +604,10 @@ test('a same-origin PTC binding replacement is stale and an unchanged copy is no
   assert.equal(replaced.capturedStep, true)
   assert.equal(replaced.stale, true)
 
-  // The plain live resolution stays own/origin even after that replacement:
-  // the exact-reference check only applies to a captured or held reference.
   assert.equal(classifyToolOwnership({
     tools: surface.tools, agent: surface.agent, name: ORCHESTRATOR, owned, registered: true,
   }).stale, false)
 
-  // A direct pinned definition and a derived live copy are distinct references.
   const direct = ptcSurface({ liveBindings: [owned] })
   const directStep = stepFor(direct.agent, [direct.runCode])
   assert.equal(classifyToolOwnership({
@@ -675,7 +622,6 @@ test('a same-origin PTC binding replacement is stale and an unchanged copy is no
   assert.equal(directReplaced.state, 'own')
   assert.equal(directReplaced.stale, true)
 
-  // Public proofs carry metadata only, never the definition reference.
   assert.deepEqual(Object.keys(replaced).sort(), [
     'capturedStep', 'identity', 'registered', 'route', 'source', 'stale', 'state', 'transport',
   ])
@@ -707,8 +653,6 @@ test('native captured steps require the exact declared reference and do not gues
   assert.equal(changed.identity, 'origin')
   assert.equal(changed.stale, true)
 
-  // The live resolver names no usable entry: the captured step is still the
-  // effective proof, but nothing positively known says the reference changed.
   const unknownLive = classifyToolOwnership({
     tools: { getAll: () => [named('read')], get: () => ({ name: 'something-else' }) },
     agent, name: ORCHESTRATOR, owned, registered: true, toolStep: step,
@@ -741,11 +685,9 @@ test('a held execution definition must be the exact effective own reference', ()
   assert.equal(replaced.identity, 'origin')
   assert.equal(replaced.stale, true)
 
-  // A held direct reference also differs from the pinned derived copy.
   assert.equal(withHeld(owned).state, 'own')
   assert.equal(withHeld(owned).stale, true)
 
-  // With no captured step the live own reference plays the effective role.
   const liveSurface = ptcSurface({ liveBindings: [owned] })
   const liveHeld = held => classifyToolOwnership({
     tools: liveSurface.tools, agent: liveSurface.agent, name: ORCHESTRATOR, owned,

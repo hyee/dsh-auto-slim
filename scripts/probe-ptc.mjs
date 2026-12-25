@@ -1,16 +1,3 @@
-/**
- * Real rc.4 PTC child-surface probe. Runs in the isolated smoke child.
- *
- * The probe mounts the host's real PtcToolRegistry on one claimed child's own
- * scope through a prepended agent/created listener, before dsh-auto-slim's
- * listener runs. Without the compatibility fix, the plugin sees only the
- * reserved run_code entry and refuses the child before its first step. With
- * the fix, the read-only explorer starts with its policy-approved native tools
- * (read/glob/grep) plus the model-visible `report_to_parent` feedback tool,
- * executes one real read through that per-child root, and returns the
- * completion text to the orchestrator tool. All model calls use a local mock
- * adapter; no external provider or network is used.
- */
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -20,9 +7,6 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
 const READ_TOOLS = ['glob', 'grep', 'read']
-// Ordinary specialist children also expose the plugin-provided, model-visible
-// feedback tool. It is not a host read tool and must not appear on roots,
-// council seats, or a synthesizer.
 const FEEDBACK_TOOL = 'report_to_parent'
 const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL].sort()
 const CHILD_TEXT = 'PTC_PROBE_CHILD_COMPLETED'
@@ -161,19 +145,12 @@ export async function probePtc(ctx, hostRequire) {
 
     writeFileSync(targetFile, `${marker}\n`)
 
-    // Production preset compositions mount their root in the shared preset
-    // generation scope, which child agent scopes inherit. Emulate that layout:
-    // one shared ancestor root, no root yet on the child's own scope.
     const sharedKey = { probe: 'ptc-shared-preset-scope' }
     await ctx.plugin({
       name: 'ptc-probe-shared-scope',
       inject: ['tools', 'systemPrompt'],
       apply(scopedBase) {
         probeScope = createScope(scopedBase, sharedKey)
-        // Mirror the production preset adapter (super-code): a plain host root
-        // wrapping a real PtcToolRegistry. The wrapper intentionally exposes
-        // no bindings(), so the plugin must use the host's scoped registration
-        // view as its compatibility source.
         program = new PtcToolRegistry(probeScope.ctx, { name: 'run_code' })
         let registrations
         const source = {
@@ -221,9 +198,6 @@ export async function probePtc(ctx, hostRequire) {
     }), CREATE_TIMEOUT_MS, 'ptc probe parent creation')
     parent = parentHandle.agent
 
-    // Link this claimed child to the shared PTC preset scope before the
-    // plugin's own agent/created listener runs. The parent and every other
-    // session retain the host's original native root.
     offCreated = ctx.on('agent/created', (payload) => {
       const candidate = payload?.agent
       if (candidate === null || typeof candidate !== 'object') return
@@ -281,9 +255,6 @@ export async function probePtc(ctx, hostRequire) {
     const firstReadCall = events.find(event => event.type === 'tool/call' && event.data?.name === 'read')
     expect(firstReadCall !== undefined, 'child session has no native read tool/call event')
 
-    // Separate parentless session: select the real PTC projection before the
-    // mounted plugin registers its root tools. Never execute program code or
-    // the council itself; ask the live ToolGuard chain about these invocations.
     const guardSessionId = `ptc-probe-council-${randomUUID()}`
     offGuardAgentCreated = ctx.on('agent/created', ({ agent }) => {
       if (agent?.session?.id === guardSessionId) bindScopeParent(agent, sharedKey)

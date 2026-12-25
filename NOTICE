@@ -50,7 +50,7 @@ Runtime derivative notice for lib/normalize-config.js
 lib/normalize-config.js is a modified derivative of config.js from
 dsh-opencode-slim 1.1.5 (https://github.com/liuliwang/dsh-opencode-slim, MIT),
 Copyright (c) 2026 the dsh-opencode-slim authors, and remains under the MIT
-License reproduced above. Its modifications are noted in the file header:
+License reproduced above. Its modifications include:
 in-place configuration normalization without JSON/deep cloning, preservation
 of unknown non-upstream configuration, and a cached activeSchemeOf lookup.
 

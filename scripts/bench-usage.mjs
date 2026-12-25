@@ -1,5 +1,3 @@
-// Synthetic report benchmark: no filesystem, network, host or real sessions.
-// Run with: node scripts/bench-usage.mjs
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
