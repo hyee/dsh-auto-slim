@@ -130,6 +130,11 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       assert.ok(matches[index], `missing ${type} ${label} ${index}`)
       return matches[index]
     },
+    group(className, index = 0) {
+      const groups = nodes.filter(n => n.className?.split(' ').includes(className))
+      assert.ok(groups[index], `missing group ${className} ${index}`)
+      return groups[index].children.flatMap(child => child.tag === React.Fragment ? child.children : [child])
+    },
     click(label, index) {
       const button = host.find('button', label, index)
       assert.ok(!button.disabled, label)
@@ -748,17 +753,15 @@ test('council clarifies independent permissions, startup failures and which sett
     assert.match(host.find('h3', label)['aria-description'], help)
   }
   host.useMain(true)
-  for (const [lang, label, unverified, , , , restored] of limits) {
+  for (const [lang, label, , , , , restored] of limits) {
     assert.match(report(lang), restored)
-    const fieldset = host.find('fieldset', label)
-    assert.equal(fieldset.disabled, true)
-    assert.doesNotMatch(textOf(fieldset), unverified)
+    assert.throws(() => host.find('fieldset', label), /missing fieldset/)
   }
   assert.equal(host.calls, 0)
   assert.equal(host.writes.length, 0)
 })
 
-test('settings describe read-only council seats and explain why independent controls are disabled', t => {
+test('settings describe read-only council seats and explain why independent controls are hidden', t => {
   const host = fixture(t)
   host.render()
   assert.match(host.find('summary', 'Council')['aria-description'], /explicit.*start/i)
@@ -779,10 +782,9 @@ test('settings describe read-only council seats and explain why independent cont
   assert.match(host.find('input', '由主模型合成')['aria-description'], /委派.*验证.*独立合成器.*保留/)
   const main = host.find('label', '主模型合成强度').children[1]
   assert.match(main['aria-description'], /合成.*沿用.*默认.*动态.*原生/)
-  const disabled = host.find('select', '独立合成模型 · 模型来源')
-  assert.equal(disabled.disabled, true)
-  assert.match(disabled['aria-description'], /主模型.*合成.*保留/)
-  assert.match(host.find('textarea', '独立合成模型 · 附加提示词')['aria-description'], /主模型.*合成.*保留/)
+  assert.throws(() => host.find('select', '独立合成模型 · 模型来源'), /missing select/)
+  assert.throws(() => host.find('textarea', '独立合成模型 · 附加提示词'), /missing textarea/)
+  assert.equal(host.find('input', '最大等待（分钟）').value, 99999)
   host.click('启用议会')
   host.render('zh')
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /启用议会/)
@@ -887,6 +889,11 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   host.change('Routing', 'fixed')
   host.change('Provider', 'p')
   host.change('Model', 'a')
+  const [effort, temperature, proxy] = host.group('request-fields')
+  assert.equal(effort.children[1], host.find('select', 'explorer · Reasoning effort'))
+  assert.equal(temperature.children[1], host.find('input', 'explorer · Temperature'))
+  assert.equal(proxy.children[1], host.find('span', 'Proxy · Managed by the host'))
+  assert.match(proxy.children[1]['aria-description'], /host level only/)
   host.change('Reasoning effort', 'high')
   host.change('Model', 'b')
   assert.equal(host.page().issues[0].reason, 'unsupported')
@@ -992,6 +999,10 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   host.change('Model', 'missing')
   assert.equal(host.page().issues[0].reason, 'missing')
   host.change('Model', 'a')
+  const [temperature, proxy, timeout] = host.group('judge-fields')
+  assert.equal(temperature.children[1], host.find('input', 'Judge model · Temperature'))
+  assert.equal(proxy.children[1], host.find('span', 'Proxy · Managed by the host'))
+  assert.equal(timeout.children[0], 'Timeout (ms)')
   host.find('input', 'Judge model · Temperature').onChange({ target: { value: '3' } })
   host.render()
   assert.equal(host.find('button', 'Save changes').disabled, true)
@@ -1070,7 +1081,7 @@ test('council admissionWaitMs defaults cleanly, rejects invalid values and saves
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /1–2147483647.*30000/)
 })
 
-test('main synthesis can choose its own effort and keeps disabled independent data until restore', async t => {
+test('main synthesis can choose its own effort and keeps hidden independent data until restore', async t => {
   const synthesizer = { model: { provider: 'p', model: 'removed' }, effort: 'high', prompt: 'Summarize independently.' }
   const host = fixture(t, { ...defaultConfig(), council: { useMain: true, synthesizer } })
   host.render()
@@ -1082,14 +1093,15 @@ test('main synthesis can choose its own effort and keeps disabled independent da
   assert.equal(host.page().issues[0].reason, 'missing')
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.useMain(true)
-  assert.equal(host.find('fieldset', 'Independent synthesizer').disabled, true)
-  assert.equal(host.find('textarea', 'Independent synthesizer · Additional instructions').disabled, true)
-  for (const name of ['Routing', 'Provider', 'Model']) {
-    const control = host.find('select', `Independent synthesizer · ${name}`)
-    assert.equal(control.disabled, true)
-    assert.equal(control.onChange, undefined)
-  }
-  assert.throws(() => host.find('select', 'Independent synthesizer · Reasoning effort'), /missing select/)
+  assert.throws(() => host.find('fieldset', 'Independent synthesizer'), /missing fieldset/)
+  assert.throws(() => host.find('textarea', 'Independent synthesizer · Additional instructions'), /missing textarea/)
+  const [synthesize, wait] = host.group('council-synthesis-controls')
+  assert.equal(synthesize.children[0], host.find('input', 'Synthesize with the main model'))
+  assert.equal(wait.children[1], host.find('input', 'Maximum wait (min)'))
+  assert.equal(wait.children[1].value, 99999)
+  host.change('Maximum wait (min)', '100000')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.change('Maximum wait (min)', '90')
   const level = host.find('label', 'Main synthesis effort').children[1]
   assert.equal(level.disabled, false)
   assert.equal(level.value, 'inherit')
@@ -1102,6 +1114,7 @@ test('main synthesis can choose its own effort and keeps disabled independent da
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.useMain, true)
   assert.equal(host.snapshot.value.council.mainEffort, 'low')
+  assert.equal(host.snapshot.value.council.maxWaitMinutes, 90)
   assert.deepEqual(host.snapshot.value.council.synthesizer, synthesizer)
   host.render()
   host.useMain(false)
@@ -2215,6 +2228,7 @@ test('usage shows Auto triggers, actual requests, fallback reasons and separate 
   data.auto = { history: 'live-only', coverage: ['main', 'delegation', 'council'], logicalTasks: 4,
     applied: 3, unconfirmed: 1, fallbacks: 1, requests: 6, truncated: true,
     byEffort: [{ status: 'explicit', effort: 'high', requests: 4 }, { status: 'model-default', requests: 1 }, { status: 'unconfirmed', requests: 1 }],
+    byDecisionEffort: [{ status: 'explicit', effort: 'medium', tasks: 2 }, { status: 'model-default', tasks: 1 }],
     byFallback: [{ reason: 'judge-failure:timeout', tasks: 1 }],
     recentRequests: [{ scope: 'main', turn: 5, step: 1, status: 'explicit', effort: 'high', reason: 'judge-failure:timeout', taskId: 'INTERNAL_ID' }] }
   data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
@@ -2235,6 +2249,9 @@ test('usage shows Auto triggers, actual requests, fallback reasons and separate 
   const overhead = textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary')))
   assert.match(overhead, /Effort judgementTotal tokens99Recorded calls3Not reported1Usage pending0/)
   assert.match(overhead, /Task cardTotal tokens—Recorded calls1Not reported0Usage pending1/)
+  const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
+  assert.match(textOf(decisions), /By Auto decision level.*medium2Model default1/)
+  assert.doesNotMatch(textOf(decisions), /high4/)
   assert.match(overhead, /cannot be reconstructed and is not counted as zero/)
   assert.doesNotMatch(overhead, /Judge R|Judge U/)
   assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
@@ -3223,14 +3240,14 @@ test('usage rate meter exposes complete, partial, missing, no-prompt and explici
       label: 'screenshot partial with unreported writes',
       bucket: screenshotRateBucket,
       expected: { state: 'partial', value: '≈75%', now: 75, width: '75%', summary: '≈75%',
-        description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; unreported calls are not counted, so treat it as an estimate.' },
+        description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; calls without cache reads are excluded and unreported writes are not in the denominator.' },
     },
     {
       label: 'explicit false downgrades full counters to partial',
       bucket: { calls: 5, inputTokens: 300, cacheRead: 400, cacheWrite: 100, outputTokens: 72, totalTokens: 872,
         cacheReadReportedCalls: 5, cacheWriteReportedCalls: 5, cacheHitRate: 0.5, cacheHitRateComplete: false },
       expected: { state: 'partial', value: '≈50%', now: 50, width: '50%', summary: '≈50%',
-        description: 'Approximately 50%, reported partial value; cache read 5 / 5, cache write 5 / 5; unreported calls are not counted, so treat it as an estimate.' },
+        description: 'Approximately 50%, reported partial value; cache read 5 / 5, cache write 5 / 5; calls without cache reads are excluded and unreported writes are not in the denominator.' },
     },
     {
       label: 'missing without reported reads',
@@ -3318,7 +3335,7 @@ test('usage tables replace stacked hints with short inline markers and keep the 
     }
     assertRateMeter(cells.find(candidate => candidate['data-metric'] === 'cacheHitRate'), {
       state: 'partial', value: '≈75%', now: 75, width: '75%',
-      description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; unreported calls are not counted, so treat it as an estimate.',
+      description: 'Approximately 75%, reported partial value; cache read 1,341 / 1,349, cache write 0 / 1,349; calls without cache reads are excluded and unreported writes are not in the denominator.',
     })
   }
   const header = findNode(table, node => node.tag === 'th' && node['data-column'] === 'cacheHitRate')
@@ -3353,7 +3370,7 @@ test('usage tables replace stacked hints with short inline markers and keep the 
   assertRateMeter(cellsOf(zhParent).find(candidate => candidate['data-metric'] === 'cacheHitRate'), {
     state: 'partial', value: '≈75%', now: 75, width: '75%',
     label: '缓存命中率',
-    description: '约 75%，已上报部分值；缓存读 1,341 / 1,349，缓存写 0 / 1,349；未上报部分未计入，仅供参考。',
+    description: '约 75%，已上报部分值；缓存读 1,341 / 1,349，缓存写 0 / 1,349；缺缓存读的调用不纳入；未上报的缓存写不进分母，仅供参考。',
   })
   assert.equal(statsOf(root)['cacheHitRate'], '≈75%')
   assert.ok(metricsText(root).includes('缓存命中率≈75% · 已上报部分值 · 读 1,341 / 1,349 · 写 0 / 1,349'))

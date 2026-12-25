@@ -73,6 +73,25 @@ test("Auto collects true attempts including header reuse, but counts each task o
   assert.equal(tracker.report("child").requests, 0, "the result belongs to the parent panel")
 })
 
+test('Auto groups returned levels by task, independently of host attempts', t => {
+  const { tracker, emit } = hostFixture(t, ['main', 'delegation', 'council'])
+  const info = { sessionId: 'root', scope: 'delegation', taskId: 'task' }
+  const selection = { provider: 'p', model: 'm', reasoningEffort: 'high' }
+  tracker.noteDecision({ ...info, reason: 'judge', selection })
+  tracker.noteDecision({ ...info, reason: 'judge-follow-up-reused', selection })
+  tracker.noteDecision({ ...info, reason: 'selection-failed' })
+  tracker.noteDecision({ ...info, taskId: 'default', reason: 'local-no-efforts', selection: { provider: 'p', model: 'm' } })
+  tracker.trigger({ ...info, taskId: 'pending' })
+  tracker.bindSession('child', { ...info, reason: 'judge', selection })
+  const agent = { session: { id: 'child', requestHeader: () => ({ config: { ...selection, reasoningEffort: 'low' } }) } }
+  emit({ agent, frame: { type: 'start', turn: 1, step: 1, attemptId: 'a' } })
+  assert.deepEqual(tracker.report('root').byDecisionEffort, [
+    { status: 'explicit', effort: 'high', tasks: 1 }, { status: 'model-default', tasks: 1 },
+  ])
+  assert.equal(tracker.report('root').byEffort[0].effort, 'low')
+  assert.deepEqual(tracker.report('child').byDecisionEffort, [])
+})
+
 test("temporary same-session coordinator restores only a still-live binding", t => {
   const { tracker, emit } = hostFixture(t, ["main", "council"])
   const sessionId = "root"

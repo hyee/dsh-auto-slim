@@ -110,6 +110,7 @@ Shared rules:
 ## Council review
 
 - **Explicit requests only:** e.g. “Please run a council review of this plan” or `/council review …`. `/council` is a recognized text prefix, **not a registered slash command**; questions do not trigger it. When plugin and council are enabled and `slim_council` is registered, an explicit request locks the root's first tool call to `slim_council` (PTC-only roots may call `tools.slim_council` inside `run_code`) until the tool body is entered. Ordinary specialists need not be enabled.
+- **PTC background reviews:** `run_code` returns a background job ID without capping the meeting at the enclosing PTC deadline. The council has its own Maximum wait setting in minutes (default: 99999). Collect the terminal result with `job_output` or cancel explicitly with `job_kill`. Closing the owning session or stopping the host cancels the job. Background main-model synthesis uses its current effort rather than temporarily changing a later turn.
 - **Seats and tools:** five seats `alpha`–`epsilon` (first three enabled by default); choose **2–5 enabled seats** (omit `seats` for all enabled). Each seat gets `question`, shared optional `evidence`, and its own prompt, and sees no other seat's answer. Built-in tools are **only `read`/`glob`/`grep`**—no MCP, Shell, writes, messaging, delegation, or `report_to_parent`.
 - **Models:** configured under `council` (independent of schemes, no `fallbacks`), default `inherit` model and effort—so default seats likely use the same model and raise a `sameModel` warning. Configure distinct providers/models for diversity (recommended priority, not automatic).
 - **Admission and retry:** `admissionWaitMs` defaults to **30,000 ms** (1–2,147,483,647) on one event-driven meeting deadline. Timeout stops only waiting (running seats continue), but an unadmitted seat fails admission for the meeting. Each seat gets at most **2 attempts (one retry)** on retryable preflight failures, proven-unstarted rejections, or verified non-abort failures with the same resolved route; cancellation, admission failure, unverified state, or ledger refusal never retries.
@@ -173,10 +174,12 @@ Total tokens = input total + output (reasoning is already in output—never add 
 ```
 
 - **Explicit 0 ≠ missing:** missing assistant usage increments `assistantWithoutUsage`, unattributed valid usage `unattributedUsageCalls`, and invalid usage `invalidUsageCalls` (shown in `range` with session/call counts). Partial cache/reasoning coverage uses `*` and hover counts; unreported reasoning is not estimated.
-- **Joint-sample hit rate:** uses only calls reporting both cache fields: `hit rate = sample cache reads ÷ sample (uncached + cache read + cache write)`. Full coverage with positive denominator shows a plain percentage (including `0%`); partial coverage with positive denominator shows **`≈` plus striped bar and sample count** (unsampled calls excluded from both sides); no sample or zero denominator shows `—`.
-  - Example: one call with input `50`, cache read `50`, cache write `0`, plus another with input `900` and cache omitted gives sample `1/2` and **`≈50%`** (`50/150`), not `50/1050 ≈ 5%`.
+- **Cache hit rate sample:** `hit rate = sum of reported cache reads ÷ sum of known input for those same calls`. Missing writes are not inferred, and the result is flagged as an estimate. Calls without cache reads are excluded from both sides. Full coverage with positive denominator shows a plain percentage (including `0%`); partial coverage with positive denominator shows **`≈` plus striped bar and sample count** (unsampled calls excluded from both sides); no sample or zero denominator shows `—`.
+  - Example: one call with input `50`, cache read `50`, cache write `0`, plus another with input `900` and cache omitted gives sample `1/2` and **`≈50%`** (`50/100`), not `50/1050 ≈ 5%`.
 
 ### Auto Level and Auto Token overhead panels
+
+**By Auto decision level** counts logical tasks, with model default listed separately. It shows levels returned by Auto, not levels observed on requests, and only covers decisions recorded by the current plugin process.
 
 - **Auto Level stats** are bounded in-process memory only (main/delegation/council dynamic tasks; main synthesis creates no separate task), never reconstructed from old logs, and count requests from real `assistant-stream` starts (reused headers are not requests).
 

@@ -1115,6 +1115,30 @@ test('a blank synthesizer response cannot be reported as completed', async () =>
   assert.equal(env.events.total(), 0)
 })
 
+test('the configured council deadline cancels the active review, not a previous step', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const started = Promise.withResolvers()
+  const terminal = Promise.withResolvers()
+  const config = councilSnapshot({ useMain: true, seats: { gamma: seat({ enabled: false }) } })
+  config.council.maxWaitMinutes = 1
+  const env = environment({ config, host: { limit: 2, start(spec) {
+    if (spec.label === 'council-beta') {
+      started.resolve()
+      return { childId: spec.childId, result: terminal.promise,
+        async dispose() { terminal.resolve({ output: [], stopReason: 'aborted' }) } }
+    }
+    return settledActivation(spec.childId, 'alpha finished')
+  } } })
+  const execution = env.council.execute(env.parent, { question: 'bounded review' })
+  await started.promise
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(60000)
+  const result = await execution
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.code, 'COUNCIL_WAIT_TIMEOUT')
+  assert.deepEqual(result.seats.map(entry => entry.status), ['completed', 'aborted'])
+})
+
 test('cancellation disposes active seats, confirms their terminal state, and never synthesizes', async () => {
   let resolveBothStarted
   const bothStarted = new Promise(resolve => { resolveBothStarted = resolve })

@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
     const maxPrompt = 8000
     const defaultAdmissionWaitMs = 30000
     const maxAdmissionWaitMs = 2147483647
+    const councilWaitMinutes = 99999
     const labels = {
       nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
@@ -121,7 +122,9 @@ window.__ModuleLoader__.load({
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
       helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob 查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
-      helpMainUsed: ['主模型负责合成，独立合成器设置已保留。取消勾选后可编辑。', 'The main model synthesizes. Independent settings are kept. Uncheck to edit.'],
+      councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
+      councilWaitHelp: ['整场议会的等待上限（1–99999 分钟），从下一场起生效。到期会停止进行中的议会。', 'Overall council wait limit (1–99999 minutes), applied from the next review. Expiry cancels the running council.'],
+      councilWaitError: ['最大等待时间须为 1 至 99999 之间的整数分钟。', 'Enter a whole number from 1 to 99999 minutes.'],
       helpCouncilOff: ['请先启用议会，再设置席位和合成方式。', 'Enable council first to edit seats and synthesis.'],
       timing: ['总开关控制专家委派、议会和主模型 Auto。可在模型菜单单独调整当前会话的开关与强度。保存后从下次相关操作生效。', 'This switch controls delegation, council and main-model Auto. The model menu can override the switch and effort per session. Changes apply on the next operation.'],
       scheme: ['当前方案', 'Active preset'], factory: ['默认方案', 'Default'],
@@ -243,7 +246,7 @@ window.__ModuleLoader__.load({
       whyBefore: ['派发前失败', 'Failed before dispatch'], whyCancelledBefore: ['派发前取消', 'Cancelled before dispatch'],
       whyAmbiguousDelivery: ['请求送达不确定，请核对后再试', 'Request delivery uncertain; verify before retrying'],
       whyHidden: ['未提供详细原因', 'No further details available'],
-      requestOptions: ['请求选项', 'Request options'], temperature: ['温度', 'Temperature'],
+      temperature: ['温度', 'Temperature'],
       temperatureDefault: ['供应商默认', 'Provider default'],
       temperatureHelp: ['留空使用供应商默认值。模型是否接受温度取决于供应商，可用下方模型测试确认。', 'Leave blank for the provider default. Use the model test to check whether the provider accepts this temperature.'],
       temperatureError: ['温度须介于 0 和 2 之间。', 'Temperature must be between 0 and 2.'],
@@ -314,7 +317,7 @@ window.__ModuleLoader__.load({
       reasoningCoverageTitle: ['推理上报覆盖：{0} / {1} 次调用。', 'Reasoning reported coverage: {0} / {1} calls.'],
       ratePartialHint: ['已上报部分值 · 读 {0} / {1} · 写 {2} / {3}', 'Reported partial value · Read {0} / {1} · Write {2} / {3}'],
       rateValueFull: ['{0}，完整值；缓存读 {1} / {2}，缓存写 {3} / {4}。', '{0}, complete value; cache read {1} / {2}, cache write {3} / {4}.'],
-      rateValuePartial: ['约 {0}，已上报部分值；缓存读 {1} / {2}，缓存写 {3} / {4}；未上报部分未计入，仅供参考。', 'Approximately {0}, reported partial value; cache read {1} / {2}, cache write {3} / {4}; unreported calls are not counted, so treat it as an estimate.'],
+      rateValuePartial: ['约 {0}，已上报部分值；缓存读 {1} / {2}，缓存写 {3} / {4}；缺缓存读的调用不纳入；未上报的缓存写不进分母，仅供参考。', 'Approximately {0}, reported partial value; cache read {1} / {2}, cache write {3} / {4}; calls without cache reads are excluded and unreported writes are not in the denominator.'],
       rateValueMissing: ['暂无命中率，不按 0 计；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'Hit rate unavailable, not counted as zero; cache read {0} / {1}, cache write {2} / {3}.'],
       rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
@@ -348,6 +351,8 @@ window.__ModuleLoader__.load({
       autoReasonNoEvidence: ['没有可信请求档位', 'No trustworthy request level'],
       autoNoStats: ['无法读取 Auto Level 统计。', 'Auto Level statistics are unavailable.'],
       autoAuxiliary: ['Auto Token 开销', 'Auto token overhead'],
+      autoDecisionLevels: ['按 Auto 决策返回档位', 'By Auto decision level'],
+      autoDecisionLevelsNote: ['按任务计数，不按请求次数；不代表宿主最终使用的档位。只统计插件本次运行记录。', 'Counts tasks, not requests or the levels actually used. Only decisions recorded since the plugin started are included.'],
       autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
       autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
       autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
@@ -391,8 +396,10 @@ window.__ModuleLoader__.load({
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
 @container (max-width:550px){.das .help{min-height:calc(4.5em + 12px)}}@container (max-width:395px){.das .help{min-height:calc(6em + 12px)}}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
-.das .request-options{display:grid;gap:8px;border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--soft)}
-.das .request-options .grid{align-items:end}.das .proxy-summary{display:grid;gap:4px}.das .proxy-status{display:flex;align-items:center;min-height:34px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:var(--base);font-size:13px}
+.das .council-synthesis-controls{align-items:end;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+.das .request-fields{align-items:end;grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,1fr))}.das .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.das .proxy-field{font-size:12px;color:var(--muted)}.das .proxy-status{display:flex;align-items:center;min-height:34px;margin-top:4px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--base);font-size:13px}
+@container (min-width:600px){.das .judge-fields{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .das .model-check-results{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
 .das .model-check-results li{padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}.das .model-check-results li .row{font-size:13px}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
@@ -487,7 +494,7 @@ window.__ModuleLoader__.load({
     // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)
     // Standalone, browser-safe settings draft logic. The Classic build embeds this
     // self-contained factory; do not add imports or depend on its outer scope.
-    function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs }) {
+    function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
       const list = value => Array.isArray(value) ? value : []
       const copyJson = value => JSON.parse(JSON.stringify(value))
       const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
@@ -502,7 +509,7 @@ window.__ModuleLoader__.load({
           for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
         }
         const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copyJson(raw.auto ?? {}) }
-        const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
+        const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, maxWaitMinutes: councilWaitMinutes, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
         council.seats ??= {}
         for (const [i, id] of seats.entries()) {
           council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
@@ -699,6 +706,9 @@ window.__ModuleLoader__.load({
       }
       if (!Number.isInteger(council.admissionWaitMs) || council.admissionWaitMs < 1 || council.admissionWaitMs > maxAdmissionWaitMs) {
         issues.push({ role: 'council', reason: 'admissionWaitError' })
+      }
+      if (!Number.isInteger(council.maxWaitMinutes) || council.maxWaitMinutes < 1 || council.maxWaitMinutes > councilWaitMinutes) {
+        issues.push({ role: 'council', reason: 'councilWaitError' })
       }
       if (config.enabled && auto.mode === 'model' && auto.judgeModel !== 'model') {
         const reason = routeError(catalog, auto.judgeModel, 'default')
@@ -1033,22 +1043,22 @@ window.__ModuleLoader__.load({
         }), h('small', null, t('promptHint')))
     }
     const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
-    function RequestOptions({ t, route, change, disabled, context = '' }) {
+    function RequestFields({ t, route, change, disabled, context = '' }) {
       const label = context ? `${context} · ${t('temperature')}` : t('temperature')
-      return h('div', { className: 'request-options' },
-        h('div', { className: 'meta' }, t('requestOptions')),
-        h('div', { className: 'grid' },
-          h('label', null, t('temperature'), h('input', { type: 'number', step: 'any', min: 0, max: 2,
-            value: route?.temperature ?? '', placeholder: t('temperatureDefault'), 'aria-label': label,
-            disabled, ...describe(t('temperatureHelp')),
-            onChange: event => change({ temperature: event.target.value === '' ? null : Number(event.target.value) }),
-          })),
-          h('div', { className: 'proxy-summary' }, h('small', null, t('requestProxy')),
-            h('span', { className: 'proxy-status' }, t('proxyHost')))),
-        note(t('proxyHostHelp')))
+      const proxyHelp = t('proxyHostHelp')
+      return h(React.Fragment, null,
+        h('label', null, t('temperature'), h('input', { type: 'number', step: 'any', min: 0, max: 2,
+          value: route?.temperature ?? '', placeholder: t('temperatureDefault'), 'aria-label': label,
+          disabled, ...describe(t('temperatureHelp')),
+          onChange: event => change({ temperature: event.target.value === '' ? null : Number(event.target.value) }),
+        })),
+        h('div', { className: 'proxy-field' }, t('requestProxy'),
+          h('span', { className: 'proxy-status', tabIndex: 0, role: 'note', title: proxyHelp,
+            'aria-label': `${t('requestProxy')} · ${t('proxyHost')}`, ...describe(proxyHelp),
+          }, t('proxyHost'))))
     }
 
-    function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '', hideEffort = false }) {
+    function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '' }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
       const effort = fallback ? route.effort : a.effort
@@ -1062,6 +1072,9 @@ window.__ModuleLoader__.load({
       })
       const routePath = fallback ? ['fallbacks', index] : ['model']
       const patch = change => update(routePath, current => ({ ...current, ...change }))
+      const effortField = field('effort', effort, [ ...effortModes.map(id => [id, t(id), helpFor(t, id)]),
+        ...settingLevels(t, available),
+      ], value => update(fallback ? [...routePath, 'effort'] : ['effort'], value))
       return h('div', { className: fallback ? 'stack backup' : 'stack' },
         fallback && row(h('strong', { className: 'grow' }, t('fallback'), ` ${index + 1}`),
           index > 0 && button(t('up'), () => update(['fallbacks'], current => {
@@ -1076,10 +1089,9 @@ window.__ModuleLoader__.load({
             mode => update(['model'], mode === 'fixed' ? { provider: '', model: '' } : 'inherit')),
           fixed && field('provider', route?.provider || '', options(t, catalog.groups), provider => patch({ provider, model: '' }), !catalog.groups.length),
           fixed && field('model', route?.model || '', options(t, group?.models), model => patch({ model }), !group),
-          !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id), helpFor(t, id)]),
-            ...settingLevels(t, available),
-          ], value => update(fallback ? [...routePath, 'effort'] : ['effort'], value))),
-        fixed && h(RequestOptions, { t, route, change: patch, context, disabled: disabled || !route?.provider || !route.model }),
+          !fixed && effortField),
+        fixed && h('div', { className: 'grid request-fields' }, effortField,
+          h(RequestFields, { t, route, change: patch, context, disabled: disabled || !route?.provider || !route.model })),
         problem && h('p', { className: 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
@@ -1150,12 +1162,13 @@ window.__ModuleLoader__.load({
                   !catalog.groups.length, describe(t('helpJudgeProvider'))),
                 fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', current => ({ ...current, model })),
                   !group, describe(t('helpJudgeModel')))),
-              fixed && h(RequestOptions, { t, route: judge, context: t('judge'), disabled: !judge.provider || !judge.model,
-                change: patch => set('judgeModel', current => ({ ...current, ...patch })) }),
               h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
                 `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
               h('div', { className: 'guide' }, note(t('judgeInput')), note(t('judgeFallback')))),
-            h('div', { className: 'grid' },
+            h('div', { className: auto.mode === 'model' && fixed ? 'grid request-fields judge-fields' : 'grid' },
+              auto.mode === 'model' && fixed && h(RequestFields, { t, route: judge, context: t('judge'),
+                disabled: !judge.provider || !judge.model,
+                change: patch => set('judgeModel', current => ({ ...current, ...patch })) }),
               h('label', null, t('timeout'), h('input', { type: 'number', min: 100, max: 60000, step: 1,
                 ...describe(t(auto.mode === 'model' ? 'helpTimeout' : 'helpLocalTimeout')),
                 disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set('timeoutMs', inputNumber(e.target.value)) })),
@@ -1175,7 +1188,6 @@ window.__ModuleLoader__.load({
       const active = enabledSeats(council)
       const changeSeat = id => (path, value) => edit(['council', 'seats', id, ...path], value)
       const disabledHint = !enabled && t('helpCouncilOff')
-      const synthHint = disabledHint || (useMain && t('helpMainUsed'))
       return h('details', { className: 'panel', onToggle: e => { if (e.currentTarget.open) load() } },
         h('summary', describe(t('helpCouncil')), t('council'), ` · ${enabled ? `${active.length}/${seats.length}` : t('off')}`,
           caption(t('councilWhen'))),
@@ -1199,20 +1211,26 @@ window.__ModuleLoader__.load({
                 seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }))
             }),
             h('div', { className: 'subsection' }, note(t('meetingMode')),
-              h('label', { className: 'check' }, h('input', {
-                type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || t('helpUseMain')),
-                onChange: e => edit(['council', 'useMain'], e.target.checked),
-              }), t('useMain'))),
+              h('div', { className: 'grid council-synthesis-controls' },
+                h('label', { className: 'check' }, h('input', {
+                  type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || t('helpUseMain')),
+                  onChange: e => edit(['council', 'useMain'], e.target.checked),
+                }), t('useMain')),
+                h('label', null, t('councilWait'), h('input', {
+                  type: 'number', min: 1, max: councilWaitMinutes, step: 1,
+                  'aria-label': t('councilWait'), ...describe(disabledHint || t('councilWaitHelp')),
+                  value: council.maxWaitMinutes, onChange: e => edit(['council', 'maxWaitMinutes'], inputNumber(e.target.value)),
+                })))),
             useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')),
               select(t('synthesisEffort'), council.mainEffort, [
                 ['inherit', t('useCurrent'), t('helpInherit')], ['default', t('default'), t('helpDefault')],
                 ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
               ], value => edit(['council', 'mainEffort'], value), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
               note(t('synthesisReset')), note(t('verify'))),
-            h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
-              h('h3', { className: useMain ? 'muted' : undefined, ...describe(synthHint || t('helpSynthesizer')) }, t('synthesizer')),
-              !useMain && note(t('synthesizerLimits')),
-              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, disabledHint: synthHint, hideEffort: useMain,
+            !useMain && h('fieldset', { disabled: !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
+              h('h3', describe(disabledHint || t('helpSynthesizer')), t('synthesizer')),
+              note(t('synthesizerLimits')),
+              h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
                 update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })))))
     }
 
@@ -1510,7 +1528,7 @@ window.__ModuleLoader__.load({
     // Closed groups, not a pattern: even an apparently well-formed unknown error can carry private text.
     const reasons = new Map(Object.entries({
       whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY',
-      whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT',
+      whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT COUNCIL_WAIT_TIMEOUT',
       whyJudge: 'EFFORT_JUDGE_TIMEOUT',
       whyAborted: 'aborted cancelled CHILD_ABORTED COUNCIL_ABORTED DISPATCH_ABORTED EFFORT_ABORTED',
       whyCancel: 'cancel-unconfirmed stop-unconfirmed ABORT_UNVERIFIED CANCEL_CONFIRMATION_FAILED',
@@ -1782,15 +1800,15 @@ window.__ModuleLoader__.load({
       const raw = bucket?.cacheHitRate
       const validRate = finiteNumber(raw) && raw >= 0 && raw <= 1
       const hasPrompt = finiteNumber(promptTokens) && promptTokens > 0
-      // New reports include the joint sample; do not infer it from separate
-      // cache read/write counters. Keep the old rendering for legacy reports.
+      // Use the server's explicit sample size, even if write coverage differs.
+      // Keep the old rendering for legacy reports.
       if (complete && hasPrompt && validRate && (sample === null || sample === calls)) {
         return { state: 'full', value: raw, read, write, calls, sample, noPrompt: false }
       }
       if (hasPrompt && validRate && (sample !== null ? sample > 0 : read > 0 && finiteNumber(bucket?.cacheRead))) {
         return { state: 'partial', value: raw, read, write, calls, sample, noPrompt: false }
       }
-      const noPrompt = promptZero && (sample === null ? cacheCovered || flag === true : sample === calls) &&
+      const noPrompt = promptZero && (sample === null ? cacheCovered || flag === true : sample === calls && write === calls) &&
         (prompt.complete || finiteNumber(bucket?.promptTokens))
       return { state: noPrompt ? 'noPrompt' : 'missing', value: null, read, write, calls, sample, noPrompt }
     }
@@ -2199,11 +2217,13 @@ window.__ModuleLoader__.load({
             h('dt', null, [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), fill(t('autoRound'), count(item.turn), count(item.step))].join(' · ')),
             h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
     }
-    function AutoAuxiliary({ data, t }) {
+    function AutoAuxiliary({ data, decisions, t }) {
       const entries = list(data.byKind)
       const f = formatsFor(t).number
       const count = value => usageCount(value) === null ? '—' : f.format(value)
       const labels = [['auto-judge', 'autoJudge'], ['task-card', 'autoTaskCard']]
+      const decisionLevels = list(decisions?.byDecisionEffort).filter(item => usageCount(item?.tasks) > 0
+        && (item.status === 'model-default' || (item.status === 'explicit' && typeof item.effort === 'string' && item.effort.length > 0)))
       const storageNote = data.storage === 'memory' ? 'autoMemory' : data.storage === 'unavailable' ? 'autoUnavailable' : null
       return h('section', { className: 'panel stack', 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
         h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('judgeNote'))),
@@ -2221,6 +2241,12 @@ window.__ModuleLoader__.load({
                 h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
             h(Metrics, { t, bucket: row }))
         })),
+        h('div', { className: 'stack', 'data-auto-decision-levels': '' },
+          h('h4', null, t('autoDecisionLevels')),
+          note(t('autoDecisionLevelsNote')),
+          decisionLevels.length ? h('dl', { className: 'metrics' }, decisionLevels.map((item, index) => h('div', { key: index },
+            h('dt', null, item.status === 'model-default' ? t('autoModelDefault') : item.effort), h('dd', null, count(item.tasks)))))
+            : h('p', { className: 'empty-note' }, t('autoStatsEmpty'))),
         data.history === 'untraceable' && note(t('autoHistory')),
         storageNote && note(t(storageNote)),
         usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
@@ -2232,7 +2258,7 @@ window.__ModuleLoader__.load({
         data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
         data.auto === null && note(t('autoNoStats')),
         h(Breakdown, { data, t }),
-        data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls }),
+        data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto }),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
     // Keep the statistics subtree mounted (and unrendered) when a refresh only

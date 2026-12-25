@@ -833,18 +833,18 @@ promptTokens   = inputTokens + cacheRead + cacheWrite        (per-call promptTok
 totalTokens    = promptTokens + outputTokens                (recomputed; provider totalTokens ignored)
 calls          = number of accepted reported usage calls     (reasoning already inside outputTokens)
 
-Joint cache sample = calls explicitly reporting BOTH cacheReadTokens and cacheWriteTokens
-numerator          = Σ cacheRead from the joint sample
-denominator        = Σ (inputTokens + cacheRead + cacheWrite) from that same joint sample
-cacheHitRate       = numerator / denominator  when denominator > 0, otherwise null
-cacheHitRateComplete = (sample call count == calls) AND denominator > 0
+Cache sample       = calls explicitly reporting cacheReadTokens
+numerator          = Σ cacheRead from the sample
+denominator        = Σ (inputTokens + cacheRead + reported cacheWrite) from the same sample
+cacheHitRate       = numerator / denominator when denominator > 0, otherwise null
+cacheHitRateComplete = all calls report both cache fields AND denominator > 0
 ```
 
-Calls reporting only one cache field contribute to ordinary totals and that field's coverage counter, but contribute to **neither** side of the hit-rate fraction. Using different call sets in numerator and denominator would fabricate misleading rates.
+Calls not reporting cache reads are excluded from both sides of the hit-rate fraction. Calls reporting cache reads without writes use only known inputs and are marked partial; missing writes can make that estimate high.
 
 - **Full hit rate:** `cacheHitRateComplete` is true and denominator > 0 → rendered as a normal percentage (including an honest `0%` when all sampled cache reads are explicitly zero).
-- **Partial estimate:** sample coverage is incomplete but denominator > 0 → rendered with `≈` and a striped bar plus joint sample count (`cacheHitRateReportedCalls / calls`). Unsampled calls are excluded, not zero-filled. Example: call 1 reports uncached input `50`, cache read `50`, cache write `0`; call 2 reports uncached input `900` and omits cache fields. Joint estimate is `50 / (50 + 50 + 0) = 50%`, sample `1 / 2`, displayed `≈50%`—not the misleading `50 / 1050 ≈ 4.8%` across mismatched denominators.
-- **Unavailable rate:** no joint sample or denominator `0` → `—`, never `0%`. Hover titles and accessible labels show cache-read and cache-write coverage counts and sample coverage.
+- **Partial estimate:** sample coverage is incomplete but denominator > 0 → rendered with `≈` and a striped bar plus sample count (`cacheHitRateReportedCalls / calls`). Unsampled calls are excluded, not zero-filled. Example: call 1 reports uncached input `50`, cache read `50`, cache write `0`; call 2 reports uncached input `900` and omits cache fields. The estimate is `50 / (50 + 50 + 0) = 50%`, sample `1 / 2`, displayed `≈50%`—not the misleading `50 / 1050 ≈ 4.8%` across mismatched denominators.
+- **Unavailable rate:** no sample or denominator `0` → `—`, never `0%`. Hover titles and accessible labels show cache-read and cache-write coverage counts and sample coverage.
 - **Other coverage indicators:** `cacheReadReportedCalls`, `cacheWriteReportedCalls`, and `reasoningReportedCalls` count reported fields independently. `reasoningComplete` is true only when `calls > 0` and all counted calls reported reasoning. Numeric `reasoningTokens` sums reported values only; unreported reasoning is not estimated. Partial cache/input coverage is marked compactly with `*` and full details in hover/accessible text; reasoning displays not-reported/partial state explicitly.
 
 ### Additive views, role attribution, and council drill-down

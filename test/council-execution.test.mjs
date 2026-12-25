@@ -2101,8 +2101,8 @@ test('onProgress closes a retry admission timeout that has no new ledger attempt
   try {
     const execution = env.council.execute(env.parent, { question: 'retry wait progress' })
     await Promise.all([alphaWaiting, betaStarted])
-    assert.equal(pendingTimers.size, 1, 'the admission gate holds one deadline timer')
-    const [deadlineHandle, deadline] = pendingTimers.entries().next().value
+    assert.equal(pendingTimers.size, 2, 'one timer for the meeting and one for admission')
+    const [deadlineHandle, deadline] = [...pendingTimers].find(([, timer]) => timer.delay <= 5000)
     pendingTimers.delete(deadlineHandle)
     deadline.callback()
     await alphaFailed

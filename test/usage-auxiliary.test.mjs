@@ -160,7 +160,7 @@ test('auxiliary totals sum all models once per kind without mixing cache samples
   await tracker.dispose()
 })
 
-test('cache rates exclude disjoint cache-field samples from numerator and denominator', async () => {
+test('cache rates include read-only samples but exclude calls with no reported read', async () => {
   const tracker = createUsageTracker(context())
   for (const [callId, usage] of [
     ['read-only', { inputTokens: 100, cacheReadTokens: 200, outputTokens: 1 }],
@@ -172,8 +172,8 @@ test('cache rates exclude disjoint cache-field samples from numerator and denomi
   assert.equal(row.cacheRead, 201)
   assert.equal(row.cacheReadReportedCalls, 2)
   assert.equal(row.cacheWriteReportedCalls, 2)
-  assert.equal(row.cacheHitRateReportedCalls, 1)
-  assert.equal(row.cacheHitRate, 1 / 9)
+  assert.equal(row.cacheHitRateReportedCalls, 2)
+  assert.equal(row.cacheHitRate, 201 / 309)
   assert.equal(row.cacheHitRateComplete, false)
   await tracker.dispose()
 })

@@ -1,6 +1,6 @@
 // Standalone, browser-safe settings draft logic. The Classic build embeds this
 // self-contained factory; do not add imports or depend on its outer scope.
-export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs }) {
+export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
   const list = value => Array.isArray(value) ? value : []
   const copyJson = value => JSON.parse(JSON.stringify(value))
   const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
@@ -15,7 +15,7 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
       for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
     }
     const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copyJson(raw.auto ?? {}) }
-    const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
+    const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, maxWaitMinutes: councilWaitMinutes, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
     council.seats ??= {}
     for (const [i, id] of seats.entries()) {
       council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }

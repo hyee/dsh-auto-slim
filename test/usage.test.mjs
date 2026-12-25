@@ -364,6 +364,26 @@ function registerMainCallbacks(tracker) {
   })
 }
 
+test('subagent cache reads contribute to the rate even if cache writes are omitted', async () => {
+  const host = makeHost({ live: [liveSession(header('root'), [
+    requestHeader(0, { provider: 'p', model: 'm' }),
+    assistantMessage(1, { inputTokens: 70, cacheReadTokens: 20, cacheWriteTokens: 10, outputTokens: 5 }),
+  ])], cold: [coldRecord(header('child', { origin: 'subagent', parentSession: 'root' }), [
+    requestHeader(0, { provider: 'p', model: 'm' }),
+    assistantMessage(1, { inputTokens: 10, cacheReadTokens: 90, outputTokens: 5 }),
+    assistantMessage(2, { inputTokens: 900, outputTokens: 5 }),
+  ])] })
+  const report = await createUsageTracker(host.ctx).report('root')
+  assert.equal(report.rootTotals.cacheHitRateComplete, true)
+  assert.equal(report.subagentTotals.cacheHitRate, 0.9)
+  assert.equal(report.subagentTotals.cacheHitRateComplete, false)
+  assert.equal(report.subagentTotals.cacheHitRateReportedCalls, 1)
+  assert.equal(report.subagentTotals.cacheWriteReportedCalls, 0)
+  assert.equal(report.byModel[0].cacheHitRate, 0.55)
+  assert.equal(report.byModel[0].cacheHitRateReportedCalls, 2)
+  assert.equal(report.totals.cacheHitRate, 0.55)
+})
+
 test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported judge and excluded origins', async () => {
   const { root, cold } = mainFixture()
   const host = makeHost({ live: [root], cold })
@@ -415,9 +435,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     reasoningReportedCalls: 2,
     cacheReadReportedCalls: 4,
     cacheWriteReportedCalls: 3,
-    cacheHitRateReportedCalls: 3,
+    cacheHitRateReportedCalls: 4,
     totalTokens: 470,
-    cacheHitRate: 25 / 280,
+    cacheHitRate: 35 / 330,
     calls: 4,
     promptTokens: 330,
     cacheHitRateComplete: false,
@@ -451,9 +471,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     reasoningReportedCalls: 3,
     cacheReadReportedCalls: 6,
     cacheWriteReportedCalls: 5,
-    cacheHitRateReportedCalls: 5,
+    cacheHitRateReportedCalls: 6,
     totalTokens: 872,
-    cacheHitRate: 95 / 512,
+    cacheHitRate: 105 / 562,
     calls: 7,
     promptTokens: 612,
     cacheHitRateComplete: false,
@@ -533,9 +553,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     reasoningReportedCalls: 0,
     cacheReadReportedCalls: 2,
     cacheWriteReportedCalls: 1,
-    cacheHitRateReportedCalls: 1,
+    cacheHitRateReportedCalls: 2,
     totalTokens: 160,
-    cacheHitRate: 5 / 60,
+    cacheHitRate: 15 / 110,
     calls: 2,
     promptTokens: 110,
     cacheHitRateComplete: false,
@@ -550,9 +570,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
       reasoningReportedCalls: 0,
       cacheReadReportedCalls: 2,
       cacheWriteReportedCalls: 1,
-      cacheHitRateReportedCalls: 1,
+      cacheHitRateReportedCalls: 2,
       totalTokens: 160,
-      cacheHitRate: 5 / 60,
+      cacheHitRate: 15 / 110,
       calls: 2,
       promptTokens: 110,
       cacheHitRateComplete: false,
@@ -694,9 +714,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
         reasoningReportedCalls: 0,
         cacheReadReportedCalls: 2,
         cacheWriteReportedCalls: 1,
-        cacheHitRateReportedCalls: 1,
+        cacheHitRateReportedCalls: 2,
         totalTokens: 160,
-        cacheHitRate: 5 / 60,
+        cacheHitRate: 15 / 110,
         calls: 2,
         promptTokens: 110,
         cacheHitRateComplete: false,
@@ -736,9 +756,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
     reasoningReportedCalls: 1,
     cacheReadReportedCalls: 1,
     cacheWriteReportedCalls: 0,
-    cacheHitRateReportedCalls: 0,
+    cacheHitRateReportedCalls: 1,
     totalTokens: 45,
-    cacheHitRate: null,
+    cacheHitRate: 5 / 35,
     calls: 1,
     promptTokens: 35,
     cacheHitRateComplete: false,

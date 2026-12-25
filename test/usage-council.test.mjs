@@ -533,7 +533,7 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
       cacheHitRate,
       calls,
       promptTokens,
-      cacheHitRateComplete: cacheHitRateReportedCalls === calls && cacheHitRate !== null,
+      cacheHitRateComplete: cacheHitRateReportedCalls === calls && cacheWriteReportedCalls === calls && cacheHitRate !== null,
       reasoningComplete: calls > 0 && reasoningReportedCalls === calls,
     }
   }
@@ -592,7 +592,7 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     outputTokens: 5,
     cacheReadReportedCalls: 2,
     cacheWriteReportedCalls: 1,
-    cacheHitRateReportedCalls: 1,
+    cacheHitRateReportedCalls: 2,
     cacheHitRate: 0,
     calls: 2,
   })
@@ -602,8 +602,8 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     outputTokens: 3,
     cacheReadReportedCalls: 2,
     cacheWriteReportedCalls: 1,
-    cacheHitRateReportedCalls: 1,
-    cacheHitRate: 0,
+    cacheHitRateReportedCalls: 2,
+    cacheHitRate: 4 / 8,
     calls: 3,
   })
   const totalBucket = bucket({
@@ -613,18 +613,18 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     cacheReadReportedCalls: 4,
     cacheWriteReportedCalls: 2,
     calls: 5,
-    cacheHitRateReportedCalls: 2,
-    cacheHitRate: 0,
+    cacheHitRateReportedCalls: 4,
+    cacheHitRate: 4 / 18,
   })
 
   assert.deepEqual(body.rootTotals, rootBucket)
   assert.deepEqual(body.subagentTotals, seatBucket)
   assert.deepEqual(body.totals, totalBucket)
-  // Partial calls still count their known tokens, but not in the sampled ratio.
+  // Without a reported read, the call contributes to totals but not to the ratio.
   assert.equal(body.rootTotals.cacheHitRate, 0)
   assert.equal(body.rootTotals.cacheReadReportedCalls, 2)
   assert.equal(body.rootTotals.cacheWriteReportedCalls, 1)
-  assert.equal(body.totals.cacheHitRate, 0)
+  assert.equal(body.totals.cacheHitRate, 4 / 18)
 
   assert.deepEqual(body.byModel, [{
     label: 'p/m', ...totalBucket, efforts: [{ label: 'high', ...totalBucket }],

@@ -686,6 +686,7 @@ test('host entry exports Config, required inject services and the index runtime 
     useMain: false,
     mainEffort: 'inherit',
     admissionWaitMs: 30000,
+    maxWaitMinutes: 99999,
     seats: {
       alpha: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
       beta: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },

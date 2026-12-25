@@ -1470,7 +1470,7 @@ test('the original 470 + 402 = 872 fixture survives cursor/tree accounting and l
   assert.equal(report.totals.cacheWrite, 50)
   assert.equal(report.totals.outputTokens, 62)
   assert.equal(report.totals.inputTokens, 360)
-  assert.equal(report.totals.cacheHitRate, 300 / 650)
+  assert.equal(report.totals.cacheHitRate, 400 / 800)
 
   assert.deepEqual(report.byModel.map(row => [row.label, row.calls, row.totalTokens]), [
     ['p1/m1', 1, 470],

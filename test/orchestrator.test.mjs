@@ -4048,10 +4048,50 @@ test('a PTC-only root may call its outer run_code but inner bindings still hit t
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council 评审这个工作区'))
   assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined, 'the confirmed PTC outer transport stays reachable')
+  const sections = h.activeSections(root).map(entry => entry.definition.text()).join('\n')
+  assert.match(sections, /omit both `sandbox_permissions` and `justification`/)
+  assert.match(sections, /rejected before the program starts/)
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
-  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /omit both `sandbox_permissions` and `justification`/)
   assert.equal(guard({ agent: root.agent, name: 'slim_council' }), undefined)
   h.dispose()
+})
+
+test('PTC council publishes one owned job and survives the outer call ending', async t => {
+  let hooks, jobSpec, runSignal, release, rejectOrAbort = false, calls = 0
+  const council = { async execute(_parent, _args, signal, meta) {
+    calls++
+    runSignal = signal
+    assert.equal(meta.background, true)
+    return new Promise(resolve => {
+      release = resolve
+      signal.addEventListener('abort', () => { rejectOrAbort = true; resolve({ status: 'aborted', code: 'COUNCIL_ABORTED' }) }, { once: true })
+    })
+  } }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  t.after(h.dispose)
+  const root = createRoot(h, 'root-jobs', { ptc: true })
+  root.agent.ctx.jobs = { start(spec) { jobSpec = spec; hooks = spec.run(); return 'council-job' } }
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const outer = new AbortController()
+  const exec = { agent: root.agent, signal: outer.signal, parent: {}, callId: 'inner', rootCallId: 'outer' }
+  assert.deepEqual(await tool.execute({ question: 'review this change' }, exec), { status: 'running', jobId: 'council-job' })
+  assert.equal(jobSpec.owner, root.agent.session.id)
+  assert.equal(jobSpec.toolCall.rootCallId, 'outer')
+  outer.abort()
+  assert.equal(runSignal.aborted, false)
+  const next = { ...exec, signal: new AbortController().signal }
+  assert.deepEqual(await tool.execute({ question: 'do not duplicate' }, next), { status: 'running', jobId: 'council-job' })
+  assert.equal(calls, 1)
+  release({ status: 'completed', mode: 'independent', text: 'verified result', seats: [{ text: 'internal-seat-text' }] })
+  const result = await hooks.done
+  assert.equal(result.status, 'completed')
+  assert.match(result.result, /verified result/)
+  assert.doesNotMatch(result.result, /internal-seat-text/)
+  await tool.execute({ question: 'another explicit review' }, next)
+  hooks.cancel()
+  assert.equal((await hooks.done).status, 'killed')
+  assert.equal(rejectOrAbort, true)
 })
 
 test('aggressive delegation gate blocks self-work until a completed orchestrator delegation in that turn', async () => {
