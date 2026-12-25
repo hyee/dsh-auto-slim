@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { createModelCheckHandler, MODEL_CHECK_PATH } from '../lib/model-check.js'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'auto-probe'
@@ -110,6 +111,7 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, judgeGateQueue) {
       const judge = typeof options?.sessionId !== 'string' || options.sessionId.length === 0
       calls.push({
         ...route,
+        temperature: options?.temperature,
         ...(judge ? { judge: true } : { sessionId: options.sessionId }),
         ...(typeof options?.purpose === 'string' ? { purpose: options.purpose } : {}),
       })
@@ -121,7 +123,8 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, judgeGateQueue) {
           judgeGate.markEntered(options?.sessionId)
           await judgeGate.awaitRelease
         }
-        const text = options?.model === JUDGE_A ? 'low' : options?.model === JUDGE_B ? 'high' : undefined
+        const syntheticProbe = options.messages?.[0]?.content?.[0]?.text === 'Reply with the word OK.' && !options.system
+        const text = syntheticProbe ? 'OK' : options?.model === JUDGE_A ? 'low' : options?.model === JUDGE_B ? 'high' : undefined
         if (text === undefined) throw new Error(`auto probe judge model ${JSON.stringify(options?.model)} is not A or B`)
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text }
@@ -201,6 +204,22 @@ export async function probeAuto(ctx, hostRequire) {
 
     const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, judgeGateQueue))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
+    const check = createModelCheckHandler(ctx)
+    try {
+      const route = model => ({ provider: MOCK_PROVIDER, model })
+      const before = calls.length
+      const response = await check.handle(new Request(`http://localhost${MODEL_CHECK_PATH}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targets: [{ id: 'main', route: { ...route(EXEC_MODEL), temperature: 0 }, effort: 'dynamic' }],
+          auto: { judgeModel: { ...route(JUDGE_A), temperature: 0.4 }, timeoutMs: 5000 } }),
+      }))
+      const report = await response.json()
+      expect(response.ok && report.rows?.[0]?.modelCheck.status === 'passed', 'model check must receive real adapter text')
+      expect(report.rows?.[0]?.judge.status === 'passed' && report.rows[0].judge.effort === 'low', 'model check must run and validate the real judge')
+      expect(calls.length === before + 2 && calls.slice(before).every(call => call.provider === MOCK_PROVIDER && call.judge),
+        'model check must send two local session-free requests')
+      expect(calls[before]?.temperature === 0 && calls[before + 1]?.temperature === 0.4, 'model check must apply both sampling settings')
+    } finally { check.dispose() }
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
       if (record !== null && typeof record === 'object') evidence.push({ ...record })
     })

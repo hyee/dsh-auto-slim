@@ -528,12 +528,12 @@ function createEntryContext() {
     },
     installConnectionChild() {
       const effects = []
-      let route
+      const routes = []
       let disposedRoutes = 0
       const connection = {
         fetch: {
           register(registered) {
-            route = registered
+            routes.push(registered)
             return () => { disposedRoutes += 1 }
           },
         },
@@ -547,7 +547,7 @@ function createEntryContext() {
         connection,
       }
       injected.find(entry => entry.deps.includes('connection')).callback(child)
-      return { route, effects, disposedRoutes: () => disposedRoutes, connection }
+      return { route: routes[0], routes, effects, disposedRoutes: () => disposedRoutes, connection }
     },
   }
 }
@@ -900,6 +900,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(host.listeners.get('loader/volatile-update')?.size, 1)
   assert.deepEqual([...host.listeners.keys()].sort(), [
     'agent/assistant-stream',
+    'agent/request',
     'llm/stream',
     'loader/volatile-update',
     'session/event',
@@ -1241,9 +1242,12 @@ test('host apply registers the usage, session and progress routes only through t
   assert.equal(stubState.calls.report.options.signal, request.signal)
   assert.equal(response.headers.get('cache-control'), 'no-store')
 
-  assert.equal(child.effects.length, 3)
+  const check = child.routes.find(route => route.path === '/api/dsh-auto-slim/model-check')
+  assert.deepEqual(check.methods, ['POST'])
+  assert.equal(typeof check.fetch, 'function')
+  assert.equal(child.effects.length, 4)
   for (const cleanup of child.effects) await cleanup?.()
-  assert.equal(child.disposedRoutes(), 1)
+  assert.equal(child.disposedRoutes(), 2)
   assert.equal(stubState.events.includes('sessionApi.dispose'), true)
   assert.equal(stubState.events.includes('progressApi.dispose'), true)
   await dispose()

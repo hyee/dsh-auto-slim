@@ -243,6 +243,37 @@ window.__ModuleLoader__.load({
       whyBefore: ['派发前失败', 'Failed before dispatch'], whyCancelledBefore: ['派发前取消', 'Cancelled before dispatch'],
       whyAmbiguousDelivery: ['请求送达不确定，请核对后再试', 'Request delivery uncertain; verify before retrying'],
       whyHidden: ['未提供详细原因', 'No further details available'],
+      requestOptions: ['请求选项', 'Request options'], temperature: ['温度', 'Temperature'],
+      temperatureDefault: ['供应商默认', 'Provider default'],
+      temperatureHelp: ['留空使用供应商默认值。模型是否接受温度取决于供应商，可用下方模型测试确认。', 'Leave blank for the provider default. Use the model test to check whether the provider accepts this temperature.'],
+      temperatureError: ['温度须介于 0 和 2 之间。', 'Temperature must be between 0 and 2.'],
+      requestProxy: ['代理', 'Proxy'], proxyHost: ['跟随宿主', 'Managed by the host'],
+      proxyHostHelp: ['DSH 0.3.0-rc.4 仅支持宿主级 HTTP/HTTPS 代理，不支持按模型设置代理或 SOCKS5。', 'DSH 0.3.0-rc.4 supports HTTP/HTTPS proxies at host level only, not per model or via SOCKS5.'],
+      modelCheckTitle: ['模型可用性测试', 'Model availability check'],
+      modelCheckStart: ['测试模型', 'Test models'], modelCheckCancel: ['取消测试', 'Cancel test'],
+      modelCheckHelp: ['测试当前设置（包括未保存的改动）中的主模型、当前方案启用的专家与备选，以及启用的议会席位与合成器。不保存设置。', 'Checks the main model, enabled specialists and fallbacks in the active preset, and enabled council routes using the current settings, including unsaved edits. Does not save changes.'],
+      modelCheckCost: ['测试会向供应商发送简短的示例请求，可能产生用量。继承模型使用 DSH 默认模型，不使用任何会话内容或会话覆盖。', 'Sends short sample requests to providers and may incur usage. Inherited routes use the DSH default model, not conversation content or session overrides.'],
+      modelCheckRunning: ['正在测试模型…', 'Testing models…'], modelCheckCancelled: ['测试已取消。', 'Test cancelled.'],
+      modelCheckFailed: ['无法完成模型测试，请检查宿主连接后再试。', 'Could not complete the model test. Check the host connection and try again.'],
+      modelCheckBusy: ['宿主正在执行另一项模型测试，请待其结束。', 'The host is already running a model test. Wait for it to finish.'],
+      modelCheckDeadline: ['已达到测试时间上限，以下仅为部分结果。', 'The test reached its time limit. These results are partial.'],
+      modelCheckSummary: ['通过 {0} · 失败 {1} · 未测试 {2}', 'Passed {0} · Failed {1} · Not tested {2}'],
+      modelCheckMain: ['主模型（DSH 默认）', 'Main model (DSH default)'], modelCheckMainSynthesis: ['主模型合成', 'Main-model synthesis'],
+      modelCheckModel: ['模型响应', 'Model response'], modelCheckJudge: ['Auto Level 选档', 'Auto Level judgement'],
+      modelCheckNoJudge: ['当前没有配置为动态 Auto 的测试项。', 'None of the tested settings use Dynamic Auto.'],
+      modelCheckPassed: ['通过', 'Passed'], modelCheckFailedStatus: ['失败', 'Failed'], modelCheckSkipped: ['未测试', 'Not tested'],
+      modelCheck_localRules: ['使用本地规则，无需判断模型', 'Local rules: no judge model needed'],
+      modelCheck_noEffortLevels: ['目标模型未声明推理档位，动态 Auto 使用模型默认', 'Target declares no effort levels; Dynamic Auto uses its model default'],
+      modelCheck_defaultUnavailable: ['无法取得 DSH 默认模型', 'DSH default model is unavailable'],
+      modelCheck_notRun: ['未发出测试请求', 'No test request was sent'],
+      modelCheck_timeout: ['等待超时', 'Timed out'], modelCheck_cancelled: ['已取消', 'Cancelled'],
+      modelCheck_modelUnavailable: ['模型不在供应商目录中或供应商不可用', 'Model is not in the provider catalog or the provider is unavailable'],
+      modelCheck_effortUnsupported: ['目标模型不支持此推理档位', 'The target model does not support this effort'],
+      modelCheck_selectionMismatch: ['宿主未采用指定的模型或档位', 'The host did not honor the requested model or effort'],
+      modelCheck_requestFailed: ['请求失败，请检查凭据、额度或供应商连接', 'Request failed. Check credentials, quota, or the provider connection'],
+      modelCheck_invalidReply: ['没有收到有效的模型文本响应', 'No usable model text was received'],
+      modelCheck_invalidJudgement: ['判断模型未返回有效档位（未使用回退）', 'The judge did not return a valid effort (no fallback used)'],
+      modelCheck_incompleteConfiguration: ['供应商或模型未填完整', 'Provider or model selection is incomplete'],
       usage: ['Token 用量', 'Tokens'], usageTitle: ['会话 Token 用量', 'Session token usage'],
       usageRefresh: ['刷新用量', 'Refresh usage'], usageLoading: ['正在读取用量…', 'Loading usage…'],
       usageFailed: ['无法读取会话用量，请重试。', 'Could not load usage. Try again.'],
@@ -360,6 +391,10 @@ window.__ModuleLoader__.load({
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
 @container (max-width:550px){.das .help{min-height:calc(4.5em + 12px)}}@container (max-width:395px){.das .help{min-height:calc(6em + 12px)}}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
+.das .request-options{display:grid;gap:8px;border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--soft)}
+.das .request-options .grid{align-items:end}.das .proxy-summary{display:grid;gap:4px}.das .proxy-status{display:flex;align-items:center;min-height:34px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:var(--base);font-size:13px}
+.das .model-check-results{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.das .model-check-results li{padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}.das .model-check-results li .row{font-size:13px}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 .das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
@@ -645,6 +680,8 @@ window.__ModuleLoader__.load({
         return catalog.levels.some(e => e.id === effort) ? null : 'missingLevel'
       }
       if (!route?.provider || !route.model) return 'incomplete'
+      if (route.temperature != null && (typeof route.temperature !== 'number' || !Number.isFinite(route.temperature)
+        || route.temperature < 0 || route.temperature > 2)) return 'temperatureError'
       if (catalog.status !== 'ready') return catalogError(catalog)
       const model = modelOf(catalog, route)
       if (!model) return 'missing'
@@ -712,6 +749,47 @@ window.__ModuleLoader__.load({
       return issues
     }
 
+    const checkedRoute = route => route === 'inherit' ? route : route?.provider && route?.model
+      ? { provider: route.provider, model: route.model, ...(route.temperature == null ? {} : { temperature: route.temperature }) } : null
+    const checkCodes = new Set(['localRules', 'noEffortLevels', 'defaultUnavailable', 'notRun', 'timeout', 'cancelled',
+      'modelUnavailable', 'effortUnsupported', 'selectionMismatch', 'requestFailed', 'invalidReply',
+      'invalidJudgement', 'incompleteConfiguration'])
+    function modelCheckPlan(config) {
+      const targets = []
+      const add = (id, route, effort) => targets.push({ id, route: checkedRoute(route), effort })
+      add('main', 'inherit', config.mainEffort)
+      const scheme = schemeOf(config)
+      for (const role of roles) {
+        const a = scheme.specialists[role]
+        if (!a.enabled) continue
+        add(role, a.model, a.effort)
+        a.fallbacks.slice(0, cap).forEach((fallback, i) => add(`${role}-${i + 1}`, fallback, fallback.effort))
+      }
+      const { council, auto } = config
+      if (council.enabled) {
+        for (const seat of enabledSeats(council)) {
+          const a = council.seats[seat]
+          add(`seat-${seat}`, a.model, a.effort)
+        }
+        if (council.useMain) add('main-synthesis', 'inherit', council.mainEffort)
+        else add('synthesis', council.synthesizer.model, council.synthesizer.effort)
+      }
+      return { targets, auto: auto.mode === 'model' ? {
+        judgeModel: typeof auto.judgeModel === 'string' ? auto.judgeModel : checkedRoute(auto.judgeModel),
+        timeoutMs: auto.timeoutMs,
+      } : null }
+    }
+
+    function validModelChecks(report, plan) {
+      const valid = result => result?.status === 'passed'
+        ? result.effort === undefined || typeof result.effort === 'string'
+        : ['failed', 'skipped'].includes(result?.status) && checkCodes.has(result.code)
+      return typeof report?.interrupted === 'boolean' && Array.isArray(report.rows) && report.rows.length === plan.targets.length
+        && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck)
+          && (plan.targets[index].effort === 'dynamic' || (row.id === 'main' && plan.auto !== null
+            && !plan.targets.some(target => target.effort === 'dynamic')) ? valid(row.judge) : row.judge === undefined))
+    }
+
     function controller(ctx) {
       const form = ctx.configForms.get(ns)
       const listeners = new Set()
@@ -719,6 +797,12 @@ window.__ModuleLoader__.load({
       let catalog = idle(), epoch = 0, request = 0, mounted = 0, wanted = false
       let snapshot, base, draft, revision, saving = false, notice, waiting = false, disposed = false
       let dirtyFields = new Set(), projectedHost, projection
+      let modelCheck, pendingCheck
+      function clearModelCheck() {
+        const active = pendingCheck
+        pendingCheck = modelCheck = undefined
+        if (active) { clearTimeout(active.timer); active.controller.abort() }
+      }
 
       function publish() {
         if (disposed) return
@@ -730,7 +814,9 @@ window.__ModuleLoader__.load({
           projectedHost = host
         }
         const config = draft ?? (ready ? projection : null)
+        if (modelCheck && (config !== modelCheck.config || !ready || conflict || !host.writable)) clearModelCheck()
         snapshot = {
+          modelCheck,
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
           writable: !!(ready && host.writable), conflict, dirty: !!draft,
@@ -794,7 +880,47 @@ window.__ModuleLoader__.load({
         notice = ok ? 'saved' : 'failed'
         publish()
       }
+      async function checkModels(view) {
+        if (pendingCheck || view !== snapshot || !view.writable || view.conflict || saving || disposed || !mounted) return
+        const plan = modelCheckPlan(view.config)
+        if (plan.auto && (!Number.isInteger(plan.auto.timeoutMs) || plan.auto.timeoutMs < 100 || plan.auto.timeoutMs > 60000)) return
+        const controller = new AbortController()
+        const active = { controller }
+        pendingCheck = active
+        modelCheck = { config: view.config, state: 'running' }
+        publish()
+        active.timer = setTimeout(() => {
+          if (pendingCheck !== active) return
+          controller.abort()
+          pendingCheck = undefined
+          modelCheck = { config: view.config, state: 'failed' }
+          publish()
+        }, 60_000)
+        try {
+          const response = await fetch('api/dsh-auto-slim/model-check', {
+            method: 'POST', signal: controller.signal, mode: 'same-origin', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(plan),
+          })
+          const report = await response.json()
+          if (pendingCheck !== active) return
+          if (response.ok && validModelChecks(report, plan)) modelCheck = { config: view.config, state: 'done', report }
+          else modelCheck = { config: view.config, state: report?.error === 'busy' ? 'busy' : 'failed' }
+        } catch {
+          if (pendingCheck === active) modelCheck = { config: view.config, state: 'failed' }
+        } finally {
+          clearTimeout(active.timer)
+          if (pendingCheck === active) { pendingCheck = undefined; publish() }
+        }
+      }
+      function cancelModelCheck() {
+        if (!pendingCheck) return
+        const config = modelCheck.config
+        clearModelCheck()
+        modelCheck = { config, state: 'cancelled' }
+        publish()
+      }
       function reset() {
+        clearModelCheck()
         ++epoch
         ++request
         saving = wanted = false
@@ -806,12 +932,12 @@ window.__ModuleLoader__.load({
         publish()
       }
       const actions = {
-        edit, save, load,
+        edit, save, load, checkModels, cancelModelCheck,
         ensureCatalog() { if (catalog.status === 'idle') void load() },
         discard() { if (!saving) { clear(); publish() } },
         mount() {
           mounted++
-          return () => { if (!--mounted) { ++request; catalog = idle(); wanted = false; publish() } }
+          return () => { if (!--mounted) { ++request; catalog = idle(); wanted = false; clearModelCheck(); publish() } }
         },
       }
       const page = {
@@ -829,7 +955,7 @@ window.__ModuleLoader__.load({
       }
       return {
         inject: () => ({ hooks: { page }, actions }),
-        dispose() { disposed = true; ++request; for (const stop of off) stop(); listeners.clear() },
+        dispose() { disposed = true; ++request; clearModelCheck(); for (const stop of off) stop(); listeners.clear() },
       }
     }
 
@@ -907,6 +1033,21 @@ window.__ModuleLoader__.load({
         }), h('small', null, t('promptHint')))
     }
     const options = (t, items) => [['', t('choose')], ...list(items).map(m => [m.id, m.name || m.id])]
+    function RequestOptions({ t, route, change, disabled, context = '' }) {
+      const label = context ? `${context} · ${t('temperature')}` : t('temperature')
+      return h('div', { className: 'request-options' },
+        h('div', { className: 'meta' }, t('requestOptions')),
+        h('div', { className: 'grid' },
+          h('label', null, t('temperature'), h('input', { type: 'number', step: 'any', min: 0, max: 2,
+            value: route?.temperature ?? '', placeholder: t('temperatureDefault'), 'aria-label': label,
+            disabled, ...describe(t('temperatureHelp')),
+            onChange: event => change({ temperature: event.target.value === '' ? null : Number(event.target.value) }),
+          })),
+          h('div', { className: 'proxy-summary' }, h('small', null, t('requestProxy')),
+            h('span', { className: 'proxy-status' }, t('proxyHost')))),
+        note(t('proxyHostHelp')))
+    }
+
     function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '', hideEffort = false }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
@@ -938,6 +1079,7 @@ window.__ModuleLoader__.load({
           !hideEffort && field('effort', effort, [ ...effortModes.map(id => [id, t(id), helpFor(t, id)]),
             ...settingLevels(t, available),
           ], value => update(fallback ? [...routePath, 'effort'] : ['effort'], value))),
+        fixed && h(RequestOptions, { t, route, change: patch, context, disabled: disabled || !route?.provider || !route.model }),
         problem && h('p', { className: 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
@@ -1008,6 +1150,8 @@ window.__ModuleLoader__.load({
                   !catalog.groups.length, describe(t('helpJudgeProvider'))),
                 fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', current => ({ ...current, model })),
                   !group, describe(t('helpJudgeModel')))),
+              fixed && h(RequestOptions, { t, route: judge, context: t('judge'), disabled: !judge.provider || !judge.model,
+                change: patch => set('judgeModel', current => ({ ...current, ...patch })) }),
               h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
                 `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
               h('div', { className: 'guide' }, note(t('judgeInput')), note(t('judgeFallback')))),
@@ -1081,6 +1225,45 @@ window.__ModuleLoader__.load({
       observer.observe(element)
       return () => observer.disconnect()
     }
+    function ModelCheck({ t, page, actions }) {
+      const check = page.modelCheck
+      const running = check?.state === 'running'
+      const report = check?.report
+      const checkLabel = id => {
+        if (id === 'main') return t('modelCheckMain')
+        if (id === 'main-synthesis') return t('modelCheckMainSynthesis')
+        if (id === 'synthesis') return t('synthesizer')
+        if (id.startsWith('seat-')) return `${t('seat')} ${id.slice(5)}`
+        const [role, fallback] = id.split('-')
+        return fallback ? `${t(role)} · ${t('fallback')} ${fallback}` : t(role)
+      }
+      function result(label, check, showRoute = false) {
+        const status = check.status === 'passed' ? 'modelCheckPassed' : check.status === 'failed' ? 'modelCheckFailedStatus' : 'modelCheckSkipped'
+        return h('div', { 'data-check-status': check.status }, t(label), ' · ', h('strong', null, t(status)),
+          showRoute && check.provider && check.model && ` · ${check.provider} / ${check.model}`,
+          check.status === 'passed' && check.effort !== undefined && ` · ${check.effort}`,
+          check.code && ` · ${t(`modelCheck_${check.code}`)}`)
+      }
+      const checks = report?.rows.flatMap(row => row.judge ? [row.modelCheck, row.judge] : [row.modelCheck]) ?? []
+      const count = status => checks.filter(item => item.status === status).length
+      const status = running ? t('modelCheckRunning') : check?.state === 'cancelled' ? t('modelCheckCancelled')
+        : check?.state === 'busy' ? t('modelCheckBusy') : check?.state === 'failed' ? t('modelCheckFailed')
+          : report && fill(t('modelCheckSummary'), count('passed'), count('failed'), count('skipped'))
+      return h('div', { className: 'panel stack model-check', 'aria-label': t('modelCheckTitle') },
+        row(h('h3', { className: 'grow' }, t('modelCheckTitle')),
+          running ? button(t('modelCheckCancel'), actions.cancelModelCheck) : button(t('modelCheckStart'), () => actions.checkModels(page), {
+            disabled: !page.writable || page.saving || page.conflict || page.issues.some(issue => ['timeoutError', 'temperatureError'].includes(issue.reason)),
+            ...describe(t('modelCheckHelp')),
+          })),
+        note(t('modelCheckHelp')), note(t('modelCheckCost')),
+        status && h('p', { role: 'status' }, status),
+        report?.interrupted && note(t('modelCheckDeadline')),
+        report && !report.rows.some(item => item.judge) && note(t('modelCheckNoJudge')),
+        report && h('ul', { className: 'model-check-results' }, report.rows.map(item => h('li', { key: item.id },
+          h('div', { className: 'row' }, h('strong', null, checkLabel(item.id)), item.provider && item.model && h('small', null, `${item.provider} / ${item.model}`)),
+          result('modelCheckModel', item.modelCheck), item.judge && result('modelCheckJudge', item.judge, true)))),
+      )
+    }
     function Delegation({ t, page, actions, hint }) {
       const [open, setOpen] = React.useState(null)
       React.useEffect(actions.mount, [actions])
@@ -1136,6 +1319,7 @@ window.__ModuleLoader__.load({
         h('details', { className: 'panel' }, h('summary', describe(t('helpPolicy')), t('policy'), caption(t('policyScope'))),
           h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
             ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
+        h(ModelCheck, { t, page, actions }),
         h(Preview, { t }),
         h('footer', { className: 'stack', ref: measureFooter },
           h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, 'aria-hidden': true }, hint || t('helpIdle')),

@@ -260,6 +260,7 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
       const messageText = JSON.stringify(options?.messages ?? [])
       calls.push({
         ...route,
+        temperature: options?.temperature,
         ...(typeof options?.sessionId === 'string' ? { sessionId: options.sessionId } : {}),
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: messageText.includes(forbidden),
@@ -1260,7 +1261,11 @@ export async function probeSpawn(ctx, hostRequire) {
     const routeA = await updateRole(MODEL_A, 'default')
     expectRoute(routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, 'role route A')
     await spawnAndInspect('a', routeA, { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' })
+    await setAssignment(ROLE, { model: { provider: MOCK_PROVIDER, model: MODEL_A, temperature: 0 } })
+    const beforeTemperature = calls.length
     await runOrchestrator('a', { provider: MOCK_PROVIDER, model: MODEL_A }, { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: 'low' }, { readOnly: true })
+    const checkedCalls = calls.slice(beforeTemperature).filter(call => call.sessionId && call.sessionId !== parent.session.id)
+    expect(checkedCalls.length > 0 && checkedCalls.every(call => call.temperature === 0), 'fixed role temperature did not reach the adapter')
     progress = await verifyProgress()
     const routeB = await updateRole(MODEL_B, 'max')
     expectRoute(routeB, { provider: MOCK_PROVIDER, model: MODEL_B, reasoningEffort: 'max' }, 'role route B')

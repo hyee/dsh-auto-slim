@@ -786,7 +786,7 @@ Cross-turn task cards are disabled by default and run only when **all** of the f
 
 Token usage is an **on-demand audit view** of reported token usage for one session tree, not a price estimator and not a real-time push feed. It reads session event logs and bounded tracker metadata, and its JSON report contains only labels, numeric counters, fixed reason/warning codes, and metadata—never prompts, message bodies, tool arguments, secrets, or prices.
 
-All three Web APIs are mounted only when optional `connection` exists and use `connection.fetch.register`. Owner authentication and host loopback/trusted-Host fences are enforced by the host connection layer; non-owner callers are rejected by the host. Every response sets `Content-Type: application/json` and `Cache-Control: no-store`.
+Web APIs are mounted only when optional `connection` exists and use `connection.fetch.register`. Owner authentication and host loopback/trusted-Host fences are enforced by the host connection layer; non-owner callers are rejected by the host. Every response sets `Content-Type: application/json` and `Cache-Control: no-store`.
 
 `GET /api/dsh-auto-slim/usage` accepts exactly one `sessionId` (1–128 characters matching `[A-Za-z0-9][A-Za-z0-9._-]*`); `refresh=1` (exact value `'1'`) forces refresh. Status codes are deterministic and bodies never include exception text or stacks: `400 bad_request` (malformed URL/request), `400 invalid_session_id` (missing, repeated, or invalid id), `404 not_found`, `405 method_not_allowed` with `Allow: GET`, and `500 usage_unavailable` for tracker/root read failure. The HTTP request's abort signal is forwarded to the tracker.
 
@@ -959,6 +959,14 @@ The model menu's **Auto Slim** control exists in `conversation.input.model.optio
 ### Settings and prompt-cache ergonomics
 
 The global settings section (`settings.section`, label `Delegation`) places a sticky bottom action bar with Save, Discard, dirty/error status, and a shared help panel. Hovering, focusing via keyboard, or focusing disabled control labels updates bilingual option explanations; native select options also carry hover titles. Saved changes apply to future relevant operations, never retroactively to started meetings or prepared requests. Manual levels shown for inherited models come from the catalog union and are revalidated against the concrete target model at request time.
+
+### Model availability check
+
+The settings page explicitly sends a POST with only a bounded projection of route assignments, effort settings, and the judge configuration from the visible draft. It omits custom prompts, session identity, and credentials. The host resolves inherited routes against the deployment default, not a live session. The check neither saves configuration nor starts a session. One host batch is admitted at a time; the batch is time-bounded, uses at most three concurrent workers, deduplicates identical requests within the batch, and observes cancellation. Partial results are distinguished from completed checks.
+
+Model checks require a catalogued route, an exact prepared route and effort where applicable, and a small successful text stream with a synthetic prompt. Dynamic rows in model-judge mode independently use the production judge prompt, streaming path, and parser on a synthetic task, then verify the returned tier with the target adapter. The test never treats policy fallback as a judge success. Local mode and missing target tiers skip the judge request. No Auto usage records or judge-budget records are created. Results use bounded categories rather than provider error messages or raw sample output.
+
+Fixed model references can optionally set a temperature from 0 to 2. Verified active subagent requests apply it as a sampling control before the host prepares the call, without changing model or reasoning selection. The fixed Auto judge and task card use it when preparing their independent calls. The settings test uses the same override. The host has no request-scoped proxy contract in rc.4; the UI shows host-managed routing and does not store proxy addresses or change global networking.
 
 ## 13. Reliability, security posture, and known limits
 

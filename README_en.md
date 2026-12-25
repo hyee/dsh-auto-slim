@@ -31,6 +31,14 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 The installer recognizes `dsh.bundle` and adds the bundle layer. After install/upgrade, prefer HMR; if restart is required or behavior is unchanged, restart the target instance and **refresh the browser**. Editing source or packing alone never updates a running profile whose dependency points to another snapshot directory (as the local `F:\dsh` profile currently does). An unauthenticated request to `http://127.0.0.1:4080/` returning HTTP 401 is normal token protection.
 
+### Test configured models
+
+In **Settings → Delegation → Model availability check**, click **Test models**. It tests the configuration shown on the page, including unsaved edits, and reports results for the main model, enabled specialists and their fallbacks in the active preset, and enabled council routes. Inherited routes use the DSH default model, not the current conversation.
+
+For Dynamic Auto, model response and effort judgement are reported separately. The judge must return an effort supported by the target for a sample task; local fallback cannot make the judge pass. Local rules and targets without declared effort levels skip the judge request. Tests may incur provider usage, but send no conversation content, save no settings, and do not count toward session usage. You can cancel the test.
+
+Fixed models can set **temperature (0–2)** or leave it blank for the provider default. This applies to specialists and fallbacks, council seats, the independent synthesizer, and a fixed Auto Level judge. The test uses the selected temperature. **Proxy routing is managed by the host**: this DSH version supports host-wide HTTP/HTTPS proxies, not per-role or per-model proxies or SOCKS5.
+
 ### UI locations
 
 | Location | What it does |

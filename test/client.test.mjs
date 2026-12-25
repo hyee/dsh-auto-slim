@@ -212,6 +212,41 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.calls, 0)
 })
 
+test('model check tests unsaved settings and keeps judge failures separate', async t => {
+  const host = fixture(t)
+  host.render()
+  assert.equal(host.requests.length, 0)
+  host.change('Decision method', 'model')
+  const pending = host.click('Test models')
+  const [{ url, init, reply }] = host.requests
+  assert.equal(url, 'api/dsh-auto-slim/model-check')
+  assert.equal(init.method, 'POST')
+  const input = JSON.parse(init.body)
+  assert.deepEqual(input.auto, { judgeModel: 'model', timeoutMs: 5000 })
+  assert.deepEqual(input.targets[0], { id: 'main', route: 'inherit', effort: 'dynamic' })
+  const rows = input.targets.map(target => ({ id: target.id, modelCheck: { status: 'passed' },
+    ...(target.effort === 'dynamic' ? { judge: { status: 'failed', code: 'invalidJudgement' } } : {}),
+  }))
+  reply({ interrupted: false, rows })
+  await pending
+  host.render()
+  assert.equal(host.page().modelCheck.report.rows[0].judge.code, 'invalidJudgement')
+  assert.equal(host.page().dirty, true)
+  assert.deepEqual(host.writes, [])
+})
+
+test('cancelling model checks aborts the request and ignores late results', async t => {
+  const host = fixture(t)
+  host.render()
+  const pending = host.click('Test models')
+  host.render()
+  host.click('Cancel test')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  host.requests[0].fail({ error: 'busy' })
+  await pending
+  assert.equal(host.page().modelCheck.state, 'cancelled')
+})
+
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
   const seed = defaultConfig()
   const freeze = value => {
@@ -957,6 +992,11 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   host.change('Model', 'missing')
   assert.equal(host.page().issues[0].reason, 'missing')
   host.change('Model', 'a')
+  host.find('input', 'Judge model · Temperature').onChange({ target: { value: '3' } })
+  host.render()
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.find('input', 'Judge model · Temperature').onChange({ target: { value: '0' } })
+  host.render()
   host.change('If judging fails', 'default')
   for (const invalid of ['99', '60001', '500.5', '']) {
     host.change('Timeout (ms)', invalid)
@@ -966,7 +1006,7 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   await host.click('Save changes')
   assert.equal(host.page().config.mainEffort, 'dynamic')
   assert.ok(host.writes[0].ops.every(op => op.path[0] !== 'mainEffort'), 'implicit defaults should not create overrides')
-  assert.deepEqual(host.snapshot.value.auto, { mode: 'model', judgeModel: { provider: 'p', model: 'a' }, timeoutMs: 60000, failure: 'default' })
+  assert.deepEqual(host.snapshot.value.auto, { mode: 'model', judgeModel: { provider: 'p', model: 'a', temperature: 0 }, timeoutMs: 60000, failure: 'default' })
   host.render()
   host.change('Main model effort', 'auto')
   host.expand(0)
