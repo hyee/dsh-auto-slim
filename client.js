@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
       helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs} 即 30 秒）。仅影响下一场；超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} or 30 s). Next meeting only; a timeout never stops active seats.`],
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
+      helpIndependentSynthesis: ['默认方式。由独立合成器汇总全部席位意见，不调用主模型；切换到主模型合成时会保留此处的设置。', 'Default. The independent synthesizer combines the seat replies without calling the main model; main-model synthesis keeps these settings.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
       helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob 查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
@@ -195,7 +196,7 @@ window.__ModuleLoader__.load({
       meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件，不使用 MCP。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and no MCP.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob 查找并核对引用来源。勾选后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools to find and check cited sources. Check below for the main model to review original replies and decide instead. Saved settings are kept.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob 查找并核对引用来源。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools to find and check cited sources. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
       synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。合成器不能运行 Shell 命令或测试、写入文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. The synthesizer cannot run shell commands or tests, write files, use MCP or LSP, or call agent tools (including messaging and delegation). A citation check does not show that a command or test ran.'],
       synthesisReset: ['此强度只用于主模型合成，合成后恢复原档位。', 'The previous level is restored after synthesis.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
@@ -259,7 +260,9 @@ window.__ModuleLoader__.load({
       modelCheckHelp: ['测试主模型、当前方案启用的专家、已配置的备选模型，以及启用的议会席位与合成器。包含未保存改动，不写入设置。', 'Checks the main model, enabled specialists, configured fallbacks in the active preset, and enabled council routes. Includes unsaved edits without saving them.'],
       modelCheckCostShort: ['测试当前草稿，可能产生供应商用量。', 'Tests the current draft and may incur provider usage.'],
       settingsGuide: ['说明与模型选择', 'Guidance and model selection'], settingsHelp: ['使用提示', 'Help'],
-      roleAdvanced: ['备选、提示词与工具权限', 'Fallbacks, prompts and tool permissions'],
+      advanced: ['高级与工具', 'Advanced tools'], helpAdvanced: ['可信只读服务、模型可用性检测与旧配置导入预览。', 'Trusted read-only services, model availability checks and the legacy settings preview.'],
+      roleFallbacks: ['备选与重试', 'Fallbacks and retries'], helpRoleFallbacks: ['配置失败后可尝试的备选模型、顺序与重试规则。', 'Fallback routes, order and retry rules when a call cannot continue.'],
+      independentSynthesis: ['独立合成器', 'Independent synthesizer'],
       helpSettingsGuide: ['查看范围、策略差异与各角色的模型选择原则。', 'Read the scope, strategy differences and model priorities for each role.'],
       helpRoleAdvanced: ['展开备选路由、附加提示词和外部工具权限。', 'Expand fallback routes, additional instructions and external tool permissions.'],
       modelCheckCost: ['每项配置最多两次模型可用性采样，启用模型选档时还可能额外测试判断模型。请求可能产生用量，不使用会话内容或会话覆盖。', 'Up to two availability probes per configuration, plus a judge probe when model-based tier selection is enabled. Requests may incur usage and do not use conversation content or overrides.'],
@@ -415,7 +418,6 @@ window.__ModuleLoader__.load({
 .das .council-wait{display:inline-grid;grid-template-columns:max-content 6rem;align-items:center;gap:8px;flex:none}.das .council-wait span{white-space:nowrap}.das .council-wait input{margin-top:0}.das .council-admission-wait{grid-template-columns:max-content 7.5rem}
 .das .request-fields{align-items:end;grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,1fr))}.das .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
 .das .proxy-field{font-size:12px;color:var(--muted)}.das .proxy-status{display:flex;align-items:center;min-height:34px;margin-top:4px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--base);font-size:13px}
-@container (min-width:600px){.das .judge-fields{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .das .model-check-table-wrap{overflow:auto;max-block-size:22rem;border:1px solid var(--line);border-radius:10px}
 .das .model-check-table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:27rem;font-size:12px}
 .das .model-check-table :is(th,td){padding:7px 8px;text-align:start;vertical-align:top;border-bottom:1px solid var(--line)}
@@ -429,6 +431,105 @@ window.__ModuleLoader__.load({
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
+/* Settings use the host's flat card material and stay readable in the ~564px options column. */
+.das.settings.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding-block:8px}
+.das.settings .panel{background:var(--dsw-alias-settings-card-fill,var(--base));background-image:none;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--line));border-radius:var(--dsw-radius-xl,16px);padding:12px 14px}
+.das.settings .panel.stack{gap:10px}
+.das.settings .stack{gap:8px}
+.das.settings .lead{background-image:none}
+.das.settings h2{font-size:16px;line-height:24px;font-weight:500}
+.das.settings h3{font-size:14px;line-height:22px;font-weight:500}
+.das.settings small,.das.settings .note,.das.settings label{font-size:12px;line-height:18px;color:var(--muted)}
+.das.settings .overview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px 14px}
+.das.settings .overview-head>div{flex:1 1 180px;min-width:0}
+.das.settings .overview-head .switch{flex:none;min-height:28px;padding:2px 0 2px 4px;font-size:12px;line-height:18px;gap:8px}
+.das.settings .overview-summary{display:block;margin-top:1px;color:var(--muted)}
+.das.settings .delegation-controls{gap:6px 14px;align-items:center}
+.das.settings .overview-hint{font-size:12px;line-height:18px;color:var(--muted)}
+.das.settings .effort-settings{border-top:.5px solid var(--line);padding-top:9px;margin-top:2px;gap:6px}
+.das.settings .effort-settings>label{font-size:12px}
+.das.settings .auto-settings{border-top:.5px solid var(--line);padding-top:8px;margin-top:2px}
+.das.settings .auto-settings[open]>summary{margin-bottom:8px}
+.das.settings .guide-details{border-top:.5px solid var(--line);padding-top:8px}
+.das.settings .guide{display:grid;gap:4px;padding-inline-start:10px;border-inline-start:1.5px solid var(--line)}
+.das.settings :where(input:not([type=checkbox]):not([type=radio]),select){height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4,var(--line));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-1,var(--base));font-size:14px;line-height:22px}
+.das.settings textarea{margin-top:4px;min-height:76px;padding:6px 10px;border:.5px solid var(--dsw-alias-border-l4,var(--line));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-1,var(--base));font-size:13px;line-height:1.55}
+.das.settings textarea:not(.prompt){font-family:ui-monospace,monospace;font-size:12px;line-height:1.6}
+.das.settings :where(button:not(.switch):not(.role-toggle)){min-height:34px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l3,var(--line));border-radius:var(--dsw-radius-md,8px);background:transparent;font-size:13px;line-height:20px}
+.das.settings button.quiet{border-color:transparent;background:transparent}
+.das.settings button.primary{min-height:36px;padding-inline:14px;background:var(--dsw-alias-button-primary-fill,var(--accent));border-color:transparent;color:var(--dsw-alias-label-primary-foreground,white);font-size:14px;line-height:22px}
+.das.settings .switch{min-height:30px;padding:3px 2px;font-size:13px;line-height:20px}
+.das.settings .switch i{width:36px;height:20px;padding:2px;border-radius:10px}
+.das.settings .switch i:after{width:16px;height:16px}
+.das.settings .switch[aria-checked=true] i:after{transform:translateX(16px)}
+.das.settings button:not(:disabled):hover,.das.settings summary:hover{box-shadow:none}
+.das.settings :where(button:not(.switch):not(.role-toggle):not(:disabled):hover,.switch:not(:disabled):hover,.role-toggle:hover){background:var(--dsw-alias-interactive-bg-hover,var(--soft))}
+.das.settings button.danger:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover-danger,var(--dsw-alias-interactive-bg-hover,var(--soft)))}
+.das.settings button.primary:not(:disabled):hover{background:var(--dsw-alias-button-primary-hover,var(--accent))}
+.das.settings input[type=checkbox],.das.settings input[type=radio]{min-height:0;padding:0;margin:0;accent-color:var(--accent)}
+.das.settings .check{min-height:32px;font-size:13px;line-height:20px}
+.das.settings details>summary{position:relative;list-style:none;padding:5px 22px 5px 0;font-size:13px;font-weight:500;line-height:20px;cursor:pointer}
+.das.settings details>summary::-webkit-details-marker{display:none}
+.das.settings details>summary::after{content:'';position:absolute;top:14px;right:5px;width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s}
+.das.settings details[open]>summary::after{transform:rotate(225deg)}
+.das.settings details[open]>summary{margin-bottom:8px}
+.das.settings details.panel>summary{padding-top:4px;padding-bottom:4px;font-size:14px;line-height:22px;font-weight:500}
+.das.settings summary .caption{display:block;margin:2px 0 0;font-size:12px;font-weight:400;line-height:18px}
+.das.settings .subsection,.das.settings .role-advanced{border-top:.5px solid var(--line);padding-top:8px}
+.das.settings .role+.role{border-top:.5px solid var(--line)}
+.das.settings .role-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;padding:2px 0}
+.das.settings .role-toggle{display:grid;grid-template-columns:minmax(4.5rem,auto) minmax(0,1fr) 8px;gap:10px;align-items:center;width:100%;min-height:38px;padding:3px 4px;border:0;border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font:inherit;text-align:start}
+.das.settings .role-name{font-size:14px;line-height:22px;font-weight:500;white-space:nowrap}
+.das.settings .role-notes{display:grid;gap:1px;min-width:0}
+.das.settings .role-notes .role-route{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;color:var(--muted)}
+.das.settings .role-notes .error{font-size:12px;line-height:18px;white-space:normal}
+.das.settings .role-toggle .chevron{display:block;justify-self:end;width:7px;height:7px;margin-inline-end:4px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform .15s}
+.das.settings .role-toggle[aria-expanded=true] .chevron{transform:rotate(45deg)}
+.das.settings .role.is-off .role-name,.das.settings .role.is-off .role-notes{color:var(--muted)}
+.das.settings .role .body{padding:6px 4px 12px;border-top:.5px solid var(--line);gap:8px}
+.das.settings .role .role-purpose{padding:0;font-size:12px;line-height:18px}
+.das.settings .role .role-advanced>summary{font-size:13px;line-height:20px;padding-top:4px;padding-bottom:4px}
+.das.settings .role .role-advanced[open]>summary{margin-bottom:6px}
+.das.settings .role-advanced>div{gap:8px}
+.das.settings .preset-select{flex:1 1 11rem;max-width:15rem}
+.das.settings .preset-controls{gap:6px 8px;align-items:center}
+.das.settings .preset-controls button{flex:none}
+.das.settings .synthesis-mode{margin:0;padding:0;border:0;min-width:0}
+.das.settings .synthesis-mode legend{padding:0;margin-bottom:3px;font-size:12px;line-height:18px;color:var(--muted)}
+.das.settings .synthesis-choices{display:flex;flex-wrap:wrap;gap:6px}
+.das.settings .choice{display:flex;align-items:center;gap:6px;min-height:32px;padding:3px 10px;border:.5px solid var(--line);border-radius:var(--dsw-radius-md,8px);background:var(--base);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer}
+.das.settings .choice:has(input:checked){border-color:var(--accent);background:var(--soft)}
+.das.settings .choice:has(input:disabled){opacity:.54;cursor:not-allowed}
+.das.settings .choice input{width:15px;height:15px}
+.das.settings .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.das.settings .advanced-body{gap:12px}
+.das.settings .advanced-body>.advanced-block,.das.settings .advanced-body>.settings-subsection,.das.settings .advanced-body>.panel{border-top:.5px solid var(--line);padding-top:10px}
+.das.settings .advanced-body>:first-child{border-top:0;padding-top:0}
+.das.settings .model-check{gap:8px}
+.das.settings .model-check .row{flex-wrap:wrap}
+.das.settings .model-check-table-wrap{border:.5px solid var(--line);border-radius:var(--dsw-radius-md,8px)}
+.das.settings footer{gap:6px;padding:8px 0 0;border-top:.5px solid var(--line)}
+.das.settings .settings-help-access summary{font-size:12px;line-height:18px;font-weight:400}
+@container (max-width:540px){
+  .das.settings .model-check-table-wrap{max-block-size:none}
+  .das.settings .model-check-table{display:block;min-width:0}
+  .das.settings .model-check-table colgroup{display:none}
+  .das.settings .model-check-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .das.settings .model-check-table tbody,.das.settings .model-check-table tr{display:block}
+  .das.settings .model-check-table tr{padding:7px 0;border-bottom:.5px solid var(--line)}
+  .das.settings .model-check-table tr:last-child{border-bottom:0}
+  .das.settings .model-check-table th,.das.settings .model-check-table td{display:block;width:auto;padding:2px 9px;border:0;text-align:start}
+  .das.settings .model-check-table td[data-label]::before{content:attr(data-label) ' · ';color:var(--muted);font-weight:500}
+  .das.settings .model-check-table .model-check-latency{text-align:start}
+  .das.settings .model-check-table .model-check-row-head{padding-bottom:3px;font-size:13px;font-weight:500}
+  .das.settings .model-check-table .model-check-row-head::before{content:none}
+}
+@container (max-width:480px){
+  .das.settings .panel{padding-inline:12px}
+  .das.settings .grid,.das.settings .judge-fields{grid-template-columns:minmax(0,1fr)}
+  .das.settings .delegation-strategy{flex-basis:100%;max-width:none}
+}
+@media(prefers-reduced-motion:reduce){.das.settings details>summary::after,.das.settings .role-toggle .chevron{transition:none}}
 .das.progress{box-sizing:border-box;flex:none;width:calc(100% - 2 * var(--dsh-composer-side-clearance,12px) - 4 * var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,900px) - 4 * var(--dsh-composer-dock-inset,8px));margin-inline:auto;padding:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu,var(--base));box-shadow:var(--dsw-elevation-panel,0 0 0 1px var(--line));backdrop-filter:var(--dsw-menu-backdrop-filter,none);font-size:13px;line-height:1.5}
 .das.progress details>summary{display:flex;align-items:center;gap:9px;list-style:none;margin:0;padding:8px 12px;border-radius:inherit}.das.progress summary::-webkit-details-marker{display:none}.das.progress summary:after{content:'';width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 2px 4px 0;flex:none}.das.progress details[open]>summary:after{transform:rotate(225deg);margin-bottom:-4px}
 .das.progress strong{font-weight:550}.das.progress summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.das.progress summary:hover{color:var(--accent)}.das.progress ul{list-style:none;margin:0 12px;padding:3px 0 6px;border-top:1px solid var(--line);max-height:min(160px,24dvh);overflow-y:auto;overscroll-behavior:contain}.das.progress li{padding:4px 0}.das.progress [data-stage=running]{color:var(--accent)}
@@ -1021,7 +1122,7 @@ window.__ModuleLoader__.load({
     function Preview({ t }) {
       const [summary, setSummary] = React.useState()
       const input = React.useRef(null)
-      return h('details', { className: 'panel' }, h('summary', describe(t('helpPreview')), t('preview'), caption(t('previewScope'))),
+      return h('details', { className: 'settings-subsection' }, h('summary', describe(t('helpPreview')), t('preview'), caption(t('previewScope'))),
         h('div', { className: 'stack' }, h('label', null, t('paste'), h('textarea', {
           ...describe(t('helpPaste')), ref: input, rows: 3, spellCheck: false, autoComplete: 'off', onChange: () => setSummary(undefined),
         })), button(t('inspect'), () => {
@@ -1048,9 +1149,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'stack' },
         h('div', { className: 'row preset-controls' },
           select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false,
-            { labelClass: 'preset-select', ...describe(t('helpScheme')) }),
+            { labelClass: 'preset-select', ...describe(`${t('helpScheme')} ${t('presetScope')}`) }),
           button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
-        note(t('presetScope')),
         scheme.id !== 'default' && row(h('label', { className: 'grow' }, t('name'), h('input', {
           ...describe(t('helpName')), value: scheme.name, onChange: e => editScheme(['name'], e.target.value),
         })), deleting && button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))),
@@ -1143,33 +1243,46 @@ window.__ModuleLoader__.load({
       const example = helpFor(t, role)
       const write = role === 'designer' || role === 'fixer'
       const all = a.externalTools === 'all'
-      return h('div', { className: 'role' },
-        row(button(h(React.Fragment, null, h('span', { className: 'badge', 'aria-hidden': true }, role.slice(0, 2).toUpperCase()),
-          h('span', null, h('strong', null, t(role)), ' ', h('span', { className: 'meta' }, role),
-            h('small', null, summary, !!a.fallbacks.length && ` · ${t('fallback')} ${a.fallbacks.length}`),
-            h('small', { className: 'role-purpose' }, purpose),
-            issue && h('small', { className: 'error' }, issue.i ? `${t('fallback')} ${issue.i} · ` : '', t(issue.reason)))),
-        expand, { className: 'grow quiet reveal', 'aria-expanded': expanded, ...describe(example) }),
-        toggle(`${t(role)} · ${role}`, a.enabled, () => update(['enabled'], enabled => !enabled), false, t('helpRole'))),
+      const roleDetails = () => [
+        h('details', { className: 'role-advanced', open: issue && issue.i > 0 ? true : undefined },
+        h('summary', describe(t('helpRoleFallbacks')), t('roleFallbacks'), ` · ${a.fallbacks.length}/${cap}`),
+        h('div', { className: 'stack' },
+          h('div', { className: 'guide' }, note(role === 'librarian' ? t('librarianHelp') : example),
+            role === 'fixer' && note(t('fixerTests')), note(t(write ? 'roleWrite' : 'roleRead'))),
+          note(t('continueRoute')),
+          a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
+          button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(['fallbacks'], current => current.length < cap ?
+            [...current, { provider: '', model: '', effort: 'default' }] : current),
+          { disabled: a.fallbacks.length >= cap, ...describe(t(a.fallbacks.length >= cap ? 'helpAtLimit' : 'helpAdd')) }),
+          h('div', { className: 'guide' }, note(t('retryRoute')), note(t(write ? 'retryWrite' : 'retryRead'))))),
+        h('details', { className: 'role-advanced', open: issue && issue.reason === 'promptLimit' ? true : undefined },
+        h('summary', describe(t('helpPrompt')), t('prompt')),
+        h(Prompt, { t, context: role, value: a.prompt, update })),
+        h('details', { className: 'role-advanced' },
+        h('summary', describe(t('helpTools')), t('tools')),
+        h('div', { className: 'stack' },
+          select(t('tools'), all ? 'all' : 'selected', [['all', t('all'), t(write ? 'helpWriteTools' : 'helpAll')],
+            ['selected', t('selected'), t(write ? 'helpWriteTools' : 'helpSelected')]],
+            mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, describe(t(write ? 'helpWriteTools' : 'helpTools'))),
+          note(t(write ? 'toolsWrite' : 'toolsRead')),
+          !all && ids(t, a.externalTools, value => update(['externalTools'], value), t(write ? 'helpWriteTools' : 'helpIds'))))]
+      return h('div', { className: `role${a.enabled ? '' : ' is-off'}${expanded ? ' is-open' : ''}` },
+        h('div', { className: 'role-head' },
+          h('button', {
+            type: 'button', className: 'role-toggle', 'aria-expanded': expanded, onClick: expand,
+            ...describe(`${purpose} ${example}`),
+          },
+          h('span', { className: 'role-name' }, t(role)),
+          h('span', { className: 'role-notes' },
+            h('small', { className: 'role-route' }, summary, !!a.fallbacks.length && ` · ${t('fallback')} ${a.fallbacks.length}`),
+            issue && h('small', { className: 'error' }, issue.i ? `${t('fallback')} ${issue.i} · ` : '', t(issue.reason))),
+          h('span', { className: 'chevron', 'aria-hidden': true })),
+          toggle(`${t(role)} · ${role}`, a.enabled, () => update(['enabled'], enabled => !enabled), false, t('helpRole'))),
         expanded && h('div', { className: 'stack body' },
+          h('p', { className: 'role-purpose' }, purpose),
           h(Route, { t, catalog, a, context: role, update, hidePrompt: true }),
-          h('details', { className: 'role-advanced subsection', open: issue && (issue.i > 0 || issue.reason === 'promptLimit') ? true : undefined },
-            h('summary', describe(t('helpRoleAdvanced')), t('roleAdvanced')),
-            h('div', { className: 'stack' },
-              h('div', { className: 'guide' }, note(role === 'librarian' ? t('librarianHelp') : example),
-                role === 'fixer' && note(t('fixerTests')), note(t(write ? 'roleWrite' : 'roleRead'))),
-              note(t('continueRoute')),
-              a.fallbacks.map((_, index) => h(Route, { key: index, t, catalog, a, index, update })),
-              button(`${t('add')} · ${a.fallbacks.length}/${cap}`, () => update(['fallbacks'], current => current.length < cap ?
-                [...current, { provider: '', model: '', effort: 'default' }] : current),
-              { disabled: a.fallbacks.length >= cap, ...describe(t(a.fallbacks.length >= cap ? 'helpAtLimit' : 'helpAdd')) }),
-              h('div', { className: 'guide' }, note(t('retryRoute')), note(t(write ? 'retryWrite' : 'retryRead'))),
-              h(Prompt, { t, context: role, value: a.prompt, update }),
-              select(t('tools'), all ? 'all' : 'selected', [['all', t('all'), t(write ? 'helpWriteTools' : 'helpAll')],
-                ['selected', t('selected'), t(write ? 'helpWriteTools' : 'helpSelected')]],
-                mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, describe(t(write ? 'helpWriteTools' : 'helpTools'))),
-              note(t(write ? 'toolsWrite' : 'toolsRead')),
-              !all && ids(t, a.externalTools, value => update(['externalTools'], value), t(write ? 'helpWriteTools' : 'helpIds'))))))
+          ...roleDetails())
+      )
     }
 
     function inputNumber(text) {
@@ -1184,14 +1297,13 @@ window.__ModuleLoader__.load({
       const group = fixed && providerOf(catalog, judge)
       const set = (field, value) => edit(['auto', field], value)
       const cardHint = t(auto.mode === 'model' ? 'helpTaskCard' : 'helpLocalCard')
-      return h('div', { className: 'panel stack' },
+      return h('div', { className: 'effort-settings stack' },
         select(t('mainEffort'), mainEffort, [
           ['follow', t('unchanged'), t('helpHost')], ['default', t('default'), t('helpDefault')],
           ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
         ], value => edit(['mainEffort'], value), false, { onFocus: load, ...describe(t('helpMainEffort')) }),
-        note(t('manualHint')),
         catalog.status === 'ready' && !catalog.levels.length && note(t('noManual')),
-        h('details', { className: 'subsection auto-settings' }, h('summary', describe(t('helpAutomation')), t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge'),
+        h('details', { className: 'auto-settings' }, h('summary', describe(t('helpAutomation')), t('automation'), ' · ', t(auto.mode === 'local' ? 'local' : 'judge'),
           caption(t(auto.mode === 'local' ? 'autoLocal' : 'autoModel'))),
           h('div', { className: 'stack' }, note(t('autoHint')),
             select(t('source'), auto.mode, [['local', t('local'), t('helpLocal')], ['model', t('judge'), t('helpAutomation')]],
@@ -1259,10 +1371,19 @@ window.__ModuleLoader__.load({
             }),
             h('div', { className: 'subsection' }, note(t('meetingMode')),
               h('div', { className: 'row council-synthesis-controls' },
-                h('label', { className: 'check' }, h('input', {
-                  type: 'checkbox', checked: useMain, 'aria-label': t('useMain'), ...describe(disabledHint || help('helpUseMain', 'meetingResult')),
-                  onChange: e => edit(['council', 'useMain'], e.target.checked),
-                }), t('useMain')),
+                h('fieldset', { className: 'synthesis-mode' },
+                  h('legend', null, t('synthesis')),
+                  h('div', { className: 'synthesis-choices' },
+                    h('label', { className: 'choice' }, h('input', {
+                      type: 'radio', name: 'das-council-synthesis', value: 'independent', checked: !useMain, disabled: !enabled,
+                      'aria-label': t('independentSynthesis'), ...describe(disabledHint || t('helpIndependentSynthesis')),
+                      onChange: () => edit(['council', 'useMain'], false),
+                    }), t('independentSynthesis')),
+                    h('label', { className: 'choice' }, h('input', {
+                      type: 'radio', name: 'das-council-synthesis', value: 'main', checked: useMain, disabled: !enabled,
+                      'aria-label': t('useMain'), ...describe(disabledHint || help('helpUseMain', 'meetingResult')),
+                      onChange: () => edit(['council', 'useMain'], true),
+                    }), t('useMain')))),
                 h('label', { className: 'council-wait' }, h('span', null, t('councilWait')), h('input', {
                   type: 'number', min: 1, max: councilWaitMinutes, step: 1,
                   'aria-label': t('councilWait'), ...describe(disabledHint || t('councilWaitHelp')),
@@ -1323,9 +1444,13 @@ window.__ModuleLoader__.load({
       const status = running ? t('modelCheckRunning') : check?.state === 'cancelled' ? t('modelCheckCancelled')
         : check?.state === 'busy' ? t('modelCheckBusy') : check?.state === 'failed' ? t('modelCheckFailed')
           : report && fill(t('modelCheckSummary'), count('passed'), count('failed'), count('skipped'))
-      return h('div', { className: 'panel stack model-check', 'aria-label': t('modelCheckTitle') },
+      const columns = ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckJudge', 'modelCheckLatency']
+      return h('div', { className: 'advanced-block stack model-check', 'aria-label': t('modelCheckTitle') },
         row(h('h3', { className: 'grow' }, t('modelCheckTitle')),
           status && h('small', { role: 'status' }, status),
+          button(t('refresh'), actions.load, {
+            className: 'quiet', disabled: !page.writable || page.saving || page.conflict, ...describe(t('helpRefresh')),
+          }),
           running ? button(t('modelCheckCancel'), actions.cancelModelCheck) : button(t('modelCheckStart'), () => actions.checkModels(page), {
             disabled: !page.writable || page.saving || page.conflict || page.issues.some(issue => ['timeoutError', 'temperatureError'].includes(issue.reason)),
             ...describe(t('modelCheckHelp')),
@@ -1338,16 +1463,31 @@ window.__ModuleLoader__.load({
         report && h('div', { className: 'model-check-table-wrap', role: 'region', tabIndex: 0, 'aria-label': t('modelCheckTitle') },
           h('table', { className: 'model-check-table', 'aria-label': t('modelCheckTitle') },
             h('colgroup', null, [17, 25, 15, 25, 18].map((width, i) => h('col', { key: i, style: { width: `${width}%` } }))),
-            h('thead', null, h('tr', null, ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckJudge', 'modelCheckLatency'].map(key =>
+            h('thead', null, h('tr', null, columns.map(key =>
               h('th', { key, scope: 'col', ...(key === 'modelCheckLatency' && { className: 'model-check-latency',
                 title: t('modelCheckLatencyHint'), ...describe(t('modelCheckLatencyHint')) }) }, t(key))))),
             h('tbody', null, report.rows.map(item => h('tr', { key: item.id },
-              h('th', { scope: 'row' }, checkLabel(item.id)),
-              h('td', null, routeLines(item) || '—'),
-              h('td', null, result(item.modelCheck)),
-              h('td', null, result(item.judge, true)),
-              h('td', { className: 'model-check-latency' }, latency(item.modelCheck))))))),
+              h('th', { scope: 'row', className: 'model-check-row-head' }, checkLabel(item.id)),
+              h('td', { 'data-label': t('model') }, routeLines(item) || '—'),
+              h('td', { 'data-label': t('modelCheckModel') }, result(item.modelCheck)),
+              h('td', { 'data-label': t('modelCheckJudge') }, result(item.judge, true)),
+              h('td', { className: 'model-check-latency', 'data-label': t('modelCheckLatency') }, latency(item.modelCheck))))))),
       )
+    }
+    function Advanced({ t, page, actions, edit }) {
+      const { config, writable, saving, conflict } = page
+      const locked = !writable || saving || conflict
+      const trusted = config.externalToolPolicies.length
+      return h('details', { className: 'panel advanced-settings' },
+        h('summary', describe(t('helpAdvanced')), t('advanced'),
+          caption(`${t('policy')} ${trusted} · ${t('modelCheckTitle')} · ${t('preview')}`)),
+        h('div', { className: 'stack advanced-body' },
+          h(ModelCheck, { t, page, actions }),
+          h('details', { className: 'settings-subsection' },
+            h('summary', describe(t('helpPolicy')), t('policy'), caption(t('policyScope'))),
+            h('fieldset', { className: 'stack', disabled: locked }, note(t('policyHelp')),
+              ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
+          h(Preview, { t })))
     }
     function Delegation({ t, page, actions, hint }) {
       const [open, setOpen] = React.useState(null)
@@ -1376,39 +1516,40 @@ window.__ModuleLoader__.load({
         [issue.scheme && title(issue.scheme, t), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
       const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? 'dirty' : notice
       const saveHint = saving ? 'saving' : !writable ? 'readonly' : conflict ? 'conflict' : issue ? 'helpSaveInvalid' : dirty ? 'helpSave' : 'helpSaveClean'
+      const mainLabel = mainEffort === 'follow' ? t('unchanged') : mainEffort === 'default' ? t('default') : mainEffort === 'dynamic' ? t('dynamic') : effortLabel(t, mainEffort, catalog.levels.find(level => level.id === mainEffort)?.name)
+      const overview = config.enabled
+        ? `${t(config.delegationStrategy)} · ${mainLabel}${mainEffort === 'dynamic' ? ` · Auto: ${t(auto.mode === 'local' ? 'local' : 'judge')}` : ''}`
+        : t('off')
+      const locked = !writable || saving || conflict
       return h(React.Fragment, null,
-        h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
-          h('div', { className: 'panel stack lead' },
-            row(h('div', { className: 'grow' }, h('h2', null, t('nav')),
-              h('small', null, `${t(config.enabled ? config.delegationStrategy : 'off')} · ${t('roles')} ${enabledCount}/${roles.length}`)),
-              toggle(t('enabled'), config.enabled, () => edit(['enabled'], enabled => !enabled), false, t('helpEnabled'))),
+        h('fieldset', { className: 'stack', disabled: locked },
+          h('div', { className: 'panel stack lead overview-panel' },
+            h('div', { className: 'overview-head' },
+              h('div', null, h('h2', null, t('nav')), h('small', { className: 'overview-summary' }, overview)),
+              toggle(t('enabled'), config.enabled, () => edit(['enabled'], enabled => !enabled), true, t('helpEnabled'))),
             h('div', { className: 'row delegation-controls' },
               toggle(t('first'), config.specialistsFirst, () => edit(['specialistsFirst'], enabled => !enabled), true, t('helpFirst')),
               select(t('strategy'), config.delegationStrategy, strategies.map(k => [k, t(k), helpFor(t, k)]),
                 value => edit(['delegationStrategy'], value), false, { labelClass: 'delegation-strategy', ...describe(t('helpStrategy')) })),
-            note(t(entryHint)),
-            h('details', { className: 'subsection' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
+            h('p', { className: 'note overview-hint' }, t(entryHint)),
+            h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
+            h('details', { className: 'guide-details' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
               h('div', { className: 'guide' }, h('small', { className: 'meta' }, `AUTO SLIM / r${page.revision}`), note(t('timing')),
+                note(t('dispatch')), note(t('manualHint')),
                 config.enabled && enabledCount > 0 && note(helpFor(t, config.delegationStrategy)), note(t('modelPriority')))))),
-        h(ModelCheck, { t, page, actions }),
-        h('fieldset', { className: 'stack', disabled: !writable || saving || conflict },
-          h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog })),
-        h('fieldset', { className: 'panel stack roles', disabled: !writable || saving || conflict, 'aria-label': t('roles') },
-          row(h('h3', { className: 'grow' }, t('roles'), ` · ${enabledCount}/${roles.length}`),
-            button(t('refresh'), actions.load, { className: 'quiet', ...describe(t('helpRefresh')) })),
+        h('fieldset', { className: 'panel stack roles', disabled: locked, 'aria-label': t('roles') },
+          h('h3', null, t('roles'), ` · ${enabledCount}/${roles.length}`),
           h(Schemes, { key: scheme.id, t, scheme, config, edit, editScheme, editMany }),
-          note(t('dispatch')),
           catalog.status === 'loading' && note(t('catalogLoading')),
-          catalog.status === 'error' && h('p', { role: 'alert', className: 'error' }, t('catalogError')),
           catalog.status === 'ready' && !catalog.groups.length && note(t('empty')),
-          catalog.partial && note(t('partial')),
+          (catalog.status === 'error' || catalog.partial) && row(
+            h('p', { role: catalog.status === 'error' ? 'alert' : undefined, className: `${catalog.status === 'error' ? 'error' : 'note'} grow` },
+              t(catalog.status === 'error' ? 'catalogError' : 'partial')),
+            button(t('refresh'), actions.load, { className: 'quiet', disabled: locked, ...describe(t('helpRefresh')) })),
           roles.map(role => h(Role, { key: role, t, catalog, role, assignment: scheme.specialists[role], editScheme, issue: issues.find(item => item.scheme === scheme && item.role === role),
             expanded: open === role, expand: () => setOpen(open === role ? null : role) }))),
-        h('fieldset', { disabled: !writable || saving || conflict }, h(Council, { t, catalog, council, edit, editMany, issues, load: actions.ensureCatalog })),
-        h('details', { className: 'panel' }, h('summary', describe(t('helpPolicy')), t('policy'), caption(t('policyScope'))),
-          h('fieldset', { className: 'stack', disabled: !writable || saving || conflict }, note(t('policyHelp')),
-            ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
-        h(Preview, { t }),
+        h('fieldset', { disabled: locked }, h(Council, { t, catalog, council, edit, editMany, issues, load: actions.ensureCatalog })),
+        h(Advanced, { t, page, actions, edit }),
         h('footer', { className: 'stack', ref: measureFooter },
           h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, hidden: !hint, 'aria-hidden': true }, hint || t('helpIdle')),
           row(h('details', { className: 'settings-help-access' }, h('summary', describe(t('helpIdle')), t('settingsHelp')), note(t('helpIdle'))),

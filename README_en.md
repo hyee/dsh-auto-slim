@@ -33,7 +33,7 @@ The installer recognizes `dsh.bundle` and adds the bundle layer. After install/u
 
 ### Test configured models
 
-In **Settings → Delegation → Model availability check**, click **Test models**. It tests the configuration shown on the page, including unsaved edits, and reports results for the main model, enabled specialists and configured fallbacks in the active preset, and enabled council routes. Inherited routes use the DSH default model, not the current conversation.
+In **Settings → Delegation → Advanced tools → Model availability check**, click **Test models**. It tests the configuration shown on the page, including unsaved edits, and reports results for the main model, enabled specialists and configured fallbacks in the active preset, and enabled council routes. Inherited routes use the DSH default model, not the current conversation.
 
 The results table separates model responses from Auto Level judgement. Average latency uses up to two successful model responses for the same configuration and excludes judging; the table shows the sample count. The judge must return an effort supported by the target for a sample task; local fallback cannot make the judge pass. Local rules and targets without declared effort levels skip the judge request. Tests may incur provider usage, but send no conversation content, save no settings, and do not count toward session usage. You can cancel the test.
 
@@ -43,7 +43,7 @@ Fixed models can set **temperature (0–2)** or leave it blank for the provider 
 
 | Location | What it does |
 | --- | --- |
-| **Settings → Delegation (专家委派)** | Global defaults: master switch, specialists-first, strategy, main effort & Auto, role schemes, council, trusted read-only MCP. Click **Save changes** to apply to the next relevant operation; sent requests and active meetings are untouched, and revision conflicts refuse to overwrite. Sticky footer offers bilingual hover/focus help. |
+| **Settings → Delegation (专家委派)** | Global defaults: master switch, specialists-first, strategy, main effort & Auto, role schemes and council; trusted read-only MCP, model checks and the legacy preview live in **Advanced tools**. Click **Save changes** to apply to the next relevant operation; sent requests and active meetings are untouched, and revision conflicts refuse to overwrite. Sticky footer offers bilingual hover/focus help. |
 | **Model menu → Auto Slim** | Current session's `enabled` switch and `mainEffort` only; never writes global settings. Enabling sets Dynamic Auto. Persists through `storageDomain` when available, otherwise in process memory. |
 | **Delegation progress dock** | Read-only recent snapshot of task stages, attempts/fallbacks, and steer receipts. `running` needs real start evidence; a blank dock does not prove nothing started. |
 | **Conversation `Tokens` / `Token 用量` tab** | Token overview/groups, council drill-down, Auto Level stats, Auto Token overhead. Loads on open/session change, then manual **Refresh usage** only. |

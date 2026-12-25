@@ -149,7 +149,8 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       host.render()
     },
     useMain(checked) {
-      host.find('input', 'Synthesize with the main model').onChange({ target: { checked } })
+      host.find('input', checked ? 'Synthesize with the main model' : 'Independent synthesizer')
+        .onChange({ target: { checked: true } })
       host.render()
     },
   }
@@ -220,18 +221,20 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.page().notice, 'saved')
   assert.equal(host.page().dirty, false)
   assert.equal(host.calls, 0)
+  assert.equal(host.requests.length, 0, 'saving settings never starts a model check')
 })
 
-test('model check follows the Delegation card and tests unsaved settings', async t => {
+test('model check lives in Advanced tools and tests unsaved settings', async t => {
   const config = defaultConfig()
   config.schemes[0].specialists.explorer.fallbacks = [{ provider: 'p', model: 'b', effort: 'low', temperature: 0 }]
   config.schemes[0].specialists.oracle.enabled = false
   config.schemes[0].specialists.oracle.fallbacks = [{ provider: 'q', model: 'c', effort: 'default' }]
   const host = fixture(t, config)
   const view = host.render()
-  const parent = findNode(view, node => node.children?.some(child => hasClass(child, 'model-check')))
-  const index = parent.children.findIndex(child => hasClass(child, 'model-check'))
-  assert.ok(parent.children[index - 1]?.children?.some(child => hasClass(child, 'lead')))
+  const advanced = findNode(view, node => hasClass(node, 'advanced-tools') || hasClass(node, 'advanced-settings'))
+  assert.ok(advanced, 'model testing belongs to the Advanced tools disclosure')
+  assert.ok(findNode(advanced, node => hasClass(node, 'model-check')), 'model check stays available inside Advanced tools')
+  assert.doesNotMatch(readingView(view), /Test models|Cancel test/)
   assert.equal(host.requests.length, 0)
   host.change('Decision method', 'model')
   const pending = host.click('Test models')
@@ -277,6 +280,52 @@ test('cancelling model checks aborts the request and ignores late results', asyn
   host.requests[0].fail({ error: 'busy' })
   await pending
   assert.equal(host.page().modelCheck.state, 'cancelled')
+})
+
+test('settings put core controls first and keep diagnostics, policies and role details one disclosure away', t => {
+  const host = fixture(t)
+  const root = host.render('en')
+  const visible = readingView(root)
+  const order = ['Delegation', 'Active preset', 'Council', 'Advanced tools'].map(text => visible.indexOf(text))
+  assert.ok(order.every(index => index >= 0))
+  assert.deepEqual([...order].sort((a, b) => a - b), order)
+  assert.match(visible, /Balanced · Dynamic Auto · Auto: Local rules/)
+  assert.doesNotMatch(visible, /Test models|Paste redacted|Service IDs|Fallbacks and retries|Additional instructions/)
+
+  const advanced = findNode(root, node => hasClass(node, 'advanced-settings'))
+  assert.match(textOf(advanced.children[0]), /Trusted read-only services 0 · Model availability check · Preview legacy settings/)
+  assert.ok(findNode(advanced, node => hasClass(node, 'model-check')))
+  assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
+    && /Trusted read-only services/.test(textOf(node.children[0]))))
+  assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
+    && /Preview legacy settings/.test(textOf(node.children[0]))))
+
+  const overview = findNode(root, node => hasClass(node, 'overview-panel'))
+  assert.match(textOf(findNode(overview, node => hasClass(node, 'delegation-controls'))), /Prefer specialists.*Strategy/)
+  assert.ok(findNode(overview, node => hasClass(node, 'effort-settings')))
+  assert.equal(textOf(findNode(overview, node => hasClass(node, 'overview-summary'))),
+    'Balanced · Dynamic Auto · Auto: Local rules')
+  host.change('Main model effort', 'follow')
+  assert.equal(textOf(findNode(host.render('en'), node => hasClass(node, 'overview-summary'))),
+    'Balanced · Follow host (no override)')
+  host.change('Main model effort', 'dynamic')
+
+  host.expand(0)
+  const opened = host.render('en')
+  const role = findNode(opened, node => hasClass(node, 'role') && hasClass(node, 'is-open'))
+  const sections = descendants(role).filter(node => node.tag === 'details' && hasClass(node, 'role-advanced'))
+  assert.deepEqual(sections.map(node => textOf(node.children[0])),
+    ['Fallbacks and retries · 0/3', 'Additional instructions', 'External tools'])
+  assert.match(readingView(role), /Fast reading, code search and long context/)
+
+  const choices = descendants(opened).filter(node => node.tag === 'input' && node.type === 'radio')
+  assert.deepEqual(choices.map(node => node['aria-label']), ['Independent synthesizer', 'Synthesize with the main model'])
+  assert.ok(choices.every(node => node.name === 'das-council-synthesis'))
+  assert.equal(choices[1].checked, false)
+  host.useMain(true)
+  const after = descendants(host.render('en')).find(node => node.tag === 'input' && node['aria-label'] === 'Synthesize with the main model')
+  assert.equal(after.checked, true)
+  assert.equal(host.writes.length, 0)
 })
 
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
@@ -405,9 +454,12 @@ test('disabled delegation never promises an active specialist dispatcher; previe
   const host = fixture(t)
   host.render()
   host.click('Enable delegation')
-  const closed = readingView(host.render('zh'))
+  const closedNode = host.render('zh')
+  const closed = readingView(closedNode)
   assert.match(closed, /总开关已关闭.*已开始/)
-  assert.match(closed, /可信只读服务.*MCP.*旧配置导入预览.*不写入/)
+  assert.equal(textOf(findNode(closedNode, node => hasClass(node, 'overview-summary'))), '已停用')
+  assert.match(closed, /高级与工具.*可信只读服务 0.*模型可用性测试.*旧配置导入预览/)
+  assert.match(textOf(closedNode), /MCP.*旧配置导入预览.*不写入/)
   assert.doesNotMatch(closed, /主会话隐藏原生/)
   host.render()
   host.click('Enable delegation')
@@ -496,8 +548,10 @@ test('settings explain main effort, judge scope and failure choices; session con
 
 test('Auto helps users choose local rules or a judge and separates selection calls from card updates', t => {
   const host = fixture(t)
-  const closed = readingView(host.render('zh'))
-  assert.match(closed, /手动.*重新.*Auto/)
+  const root = host.render('zh')
+  const closed = readingView(root)
+  const guide = textOf(findNode(root, node => node.tag === 'details' && textOf(node.children[0]) === '说明与模型选择'))
+  assert.match(guide, /手动.*重新.*Auto/)
   assert.match(closed, /本地规则.*不.*判断模型/)
   host.render()
   host.change('Decision method', 'model')
@@ -616,22 +670,26 @@ function readingView(node) {
   return visible.map(readingView).join(' ')
 }
 
-test('collapsed settings show when the main session can delegate to each specialist, with deeper role guidance', t => {
+test('collapsed settings keep role rows compact while purpose and deeper guidance stay available', t => {
   const host = fixture(t)
-  for (const [lang, lead, purposes, details] of [
-    ['zh', /启用.*不会自动.*主会话.*编排/, [/定位.*代码/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/, /截图.*图表.*PDF/, /官方.*版本.*引用/],
+  for (const [lang, lead, guideTitle, purposes, details] of [
+    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/, /截图.*图表.*PDF/, /官方.*版本.*引用/],
       [/调用.*文件/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/]],
-    ['en', /Enabling.*does not.*main session.*orchestrator/i, [/locate.*code/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i],
+    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i],
       [/calls.*files/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i]],
   ]) {
     const section = host.render(lang)
-    assert.match(readingView(section), lead)
+    const visible = readingView(section)
+    const guide = textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === guideTitle))
+    assert.doesNotMatch(visible, lead)
+    assert.match(guide, lead)
     const rows = descendants(section).filter(item => item['aria-expanded'] === false)
-    const roles = descendants(section).filter(item => item.className === 'role')
+    const roles = descendants(section).filter(item => hasClass(item, 'role'))
     assert.equal(rows.length, 6)
     for (const [i, row] of rows.entries()) {
-      assert.match(readingView(roles[i]), purposes[i])
+      assert.match(row['aria-description'], purposes[i])
       assert.match(row['aria-description'], details[i])
+      assert.doesNotMatch(readingView(roles[i]), purposes[i])
       const target = { closest: () => target, getAttribute: key => row[key] }
       section.onPointerOver({ target })
       host.render(lang)
@@ -729,12 +787,15 @@ test('settings explain role model priorities and Fixer test ownership in both la
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
     for (const pattern of roles) assert.match(guide, pattern)
-    assert.match(visible, lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
-    assert.match(visible, lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
+    const rows = descendants(section).filter(item => item['aria-expanded'] === false)
+    assert.match(rows[0]['aria-description'], lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
+    assert.match(rows[4]['aria-description'], lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
     host.expand(3)
-    const expanded = textOf(host.render(lang))
+    const opened = host.render(lang)
+    const expanded = textOf(opened)
     assert.match(expanded, fixerDetail)
-    host.expand(3)
+    descendants(opened).find(item => item['aria-expanded'] === true).onClick()
+    host.render(lang)
   }
   assert.equal(host.writes.length, 0)
 })
@@ -806,10 +867,13 @@ test('settings describe read-only council seats and explain why independent cont
   for (const id of ['alpha', 'beta', 'gamma', 'delta', 'epsilon']) {
     assert.match(host.find('button', `Read-only seat · ${id}`)['aria-description'], /read-only.*2.*5/i)
   }
-  const checkbox = host.find('input', 'Synthesize with the main model')
-  assert.match(checkbox['aria-description'], /main model.*independent.*keep/i)
-  assert.match(checkbox['aria-description'], /delegat.*check/i)
-  checkbox.onChange({ target: { checked: true } })
+  const mainMode = host.find('input', 'Synthesize with the main model')
+  const independent = host.find('input', 'Independent synthesizer')
+  assert.equal(independent.checked, true)
+  assert.match(independent['aria-description'], /without calling the main model/i)
+  assert.match(mainMode['aria-description'], /main model.*independent.*keep/i)
+  assert.match(mainMode['aria-description'], /delegat.*check/i)
+  mainMode.onChange({ target: { checked: true } })
   const english = textOf(host.render())
   assert.match(english, /available.*permission.*fixer.*oracle.*designer/i)
   assert.match(english, /main model.*review.*evidence.*decid/i)
@@ -980,6 +1044,11 @@ test('model directory retry and host reset reject stale responses, including pen
   host.render()
   await setImmediate()
   assert.equal(host.page().catalog.status, 'error')
+  const failedView = host.render()
+  const alert = findNode(failedView, node => node.role === 'alert' && /Could not load models/.test(textOf(node)))
+  const alertRow = findNode(failedView, node => hasClass(node, 'row') && node.children.includes(alert))
+  assert.ok(findNode(alertRow, node => node.tag === 'button' && textOf(node) === 'Refresh models'),
+    'a failed catalog keeps a retry button beside the error')
   host.catalog = async () => catalog
   await host.click('Refresh models')
   assert.equal(host.page().issues[0].reason, 'missing')
@@ -1160,8 +1229,9 @@ test('main synthesis can choose its own effort and keeps hidden independent data
   host.useMain(true)
   assert.throws(() => host.find('fieldset', 'Independent synthesizer'), /missing fieldset/)
   assert.throws(() => host.find('textarea', 'Independent synthesizer · Additional instructions'), /missing textarea/)
-  const [synthesize, wait] = host.group('council-synthesis-controls')
-  assert.equal(synthesize.children[0], host.find('input', 'Synthesize with the main model'))
+  const [mode, wait] = host.group('council-synthesis-controls')
+  assert.equal(mode.tag, 'fieldset')
+  assert.equal(findNode(mode, node => node.tag === 'input' && node['aria-label'] === 'Synthesize with the main model').checked, true)
   assert.equal(wait.className, 'council-wait')
   assert.equal(wait.children[0].tag, 'span')
   assert.equal(textOf(wait.children[0]), 'Maximum wait (min)')
@@ -3510,6 +3580,47 @@ function cssRule(rules, selector, inContext = null) {
   assert.ok(rule, 'missing CSS rule ' + selector + (inContext ? ' in ' + inContext : ''))
   return cssDeclarations(rule.body)
 }
+
+test('settings CSS matches host card material and stacks fields inside the real options column', t => {
+  const styles = []
+  const document = {
+    querySelector: () => null,
+    createElement() {
+      return {
+        setAttribute() {},
+        set textContent(value) { styles.push(value) },
+      }
+    },
+    head: { appendChild() {} },
+  }
+  fixture(t, defaultConfig(), { document })
+  assert.equal(styles.length, 1)
+  const rules = parseCssRules(styles[0])
+  const panel = cssRule(rules, '.das.settings .panel')
+  assert.equal(panel.background, 'var(--dsw-alias-settings-card-fill,var(--base))')
+  assert.equal(panel['border-radius'], 'var(--dsw-radius-xl,16px)')
+  assert.equal(panel.padding, '12px 14px')
+  assert.equal(panel['background-image'], 'none')
+  assert.equal(cssRule(rules, '.das.settings .lead')['background-image'], 'none')
+  assert.equal(cssRule(rules, '.das.settings h2')['font-size'], '16px')
+  assert.equal(cssRule(rules, '.das.settings h2')['font-weight'], '500')
+  assert.equal(cssRule(rules, '.das.settings .judge-fields')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.settings .grid,.das.settings .judge-fields', 'max-width:480px')['grid-template-columns'], 'minmax(0,1fr)')
+  assert.equal(cssRule(rules, '.das.settings .role-toggle').width, '100%')
+  assert.equal(cssRule(rules, '.das.settings .model-check-table td[data-label]::before', 'max-width:540px').content, "attr(data-label) ' · '")
+  const genericButton = cssRule(rules, '.das.settings :where(button:not(.switch):not(.role-toggle))')
+  assert.equal(genericButton.background, 'transparent', 'zero-specificity generic rule cannot repaint primary or quiet buttons')
+  assert.equal(genericButton['min-height'], '34px')
+  assert.equal(cssRule(rules, '.das.settings button.primary').background, 'var(--dsw-alias-button-primary-fill,var(--accent))')
+  assert.equal(cssRule(rules, '.das.settings :where(button:not(.switch):not(.role-toggle):not(:disabled):hover,.switch:not(:disabled):hover,.role-toggle:hover)').background,
+    'var(--dsw-alias-interactive-bg-hover,var(--soft))')
+  assert.equal(cssRule(rules, '.das.settings :where(input:not([type=checkbox]):not([type=radio]),select)').background,
+    'var(--dsw-alias-bg-layer-1,var(--base))')
+  assert.equal(cssRule(rules, '.das.settings textarea')['font-size'], '13px')
+  assert.equal(rules.some(rule => rule.selector === '.das .judge-fields'
+    && rule.context.some(context => context.includes('min-width:600px'))), false,
+  'the unreachable four-column judge breakpoint stays removed')
+})
 
 test('usage CSS keeps tables compact and gives the rate meter solid and striped fills', t => {
   const styles = []
