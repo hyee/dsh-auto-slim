@@ -455,7 +455,7 @@ test('dynamic defaults to local mode and selects a target-supported tier without
     parent: untouchedParent,
     task: 'Fix a typo in README.md',
     taskId: 'dynamic-local-1',
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(result, { selection: { provider: P, model: M, reasoningEffort: 'low' } })
@@ -582,7 +582,7 @@ test('dynamic model mode judge route follows each task route without replacing t
     task: 'Fix a typo in README.md',
     taskId: 'judge-follow-a',
     config,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const second = await resolveEffort({
     llm: fake.llm,
@@ -591,7 +591,7 @@ test('dynamic model mode judge route follows each task route without replacing t
     task: 'Fix a typo in README.md',
     taskId: 'judge-follow-b',
     config,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(first.selection, { provider: 'route-a', model: 'task-a', reasoningEffort: 'high' })
@@ -622,7 +622,7 @@ test('changing only the judge model leaves the target task route unchanged', asy
     task: 'Fix a typo in README.md',
     taskId: 'judge-switch-a',
     config: { auto: { mode: 'model', judgeModel: { provider: 'judge-a', model: 'model-a' } } },
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const second = await resolveEffort({
     llm: fake.llm,
@@ -631,7 +631,7 @@ test('changing only the judge model leaves the target task route unchanged', asy
     task: 'Fix a typo in README.md',
     taskId: 'judge-switch-b',
     config: { auto: { mode: 'model', judgeModel: 'judge-b/model-b' } },
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(first.selection, { provider: 'task-provider', model: 'task-model', reasoningEffort: 'high' })
@@ -665,7 +665,7 @@ test('inherit, default, and manual modes add no judge calls even when auto is in
     config,
     task: 'anything',
     taskId: 'no-judge-inherit',
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const manual = await resolveEffort({
     llm: fake.llm,
@@ -674,7 +674,7 @@ test('inherit, default, and manual modes add no judge calls even when auto is in
     config,
     task: 'anything',
     taskId: 'no-judge-manual',
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const modelDefault = await resolveEffort({
     llm: fake.llm,
@@ -683,7 +683,7 @@ test('inherit, default, and manual modes add no judge calls even when auto is in
     config,
     task: 'anything',
     taskId: 'no-judge-default',
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const nativeAuto = await resolveEffort({
     llm: fake.llm,
@@ -692,7 +692,7 @@ test('inherit, default, and manual modes add no judge calls even when auto is in
     config,
     task: 'anything',
     taskId: 'no-judge-native-auto',
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(inherited.selection, { provider: P, model: M, reasoningEffort: 'high' })
@@ -717,7 +717,7 @@ test('multiple candidates for one task share one judge call through the task cac
     task: 'Fix a typo in README.md',
     taskId: 'shared-task',
     config,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   const second = await resolveEffort({
     llm: fake.llm,
@@ -726,7 +726,7 @@ test('multiple candidates for one task share one judge call through the task cac
     task: 'Fix a typo in README.md',
     taskId: 'shared-task',
     config,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(first.selection, { provider: 'route-1', model: 'model-1', reasoningEffort: 'high' })
@@ -751,7 +751,7 @@ test('dynamic cache shares across parent objects with the same explicit sessionI
     task: 'Fix a typo in README.md',
     taskId: 'shared-session-task',
     config,
-    onJudge: () => { judged += 1 },
+    onJudge: info => { if (info.phase === 'settled') judged += 1 },
   })
 
   const first = await call({ marker: 'parent-a' })
@@ -775,7 +775,7 @@ test('dynamic judge failure falls back through local rules and validates the sel
     task: 'Fix a typo in README.md',
     taskId: 'fallback-task',
     config: { auto: { mode: 'model', judgeModel: 'model', failure: 'local' } },
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(result.selection, { provider: P, model: M, reasoningEffort: 'low' })

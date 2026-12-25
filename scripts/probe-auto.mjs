@@ -175,6 +175,7 @@ export async function probeAuto(ctx, hostRequire) {
   let disposeAdapter
   let menuDuringJudge = null
   let manualAfterTimeoutTune = null
+  let usageEvidence = null
   const toolVisibility = { pluginTools: [...PLUGIN_TOOLS], aInitial: null, aOff: null, aOn: null, bOn: null, bAfter: null }
   const hostPreStepGate = { plain: null, rejected: null }
 
@@ -212,6 +213,8 @@ export async function probeAuto(ctx, hostRequire) {
     expect(store !== undefined, 'getConfigStore(entry.fiber.ctx) returned no store')
     if (entry === undefined || store === undefined) throw new Error('plugin config store is unavailable')
     const pluginFiber = entry.fiber
+    const tracker = entry.moduleNamespace?.getUsageTracker?.(pluginFiber.ctx)
+    expect(typeof tracker?.report === 'function', 'the usage tracker is not mounted')
     const pluginUid = pluginFiber.uid
     initialConfig = store.current()
     expect(initialConfig.mainEffort === 'dynamic',
@@ -442,8 +445,13 @@ export async function probeAuto(ctx, hostRequire) {
       const headerEvidence = turnEvidence.find(record => record.event === 'request/header')
       const streamEvidence = turnEvidence.find(record => record.event === 'llm/stream')
       const current = projectRoute(actor.model.current())
-      expectRoute(headerRoute, expectedRoute, `auto ${label}: header`)
-      expectRoute(projectRoute(headerEvidence), expectedRoute, `auto ${label}: header evidence`)
+      if (options.expectHeaderReuse) {
+        expect(headerEvent === undefined, `auto ${label}: expected the preceding identical request header to be reused`)
+        expectRoute(projectRoute(actor.session.requestHeader()?.config), expectedRoute, `auto ${label}: reused header`)
+      } else {
+        expectRoute(headerRoute, expectedRoute, `auto ${label}: header`)
+        expectRoute(projectRoute(headerEvidence), expectedRoute, `auto ${label}: header evidence`)
+      }
       expectRoute(projectRoute(streamEvidence), expectedRoute, `auto ${label}: stream evidence`)
       expect(current?.model === EXEC_MODEL, `auto ${label}: current model ${JSON.stringify(current?.model)}, expected ${EXEC_MODEL}`)
       const afterCalls = calls.slice(beforeCalls)
@@ -464,12 +472,25 @@ export async function probeAuto(ctx, hostRequire) {
     await runTurn('auto-a', parent, parentSessionId, 'low', JUDGE_A)
     await setAuto(JUDGE_B)
     await runTurn('auto-b', parent, parentSessionId, 'high', JUDGE_B)
+    await runTurn('auto-b-same-route', parent, parentSessionId, 'high', JUDGE_B, { expectHeaderReuse: true })
+    const report = await tracker?.report(parentSessionId)
+    const stats = report?.auto
+    const judge = report?.auxiliaryCalls?.byKind?.find(row => row.kind === 'auto-judge')
+    expect(stats?.logicalTasks === 3 && stats.applied === 3 && stats.requests === 3,
+      `dynamic Auto must confirm all three actual requests including reused headers, saw ${JSON.stringify(stats)}`)
+    expect(stats?.byEffort?.find(row => row.status === 'explicit' && row.effort === 'high')?.requests === 2,
+      'both same-effort requests must be classified as high')
+    expect(judge?.calls === 3 && judge.totalTokens === 6, 'three independent judge calls should account for six tokens')
+    expect(report?.rootTotals?.totalTokens === 6, 'the root total must not include judge overhead')
+    usageEvidence = { logicalTasks: stats?.logicalTasks, requests: stats?.requests, high: stats?.byEffort?.find(row => row.effort === 'high')?.requests,
+      judgeCalls: judge?.calls, judgeTokens: judge?.totalTokens, rootTokens: report?.rootTotals?.totalTokens }
 
     const beforeManual = calls.length
     parent.model.select({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'max' })
     await new Promise(resolve => setTimeout(resolve, MANUAL_SETTLE_MS))
     expect(calls.length === beforeManual, 'manual takeover selection triggered an LLM call')
     await runTurn('manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
+    expect((await tracker?.report(parentSessionId))?.auto?.requests === 3, 'manual takeover must not add an Auto request')
 
     if (sessionSettingsAvailable) {
       peerSessionId = `auto-probe-peer-${randomUUID()}`
@@ -833,6 +854,7 @@ export async function probeAuto(ctx, hostRequire) {
     hostPreStepGate,
     menuDuringJudge,
     manualAfterTimeoutTune,
+    usageEvidence,
     toolVisibility,
     turns,
     guard: {

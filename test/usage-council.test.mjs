@@ -12,7 +12,7 @@ const T0 = 1_700_000_000_000
 const BUCKET_KEYS = [
   'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
   'reasoningTokens', 'reasoningReportedCalls',
-  'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+  'cacheReadReportedCalls', 'cacheWriteReportedCalls', 'cacheHitRateReportedCalls',
   'totalTokens', 'cacheHitRate', 'calls',
   'promptTokens', 'cacheHitRateComplete', 'reasoningComplete',
 ]
@@ -211,8 +211,9 @@ test('council rows trust only registered roles whose parent matches the durable 
       reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0,
       cacheWriteReportedCalls: 0,
+      cacheHitRateReportedCalls: 0,
       totalTokens: 3,
-      cacheHitRate: 0,
+      cacheHitRate: null,
       calls: 1,
       promptTokens: 2,
       cacheHitRateComplete: false,
@@ -227,8 +228,9 @@ test('council rows trust only registered roles whose parent matches the durable 
         reasoningReportedCalls: 0,
         cacheReadReportedCalls: 0,
         cacheWriteReportedCalls: 0,
+        cacheHitRateReportedCalls: 0,
         totalTokens: 3,
-        cacheHitRate: 0,
+        cacheHitRate: null,
         calls: 1,
         promptTokens: 2,
         cacheHitRateComplete: false,
@@ -246,8 +248,9 @@ test('council rows trust only registered roles whose parent matches the durable 
       reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0,
       cacheWriteReportedCalls: 0,
+      cacheHitRateReportedCalls: 0,
       totalTokens: 60,
-      cacheHitRate: 0,
+      cacheHitRate: null,
       calls: 2,
       promptTokens: 40,
       cacheHitRateComplete: false,
@@ -262,8 +265,9 @@ test('council rows trust only registered roles whose parent matches the durable 
         reasoningReportedCalls: 0,
         cacheReadReportedCalls: 0,
         cacheWriteReportedCalls: 0,
+        cacheHitRateReportedCalls: 0,
         totalTokens: 60,
-        cacheHitRate: 0,
+        cacheHitRate: null,
         calls: 2,
         promptTokens: 40,
         cacheHitRateComplete: false,
@@ -281,6 +285,7 @@ test('council rows trust only registered roles whose parent matches the durable 
       reasoningReportedCalls: 0,
       cacheReadReportedCalls: 0,
       cacheWriteReportedCalls: 0,
+      cacheHitRateReportedCalls: 0,
       totalTokens: 0,
       cacheHitRate: null,
       calls: 0,
@@ -294,7 +299,7 @@ test('council rows trust only registered roles whose parent matches the durable 
   const additiveKeys = [
     'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens',
     'reasoningTokens', 'reasoningReportedCalls',
-    'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+    'cacheReadReportedCalls', 'cacheWriteReportedCalls', 'cacheHitRateReportedCalls',
     'totalTokens', 'calls', 'promptTokens',
   ]
   for (const row of report.council) {
@@ -509,6 +514,8 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     reasoningReportedCalls = 0,
     cacheReadReportedCalls = 0,
     cacheWriteReportedCalls = 0,
+    cacheHitRateReportedCalls = 0,
+    cacheHitRate = null,
     calls = 0,
   }) => {
     const promptTokens = inputTokens + cacheRead + cacheWrite
@@ -521,14 +528,12 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
       reasoningReportedCalls,
       cacheReadReportedCalls,
       cacheWriteReportedCalls,
+      cacheHitRateReportedCalls,
       totalTokens: promptTokens + outputTokens,
-      cacheHitRate: promptTokens > 0 ? cacheRead / promptTokens : null,
+      cacheHitRate,
       calls,
       promptTokens,
-      cacheHitRateComplete: calls > 0
-        && cacheReadReportedCalls === calls
-        && cacheWriteReportedCalls === calls
-        && promptTokens > 0,
+      cacheHitRateComplete: cacheHitRateReportedCalls === calls && cacheHitRate !== null,
       reasoningComplete: calls > 0 && reasoningReportedCalls === calls,
     }
   }
@@ -587,6 +592,8 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     outputTokens: 5,
     cacheReadReportedCalls: 2,
     cacheWriteReportedCalls: 1,
+    cacheHitRateReportedCalls: 1,
+    cacheHitRate: 0,
     calls: 2,
   })
   const seatBucket = bucket({
@@ -595,6 +602,8 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     outputTokens: 3,
     cacheReadReportedCalls: 2,
     cacheWriteReportedCalls: 1,
+    cacheHitRateReportedCalls: 1,
+    cacheHitRate: 0,
     calls: 3,
   })
   const totalBucket = bucket({
@@ -604,17 +613,18 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
     cacheReadReportedCalls: 4,
     cacheWriteReportedCalls: 2,
     calls: 5,
+    cacheHitRateReportedCalls: 2,
+    cacheHitRate: 0,
   })
 
   assert.deepEqual(body.rootTotals, rootBucket)
   assert.deepEqual(body.subagentTotals, seatBucket)
   assert.deepEqual(body.totals, totalBucket)
-  // cacheHitRate stays the existing arithmetic; the new counts reveal when it
-  // was computed from unreported cache fields (synthesizer-style partial).
+  // Partial calls still count their known tokens, but not in the sampled ratio.
   assert.equal(body.rootTotals.cacheHitRate, 0)
   assert.equal(body.rootTotals.cacheReadReportedCalls, 2)
   assert.equal(body.rootTotals.cacheWriteReportedCalls, 1)
-  assert.equal(body.totals.cacheHitRate, 4 / 20)
+  assert.equal(body.totals.cacheHitRate, 0)
 
   assert.deepEqual(body.byModel, [{
     label: 'p/m', ...totalBucket, efforts: [{ label: 'high', ...totalBucket }],
@@ -640,6 +650,8 @@ test('cache reporting counts distinguish explicit zero, partial and missing usag
       cacheReadReportedCalls: 1,
       cacheWriteReportedCalls: 1,
       calls: 2,
+      cacheHitRateReportedCalls: 1,
+      cacheHitRate: 0,
     }),
     unreported: 1,
   }])

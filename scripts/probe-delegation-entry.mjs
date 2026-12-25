@@ -10,8 +10,9 @@
  * Coverage:
  *   - native + official-PTC normal explicit spawn: one request, one real
  *     subagent/start, exact host call-id correlation (inner id for PTC);
- *   - native + PTC P2 invalid input (same field/nextAction, no dispatch) then
- *     one valid spawn; the PTC program also has multiple inner calls and a
+ *   - native + PTC P2 historical blank childId / empty pipeline and missing
+ *     explicit continue childId (same field/nextAction, no dispatch), then
+ *     one minimal ordinary spawn; the PTC program has multiple inner calls and a
  *     caught host guard rejection while its outer run_code still succeeds;
  *   - PTC effective binding missing/conflict fixtures (only the official
  *     registry's binding resolution for one fixture agent is overridden);
@@ -852,7 +853,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       }
     })
 
-    // ── 3. Native P2 invalid then valid ────────────────────────────────
+    // ── 3. Native P2 historical placeholders then minimal correction ───
     await scenario('native-p2', async (details) => {
       const sessionId = 'de-entry-native-p2-' + id
       const handle = await createAgent(sessionId, 'native-p2')
@@ -862,21 +863,32 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const invalidPrompt = 'DE_INVALID_PROMPT_MUST_NOT_START_' + id
       addChildPrompt(childMarker, 'DE_CHILD_DONE_NATIVE_P2_' + id)
       forbiddenChildMarkers.push(invalidPrompt)
-      const state = { invalidCallId: null, validCallId: null }
-      const h = addHandler(sessionId, async function* ({ n }) {
+      const malformed = [
+        { args: { childId: '', pipeline: [], description: 'DE_NATIVE_P2_INVALID_' + id, scope: [], inheritContext: false }, field: 'childId', action: 'omit both childId and pipeline' },
+        { args: { pipeline: [] }, field: 'pipeline', action: 'Omit pipeline' },
+        { args: { intent: 'continue' }, field: 'childId', action: 'Keep intent "continue"' },
+      ]
+      const state = { invalidCallIds: [], validCallId: null }
+      const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
-          state.invalidCallId = 'de-native-p2-invalid-' + randomUUID()
-          yield* emitToolCall(state.invalidCallId, 'orchestrator', {
-            role: 'explorer', intent: 'spawn', prompt: invalidPrompt,
-            childId: 'de-not-a-real-child-' + id, description: 'DE_NATIVE_P2_INVALID_' + id,
-          })
-          return
+          const schema = options.tools.find(tool => tool.name === 'orchestrator')
+          expect(schema?.description?.includes('Minimal ordinary first dispatch') === true, 'native p2: model schema did not advertise the minimum')
+          expect(schema?.parameters?.properties?.childId !== undefined && schema?.parameters?.properties?.pipeline !== undefined
+            && !schema.parameters.required?.some(name => name === 'childId' || name === 'pipeline'), 'native p2: placeholders were not optional in model schema')
         }
         if (n === 1) {
+          expect(call.delegationAdvisorySeen === true && call.delegationAdvisoryRepeatSeen === false, 'native p2: first refusal must advise correction before any repeated invalid result')
+          expect(call.messages.includes('Do not resend the same invalid input, even with a rewritten prompt.'), 'native p2: first feedback did not advise correcting inputs before trying again')
+        }
+        if (n < malformed.length) {
+          const callId = 'de-native-p2-invalid-' + randomUUID()
+          state.invalidCallIds.push(callId)
+          yield* emitToolCall(callId, 'orchestrator', { role: 'explorer', prompt: invalidPrompt, ...malformed[n].args })
+          return
+        }
+        if (n === malformed.length) {
           state.validCallId = 'de-native-p2-valid-' + randomUUID()
-          yield* emitToolCall(state.validCallId, 'orchestrator', {
-            role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_NATIVE_P2_VALID_' + id,
-          })
+          yield* emitToolCall(state.validCallId, 'orchestrator', { role: 'explorer', prompt: childMarker })
           return
         }
         yield* emitText('DE_PARENT_FINAL_NATIVE_P2_' + id)
@@ -887,32 +899,31 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const eventIndex = observed.events.length
         const startIndex = observed.starts.length
         followup(parent, 'DE_PARENT_PROMPT_NATIVE_P2_' + id)
-        await waitFor(() => h.calls >= 3, FLOW_TIMEOUT_MS, 'native p2: parent final model call')
+        await waitFor(() => h.calls >= malformed.length + 2, FLOW_TIMEOUT_MS, 'native p2: parent final model call')
         await idle(parent)
-        const invalidId = state.invalidCallId
         const validId = state.validCallId
-        const invalidHost = hostResultOf(sessionId, invalidId)
-        expect(invalidHost !== undefined && invalidHost.isError === false, 'native p2: invalid call host result missing/errored')
-        const invalidValue = invalidHost?.value
-        expect(invalidValue?.status === 'failed' && invalidValue?.code === 'INVALID_ARGUMENT'
-          && invalidValue?.field === 'childId' && typeof invalidValue?.nextAction === 'string' && invalidValue.nextAction.length > 0,
-        'native p2: invalid result contract mismatch: ' + JSON.stringify(invalidValue))
-        const invalidText = sessionEventText(sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === invalidId))
-        expect(invalidText.includes('Delegation failed (INVALID_ARGUMENT)') && invalidText.includes('Field: childId')
-          && invalidText.includes('Next action: ' + String(invalidValue?.nextAction)),
-        'native p2: invalid rendered result lacks code/field/nextAction')
-        const invalidRecords = evidenceFor(sessionId, invalidId, evIndex)
-        checkEnteredCall(sessionId, invalidId, invalidId, 'native', evIndex, startIndex, { requireNotDispatched: true })
-        expect(evidenceOfType(invalidRecords, 'dispatch.requested', { callId: invalidId }).length === 0,
-          'native p2: invalid call produced a dispatch request')
+        details.invalid = state.invalidCallIds.map((invalidId, n) => {
+          const { field, action } = malformed[n]
+          const invalidHost = hostResultOf(sessionId, invalidId)
+          const value = invalidHost?.value
+          expect(invalidHost?.isError === false && value?.status === 'failed' && value?.code === 'INVALID_ARGUMENT'
+            && value?.field === field && value?.nextAction?.includes(action)
+            && value?.nextAction?.includes('Do not resend this request unchanged.') && value.taskId === undefined && value.childId === undefined,
+          'native p2: invalid result contract mismatch: ' + JSON.stringify(value))
+          const rendered = sessionEventText(sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === invalidId))
+          expect(rendered.includes('Delegation failed (INVALID_ARGUMENT)') && rendered.includes('Field: ' + field)
+            && rendered.includes('Next action: ' + String(value?.nextAction)), 'native p2: invalid rendered result lacks code/field/nextAction')
+          checkEnteredCall(sessionId, invalidId, invalidId, 'native', evIndex, startIndex, { requireNotDispatched: true })
+          return { code: value?.code, field: value?.field, nextAction: typeof value?.nextAction === 'string' }
+        })
+        expect(details.invalid.length === malformed.length, 'native p2: expected all distinct invalid cases to execute once')
         checkEnteredCall(sessionId, validId, validId, 'native', evIndex, startIndex)
         expect(startsForParent(sessionId, startIndex).length === 1, 'native p2: expected exactly one start after correction')
         expect(evidenceOfType(evidenceFor(sessionId, validId, evIndex), 'dispatch.requested', { callId: validId }).length === 1,
           'native p2: valid call did not produce exactly one request')
         expect(observed.ends.filter(info => info.parentSessionId === sessionId).length <= 1,
           'native p2: unexpected extra child end count')
-        details.invalid = { code: invalidValue?.code, field: invalidValue?.field, nextAction: typeof invalidValue?.nextAction === 'string' }
-        details.checks = { invalidStarts: 0, starts: startsForParent(sessionId, startIndex).length, modelCallCount: h.calls }
+        details.checks = { invalidStarts: 0, starts: startsForParent(sessionId, startIndex).length, modelCallCount: h.calls, firstInvalidAdvisory: h.records[1]?.delegationAdvisorySeen === true, minimalOnlyRoleAndPrompt: true }
         expect(unexpectedChildCalls.length === 0, 'native p2 unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
       } finally {
         await disposeHandle(handles.find(entry => entry.handle === handle))
@@ -932,18 +943,26 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const guardDescription = 'DE_GUARD_DESCRIPTION_' + id
       addChildPrompt(childMarker, 'DE_CHILD_DONE_PTC_P2_' + id)
       forbiddenChildMarkers.push(invalidPrompt, guardPrompt)
+      const malformed = [
+        { args: { childId: '', pipeline: [], description: 'DE_PTC_P2_INVALID_' + id, scope: [], inheritContext: false }, field: 'childId', action: 'omit both childId and pipeline' },
+        { args: { pipeline: [] }, field: 'pipeline', action: 'Omit pipeline' },
+        { args: { intent: 'continue' }, field: 'childId', action: 'Keep intent "continue"' },
+      ]
       const state = { outerCallId: null, innerIds: [], programCode: '' }
       let guardOff
-      const h = addHandler(sessionId, async function* ({ n, call }) {
+      const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
           expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc p2: tools not PTC-only: ' + JSON.stringify(call.tools))
           state.outerCallId = 'de-ptc-p2-outer-' + randomUUID()
           const guardArgs = { role: 'explorer', intent: 'spawn', prompt: guardPrompt, description: guardDescription }
-          const invalidArgs = {
-            role: 'explorer', intent: 'spawn', prompt: invalidPrompt,
-            childId: 'de-not-a-real-child-' + id, description: 'DE_PTC_P2_INVALID_' + id,
-          }
-          const validArgs = { role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_PTC_P2_VALID_' + id }
+          // AgentLoop sends the SDK in system message content, not a top-level
+          // system string. `call.prompt` JSON-escapes its line breaks.
+          const systemText = options.messages.filter(message => message.role === 'system')
+            .map(message => contentText(message.content)).join('\n')
+          const binding = systemText.match(/^  orchestrator: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)?.[1] ?? ''
+          expect(binding.includes('childId?: string;') && binding.includes('pipeline?:'), 'ptc p2: actual SDK did not declare optional childId and pipeline')
+          expect(systemText.includes('Minimal ordinary first dispatch'), 'ptc p2: model prompt lacked minimal dispatch guidance')
+          const validArgs = { role: 'explorer', prompt: childMarker }
           const lines = [
             "let guardState = 'not-caught'",
             'try {',
@@ -952,8 +971,10 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             "  guardState = 'caught'",
             '}',
             'inspect({ guardState })',
-            'const invalid = await tools.orchestrator(' + JSON.stringify(invalidArgs) + ')',
-            'inspect(invalid)',
+            ...malformed.flatMap(({ args }, n) => [
+              'const invalid' + n + ' = await tools.orchestrator(' + JSON.stringify({ role: 'explorer', prompt: invalidPrompt, ...args }) + ')',
+              'inspect(invalid' + n + ')',
+            ]),
             'const valid = await tools.orchestrator(' + JSON.stringify(validArgs) + ')',
             'inspect(valid)',
           ]
@@ -989,13 +1010,16 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
         const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
           .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
-        expect(starts.length === 3, 'ptc p2: expected 3 inner dispatch starts, got ' + starts.length)
-        expect(settles.length === 3, 'ptc p2: expected 3 inner dispatch settles, got ' + settles.length)
+        const expectedInner = malformed.length + 2
+        expect(starts.length === expectedInner, 'ptc p2: unexpected inner dispatch start count ' + starts.length)
+        expect(settles.length === expectedInner, 'ptc p2: unexpected inner dispatch settle count ' + settles.length)
         const innerIds = starts.map(event => event.data?.subCallId)
-        expect(new Set(innerIds).size === 3 && innerIds.every(value => typeof value === 'string' && value.length > 0 && value !== outerCallId),
+        expect(new Set(innerIds).size === expectedInner && innerIds.every(value => typeof value === 'string' && value.length > 0 && value !== outerCallId),
           'ptc p2: inner ids are missing/distinctness violated: ' + JSON.stringify(innerIds))
         state.innerIds = innerIds
-        const [guardId, invalidId, validId] = innerIds
+        const guardId = innerIds[0]
+        const validId = innerIds[expectedInner - 1]
+        const invalidIds = innerIds.slice(1, expectedInner - 1)
         if (guardId !== undefined) {
           const guardHost = hostResultOf(sessionId, guardId)
           expect(guardHost !== undefined && guardHost.isError === true, 'ptc p2: guarded host result missing or not an error')
@@ -1020,20 +1044,21 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(evidenceOfType(guardRecords, 'dispatch.requested', { callId: guardId }).length === 0,
             'ptc p2: guarded call produced a dispatch request')
         }
-        if (invalidId !== undefined) {
+        details.invalid = invalidIds.map((invalidId, n) => {
+          const { field, action } = malformed[n]
           const invalidHost = hostResultOf(sessionId, invalidId)
-          expect(invalidHost !== undefined && invalidHost.isError === false, 'ptc p2: invalid inner host result missing')
-          expect(invalidHost?.value?.status === 'failed' && invalidHost?.value?.code === 'INVALID_ARGUMENT'
-            && invalidHost?.value?.field === 'childId' && typeof invalidHost?.value?.nextAction === 'string',
-          'ptc p2: invalid inner result contract mismatch: ' + JSON.stringify(invalidHost?.value))
-          const invalidRecords = evidenceFor(sessionId, invalidId, evIndex)
+          const value = invalidHost?.value
+          expect(invalidHost?.isError === false && value?.status === 'failed' && value?.code === 'INVALID_ARGUMENT'
+            && value?.field === field && value?.nextAction?.includes(action)
+            && value?.nextAction?.includes('Do not resend this request unchanged.') && value.taskId === undefined && value.childId === undefined,
+          'ptc p2: invalid inner result contract mismatch: ' + JSON.stringify(value))
           checkEnteredCall(sessionId, invalidId, outerCallId, 'ptc-inner', evIndex, startIndex, { requireNotDispatched: true })
-          const invalidSettle = settles.find(event => event.data?.subCallId === invalidId)
-          const settleText = contentText(invalidSettle?.data?.content)
-          expect(settleText.includes('Delegation failed (INVALID_ARGUMENT)') && settleText.includes('Field: childId')
-            && settleText.includes('Next action: ' + String(invalidHost?.value?.nextAction)),
-          'ptc p2: inner dispatch content lacks code/field/nextAction')
-        }
+          const settle = settles.find(event => event.data?.subCallId === invalidId)
+          const rendered = contentText(settle?.data?.content)
+          expect(rendered.includes('Delegation failed (INVALID_ARGUMENT)') && rendered.includes('Field: ' + field)
+            && rendered.includes('Next action: ' + String(value?.nextAction)), 'ptc p2: inner dispatch content lacks code/field/nextAction')
+          return { code: value?.code, field: value?.field, nextAction: typeof value?.nextAction === 'string' }
+        })
         if (validId !== undefined) {
           checkEnteredCall(sessionId, validId, outerCallId, 'ptc-inner', evIndex, startIndex)
           const validRecords = evidenceFor(sessionId, validId, evIndex)
@@ -1054,7 +1079,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           'ptc p2: outer call id was recorded as entered')
         expect(startsForParent(sessionId, startIndex).length === 1, 'ptc p2: expected one real start after invalid/guard')
         const nextAfterOuter = h.records[1]
-        const pendingGuardFeedbackSeen = nextAfterOuter?.delegationFeedbackSeen === true || nextAfterOuter?.delegationNonEntrySeen === true
+        const pendingGuardFeedbackSeen = nextAfterOuter?.delegationContextNonEmpty === true
         expect(pendingGuardFeedbackSeen === false,
           'ptc p2: caught guard non-entry feedback was not cleared by the changed valid call in the same outer')
         details.innerCallIds = innerIds
@@ -1067,6 +1092,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           guardEvidenceState: guardId === undefined ? null : evidenceOfType(evidenceFor(sessionId, guardId, evIndex), 'entry.result')[0]?.state ?? null,
           caughtRejection: true,
           nextStepSawClearedGuardFeedback: pendingGuardFeedbackSeen === false,
+          minimalOnlyRoleAndPrompt: true,
         }
         expect(unexpectedChildCalls.length === 0, 'ptc p2 unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
       } finally {

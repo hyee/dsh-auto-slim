@@ -253,9 +253,9 @@ test('live reports fold only new tails, keep attribution across reports, and ski
   assert.equal(host.calls.listSessions, 0)
   assert.equal(host.calls.listDescendants, 1)
   assert.deepEqual(first.byEffort, [
-    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 18, cacheHitRate: 0, calls: 2, promptTokens: 12, cacheHitRateComplete: false, reasoningComplete: false },
-    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 10, cacheHitRate: 0, calls: 1, promptTokens: 6, cacheHitRateComplete: false, reasoningComplete: false },
-    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, totalTokens: 25, cacheHitRate: 0, calls: 1, promptTokens: 20, cacheHitRateComplete: false, reasoningComplete: false },
+    { label: 'high', inputTokens: 12, cacheRead: 0, cacheWrite: 0, outputTokens: 6, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, cacheHitRateReportedCalls: 0, totalTokens: 18, cacheHitRate: null, calls: 2, promptTokens: 12, cacheHitRateComplete: false, reasoningComplete: false },
+    { label: 'low', inputTokens: 6, cacheRead: 0, cacheWrite: 0, outputTokens: 4, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, cacheHitRateReportedCalls: 0, totalTokens: 10, cacheHitRate: null, calls: 1, promptTokens: 6, cacheHitRateComplete: false, reasoningComplete: false },
+    { label: 'medium', inputTokens: 20, cacheRead: 0, cacheWrite: 0, outputTokens: 5, reasoningTokens: 0, reasoningReportedCalls: 0, cacheReadReportedCalls: 0, cacheWriteReportedCalls: 0, cacheHitRateReportedCalls: 0, totalTokens: 25, cacheHitRate: null, calls: 1, promptTokens: 20, cacheHitRateComplete: false, reasoningComplete: false },
   ])
   // Model and agent rows carry the same effort classification from the first fold.
   assert.deepEqual(rows(rows(first.byModel)['p/m'].efforts).high, first.byEffort[0])
@@ -1315,7 +1315,7 @@ test('unreported assistant messages, embedded usage, attempts, extended events a
   assert.equal(report.totals.totalTokens, 35)
   assert.equal(report.totals.reasoningTokens, 5)
   assert.equal(report.totals.reasoningReportedCalls, 1)
-  assert.equal(report.totals.cacheHitRate, 0)
+  assert.equal(report.totals.cacheHitRate, null)
   assert.equal(report.range.assistantWithoutUsage, 1)
   assert.equal(report.range.unattributedUsageCalls, 0)
   assert.equal(report.range.invalidUsageCalls, 0)
@@ -1470,7 +1470,7 @@ test('the original 470 + 402 = 872 fixture survives cursor/tree accounting and l
   assert.equal(report.totals.cacheWrite, 50)
   assert.equal(report.totals.outputTokens, 62)
   assert.equal(report.totals.inputTokens, 360)
-  assert.equal(report.totals.cacheHitRate, 400 / 810)
+  assert.equal(report.totals.cacheHitRate, 300 / 650)
 
   assert.deepEqual(report.byModel.map(row => [row.label, row.calls, row.totalTokens]), [
     ['p1/m1', 1, 470],

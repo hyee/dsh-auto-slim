@@ -215,9 +215,9 @@ export function mountMainEffort(ctx, store, options) {
 
 const USAGE_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
-export function createUsageTracker(ctx) {
+export function createUsageTracker(ctx, options) {
   state.events.push('createUsageTracker')
-  state.calls.createUsageTracker = { ctx }
+  state.calls.createUsageTracker = { ctx, options }
   if (state.failOn === 'createUsageTracker') throw new Error('createUsageTracker failed')
   const tracker = {
     onJudge(info) {
@@ -899,6 +899,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   ])
   assert.equal(host.listeners.get('loader/volatile-update')?.size, 1)
   assert.deepEqual([...host.listeners.keys()].sort(), [
+    'agent/assistant-stream',
     'llm/stream',
     'loader/volatile-update',
     'session/event',
@@ -965,6 +966,10 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   assert.equal(councilCall.options.ledger, stubState.ledger)
   assert.equal(councilCall.options.recordEvent, ledgerCall.options.recordEvent)
   assert.equal(councilCall.options.mainTasks, mainTasks)
+  const autoUsage = mainEffortCall.options.autoUsage
+  assert.equal(dispatcherCall.options.autoUsage, autoUsage)
+  assert.equal(councilCall.options.autoUsage, autoUsage)
+  assert.equal(stubState.calls.createUsageTracker.options.reportAuto, autoUsage.report)
   assert.equal(councilCall.options.onProgress, onProgress)
   assert.equal(councilCall.options.onMessageProgress, undefined)
   const mountCall = stubState.calls.mountOrchestrator

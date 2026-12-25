@@ -21,6 +21,7 @@ import {
   summarizeTask,
   updateTaskCard,
 } from '../lib/auto.js'
+import { createTaskLedger } from '../lib/task-ledger.js'
 
 function deferred() {
   let resolve
@@ -289,7 +290,7 @@ test('local mode returns a supported tier and never prepares a judge call', asyn
     task: 'Fix a typo in README.md',
     taskId: 'local-1',
     parent: { session: { id: 'local-parent' } },
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(result, { effort: 'low' })
@@ -331,7 +332,7 @@ test('model mode prepares one judge call and streams the minimal request without
     ...optionsFor({
       taskId: 'judge-shape',
       task: 'Fix a typo in README.md',
-      onJudge: info => judged.push(info),
+      onJudge: info => { if (info.phase === 'settled') judged.push(info) },
     }),
   })
 
@@ -371,7 +372,7 @@ test('model mode prepares one judge call and streams the minimal request without
   assert.deepEqual(judged[0].usage, { inputTokens: 5, outputTokens: 1 })
   assert.equal(judged[0].taskId, 'judge-shape')
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId', 'usage',
+    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId', 'usage',
   ])
 })
 
@@ -382,7 +383,7 @@ test('onJudge omits usage instead of writing zeros when none was reported', asyn
     llm: fake.llm,
     ...optionsFor({
       taskId: 'no-usage',
-      onJudge: info => judged.push(info),
+      onJudge: info => { if (info.phase === 'settled') judged.push(info) },
     }),
   })
 
@@ -392,7 +393,7 @@ test('onJudge omits usage instead of writing zeros when none was reported', asyn
   assert.equal(judged[0].sessionId, 'parent-id')
   assert.equal(judged[0].taskId, 'no-usage')
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId',
+    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId',
   ])
 })
 
@@ -493,14 +494,14 @@ test('onJudge prefers the explicit sessionId while the judge request stays sessi
     parent: { session: { id: 'parent-session-id' } },
     sessionId: 'explicit-session-id',
     config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
 
   assert.deepEqual(result, { effort: 'high' })
   assert.equal(judged.length, 1)
   assert.equal(judged[0].sessionId, 'explicit-session-id')
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId', 'usage',
+    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId', 'usage',
   ])
   assert.deepEqual(Object.keys(fake.prepareCalls[0].config).sort(), [
     'maxTokens', 'model', 'provider', 'reasoningEffort',
@@ -519,13 +520,13 @@ test('onJudge omits sessionId and keeps the original fields when no parent sessi
     ...optionsFor({
       taskId: 'no-session-usage',
       parent: {},
-      onJudge: info => usageJudged.push(info),
+      onJudge: info => { if (info.phase === 'settled') usageJudged.push(info) },
     }),
   })
   assert.equal(usageJudged.length, 1)
   assert.equal(Object.hasOwn(usageJudged[0], 'sessionId'), false)
   assert.deepEqual(Object.keys(usageJudged[0]).sort(), [
-    'model', 'provider', 'taskId', 'usage',
+    'callId', 'kind', 'model', 'phase', 'provider', 'taskId', 'usage',
   ])
 
   const noUsage = createJudgeLlm({ replies: ['high'], usage: null })
@@ -535,13 +536,13 @@ test('onJudge omits sessionId and keeps the original fields when no parent sessi
     ...optionsFor({
       taskId: 'no-session-no-usage',
       parent: {},
-      onJudge: info => noUsageJudged.push(info),
+      onJudge: info => { if (info.phase === 'settled') noUsageJudged.push(info) },
     }),
   })
   assert.equal(noUsageJudged.length, 1)
   assert.equal(Object.hasOwn(noUsageJudged[0], 'sessionId'), false)
   assert.deepEqual(Object.keys(noUsageJudged[0]).sort(), [
-    'model', 'provider', 'taskId',
+    'callId', 'kind', 'model', 'phase', 'provider', 'taskId',
   ])
 })
 
@@ -603,7 +604,7 @@ test('max-tokens with an exact id is accepted, other finish reasons fail', async
   }
 })
 
-test('judge failures follow the local/default failure policy and report once without usage', async () => {
+test('judge preflight failures follow the local/default policy but do not count as requests', async () => {
   const failing = async () => {
     throw new Error('judge prepare failed')
   }
@@ -614,7 +615,7 @@ test('judge failures follow the local/default failure policy and report once wit
     llm: localFake.llm,
     ...optionsFor({
       taskId: 'prepare-fail-local',
-      onJudge: info => localJudged.push(info),
+      onJudge: info => { if (info.phase === 'settled') localJudged.push(info) },
       config: { auto: { mode: 'model', judgeModel: 'model' } },
     }),
   })
@@ -622,12 +623,7 @@ test('judge failures follow the local/default failure policy and report once wit
   assert.match(local.reason, /judge failed/)
   assert.match(local.reason, /local rule selected "low"/)
   assert.equal(localFake.prepareCalls.length, 1)
-  assert.equal(localJudged.length, 1)
-  assert.equal(Object.hasOwn(localJudged[0], 'usage'), false)
-  assert.equal(localJudged[0].sessionId, 'parent-id')
-  assert.deepEqual(Object.keys(localJudged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId',
-  ])
+  assert.equal(localJudged.length, 0)
 
   const defaultFake = createJudgeLlm({ prepareCall: failing })
   const defaultJudged = []
@@ -635,7 +631,7 @@ test('judge failures follow the local/default failure policy and report once wit
     llm: defaultFake.llm,
     ...optionsFor({
       taskId: 'prepare-fail-default',
-      onJudge: info => defaultJudged.push(info),
+      onJudge: info => { if (info.phase === 'settled') defaultJudged.push(info) },
       config: { auto: { mode: 'model', judgeModel: 'model', failure: 'default' } },
     }),
   })
@@ -643,9 +639,7 @@ test('judge failures follow the local/default failure policy and report once wit
   assert.match(fallback.reason, /judge failed/)
   assert.match(fallback.reason, /using model default/)
   assert.equal(defaultFake.prepareCalls.length, 1)
-  assert.equal(defaultJudged.length, 1)
-  assert.equal(Object.hasOwn(defaultJudged[0], 'usage'), false)
-  assert.equal(defaultJudged[0].sessionId, 'parent-id')
+  assert.equal(defaultJudged.length, 0)
 })
 
 test('a judge timeout aborts the call, falls back with a reason, and caches the failure', async () => {
@@ -673,25 +667,20 @@ test('a judge timeout aborts the call, falls back with a reason, and caches the 
   const started = Date.now()
   const first = await resolveDynamicEffort({
     ...options,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   assert.equal(Object.hasOwn(first, 'effort'), false)
   assert.match(first.reason, /judge failed/)
   assert.match(first.reason, /timed out after 100 ms/)
   assert.equal(prepareCount, 1)
   assert.equal(prepareSignal.aborted, true)
-  assert.equal(judged.length, 1)
-  assert.equal(Object.hasOwn(judged[0], 'usage'), false)
-  assert.equal(judged[0].sessionId, 'timeout-parent')
-  assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId',
-  ])
+  assert.equal(judged.length, 0) // The prepared stream never began.
   assert.equal(Date.now() - started < 5000, true)
 
   const secondJudged = []
   const second = await resolveDynamicEffort({
     ...options,
-    onJudge: info => secondJudged.push(info),
+    onJudge: info => { if (info.phase === 'settled') secondJudged.push(info) },
   })
   assert.equal(Object.hasOwn(second, 'effort'), false)
   assert.match(second.reason, /timed out after 100 ms/)
@@ -738,7 +727,7 @@ test('caller cancellation aborts the judge, propagates, and the consumed task is
   const first = resolveDynamicEffort({
     ...base,
     signal: controller.signal,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   })
   first.catch(() => {})
   await until(() => calls === 1, 'the judge prepareCall should start')
@@ -749,20 +738,16 @@ test('caller cancellation aborts the judge, propagates, and the consumed task is
     return true
   })
   assert.equal(firstSignal.aborted, true)
-  assert.equal(judged.length, 1)
-  assert.equal(judged[0].sessionId, 'cancel-auto-parent')
-  assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'model', 'provider', 'sessionId', 'taskId',
-  ])
+  assert.equal(judged.length, 0) // The prepared stream never began.
 
   const second = await resolveDynamicEffort(base)
-  assert.equal(second.effort, 'low')
+  assert.equal(second.effort, undefined)
   assert.match(second.reason, /already attempted/i)
-  assert.match(second.reason, /local rule selected "low"/)
+  assert.match(second.reason, /using model default/)
   assert.equal(calls, 1)
 
   const third = await resolveDynamicEffort(base)
-  assert.equal(third.effort, 'low')
+  assert.deepEqual(third, second)
   assert.equal(calls, 1)
 })
 
@@ -817,7 +802,7 @@ test('caches the judge outcome per llm, parent, and taskId, but not across paren
     supportedEfforts: ['low', 'high', 'max'],
     task: 'Fix a typo in README.md',
     config,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   }
 
   assert.deepEqual(await resolveDynamicEffort({ ...base, taskId: 'cache-task', parent: parentA }), { effort: 'high' })
@@ -911,9 +896,9 @@ test('the judge decision cache is bounded and an evicted task is not re-judged',
   assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
 
   const evicted = await run('bounded-0')
-  assert.equal(evicted.effort, 'low')
+  assert.equal(evicted.effort, undefined)
   assert.match(evicted.reason, /already attempted/i)
-  assert.match(evicted.reason, /local rule selected "low"/)
+  assert.match(evicted.reason, /using model default/)
   assert.equal(fake.prepareCalls.length, AUTO_DECISION_CACHE_LIMIT + 1)
 
   assert.deepEqual(await run(`bounded-${AUTO_DECISION_CACHE_LIMIT}`), { effort: 'high' })
@@ -939,14 +924,14 @@ test('the ledger-less consumed set is bounded and refuses new judgements instead
   assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
 
   const overflow = await run('consumed-overflow')
-  assert.equal(overflow.effort, 'low')
+  assert.equal(overflow.effort, undefined)
   assert.match(overflow.reason, /reached its capacity/i)
   assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
 
   // The first key is no longer in the 64-entry outcome cache, but its consumed
-  // marker still prevents a second judge call; it falls back to local rules.
+  // marker prevents a second judge call and the configured policy is still honored.
   const first = await run('consumed-0')
-  assert.equal(first.effort, 'low')
+  assert.equal(first.effort, undefined)
   assert.match(first.reason, /already attempted/i)
   assert.equal(fake.prepareCalls.length, AUTO_CONSUMED_CACHE_LIMIT)
 })
@@ -1060,7 +1045,7 @@ test('ledger shared verdicts reuse one judge call and keep usage only for the re
       ledger,
       recordEvent: event => events.push(event),
     }),
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
   }
 
   const first = await resolveDynamicEffort(base)
@@ -1074,7 +1059,7 @@ test('ledger shared verdicts reuse one judge call and keep usage only for the re
   assert.equal(events.length, 0)
 })
 
-test('a ledger refusal skips judging, falls back through local rules, and does not leak its reason', async () => {
+test('a ledger refusal honors configured fallback and does not leak unknown reasons', async () => {
   const secret = 'sk-ledger-secret-123456'
   const fake = createJudgeLlm({ replies: ['max'] })
   const events = []
@@ -1088,6 +1073,7 @@ test('a ledger refusal skips judging, falls back through local rules, and does n
     llm: fake.llm,
     ...optionsFor({
       taskId: 'ledger-spent',
+      config: { auto: { mode: 'model', failure: 'local' } },
       revision: 4,
       ledger,
       recordEvent: event => events.push(event),
@@ -1098,7 +1084,7 @@ test('a ledger refusal skips judging, falls back through local rules, and does n
   })
 
   assert.equal(result.effort, 'low')
-  assert.match(result.reason, /already attempted/i)
+  assert.match(result.reason, /pending or was interrupted/i)
   assert.match(result.reason, /local rule selected "low"/)
   assert.equal(JSON.stringify(result).includes(secret), false)
   assert.equal(fake.prepareCalls.length, 0)
@@ -1119,8 +1105,8 @@ test('a ledger refusal skips judging, falls back through local rules, and does n
       recordEvent: event => malformedEvents.push(event),
     }),
   })
-  assert.equal(malformed.effort, 'low')
-  assert.match(malformed.reason, /no usable verdict/)
+  assert.equal(malformed.effort, undefined)
+  assert.match(malformed.reason, /no usable judge verdict/)
   assert.equal(JSON.stringify(malformed).includes(secret), false)
   assert.equal(malformedEvents.length, 0)
 })
@@ -1509,7 +1495,7 @@ test('updateTaskCard is off by default and makes no model call', async () => {
     const result = await updateTaskCard(cardOptions({
       llm: fake.llm,
       config,
-      onJudge: info => judged.push(info),
+      onJudge: info => { if (info.phase === 'settled') judged.push(info) },
       recordEvent: event => events.push(event),
     }))
     assert.equal(result, undefined)
@@ -1538,7 +1524,7 @@ test('updateTaskCard redacts bounded input, sends no tools or sessionId, and rep
       `2024-01-01T12:00:00Z ERROR request failed password=${secret}`,
     ].join('\n'),
     assistant: `Updated the retry loop.\n${secret} password=${secret}`,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
     recordEvent: event => events.push(event),
   }))
 
@@ -1584,7 +1570,7 @@ test('updateTaskCard omits usage and sessionId when neither is reported', async 
   const judged = []
   const result = await updateTaskCard(cardOptions({
     llm: fake.llm,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
     sessionId: undefined,
     taskId: undefined,
   }))
@@ -1607,7 +1593,7 @@ test('updateTaskCard keeps the previous card for follow-ups and small questions 
       task,
       assistant: 'Done.',
       previousCard: 'Fix the login timeout',
-      onJudge: info => judged.push(info),
+      onJudge: info => { if (info.phase === 'settled') judged.push(info) },
       recordEvent: event => events.push(event),
     }))
 
@@ -1646,12 +1632,11 @@ test('updateTaskCard returns undefined without throwing when the model call fail
   })
   const failed = await updateTaskCard(cardOptions({
     llm: failing.llm,
-    onJudge: info => judged.push(info),
+    onJudge: info => { if (info.phase === 'settled') judged.push(info) },
     recordEvent: event => events.push(event),
   }))
   assert.equal(failed, undefined)
-  assert.equal(judged.length, 1)
-  assert.equal(Object.hasOwn(judged[0], 'usage'), false)
+  assert.equal(judged.length, 0)
   assert.equal(events.at(-1).type, 'auto.card.skipped')
   assert.equal(events.at(-1).reason, 'request-failed')
 
@@ -1743,4 +1728,87 @@ test('updateTaskCard aborts an in-flight card call when the caller signal fires'
 
   assert.equal(await pending, undefined)
   assert.equal(prepareSignal.aborted, true)
+})
+test("a negative judge verdict applies the same failure policy to first, shared, and restarted callers", async () => {
+  const gate = deferred()
+  const stored = new Map()
+  const reached = deferred()
+  let puts = 0
+  const openLedger = () => createTaskLedger({ storageDomain: {
+    async open(spec) {
+      const schema = spec.tables.tasks.valueSchema
+      return { table() { return {
+        get(key) { return stored.get(key) },
+        entries() { return stored.entries() },
+        keys() { return stored.keys() },
+        async put(key, value) { stored.set(key, schema.parse(structuredClone(value))); puts += 1 },
+      } }, async close() {} }
+    },
+  } })
+  let streams = 0
+  const fake = createJudgeLlm({ async *stream() {
+    streams += 1
+    reached.resolve()
+    await gate.promise
+    yield { type: "text-delta", text: "bad verdict" }
+    yield { type: "finish", reason: { kind: "stop" } }
+  } })
+  const options = optionsFor({ llm: fake.llm, taskId: "durable-negative" })
+  const ledger = openLedger()
+  const first = resolveDynamicEffort({ ...options, ledger })
+  await reached.promise
+  const shared = resolveDynamicEffort({ ...options, ledger })
+  gate.resolve()
+  const [initial, joined] = await Promise.all([first, shared])
+  const reread = await resolveDynamicEffort({ ...options, ledger })
+  await ledger.close()
+  const reopened = openLedger()
+  const restarted = await resolveDynamicEffort({ ...options, ledger: reopened })
+  await reopened.close()
+  assert.equal(streams, 1)
+  assert.equal(puts, 2)
+  assert.equal(initial.effort, undefined)
+  assert.match(initial.reason, /invalid effort/)
+  assert.deepEqual([joined, reread, restarted], [initial, initial, initial])
+})
+
+test("a shared in-memory stream survives one waiter cancellation and records one generated request", async () => {
+  const gate = deferred()
+  const reached = deferred()
+  const controller = new AbortController()
+  const usage = []
+  const fake = createJudgeLlm({ async *stream() {
+    reached.resolve()
+    await gate.promise
+    yield { type: "text-delta", text: "high" }
+    yield { type: "usage", usage: { inputTokens: 5, outputTokens: 2 } }
+    yield { type: "finish", reason: { kind: "stop" } }
+  } })
+  const options = optionsFor({ llm: fake.llm, taskId: "memory-shared-cancel", onJudge(info) { usage.push(info) } })
+  const first = resolveDynamicEffort({ ...options, signal: controller.signal })
+  await reached.promise
+  const second = resolveDynamicEffort(options)
+  controller.abort(new Error("cancel one waiter"))
+  await assert.rejects(first, /cancel one waiter/)
+  assert.deepEqual(usage.map(info => info.phase), ["started"])
+  gate.resolve()
+  assert.deepEqual(await second, { effort: "high" })
+  assert.equal(fake.streamCalls.length, 1)
+  assert.deepEqual(usage.map(info => info.phase), ["started", "settled"])
+  assert.equal(usage[0].kind, "auto-judge")
+  assert.equal(usage[0].callId, usage[1].callId)
+  assert.equal(Object.hasOwn(usage[0], "usage"), false)
+  assert.deepEqual(usage[1].usage, { inputTokens: 5, outputTokens: 2 })
+})
+
+test("task cards share phase identity, not the cross-turn task judge identity", async () => {
+  const fake = createJudgeLlm({ replies: ["Login investigation"] })
+  const events = []
+  const settings = cardOptions({ llm: fake.llm, onJudge: info => events.push(info) })
+  await updateTaskCard({ ...settings, callId: "turn-one" })
+  await updateTaskCard({ ...settings, callId: "turn-two" })
+  assert.deepEqual(events.map(({ kind, callId, phase }) => [kind, callId, phase]), [
+    ["task-card", "turn-one", "started"], ["task-card", "turn-one", "settled"],
+    ["task-card", "turn-two", "started"], ["task-card", "turn-two", "settled"],
+  ])
 })

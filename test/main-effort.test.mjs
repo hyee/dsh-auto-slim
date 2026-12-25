@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mountMainEffort } from '../lib/main-effort.js'
+import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createSessionSettings } from '../lib/session-settings.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -2970,4 +2971,44 @@ test('HMR-style remount attaches pre-existing live main agents and skips childre
     reasoningEffort: 'max',
   })
   second()
+})
+
+test("main Auto binds only delivered dynamic work and keeps retry evidence on its logical task", async t => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: "dynamic" })
+  const fixture = createAgent(host)
+  const { agent } = fixture
+  const tracker = createAutoDecisionTracker(host.ctx)
+  t.after(tracker.dispose)
+  t.after(mount(host, store, {
+    autoUsage: tracker,
+    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, "high"), reasonCode: "local" })),
+  }))
+  host.emit("agent/created", { agent })
+  agent.session.requestHeader = () => ({ config: agent.model.current() })
+  const start = (attemptId, turn) => host.emit("agent/assistant-stream", {
+    agent, frame: { type: "start", turn, step: 1, attemptId },
+  })
+  const end = turn => host.emit("session/event", agent.session, { type: "turn/end", data: { turn } })
+
+  agent.followup(userMessage("Analyze the slow application"))
+  await until(() => fixture.delivered.length === 1)
+  const first = tracker.report(agent.session.id)
+  assert.deepEqual([first.logicalTasks, first.unconfirmed, first.requests], [1, 1, 0])
+  start("actual", 1)
+  end(1)
+  start("unrelated", 2)
+  agent.followup(userMessage("", { source: { kind: "retry" } }))
+  start("retry", 3)
+  end(3)
+  const report = tracker.report(agent.session.id)
+  assert.deepEqual([report.logicalTasks, report.applied, report.requests], [1, 1, 2])
+  assert.deepEqual(report.recentRequests.map(row => row.attemptId), ["actual", "retry"])
+  assert.equal(report.recentRequests[0].taskId, report.recentRequests[1].taskId)
+
+  store.set({ mainEffort: "follow" })
+  agent.followup(userMessage("new manual request"))
+  start("manual", 4)
+  assert.deepEqual(tracker.report(agent.session.id), report)
 })

@@ -54,6 +54,9 @@ function assertCompleteArgs(guidance) {
   assert.ok(guidance.includes('childId plus the matching role and prompt'))
   assert.ok(guidance.includes('role and a complete prompt for a new delegation'))
   assert.ok(guidance.includes('field and nextAction'))
+  assert.ok(guidance.includes('omit unused keys entirely, especially childId and pipeline'))
+  assert.ok(guidance.includes('do not resend the same invalid arguments'))
+  assert.ok(guidance.includes('or turn an explicit append or continuation into a new delegation'))
 }
 
 // Minimal model of the rc.4 SystemPrompt scoped layers and admission refresh.

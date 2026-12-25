@@ -2165,6 +2165,42 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
   assert.doesNotMatch(missing.replace(hint, ''), /输入0|输出0|推理0|命中率0%|未上报/)
 })
 
+test('usage shows Auto triggers, actual requests, fallback reasons and separate overhead without guessing history', async t => {
+  const host = fixture(t)
+  host.usage('A')
+  const data = usageReport()
+  data.totals = { ...data.totals, cacheHitRate: 0.5, cacheHitRateComplete: false, cacheHitRateReportedCalls: 1,
+    cacheReadReportedCalls: 3, cacheWriteReportedCalls: 2 }
+  data.auto = { history: 'live-only', coverage: ['main', 'delegation', 'council'], logicalTasks: 4,
+    applied: 3, unconfirmed: 1, fallbacks: 1, requests: 6, truncated: true,
+    byEffort: [{ status: 'explicit', effort: 'high', requests: 4 }, { status: 'model-default', requests: 1 }, { status: 'unconfirmed', requests: 1 }],
+    byFallback: [{ reason: 'judge-failure:timeout', tasks: 1 }],
+    recentRequests: [{ scope: 'main', turn: 5, step: 1, status: 'explicit', effort: 'high', reason: 'judge-failure:timeout', taskId: 'INTERNAL_ID' }] }
+  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
+    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 0 },
+    { kind: 'task-card', label: 'Card', calls: 0, totalTokens: 0, unreported: 0, pending: 1 },
+  ] }
+  host.requests[0].reply(data)
+  await setImmediate()
+  const view = host.usage('A')
+  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
+  const text = textOf(panel)
+  assert.match(text, /Auto triggers4Confirmed applications3Unconfirmed1Fallbacks1Observed requests6Judge model calls3/)
+  assert.match(text, /Final effort levelshigh4Model default1Unconfirmed1/)
+  assert.match(text, /Fallback reasonsJudgement timed out1/)
+  assert.match(text, /Turn 5 · Step 1high · Judgement timed out/)
+  assert.match(text, /Earlier records exceeded the retention limit/)
+  assert.doesNotMatch(text, /INTERNAL_ID/)
+  const overhead = textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary')))
+  assert.match(overhead, /Effort judgementTotal tokens99Recorded calls3Not reported1Usage pending0/)
+  assert.match(overhead, /Task cardTotal tokens—Recorded calls1Not reported0Usage pending1/)
+  assert.match(overhead, /cannot be reconstructed and is not counted as zero/)
+  assert.doesNotMatch(overhead, /Judge R|Judge U/)
+  assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
+  assert.match(findNode(view, n => hasClass(n, 'rate-meter')).title, /Sample 1 \/ 5$/)
+  assert.equal(host.requests.length, 1)
+})
+
 test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
   const host = fixture(t)
   const view = language => host.usage('A', language)

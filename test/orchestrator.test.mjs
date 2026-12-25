@@ -831,8 +831,6 @@ test('optional intent is forwarded unchanged and background metadata only annota
     { args: { role: 'fixer', prompt: 'Legacy child.', childId: 'child-1' }, background: false },
     { args: { pipeline }, background: false },
     { args: { pipeline, intent: 'spawn' }, background: false },
-    { args: { role: 'fixer', prompt: 'Append without childId.', intent: 'append' }, background: false },
-    { args: { role: 'fixer', prompt: 'Continue without childId.', intent: 'continue' }, background: false },
     { args: { role: 'fixer', prompt: 'Spawn with childId.', childId: 'child-1', intent: 'spawn' }, background: false },
     { args: { role: 'fixer', prompt: 'Continue with replace.', childId: 'child-1', intent: 'continue', replaceMessageId: 'message-1' }, background: false },
     { args: { role: 'fixer', prompt: 'Blank intent.', intent: '' }, background: false },
@@ -916,6 +914,47 @@ test('waitMode background forwards zero-wait confirmed-start metadata only for v
   assert.equal(Object.hasOwn(h.dispatcherCalls.at(-1).call, 'requireConfirmedStart'), false)
   assert.equal(DEFAULT_BACKGROUND_WAIT_MS, 10000)
   assert.equal(h.dispatcherCalls.reduce((count, entry) => count + (Object.hasOwn(entry.call, 'background') ? 1 : 0), 0), 3)
+})
+
+test('ordinary spawn omits placeholders while invalid requests never reach the dispatcher', async () => {
+  const h = createHarness({ dispatcherResult: { status: 'completed' } })
+  const root = createRoot(h)
+  const tool = orchestratorTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const minimum = { role: 'explorer', prompt: 'Read the assigned file and return the result.' }
+  const cases = [
+    [{ childId: '', pipeline: [] }, 'childId', /omit both childId and pipeline/i],
+    [{ childId: ' \t', intent: 'spawn' }, 'childId', /omit childId/i],
+    [{ pipeline: [] }, 'pipeline', /omit pipeline/i],
+    [{ childId: '', intent: 'append' }, 'childId', /keep intent "append".*verified running childId/i],
+    [{ childId: ' ', intent: 'continue' }, 'childId', /keep intent "continue".*verified idle childId/i],
+    [{ intent: 'append' }, 'childId', /keep intent "append"/i],
+    [{ intent: 'continue' }, 'childId', /keep intent "continue"/i],
+    [{ childId: ' ', replaceMessageId: 'pending' }, 'childId', /verified running childId.*pending steer/i],
+    [{ childId: 'child-1', intent: 'continue', pipeline: [] }, 'pipeline', /omit pipeline.*keep intent "continue"/i],
+  ]
+  for (const [invalid, field, correction] of cases) {
+    const args = Object.freeze({ ...minimum, ...invalid })
+    const result = await tool.execute(args, exec)
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'INVALID_ARGUMENT')
+    assert.equal(result.field, field)
+    assert.match(result.nextAction, correction)
+    assert.match(result.nextAction, /do not resend .*unchanged/i)
+    if (invalid.intent === 'append' || invalid.intent === 'continue' || invalid.replaceMessageId) {
+      assert.doesNotMatch(result.nextAction, /spawn/)
+    }
+    const rendered = tool.output.render(args, result)[0].text
+    assert.ok(rendered.includes('Delegation failed (INVALID_ARGUMENT).'))
+    assert.ok(rendered.includes(`Field: ${field}`))
+    assert.ok(rendered.includes(`Next action: ${result.nextAction}`))
+  }
+  assert.equal(h.dispatcherCalls.length, 0)
+  assert.equal((await tool.execute(minimum, exec)).status, 'completed')
+  assert.equal(h.dispatcherCalls.length, 1)
+  assert.equal(h.dispatcherCalls[0].args, minimum)
+  assert.deepEqual(Object.keys(minimum), ['role', 'prompt'])
+  h.dispose()
 })
 
 test('invalid waitMode use returns actionable INVALID_ARGUMENT field waitMode and dispatches nothing', async () => {

@@ -1457,8 +1457,17 @@ export async function probeSpawn(ctx, hostRequire) {
       }, 'B05 continuation actual request')
       expect(second.runId !== undefined && first.runId !== undefined && second.runId !== first.runId,
         `B05: continuation runId did not advance (${JSON.stringify({ first: first.runId, second: second.runId })})`)
+      const tracker = entry.moduleNamespace?.getUsageTracker?.(entry.fiber?.ctx)
+      const report = await tracker?.report(parentSessionId)
+      const autoRequests = report?.auto?.recentRequests.filter(row => row.scope === 'delegation' && row.requestSessionId === childId) ?? []
+      expect(autoRequests.length === 2 && autoRequests.every(row => row.status === 'explicit'),
+        `B05: observed ${autoRequests.length} Auto requests for the same confirmed child, expected 2`)
+      expect(autoRequests[0]?.effort === EFFORT_LOW && autoRequests[1]?.effort === EFFORT_HIGH,
+        'B05: actual Auto request evidence did not preserve low → high order')
+      expect(autoRequests[0]?.taskId === autoRequests[1]?.taskId, 'B05: continuation must reuse the logical Auto task identity')
       b05Continuation = {
         childId,
+        autoRequests: autoRequests.map(({ status, effort, reason }) => ({ status, effort, reason })),
         firstRunId: first.runId ?? null,
         secondRunId: second.runId ?? null,
         firstOutcome: first.outcome ?? null,

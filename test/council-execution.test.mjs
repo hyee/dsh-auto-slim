@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
+import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 
@@ -380,6 +381,7 @@ function createEnvironment({
   mainTasks,
   collectEvents = false,
   onProgress,
+  trackAuto = false,
 } = {}) {
   const parentAgent = parent ?? createParent()
   const snapshot = config ?? councilSnapshot()
@@ -411,7 +413,9 @@ function createEnvironment({
   if (typeof wrapLedger === 'function' && activeLedger !== undefined) {
     activeLedger = wrapLedger(activeLedger)
   }
+  const autoUsage = trackAuto ? createAutoDecisionTracker(ctx, { coverage: ['council'] }) : undefined
   const council = createCouncil(ctx, baseStore, registry, {
+    ...(autoUsage === undefined ? {} : { autoUsage }),
     ...(onJudge === undefined ? {} : { onJudge }),
     ...(onRole === undefined ? {} : { onRole }),
     ...(recordEvent === undefined ? {} : { recordEvent }),
@@ -431,6 +435,7 @@ function createEnvironment({
     events,
     ctx,
     council,
+    autoUsage,
     ledger: activeLedger,
     diagnostics,
   }
@@ -471,6 +476,39 @@ test('admission wait is bounded: an occupied tree yields explicit start failures
   assert.equal(env.events.total(), 0)
   assert.ok(env.host.capacityCalls <= 8, `capacityOf() was polled ${env.host.capacityCalls} times while waiting`)
   assert.match(result.councilRunId, /^[0-9a-f-]{36}$/)
+})
+
+test('dynamic council seats and the independent synthesizer attribute actual starts to their parent', async () => {
+  const agents = []
+  const env = createEnvironment({
+    trackAuto: true,
+    config: councilSnapshot({
+      seats: { alpha: seat({ effort: 'dynamic' }), beta: seat({ enabled: false }), gamma: seat({ effort: 'dynamic' }) },
+      synthesizer: { model: 'inherit', effort: 'dynamic', prompt: '' },
+    }),
+    host: { start(spec) {
+      const agent = { session: { id: spec.childId, requestHeader: () => ({ config: spec.agentOptions }) } }
+      agents.push(agent)
+      env.events.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'first', turn: 1, step: 1 } })
+      return settledActivation(spec.childId, 'ok')
+    } },
+  })
+  try {
+    const result = await env.council.execute(env.parent, { question: 'What is the best approach?' })
+    assert.equal(result.status, 'completed')
+    const owner = env.parent.session.id
+    const report = env.autoUsage.report(owner)
+    assert.equal(report.logicalTasks, 3)
+    assert.equal(report.applied, 3)
+    assert.equal(report.requests, 3)
+    assert.deepEqual(report.recentRequests.map(row => row.scope), ['council', 'council', 'council'])
+    assert.equal(env.autoUsage.report(agents[0].session.id).requests, 0)
+    env.events.emit('agent/assistant-stream', { agent: agents[0], frame: { type: 'start', attemptId: 'late', turn: 2, step: 1 } })
+    assert.equal(env.autoUsage.report(owner).requests, 3, 'completed council child releases the binding')
+  } finally {
+    await env.council.dispose()
+    env.autoUsage.dispose()
+  }
 })
 
 test('capacity recovery admits waiting seats promptly in seat order', async () => {
@@ -1140,8 +1178,9 @@ test('main synthesis reuses the main task id and its ledger judge budget across 
     assert.equal(first.status, 'ready_for_main')
     assert.equal(runnable.current.reasoningEffort, 'high')
     assert.equal(env.llm.calls.prepareCall.length, 1)
-    assert.equal(judgeCalls.length, 1)
+    assert.deepEqual(judgeCalls.map(call => call.phase), ['started', 'settled'])
     assert.equal(judgeCalls[0].taskId, 'main-task-1')
+    assert.equal(judgeCalls[0].callId, judgeCalls[1].callId)
 
     runnable.turnStopping()
     await new Promise(resolve => setImmediate(resolve))
@@ -1149,7 +1188,7 @@ test('main synthesis reuses the main task id and its ledger judge budget across 
     const second = await env.council.execute(env.parent, { question: 'second main council' })
     assert.equal(second.status, 'ready_for_main')
     assert.equal(env.llm.calls.prepareCall.length, 1, 'a second council opened a new main judge call')
-    assert.equal(judgeCalls.length, 1)
+    assert.equal(judgeCalls.length, 2, 'the second council must not emit another call lifecycle')
     assert.equal(second.synthesisEffort.selection.reasoningEffort, 'high')
 
     const byType = type => env.diagnostics.filter(event => event.type === type)

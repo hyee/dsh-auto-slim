@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
+import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, resolvePhysicalPath } from '../lib/path-identity.js'
@@ -10071,4 +10072,40 @@ test('P3: continuation records preflight, requested and returned order and emits
     'P3 continuation terminal ledger write',
   )
   await env.dispatcher.dispose()
+})
+
+test('dynamic delegation binds actual child stream requests to the parent logical task', async t => {
+  let env
+  let tracker
+  let session
+  const start = (attemptId, step) => env.events.emit('agent/assistant-stream', {
+    agent: { session }, frame: { type: 'start', attemptId, turn: 1, step },
+  })
+  const autoUsage = {
+    trigger: info => tracker.trigger(info),
+    noteDecision: info => tracker.noteDecision(info),
+    bindSession: (sessionId, info) => tracker.bindSession(sessionId, info),
+  }
+  env = environment({
+    config: makeConfig({ explorer: assignment({ effort: 'dynamic' }) }),
+    dispatcherOptions: { autoUsage },
+    host: { start(spec) {
+      session = { id: spec.childId, requestHeader: () => ({ config: spec.agentOptions }) }
+      start('child-first', 1)
+      start('child-second', 2)
+      return settledActivation(spec.childId, 'ok')
+    } },
+  })
+  env.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } })
+  tracker = createAutoDecisionTracker(env.ctx, { coverage: ['delegation'] })
+  t.after(tracker.dispose)
+  t.after(() => env.dispatcher.dispose())
+  const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Fix a typo in app.js' })
+  assert.equal(result.status, 'completed')
+  start('late-after-settlement', 3)
+  const usage = tracker.report(env.parent.session.id)
+  assert.deepEqual([usage.logicalTasks, usage.applied, usage.requests], [1, 1, 2])
+  assert.deepEqual(usage.recentRequests.map(row => [row.scope, row.taskId, row.effort, row.reason]), [
+    ['delegation', result.taskId, 'low', 'local'], ['delegation', result.taskId, 'low', 'local'],
+  ])
 })

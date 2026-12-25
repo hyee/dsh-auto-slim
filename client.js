@@ -286,6 +286,43 @@ window.__ModuleLoader__.load({
       rateValueMissing: ['暂无命中率，不按 0 计；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'Hit rate unavailable, not counted as zero; cache read {0} / {1}, cache write {2} / {3}.'],
       rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
+      autoStatistics: ['Auto Level 统计', 'Auto Level statistics'],
+      autoTriggered: ['Auto 触发', 'Auto triggers'], autoApplied: ['实际应用', 'Confirmed applications'],
+      autoFallback: ['回退', 'Fallbacks'], autoUnconfirmed: ['未确认', 'Unconfirmed'],
+      autoJudgeCalls: ['判断模型调用', 'Judge model calls'], autoFinalEfforts: ['最终档位', 'Final effort levels'],
+      autoFallbackReasons: ['回退原因', 'Fallback reasons'], autoModelDefault: ['模型默认', 'Model default'],
+      autoStatsNote: ['按逻辑任务计数，复用判断不重复计入。最终档位只采用宿主确认的实际请求；模型默认不是具体档位。', 'Counts logical tasks without recounting reused decisions. Final effort levels use confirmed host requests only; model default is not a specific level.'],
+      autoStatsEmpty: ['暂无可追溯的 Auto 记录。', 'No traceable Auto decisions yet.'],
+      autoRecent: ['最近 Auto 请求', 'Recent Auto requests'], autoRound: ['轮次 {0} · 步骤 {1}', 'Turn {0} · Step {1}'],
+      autoRequests: ['实际请求', 'Observed requests'], autoDecisionSource: ['覆盖范围', 'Coverage'],
+      autoMain: ['主会话', 'Main session'], autoDelegation: ['普通委派', 'Delegation'], autoCouncil: ['议会', 'Council'],
+      autoBounded: ['统计仅保留当前插件进程中的近期记录；不会补算冷历史。', 'Only recent records in this plugin process are retained; older history is not reconstructed.'],
+      autoTruncated: ['较早的记录已超出统计保留上限。', 'Earlier records exceeded the retention limit.'],
+      autoReasonOther: ['其他 / 未记录', 'Other / not recorded'],
+      autoReasonLocal: ['本地规则', 'Local rules'], autoReasonJudge: ['模型判断', 'Model judgement'],
+      autoReasonReuse: ['复用判断', 'Reused judgement'], autoReasonUnsupported: ['档位不受支持', 'Unsupported level'],
+      autoReasonTimeout: ['判断超时', 'Judgement timed out'], autoReasonFailed: ['判断失败', 'Judgement failed'],
+      autoReasonPending: ['判断结果未确认', 'Judgement not confirmed'],
+      autoReasonDefault: ['使用模型默认', 'Model default selected'],
+      autoReasonFollowup: ['追问沿用前一轮', 'Follow-up reused the previous level'],
+      autoReasonNoLevels: ['目标未声明档位', 'Target declares no levels'],
+      autoReasonUnclassified: ['本地规则未分类', 'No matching local rule'],
+      autoReasonJudgeSkipped: ['未发出模型判断', 'Judge call skipped'],
+      autoReasonJudgeUnusable: ['判断结果不可用', 'Unusable judgement'],
+      autoReasonStorage: ['判断账本不可用', 'Judgement ledger unavailable'],
+      autoReasonBudget: ['判断预算不可用', 'Judgement budget unavailable'],
+      autoReasonSelection: ['无法应用选档', 'Could not apply selection'],
+      autoReasonMismatch: ['宿主档位与选档不一致', 'Host level differed from selection'],
+      autoReasonNoEvidence: ['没有可信请求档位', 'No trustworthy request level'],
+      autoNoStats: ['无法读取 Auto Level 统计。', 'Auto Level statistics are unavailable.'],
+      autoAuxiliary: ['Auto Token 开销', 'Auto token overhead'],
+      autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
+      autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
+      autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
+      autoMemory: ['持久化不可用；仅显示当前插件进程中的记录。', 'Persistent storage is unavailable; showing this plugin process’s records only.'],
+      autoUnavailable: ['无法确认持久化记录是否完整。', 'The completeness of persisted records could not be confirmed.'],
+      cacheRateSample: ['样本 {0} / {1}', 'Sample {0} / {1}'],
+      cacheRateMethod: ['命中率只用同时上报未缓存输入、缓存读和缓存写的调用计算。', 'The hit rate uses only calls reporting uncached input, cache reads, and cache writes together.'],
       unreported: ['未上报', 'Not reported'], usageWarnings: ['部分记录无法统计，请以已上报的用量为准。', 'Some records could not be included. Only reported usage is shown.'],
       coverage: ['统计范围与缺报', 'Coverage and gaps'], noRange: ['未提供统计范围。', 'Coverage unavailable.'],
       rangeNote: ['仅沿已发现的会话关系统计。会话数与缺报数只涵盖可读的主会话和子代理，未发现的会话不在此列。', 'Only discovered session links are checked. Session and missing-report counts cover readable logs for the main session and its subagents.'],
@@ -1555,22 +1592,21 @@ window.__ModuleLoader__.load({
           : read === calls && write === calls && prompt.complete
       const promptZero = finiteNumber(promptTokens) && promptTokens <= 0
       const cacheCovered = read === calls && write === calls
+      const sample = Object.hasOwn(bucket ?? {}, 'cacheHitRateReportedCalls') ? reportedCount(bucket, 'cacheHitRateReportedCalls') : null
       const raw = bucket?.cacheHitRate
       const validRate = finiteNumber(raw) && raw >= 0 && raw <= 1
       const hasPrompt = finiteNumber(promptTokens) && promptTokens > 0
-      // Complete values keep the server flag (or the legacy coverage derivation
-      // when the flag is absent). Partial values are stricter: at least one call
-      // must have reported cacheRead, input must exist, and the server ratio must
-      // be usable. An unreported cacheRead is never read as zero here.
-      if (complete && hasPrompt && validRate) {
-        return { state: 'full', value: raw, read, write, calls, noPrompt: false }
+      // New reports include the joint sample; do not infer it from separate
+      // cache read/write counters. Keep the old rendering for legacy reports.
+      if (complete && hasPrompt && validRate && (sample === null || sample === calls)) {
+        return { state: 'full', value: raw, read, write, calls, sample, noPrompt: false }
       }
-      if (hasPrompt && validRate && read > 0 && finiteNumber(bucket?.cacheRead)) {
-        return { state: 'partial', value: raw, read, write, calls, noPrompt: false }
+      if (hasPrompt && validRate && (sample !== null ? sample > 0 : read > 0 && finiteNumber(bucket?.cacheRead))) {
+        return { state: 'partial', value: raw, read, write, calls, sample, noPrompt: false }
       }
-      const noPrompt = promptZero && (cacheCovered || flag === true) &&
+      const noPrompt = promptZero && (sample === null ? cacheCovered || flag === true : sample === calls) &&
         (prompt.complete || finiteNumber(bucket?.promptTokens))
-      return { state: noPrompt ? 'noPrompt' : 'missing', value: null, read, write, calls, noPrompt }
+      return { state: noPrompt ? 'noPrompt' : 'missing', value: null, read, write, calls, sample, noPrompt }
     }
     function reasoningInfo(bucket) {
       const calls = callsOf(bucket)
@@ -1658,7 +1694,9 @@ window.__ModuleLoader__.load({
             : fill(t('rateValueMissing'), read, calls, write, calls)
       const valueText = hasValue ? `${rate.state === 'partial' ? '≈' : ''}${percent}` : '—'
       const fraction = hasValue ? Math.max(0, Math.min(1, rate.value)) : 0
-      const meterTitle = `${label} · ${description}`
+      const sample = rate.sample === null ? '' : ` · ${fill(t('cacheRateSample'), f.number.format(rate.sample), calls)}`
+      const meterTitle = `${label} · ${description}${sample}`
+      const accessibleDescription = rate.sample === null ? description : `${description} ${t('cacheRateMethod')}${sample}`
       return h('span', { className: 'rate-meter', 'data-state': rate.state, title: meterTitle },
         h('span', {
           className: 'rate-track', role: hasValue ? 'meter' : 'img',
@@ -1666,7 +1704,7 @@ window.__ModuleLoader__.load({
           ...(hasValue ? {
             'aria-valuemin': 0, 'aria-valuemax': 100,
             'aria-valuenow': Math.round(fraction * 1000) / 10,
-            'aria-valuetext': description,
+            'aria-valuetext': accessibleDescription,
           } : {}),
         }, hasValue && h('span', { className: 'rate-fill', style: { width: `${fraction * 100}%` } })),
         h('span', { className: hasValue ? 'rate-value' : 'rate-value cell-muted', 'aria-hidden': true }, valueText))
@@ -1925,11 +1963,90 @@ window.__ModuleLoader__.load({
         h('div', { className: 'view-head' }, h('h3', null, t('judges')), h('small', null, t('judgeNote'))),
         h(DimensionTable, { t, group: 'judges', source: 'judges', label: t('judges'), models, topKey: null, query: '', toggled: {}, onToggle: () => {} }))
     }
+    const usageCount = count => Number.isSafeInteger(count) && count >= 0 ? count : null
+    const autoScopeLabels = new Map([['main', 'autoMain'], ['delegation', 'autoDelegation'], ['council', 'autoCouncil']])
+    const autoReasonLabels = new Map([
+      ['local', 'autoReasonLocal'], ['judge', 'autoReasonJudge'],
+      ['follow-up-reused', 'autoReasonFollowup'], ['judge-follow-up-reused', 'autoReasonFollowup'],
+      ['follow-up-default', 'autoReasonDefault'], ['local-no-efforts', 'autoReasonNoLevels'],
+      ['local-unclassified', 'autoReasonUnclassified'], ['local-unsupported', 'autoReasonUnsupported'],
+      ['target-rejected', 'autoReasonUnsupported'], ['judge-incompatible', 'autoReasonUnsupported'],
+      ['judge-failure:timeout', 'autoReasonTimeout'], ['judge-failure:judge-pending', 'autoReasonPending'],
+      ['judge-failure:persistence', 'autoReasonStorage'], ['judge-failure:storage-unavailable', 'autoReasonStorage'],
+      ['judge-failure:budget-used', 'autoReasonBudget'], ['judge-failure:budget-capacity', 'autoReasonBudget'],
+      ['judge-failure:request-failed', 'autoReasonFailed'], ['judge-failure:judge-failed', 'autoReasonFailed'],
+      ['decision-failed', 'autoReasonFailed'], ['selection-failed', 'autoReasonSelection'],
+      ['selection-mismatch', 'autoReasonMismatch'], ['request-config-unavailable', 'autoReasonNoEvidence'],
+    ])
+    function AutoStatistics({ data, auxiliary, t }) {
+      const f = formatsFor(t).number
+      const count = value => usageCount(value) === null ? '—' : f.format(value)
+      const effort = item => item?.status === 'model-default' ? t('autoModelDefault')
+        : item?.status === 'explicit' && typeof item.effort === 'string' && item.effort ? item.effort : t('autoUnconfirmed')
+      const reason = value => t(autoReasonLabels.get(value) ?? (typeof value === 'string' && value.startsWith('judge-failure:') ? 'autoReasonJudgeUnusable'
+        : typeof value === 'string' && value.startsWith('judge-skip:') ? 'autoReasonJudgeSkipped' : 'autoReasonOther'))
+      const scopes = list(data.coverage).map(scope => autoScopeLabels.get(scope)).filter(Boolean).map(t)
+      const judge = list(auxiliary?.byKind).find(row => row?.kind === 'auto-judge')
+      const judgeCounts = [judge?.calls, judge?.unreported, judge?.pending].map(usageCount)
+      const judgeCalls = judgeCounts.every(value => value !== null) ? judgeCounts.reduce((total, value) => total + value, 0) : null
+      const stats = [['autoTriggered', data.logicalTasks], ['autoApplied', data.applied],
+        ['autoUnconfirmed', data.unconfirmed], ['autoFallback', data.fallbacks], ['autoRequests', data.requests], ['autoJudgeCalls', judgeCalls]]
+      const finalEfforts = list(data.byEffort)
+      const fallbackReasons = list(data.byFallback)
+      const recent = list(data.recentRequests).slice(-12).reverse()
+      const termList = (items, label, value) => h('dl', { className: 'metrics' }, items.map((item, index) =>
+        h('div', { key: index }, h('dt', null, label(item)), h('dd', null, count(value(item))))))
+      return h('section', { className: 'panel stack', 'aria-label': t('autoStatistics'), 'data-auto-statistics': '' },
+        h('div', { className: 'view-head' }, h('h3', null, t('autoStatistics')),
+          scopes.length > 0 && h('small', null, `${t('autoDecisionSource')}：${scopes.join(' · ')}`)),
+        h('dl', { className: 'stats' }, stats.map(([key, value]) => h('div', { className: 'stat', key, 'data-stat': key },
+          h('dt', null, t(key)), h('dd', null, count(value))))),
+        note(t('autoStatsNote')),
+        data.history === 'live-only' && note(t('autoBounded')),
+        data.truncated === true && note(t('autoTruncated')),
+        !finalEfforts.length && !fallbackReasons.length && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
+        (finalEfforts.length > 0 || fallbackReasons.length > 0) && h('div', { className: 'split-grid' },
+          finalEfforts.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
+          fallbackReasons.length > 0 && h('div', null, h('h4', null, t('autoFallbackReasons')), termList(fallbackReasons, item => reason(item.reason), item => item.tasks))),
+        recent.length > 0 && h('details', { className: 'dim-more' }, h('summary', null, t('autoRecent')),
+          h('dl', { className: 'metrics' }, recent.map((item, index) => h('div', { key: index },
+            h('dt', null, [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), fill(t('autoRound'), count(item.turn), count(item.step))].join(' · ')),
+            h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
+    }
+    function AutoAuxiliary({ data, t }) {
+      const entries = list(data.byKind)
+      const f = formatsFor(t).number
+      const count = value => usageCount(value) === null ? '—' : f.format(value)
+      const labels = [['auto-judge', 'autoJudge'], ['task-card', 'autoTaskCard']]
+      const storageNote = data.storage === 'memory' ? 'autoMemory' : data.storage === 'unavailable' ? 'autoUnavailable' : null
+      return h('section', { className: 'panel stack', 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
+        h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('judgeNote'))),
+        h('div', { className: 'split-grid' }, labels.map(([kind, key]) => {
+          const row = entries.find(item => item?.kind === kind)
+          const unreported = usageCount(row?.unreported)
+          const pending = usageCount(row?.pending)
+          const reported = usageCount(row?.calls)
+          const recorded = reported === null || unreported === null || pending === null ? null : reported + unreported + pending
+          return h('div', { className: 'stack', key, 'data-aux-kind': kind },
+            h('h4', null, t(key)),
+            h('dl', { className: 'stats' },
+              [[t('totalTokens'), reported > 0 && finiteNumber(row?.totalTokens) ? f.format(row.totalTokens) : '—'],
+                [t('autoAuxCalls'), count(recorded)], [t('unreported'), count(unreported)], [t('autoAuxPending'), count(pending)]].map(([label, value]) =>
+                h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
+            h(Metrics, { t, bucket: row }))
+        })),
+        data.history === 'untraceable' && note(t('autoHistory')),
+        storageNote && note(t(storageNote)),
+        usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
+    }
     function ReportView({ data, t }) {
       return h(React.Fragment, null,
         list(data.warnings).length > 0 && h('p', { className: 'info', role: 'status' }, t('usageWarnings')),
         h(Overview, { data, t }),
+        data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
+        data.auto === null && note(t('autoNoStats')),
         h(Breakdown, { data, t }),
+        data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls }),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
     // Keep the statistics subtree mounted (and unrendered) when a refresh only
@@ -1946,6 +2063,10 @@ window.__ModuleLoader__.load({
       if (![...breakdowns, 'judges'].every(key => Array.isArray(value[key]) && value[key].every(validUsageRow))) return false
       if (value.byAgentType !== undefined && (!Array.isArray(value.byAgentType) || !value.byAgentType.every(validUsageRow))) return false
       if (value.council !== undefined && (!Array.isArray(value.council) || !value.council.every(validUsageRow))) return false
+      if (value.auto !== undefined && value.auto !== null && (!Array.isArray(value.auto?.byEffort) || !value.auto.byEffort.every(item => item && typeof item.status === 'string')
+        || (value.auto.recentRequests !== undefined && (!Array.isArray(value.auto.recentRequests) || !value.auto.recentRequests.every(item => item && typeof item.status === 'string')))
+        || (value.auto.byFallback !== undefined && (!Array.isArray(value.auto.byFallback) || !value.auto.byFallback.every(item => item && typeof item.reason === 'string'))))) return false
+      if (value.auxiliaryCalls !== undefined && (!Array.isArray(value.auxiliaryCalls?.byKind) || !value.auxiliaryCalls.byKind.every(validUsageRow))) return false
       return value.sessionId === undefined || typeof value.sessionId === 'string'
     }
     function UsageView({ sessionId, usePage, t }) {

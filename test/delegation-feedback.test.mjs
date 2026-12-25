@@ -610,6 +610,31 @@ test('genuine user turns clear only that Agent and reset its streak; synthetic m
   fb.dispose()
 })
 
+test('first verified placeholder refusal advises correction instead of prompt-only retries', () => {
+  const host = createHost()
+  const fb = feedbackFor(host)
+  const a = agent('placeholder')
+  const args = { role: 'explorer', prompt: SECRET_ARGS, childId: '', pipeline: [] }
+  const refusal = invalidResult({ field: 'childId' })
+  emitInternalInvalid(fb, host, a, { args, result: refusal })
+  const first = fb.status(a)
+  assert.match(first, /refused for `childId` before delegation/)
+  assert.match(first, /Do not resend the same invalid input, even with a rewritten prompt/)
+  assert.match(first, /omit unused childId and pipeline/)
+  assert.match(first, /keep the intent and use the verified childId/)
+  assert.equal(fb.snapshot().warningsIssued, 0, 'generic repeat streak still uses its normal threshold')
+  assert.ok(!first.includes(SECRET_ARGS) && !first.includes(SECRET_RESULT) && !first.includes(SECRET_NEXT))
+  emitInternalInvalid(fb, host, a, { args: { ...args, prompt: 'A different prompt' }, result: refusal })
+  assert.equal(fb.status(a), first)
+  emitInternalInvalid(fb, host, a, { args: { pipeline: [] }, result: invalidResult({ field: 'pipeline' }) })
+  assert.match(fb.status(a), /refused for `pipeline` before delegation/)
+  const corrected = execFor(a, { arguments: { role: 'explorer', prompt: SECRET_ARGS } })
+  fb.markEntered(corrected)
+  host.emit('tools/result', corrected, successResult())
+  assert.equal(fb.status(a), '')
+  fb.dispose()
+})
+
 test('functional invalid identity ignores per-call host metadata and synthetic user-role notices', () => {
   const host = createHost()
   const fb = feedbackFor(host)
