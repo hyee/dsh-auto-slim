@@ -228,8 +228,9 @@ test('expert retries are fallbacks with a 1-based index while councillor retries
     id: expertTask, role: 'fixer', stage: 'fallback', attempt: 2, fallbackIndex: 1,
   })
   tracker.onLedgerEvent(state(expertTask, {
-    attemptId: 'a2', attempt: 2, state: 'failed', reason: 'child-error',
+    attemptId: 'a2', attempt: 2, state: 'failed', reason: 'ambiguous-delivery',
   }))
+  assert.equal(itemOf(tracker, 's1', expertTask).reasonCode, 'ambiguous-delivery')
   tracker.onLedgerEvent(begin(expertTask, {
     attemptId: 'a3', attempt: 3, retry: true,
   }))

@@ -1470,6 +1470,7 @@ test('progress explains allowed reasons without echoing exceptions, unsupported 
   const reasons = [
     ['failed', 'ADMISSION_TIMEOUT', '等待名额超时'], ['failed', 'no-capacity', '没有可用名额'],
     ['failed', 'start-failed', '未能启动'], ['failed', 'UNKNOWN_MODEL', '模型不可用'],
+    ['failed', 'ambiguous-delivery', '请求送达不确定，请核对后再试'],
     ['unreconciled', 'TASK_LEDGER_UNAVAILABLE', '无法核实任务记录'],
     ['unreconciled', 'start-unconfirmed', '无法核实任务结果'], ['unreconciled', 'stop-unconfirmed', '未能确认取消'],
     ['cancelled', 'CHILD_ABORTED', '任务已中止'], ['failed', 'SEAT_FAILED', '席位未能完成任务'],

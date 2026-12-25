@@ -1140,6 +1140,10 @@ test('render shows dispatcher field and nextAction additively while preserving s
   assert.equal(mismatch.includes('"field"'), false, 'field must be rendered as a line, not only in extras JSON')
   assert.equal(mismatch.includes('"nextAction"'), false, 'nextAction must be rendered as a line, not only in extras JSON')
   assert.equal(mismatch.includes('Extra fields:'), false)
+  const uncertain = render({ status: 'failed', code: 'CHILD_ERROR', causeCode: 'AMBIGUOUS_DELIVERY', nextAction: 'Verify before retrying.' })
+  assert.ok(uncertain.includes('Cause: AMBIGUOUS_DELIVERY'))
+  assert.ok(uncertain.includes('Next action: Verify before retrying.'))
+  assert.equal(uncertain.includes('causeCode'), false)
 
   const without = render({ status: 'failed', code: 'CHILD_RUN_STATE_CHANGED', message: 'No correction supplied.' })
   assert.equal(/^Field: /m.test(without), false)

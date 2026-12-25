@@ -8,7 +8,9 @@
  * feedback tool on ordinary specialist children) and prompt isolation, checks
  * cancellation with a paused mock stream, and verifies the loaded plugin's public progress
  * snapshot for a real in-flight then completed child in an isolated parent
- * session. All model calls are local. The actual adapter request messages are
+ * session. A real failed local child also exercises exactly one sanitized
+ * ambiguity notice in the parent model request, with no retry or fallback.
+ * All model calls are local. The actual adapter request messages are
  * also sampled for the runtime `subagent:identity` context: verified plugin
  * children keep their identity but not the native finish `send_message` line,
  * with plugin final-response/report_to_parent guidance; direct host-native
@@ -221,7 +223,23 @@ function modelInputFacts(messages) {
     finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
   }
 }
-function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarkers) {
+function ambiguityNoticeFacts(message) {
+  const source = message.source
+  const text = Array.isArray(message.content) ? message.content
+    .filter(block => block?.type === 'text').map(block => block.text).join('\n') : ''
+  const nextAction = /^Next action: (.+)$/m.exec(text)?.[1] ?? ''
+  return {
+    senderSessionId: source?.senderSessionId ?? null,
+    failed: source?.form === 'notice' && source?.stopReason === 'error' && /^Status: failed$/m.test(text),
+    childError: /^Code: CHILD_ERROR$/m.test(text),
+    ambiguousDelivery: /^Cause: AMBIGUOUS_DELIVERY$/m.test(text),
+    noReplay: /\b(?:do not|don['’]t|never|avoid)\b[^.!?]*\b(?:retry|repeat|resend|replay)\b/i.test(nextAction),
+    verifyChildActions: /\b(?:check|verify|confirm|inspect|review)\b[^.!?]*\bchild\b[^.!?]*\b(?:actions?|operations?|side effects?|work)\b/i.test(nextAction),
+    verifyProviderDelivery: /\b(?:check|verify|confirm|reconcile)\b[^.!?]*\b(?:provider|vendor)\b[^.!?]*\b(?:deliver\w*|receiv\w*|receipt)\b/i.test(nextAction),
+  }
+}
+
+function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarkers, ambiguityFixture) {
   return new (class SpawnProbeAdapter extends LlmAdapter {
     async listModels(provider) {
       return Object.entries(MODELS).map(([id]) => ({ provider, id, name: id, description: 'spawn probe in-memory mock' }))
@@ -248,6 +266,13 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
         // Presence flags sampled from the real adapter request messages only.
         input: modelInputFacts(options?.messages),
+        ...(options?.sessionId === ambiguityFixture.parentId ? {
+          ambiguity: {
+            notices: (options?.messages ?? [])
+              .filter(message => message?.source?.kind === 'subagent-settled').map(ambiguityNoticeFacts),
+            leakedRawError: messageText.includes(ambiguityFixture.failure.message),
+          },
+        } : {}),
       })
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`spawn probe mock adapter received non-local provider "${String(options?.provider)}"`)
       const gate = gateQueue[0]
@@ -260,6 +285,11 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         const error = new Error('spawn probe stream aborted')
         error.name = 'AbortError'
         throw error
+      }
+      if (gate?.finishFailure !== undefined && options?.sessionId === gate.sessionId) {
+        // rc.4 converts a stream finish failure to turn/end.reason.error.
+        yield { type: 'finish', reason: { kind: 'error', failure: gate.finishFailure } }
+        return
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: 'ok' }
@@ -298,6 +328,10 @@ export async function probeSpawn(ctx, hostRequire) {
   const orchestratorExecutions = []
   const pendingToolExecutions = []
   const rawLifecycle = []
+  const ambiguityFixture = {
+    parentId: `spawn-probe-ambiguity-parent-${randomUUID()}`,
+    failure: { code: 'AMBIGUOUS_DELIVERY', message: `SPAWN_PROBE_RAW_ADAPTER_ERROR_${randomUUID()}` },
+  }
   const guard = { blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false }
   let orchestratorToolAvailable = false
   let cancellation = null
@@ -306,6 +340,9 @@ export async function probeSpawn(ctx, hostRequire) {
   let progress = null
   let parentHandle
   let progressParentHandle
+  let ambiguityParentHandle
+  let ambiguity
+  let offAmbiguityInbox
   let parent
   let parentSessionId
   let parentPrivateText
@@ -350,7 +387,7 @@ export async function probeSpawn(ctx, hostRequire) {
       designerGuide: `SPAWN_PROBE_DESIGNER_GUIDE_${randomUUID()}`,
       designerTask: `SPAWN_PROBE_DESIGNER_TASK_${randomUUID()}`,
     }
-    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers))
+    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers, ambiguityFixture))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => { if (record !== null && typeof record === 'object') evidence.push({ ...record }) })
     offRawStart = ctx.on('subagent/start', info => {
@@ -1652,6 +1689,125 @@ export async function probeSpawn(ctx, hostRequire) {
       && adapterCalls.length === 1 && adapterCalls[0].sessionId === orchestratorCancellation.childId
       && adapterCalls[0].model === MODEL_B, 'orchestrator cancel: unexpected raw lifecycle or additional/fallback adapter request')
 
+    // Run a separate ordinary background delegation against the same primary
+    // and distinct fallback. Do not prompt this fresh parent: only the real
+    // settlement delivery may wake its model.
+    ambiguity = { pass: false, parentSessionId: ambiguityFixture.parentId, checks: {} }
+    const ambiguityFailures = failures.length
+    const checkAmbiguity = (name, condition, detail) => {
+      ambiguity.checks[name] = condition
+      expect(condition, `ambiguous delivery: ${detail}`)
+    }
+    let ambiguityGate
+    try {
+      checkAmbiguity('fallbackConfigured', primary.fallbacks.some(route => route.provider === MOCK_PROVIDER && route.model === MODEL_A),
+        'expected a distinct local fallback to be configured')
+      ambiguityParentHandle = await withTimeout(agents.create({
+        sessionId: ambiguityFixture.parentId,
+        agentOptions: { provider: MOCK_PROVIDER, model: MODEL_A },
+        meta: { cwd: process.cwd() },
+      }), CREATE_TIMEOUT_MS, 'ambiguity parent creation')
+      const ambiguityParent = ambiguityParentHandle.agent
+      const inboxNotices = []
+      offAmbiguityInbox = ctx.on('agent/inbox/inserted', payload => {
+        const source = payload?.message?.source
+        if (payload?.agent?.id === ambiguityFixture.parentId && source?.kind === 'subagent-settled') {
+          inboxNotices.push(source.senderSessionId)
+        }
+      })
+      const lifecycleMark = rawLifecycle.length
+      const adapterMark = calls.length
+      const blockedBefore = guard.blockedNonLocal + guard.blockedOther
+      const entered = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      ambiguityGate = {
+        skipSessionId: ambiguityFixture.parentId,
+        sessionId: undefined,
+        awaitRelease: release.promise,
+        markEntered(sessionId) { ambiguityGate.sessionId = sessionId; entered.resolve() },
+        release: release.resolve,
+        finishFailure: ambiguityFixture.failure,
+      }
+      gates.push(ambiguityGate)
+      gateQueue.push(ambiguityGate)
+      const args = {
+        role: ROLE,
+        prompt: 'Observe the ambiguous delivery of this isolated probe.',
+        description: 'spawn-probe-ambiguous-delivery',
+        waitMode: 'background',
+      }
+      const executePromise = ambiguityParent.ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        signal: new AbortController().signal,
+        agent: ambiguityParent,
+      })
+      pendingToolExecutions.push(executePromise)
+      const executed = await withTimeout(executePromise, TURN_TIMEOUT_MS, 'ambiguity background receipt')
+      const result = executed?.results?.[0]?.result
+      const receipt = result?.value
+      if (result?.isError !== false || receipt?.status !== 'accepted' || receipt.background !== true) {
+        throw new Error('mounted orchestrator did not accept the gated background child')
+      }
+      await withTimeout(entered.promise, TURN_TIMEOUT_MS, 'ambiguity child stream entry')
+      const childId = ambiguityGate.sessionId
+      const child = agents.get(childId)
+      ambiguity.childId = childId
+      if (child === undefined || receipt.childId !== childId || child.session?.header?.parentSession !== ambiguityFixture.parentId) {
+        throw new Error('accepted child did not match the live gated stream and isolated parent')
+      }
+      ambiguityGate.release()
+      await waitFor(() => calls.slice(adapterMark).find(call => call.sessionId === ambiguityFixture.parentId),
+        TURN_TIMEOUT_MS, 'ambiguity settlement waking the real parent model request')
+      await withTimeout(ambiguityParent.whenIdle(), TURN_TIMEOUT_MS, 'ambiguity parent idle')
+      await new Promise(resolve => setTimeout(resolve, LATE_WAIT_MS))
+
+      const lifecycle = rawLifecycle.slice(lifecycleMark).filter(item => item.parentSessionId === ambiguityFixture.parentId)
+      const [start, end] = lifecycle
+      const turnEnds = (await child.session.readEvents()).filter(event => event.type === 'turn/end')
+      const reason = turnEnds[0]?.data?.reason
+      ambiguity.runId = start?.runId ?? null
+      ambiguity.childTurn = { kind: reason?.kind ?? null, code: reason?.error?.code ?? null }
+      checkAmbiguity('matchingLifecycle', lifecycle.length === 2 && start.event === 'subagent/start' && end.event === 'subagent/end'
+        && lifecycle.every(item => item.childId === childId && item.runId === start.runId && item.provider === 'spawn' && item.local)
+        && end.stopReason === 'error', 'expected one matching local error run, no extra or fallback child')
+      checkAmbiguity('childErrorObserved', turnEnds.length === 1 && reason?.kind === 'error'
+        && reason.error?.code === ambiguityFixture.failure.code && reason.error?.message === ambiguityFixture.failure.message,
+        'expected the real child turn/end to preserve the fixture failure code and message')
+
+      const parentEvents = await ambiguityParent.session.readEvents()
+      const sessionNotices = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'subagent-settled')
+      const newCalls = calls.slice(adapterMark)
+      const parentCall = newCalls.find(call => call.sessionId === ambiguityFixture.parentId)
+      const modelNotices = parentCall?.ambiguity?.notices ?? []
+      const [notice] = modelNotices
+      ambiguity.modelNotice = notice ?? null
+      ambiguity.noticeCounts = { inbox: inboxNotices.length, session: sessionNotices.length, modelRequest: modelNotices.length }
+      checkAmbiguity('oneSettlement', inboxNotices.length === 1 && inboxNotices[0] === childId
+        && sessionNotices.length === 1 && sessionNotices[0].data.source.senderSessionId === childId
+        && modelNotices.length === 1 && notice.senderSessionId === childId,
+        'expected one settlement for this child in parent inbox, Session and real model request')
+      checkAmbiguity('actionableCause', notice?.failed === true && notice.childError && notice.ambiguousDelivery
+        && notice.noReplay && notice.verifyChildActions && notice.verifyProviderDelivery,
+        'real parent model request lacks failed/CHILD_ERROR, the safe cause, or the no-replay and verification guidance')
+      checkAmbiguity('noRawError', parentCall?.ambiguity?.leakedRawError === false
+        && !JSON.stringify(parentEvents).includes(ambiguityFixture.failure.message),
+        'raw adapter error did not stay out of the parent Session or model request')
+      ambiguity.requests = newCalls.map(call => ({ sessionId: call.sessionId, ...projectRoute(call) }))
+      checkAmbiguity('noExtraCalls', newCalls.length === 2 && newCalls[0].sessionId === childId
+        && sameRoute(projectRoute(newCalls[0]), routeB) && newCalls[1] === parentCall
+        && parentCall.provider === MOCK_PROVIDER && parentCall.model === MODEL_A
+        && guard.blockedNonLocal + guard.blockedOther === blockedBefore,
+        'expected only the primary child request and one notice-triggered parent request, with no blocked, retry, or fallback request')
+    } catch (error) {
+      failures.push(`ambiguous delivery: ${errorMessage(error)}`)
+    } finally {
+      if (ambiguityGate !== undefined) {
+        dropGate(ambiguityGate)
+        ambiguityGate.release()
+      }
+    }
+    ambiguity.pass = failures.length === ambiguityFailures
+
     let guardCheckBlocked = false
     try {
       for await (const chunk of llm.stream({ provider: GUARD_PROVIDER, model: GUARD_MODEL, messages: [] })) {
@@ -1689,7 +1845,11 @@ export async function probeSpawn(ctx, hostRequire) {
     if (progressParentHandle !== undefined) {
       try { await withTimeout(progressParentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'progress parent dispose') } catch (error) { failures.push(`probe-spawn progress parent dispose: ${errorMessage(error)}`) }
     }
+    if (ambiguityParentHandle !== undefined) {
+      try { await withTimeout(ambiguityParentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'ambiguity parent dispose') } catch (error) { failures.push(`probe-spawn ambiguity parent dispose: ${errorMessage(error)}`) }
+    }
     for (const [name, dispose] of [
+      ['ambiguity-inbox', offAmbiguityInbox],
       ['evidence', offEvidence],
       ['raw-start', offRawStart],
       ['raw-end', offRawEnd],
@@ -1711,6 +1871,7 @@ export async function probeSpawn(ctx, hostRequire) {
     orchestrator: { toolAvailable: orchestratorToolAvailable, executions: orchestratorExecutions },
     cancellation,
     orchestratorCancellation,
+    ambiguity: ambiguity ?? null,
     continuation,
     progress,
     communication: {

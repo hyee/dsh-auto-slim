@@ -6747,6 +6747,71 @@ test('a background child that starts then fails at runtime never falls back to t
   assert.match(noticeText(notices[0]), /Code: CHILD_ERROR/)
 })
 
+test('a verified ambiguous delivery is included in the single background notice without forwarding provider text', async () => {
+  const gate = deferred()
+  const notices = []
+  const env = environment({
+    parent: createParent({ steer: message => notices.push(message) }),
+    config: makeConfig({ explorer: assignment({ fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }] }) }),
+    host: { start: spec => ({ childId: spec.childId, name: spec.childId, result: gate.promise, async dispose() {} }) },
+  })
+  const accepted = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Check the outcome.' },
+    undefined, backgroundExec('call-bg-ambiguous-delivery', 0))
+  assert.equal(accepted.status, 'accepted')
+  const session = { id: accepted.childId }
+  env.events.emit('session/event', session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  env.events.emit('session/event', session, { type: 'turn/end', seq: 2, data: { turn: 1, reason: {
+    kind: 'error', error: { code: 'AMBIGUOUS_DELIVERY', message: 'PRIVATE_PROVIDER_MESSAGE' },
+  } } })
+  gate.resolve({ output: [], stopReason: 'error' })
+  await waitFor(() => notices.length === 1, 'verified ambiguous delivery notice')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(notices[0].source.stopReason, 'error')
+  assert.match(noticeText(notices[0]), /Code: CHILD_ERROR/)
+  assert.match(noticeText(notices[0]), /Cause: AMBIGUOUS_DELIVERY/)
+  assert.match(noticeText(notices[0]), /Next action:.*Do not replay/)
+  assert.doesNotMatch(noticeText(notices[0]), /PRIVATE_PROVIDER_MESSAGE/)
+  await env.dispatcher.dispose()
+  assert.equal(notices.length, 1)
+})
+
+test('only ambiguous delivery from the matching running child turn prevents a synchronous fallback', async t => {
+  for (const mode of ['verified', 'other-child', 'other-turn', 'later-turn', 'unknown-code']) await t.test(mode, async () => {
+    const gate = deferred()
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }] }) }),
+      host: { start: spec => spec.agentOptions.model === 'm2' ? settledActivation(spec.childId, 'Fallback done')
+        : { childId: spec.childId, name: spec.childId, result: gate.promise, async dispose() {} } },
+    })
+    const pending = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Check the outcome.' })
+    await waitFor(() => env.host.starts.length === 1, 'the primary activation starts')
+    const child = { id: env.host.starts[0].childId }
+    const sibling = { id: 'not-the-current-child' }
+    const session = mode === 'other-child' ? sibling : child
+    env.events.emit('session/event', session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+    env.events.emit('session/event', session, { type: 'turn/end', seq: 2, data: { turn: mode === 'other-turn' ? 2 : 1,
+      reason: { kind: 'error', error: { code: mode === 'unknown-code' ? 'UNCLASSIFIED' : 'AMBIGUOUS_DELIVERY' } } } })
+    if (mode === 'later-turn') {
+      env.events.emit('session/event', child, { type: 'turn/start', seq: 3, data: { turn: 2 } })
+      env.events.emit('session/event', child, { type: 'turn/end', seq: 4, data: { turn: 2, reason: { kind: 'error' } } })
+    }
+    gate.resolve({ output: [], stopReason: 'error' })
+    const result = await pending
+    assert.equal(env.host.starts.length, mode === 'verified' ? 1 : 2)
+    if (mode === 'verified') {
+      assert.equal(result.status, 'failed')
+      assert.equal(result.code, 'CHILD_ERROR')
+      assert.equal(result.childId, child.id)
+      assert.equal(result.causeCode, 'AMBIGUOUS_DELIVERY')
+      assert.match(result.nextAction, /Do not replay/)
+    } else {
+      assert.equal(result.status, 'completed')
+      assert.equal(result.causeCode, undefined)
+    }
+    await env.dispatcher.dispose()
+  })
+})
+
 test('the wait budget starts only after running: a slow startup may exceed it, and accepted still needs the real child', async () => {
   const releaseStart = deferred()
   const gate = deferred()
