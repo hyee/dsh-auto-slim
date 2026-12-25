@@ -25,7 +25,7 @@ import {
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { createTaskLedger } from '../lib/task-ledger.js'
+import { createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
   DELEGATION_FEEDBACK_NOTICE_PREFIX,
@@ -6482,19 +6482,24 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     assert.equal(resume.parameters.childId.required, true)
     assert.equal(resume.parameters.prompt.type, 'string')
     assert.equal(resume.parameters.prompt.required, true)
-    assert.deepEqual(Object.keys(status.parameters).sort(), ['childId', 'taskId'])
-    assert.equal(status.parameters.taskId.type, 'string')
-    assert.equal(status.parameters.childId.type, 'string')
-    assert.equal(status.parameters.taskId.required, undefined)
-    assert.equal(status.parameters.childId.required, undefined)
-    for (const key of ['intent', 'options', 'pipeline', 'role', 'scope', 'waitMode', 'replaceMessageId', 'inheritContext', 'id']) {
+    assert.deepEqual(Object.keys(status.parameters).sort(), ['id'])
+    assert.equal(status.parameters.id.type, 'string')
+    assert.equal(status.parameters.id.required, true)
+    for (const key of ['intent', 'options', 'pipeline', 'role', 'scope', 'waitMode', 'replaceMessageId', 'inheritContext']) {
       assert.equal(Object.hasOwn(resume.parameters, key), false, 'resume parameter ' + key)
+      assert.equal(Object.hasOwn(status.parameters, key), false, 'status parameter ' + key)
+    }
+    assert.equal(Object.hasOwn(resume.parameters, 'id'), false, 'resume parameter id')
+    for (const key of ['taskId', 'childId']) {
       assert.equal(Object.hasOwn(status.parameters, key), false, 'status parameter ' + key)
     }
     assert.match(resume.description, /exactly `childId` and `prompt`/)
     assert.match(resume.description, /continue-only path/)
     assert.match(resume.description, /aggressive-delegation handoff/)
     assert.match(status.description, /Read-only status/)
+    assert.match(status.description, /exactly one required string argument, `id`/)
+    assert.match(status.description, /A registered child id takes precedence/)
+    assert.match(status.description, /former taskId\/childId arguments are refused/)
     assert.match(status.description, /does not count as a delegation handoff/)
     assert.match(status.description, /council-first/)
 
@@ -6506,15 +6511,16 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     const text = h.activeSections(root)[0].definition.text()
     if (ptc) {
       assert.match(text, /`tools\.slim_auto_resume` inside `run_code` and exactly `childId` and `prompt`/)
-      assert.match(text, /`tools\.slim_auto_task_status` inside `run_code` and exactly one selector/)
+      assert.match(text, /`tools\.slim_auto_task_status` inside `run_code` and exactly one required argument `id`/)
       assert.doesNotMatch(text, /with `slim_auto_resume` and exactly/)
       assert.doesNotMatch(text, /with `slim_auto_task_status` and exactly/)
     } else {
       assert.match(text, /with `slim_auto_resume` and exactly `childId` and `prompt`/)
-      assert.match(text, /with `slim_auto_task_status` and exactly one selector/)
+      assert.match(text, /with `slim_auto_task_status` and exactly one required argument `id`/)
       assert.doesNotMatch(text, /tools\.slim_auto_resume/)
       assert.doesNotMatch(text, /tools\.slim_auto_task_status/)
     }
+    assert.doesNotMatch(text, /exactly one selector/)
     assert.match(text, /does not count as a delegation handoff/)
     h.dispose()
   }
@@ -6685,7 +6691,7 @@ test('narrow resume takes the exact verified failure anchor without replaying th
   const root = createRoot(h)
   const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'resume-increment' }
   const { attemptId } = await seedTaskThrough(t, h, { taskId, childId, through: 'failed', reason: 'child-error-verified' })
-  const status = await taskStatusTool(h, root).execute({ childId }, exec)
+  const status = await taskStatusTool(h, root).execute({ id: childId }, exec)
   assert.deepEqual([status.status, status.ledger, status.availability], ['settled', 'failed', 'available'])
   assert.match(status.nextAction, /Review its files/)
   const result = await slimResumeTool(h, root).execute({ childId, prompt: 'Review the partial file before adding the missing test.' }, exec)
@@ -6724,7 +6730,13 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   }
 
   const before = await ledger.inspectTask('status-task-succeeded')
-  const settled = await tool.execute({ childId: 'status-child-succeeded' }, exec)
+  const childLookupsBefore = h.lookupCalls.filter(id => id === 'status-child-succeeded').length
+  const settled = await tool.execute({ id: 'status-child-succeeded' }, exec)
+  assert.equal(
+    h.lookupCalls.filter(id => id === 'status-child-succeeded').length - childLookupsBefore,
+    1,
+    'one exact child lookup per id',
+  )
   assert.equal(settled.status, 'settled')
   assert.equal(settled.verified, true)
   assert.equal(settled.lock, 'free')
@@ -6740,11 +6752,11 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   assert.equal(after.task.attempts.length, before.task.attempts.length)
   assert.deepEqual(after.task.attempts.at(-1), before.task.attempts.at(-1))
 
-  const byTask = await tool.execute({ taskId: 'status-task-succeeded' }, exec)
+  const byTask = await tool.execute({ id: 'status-task-succeeded' }, exec)
   assert.deepEqual(byTask, settled)
 
   activeLocks.set('status-child-pending', 'status-lock-pending')
-  const pending = await tool.execute({ childId: 'status-child-pending' }, exec)
+  const pending = await tool.execute({ id: 'status-child-pending' }, exec)
   assert.equal(pending.status, 'pending')
   assert.equal(pending.verified, false)
   assert.equal(pending.lock, 'held')
@@ -6753,13 +6765,13 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   assert.match(pending.nextAction, /execution lock is held/)
 
   activeLocks.delete('status-child-pending')
-  const pendingFree = await tool.execute({ childId: 'status-child-pending' }, exec)
+  const pendingFree = await tool.execute({ id: 'status-child-pending' }, exec)
   assert.equal(pendingFree.status, 'pending')
   assert.equal(pendingFree.lock, 'free')
   assert.equal(pendingFree.availability, 'blocked')
   assert.match(pendingFree.nextAction, /not terminal/)
 
-  const failed = await tool.execute({ childId: 'status-child-failed' }, exec)
+  const failed = await tool.execute({ id: 'status-child-failed' }, exec)
   assert.equal(failed.status, 'unknown')
   assert.equal(failed.verified, false)
   assert.equal(failed.lock, 'free')
@@ -6767,7 +6779,7 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   assert.equal(failed.ledger, 'failed')
   assert.match(failed.nextAction, /could not be verified/)
 
-  const unreconciled = await tool.execute({ taskId: 'status-task-unreconciled' }, exec)
+  const unreconciled = await tool.execute({ id: 'status-task-unreconciled' }, exec)
   assert.equal(unreconciled.status, 'unreconciled')
   assert.equal(unreconciled.verified, false)
   assert.equal(unreconciled.lock, 'free')
@@ -6776,14 +6788,15 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   assert.match(unreconciled.nextAction, /Do not retry, resume, or duplicate/)
 
   activeLocks.set('status-child-unreconciled', 'status-lock-retained')
-  const retained = await tool.execute({ childId: 'status-child-unreconciled' }, exec)
+  const retained = await tool.execute({ id: 'status-child-unreconciled' }, exec)
   assert.equal(retained.status, 'unreconciled')
   assert.equal(retained.lock, 'held')
   assert.equal(retained.availability, 'blocked')
   activeLocks.delete('status-child-unreconciled')
 
-  const unknown = await tool.execute({ childId: 'status-child-absent' }, exec)
+  const unknown = await tool.execute({ id: 'status-child-absent' }, exec)
   assert.equal(unknown.status, 'unknown')
+  assert.equal(Object.hasOwn(unknown, 'code'), false)
   assert.equal(unknown.verified, false)
   assert.equal(unknown.lock, 'unknown')
   assert.equal(unknown.availability, 'unknown')
@@ -6814,17 +6827,23 @@ test('slim_auto_task_status reveals nothing for foreign, missing or mixed-owner 
     taskId: 'foreign-task', parentId: 'other-root', role: 'fixer', childId: 'foreign-child', through: 'succeeded',
   })
 
-  const foreignByChild = await tool.execute({ childId: 'foreign-child' }, exec)
-  const missingByChild = await tool.execute({ childId: 'missing-child' }, exec)
+  const childLookupsBefore = h.lookupCalls.length
+  const foreignByChild = await tool.execute({ id: 'foreign-child' }, exec)
+  const missingByChild = await tool.execute({ id: 'missing-child' }, exec)
   assert.deepEqual(foreignByChild, missingByChild)
+  assert.deepEqual(
+    h.lookupCalls.slice(childLookupsBefore).filter(id => id !== 'root-1'),
+    ['foreign-child', 'missing-child'],
+    'a claimed child stops the lookup; a missing child gets no extra child lookup',
+  )
   const lookupsBeforeTask = h.lookupCalls.length
-  const foreignByTask = await tool.execute({ taskId: 'foreign-task' }, exec)
-  const missingByTask = await tool.execute({ taskId: 'missing-task' }, exec)
+  const foreignByTask = await tool.execute({ id: 'foreign-task' }, exec)
+  const missingByTask = await tool.execute({ id: 'missing-task' }, exec)
   assert.deepEqual(foreignByTask, missingByTask)
   assert.deepEqual(
     h.lookupCalls.slice(lookupsBeforeTask).filter(id => id !== 'root-1'),
-    [],
-    'foreign task lookup must not query a child claim',
+    ['foreign-task', 'missing-task'],
+    'unregistered task ids get one exact lookup and no extra child claim query',
   )
   for (const view of [foreignByChild, foreignByTask]) {
     assert.equal(view.status, 'unknown')
@@ -6840,24 +6859,29 @@ test('slim_auto_task_status reveals nothing for foreign, missing or mixed-owner 
   assert.equal(h.dispatcherCalls.length, 0)
 })
 
-test('slim_auto_task_status requires exactly one exact selector and accepts no extra keys', async () => {
+test('slim_auto_task_status accepts only one required exact id and rejects legacy or extra arguments', async () => {
   const h = createHarness()
   const root = createRoot(h)
   const tool = taskStatusTool(h, root)
   const exec = { agent: root.agent, signal: new AbortController().signal }
+  const raw = 'RAW-ECHO-SENTINEL'
   const cases = [
-    [{}, 'arguments'],
-    [{ taskId: 'a', childId: 'b' }, 'arguments'],
-    [{ taskId: 'a', childId: 'b', id: 'c' }, 'id'],
-    [{ taskId: 'a', extra: true }, 'extra'],
-    [{ taskId: '' }, 'taskId'],
-    [{ taskId: '   ' }, 'taskId'],
-    [{ taskId: ' padded ' }, 'taskId'],
-    [{ taskId: 5 }, 'taskId'],
-    [{ childId: ' padded ' }, 'childId'],
-    [{ childId: 'x'.repeat(513) }, 'childId'],
+    [{}, 'id'],
+    [{ taskId: raw + '-task' }, 'taskId'],
+    [{ childId: raw + '-child' }, 'childId'],
+    [{ taskId: raw + '-task', childId: raw + '-child' }, 'taskId'],
+    [{ taskId: raw + '-task', id: raw + '-id' }, 'taskId'],
+    [{ childId: raw + '-child', id: raw + '-id' }, 'childId'],
+    [{ id: raw + '-id', extra: raw + '-extra' }, 'extra'],
+    [{ id: '' }, 'id'],
+    [{ id: '   ' }, 'id'],
+    [{ id: ' padded ' }, 'id'],
+    [{ id: 5 }, 'id'],
+    [{ id: null }, 'id'],
+    [{ id: ['x'] }, 'id'],
+    [{ id: 'x'.repeat(513) }, 'id'],
     [null, 'arguments'],
-    [['taskId'], 'arguments'],
+    [['id'], 'arguments'],
   ]
   for (const [args, field] of cases) {
     const result = await tool.execute(args, exec)
@@ -6865,7 +6889,145 @@ test('slim_auto_task_status requires exactly one exact selector and accepts no e
     assert.equal(result.code, 'INVALID_ARGUMENT', String(field))
     assert.equal(result.field, field, String(field))
     assert.equal(typeof result.nextAction, 'string')
+    assert.match(result.nextAction, /\{"id":"<exact taskId or childId from the delegation receipt>"\}/)
+    assert.equal(JSON.stringify(result).includes(raw), false, String(field))
   }
+  assert.deepEqual(h.lookupCalls.filter(id => id !== 'root-1'), [])
+  assert.equal(h.dispatcherCalls.length, 0)
+
+  const boundaryId = 'x'.repeat(512)
+  const boundary = await tool.execute({ id: boundaryId }, exec)
+  assert.equal(boundary.status, 'unknown')
+  assert.equal(Object.hasOwn(boundary, 'code'), false)
+  assert.equal(boundary.verified, false)
+  assert.equal(h.lookupCalls.filter(id => id === boundaryId).length, 1)
+})
+
+test('slim_auto_task_status returns unknown for a plain valid unknown exact id without a scan', async (t) => {
+  const unknownId = 'plain-valid-unknown-exact-id'
+  const h = createHarness()
+  const ledger = createTaskLedger(h.ctx)
+  t.after(() => ledger.close())
+  const inspected = []
+  const originalInspectTask = ledger.inspectTask
+  ledger.inspectTask = async taskId => {
+    inspected.push(taskId)
+    return originalInspectTask(taskId)
+  }
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const lookupsBefore = h.lookupCalls.length
+  const result = await tool.execute({ id: unknownId }, exec)
+  assert.deepEqual(Object.keys(result).sort(), [
+    'availability', 'ledger', 'lock', 'nextAction', 'status', 'verified',
+  ])
+  assert.equal(result.status, 'unknown')
+  assert.equal(result.verified, false)
+  assert.equal(result.lock, 'unknown')
+  assert.equal(result.availability, 'unknown')
+  assert.equal(result.ledger, 'unknown')
+  assert.equal(Object.hasOwn(result, 'code'), false)
+  assert.equal(JSON.stringify(result).includes(unknownId), false)
+  assert.deepEqual(inspected, [unknownId])
+  assert.deepEqual(h.lookupCalls.slice(lookupsBefore).filter(id => id !== 'root-1'), [unknownId])
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('slim_auto_task_status matches the exact id only, with no prefix or trimming alias', async (t) => {
+  const childId = 'child-exact-1'
+  const taskId = 'task-exact-1'
+  const table = new Map([[childId, narrowClaim(childId, 'fixer', 'lock-exact')]])
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => id === childId ? { taskId } : undefined
+  h.registry.activeTaskIdOf = () => undefined
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+
+  const exact = await tool.execute({ id: childId }, exec)
+  assert.equal(exact.status, 'settled')
+  assert.equal(exact.taskId, taskId)
+  assert.equal(exact.childId, childId)
+  for (const alias of [
+    'taskId:' + childId,
+    'childId:' + childId,
+    'task:' + taskId,
+    'child:' + taskId,
+    ' ' + childId,
+    childId + ' ',
+  ]) {
+    const result = await tool.execute({ id: alias }, exec)
+    if (alias.trim() !== alias) {
+      assert.equal(result.code, 'INVALID_ARGUMENT', alias)
+      assert.equal(result.field, 'id', alias)
+    } else {
+      assert.equal(result.status, 'unknown', alias)
+      assert.equal(Object.hasOwn(result, 'code'), false, alias)
+      assert.equal(Object.hasOwn(result, 'taskId'), false, alias)
+      assert.equal(Object.hasOwn(result, 'childId'), false, alias)
+    }
+  }
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('slim_auto_task_status gives a registered child precedence and stops before a second identity lookup', async (t) => {
+  const sharedId = 'shared-registered-child-and-task-id'
+  const childTaskId = 'owned-task-for-shared-child'
+  const otherChildId = 'other-owner-child-for-shared-task'
+  const foreignClaimId = 'foreign-claim-with-own-task-id'
+  const ownedTaskChildId = 'owned-child-for-foreign-claim-id'
+  const table = new Map([
+    [sharedId, narrowClaim(sharedId, 'fixer', 'lock-shared')],
+    [foreignClaimId, { ...childRecord('other-root', 'fixer'), childId: foreignClaimId, taskId: 'lock-foreign' }],
+  ])
+  const identities = new Map([[sharedId, { taskId: childTaskId }]])
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => identities.get(id)
+  h.registry.activeTaskIdOf = () => undefined
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  await seedTaskThrough(t, h, { taskId: childTaskId, childId: sharedId, through: 'succeeded' })
+  await seedTaskThrough(t, h, { taskId: sharedId, childId: otherChildId, through: 'pending' })
+  await seedTaskThrough(t, h, { taskId: foreignClaimId, childId: ownedTaskChildId, through: 'succeeded' })
+
+  const ledger = getTaskLedger(h.ctx)
+  const inspected = []
+  const originalInspectTask = ledger.inspectTask
+  ledger.inspectTask = async taskId => {
+    inspected.push(taskId)
+    return originalInspectTask(taskId)
+  }
+
+  const sharedLookupsBefore = h.lookupCalls.filter(id => id === sharedId).length
+  const byChild = await tool.execute({ id: sharedId }, exec)
+  assert.equal(byChild.status, 'settled')
+  assert.equal(byChild.taskId, childTaskId)
+  assert.equal(byChild.childId, sharedId)
+  assert.equal(byChild.ledger, 'succeeded')
+  assert.equal(byChild.role, 'fixer')
+  assert.equal(h.lookupCalls.filter(id => id === sharedId).length - sharedLookupsBefore, 1)
+  assert.deepEqual(inspected, [childTaskId])
+
+  inspected.length = 0
+  const foreignLookupsBefore = h.lookupCalls.filter(id => id === foreignClaimId).length
+  const foreign = await tool.execute({ id: foreignClaimId }, exec)
+  assert.deepEqual(Object.keys(foreign).sort(), [
+    'availability', 'ledger', 'lock', 'nextAction', 'status', 'verified',
+  ])
+  assert.equal(foreign.status, 'unknown')
+  assert.equal(foreign.verified, false)
+  assert.equal(foreign.lock, 'unknown')
+  assert.equal(foreign.availability, 'unknown')
+  assert.equal(foreign.ledger, 'unknown')
+  const serialized = JSON.stringify(foreign)
+  for (const forbidden of [foreignClaimId, ownedTaskChildId, 'fixer', 'other-root', 'succeeded']) {
+    assert.equal(serialized.includes(forbidden), false, forbidden)
+  }
+  assert.deepEqual(inspected, [])
+  assert.equal(h.lookupCalls.filter(id => id === foreignClaimId).length - foreignLookupsBefore, 1)
   assert.equal(h.dispatcherCalls.length, 0)
 })
 
@@ -6884,7 +7046,7 @@ test('only a completed or accepted resume answers the aggressive handoff; task s
   assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
   assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
 
-  const statusResult = await taskStatusTool(h, root).execute({ childId: 'child-1' }, exec)
+  const statusResult = await taskStatusTool(h, root).execute({ id: 'child-1' }, exec)
   assert.equal(statusResult.status, 'unknown')
   assert.equal(h.dispatcherCalls.length, 0)
   assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
@@ -6924,7 +7086,7 @@ test('council-first still blocks task status and resume, and reading status does
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
 
   const result = await taskStatusTool(h, root).execute(
-    { childId: 'any-child' },
+    { id: 'any-child' },
     { agent: root.agent, signal: new AbortController().signal },
   )
   assert.equal(result.status, 'unknown')

@@ -1667,7 +1667,7 @@ export async function probeSpawn(ctx, hostRequire) {
         } else {
           expect(false, 'resume probe: initial child model call was not recorded')
         }
-        const before = await callRootTool('resume-status-before', TASK_STATUS_TOOL, { childId })
+        const before = await callRootTool('resume-status-before', TASK_STATUS_TOOL, { id: childId })
         report.status.before = statusSummary(before)
         const taskId = typeof before?.taskId === 'string' && before.taskId.length > 0 ? before.taskId : null
         report.taskId = taskId
@@ -1735,7 +1735,7 @@ export async function probeSpawn(ctx, hostRequire) {
         const activeDeadline = Date.now() + TURN_TIMEOUT_MS
         let active
         for (;;) {
-          active = await callRootTool('resume-status-active', TASK_STATUS_TOOL, { childId })
+          active = await callRootTool('resume-status-active', TASK_STATUS_TOOL, { id: childId })
           if (active?.status === 'pending' && active?.lock === 'held' && active?.ledger === 'pending') break
           if (Date.now() >= activeDeadline) break
           await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
@@ -1810,7 +1810,7 @@ export async function probeSpawn(ctx, hostRequire) {
         const settledDeadline = Date.now() + TURN_TIMEOUT_MS
         let after
         for (;;) {
-          after = await callRootTool('resume-status-after', TASK_STATUS_TOOL, { childId })
+          after = await callRootTool('resume-status-after', TASK_STATUS_TOOL, { id: childId })
           if (after?.status === 'settled' && after?.lock === 'free' && after?.ledger === 'succeeded') break
           if (Date.now() >= settledDeadline) break
           await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
