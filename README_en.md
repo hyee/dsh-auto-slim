@@ -1,0 +1,237 @@
+# dsh-auto-slim
+
+[简体中文](README.md) · **Design document: [DESIGN.md](DESIGN.md)**
+
+`dsh-auto-slim 0.1.0-alpha.6` is a **DeepSeek Harness (DSH) `0.3.0-rc.4`** plugin for specialist delegation (**Slim**), explicit council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under MIT license.
+
+## Purpose and lineage
+
+- **Slim** brings the role-delegation philosophy of [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) to DSH, directly derived from [dsh-opencode-slim 1.1.5](https://github.com/liuliwang/dsh-opencode-slim) (whose lineage also includes [oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode)). It keeps the main session (Orchestrator) focused on planning, trade-offs, integration, and decisions by handing bounded, self-contained subtasks to specialists, reducing main-context bloat. Slim does **not** mean model compression.
+- **Auto Level** chooses reasoning effort (`reasoningEffort`) per task for an already chosen target model—never changing the model. It offers zero-call local rules and an optional judge model, deduplicated by logical task budget.
+- **Token usage** reports on-demand token usage across the main session and verified subagent descendants, grouped by model, agent type, and effort, with cache hit rate, Auto Level statistics, and separate Auto judge/task-card overhead. It never prices tokens.
+- **Council review** runs only on explicit user request, using independent read-only seats plus an independent synthesizer or main-model synthesis.
+
+See [NOTICE](NOTICE) for upstream/derivative attribution (upstream authors do not endorse this package) and [LICENSE](LICENSE) for MIT terms. Full architecture, state machines, and precise boundaries are in **[DESIGN.md](DESIGN.md)**.
+
+## Installation and UI entry points
+
+### Install in an isolated profile
+
+- Only **DSH `0.3.0-rc.4`** is declared supported. Use a dedicated profile and back up configuration. Do not enable alongside `dsh-opencode-slim`, `oh-my-dsh-slim`, `dsh-auto-effort`, or `dsh-token-usage`, or plugins exposing colliding `orchestrator`, `pipeline`, or `council`/`councillor` tool names; conflicts cause affected entry points to be refused rather than mixed.
+- Web/custom profiles use `dsh plugin` (which forwards to pnpm). Desktop-managed `desktop` profiles reject npm CLI plugin commands—use the desktop UI or bundled desktop command. Set `DSH_HOME` to the target environment; if `dsh` is not on `PATH`, use `node <DSH-install>/node_modules/@deepseek-ai/dsh/lib/bin.js`.
+
+```sh
+# Link this checkout (for development; pnpm link)
+dsh plugin --profile <profile> add /absolute/path/to/dsh-auto-slim
+
+# Or pack offline and install a tarball (installs a copy)
+npm pack --offline --ignore-scripts
+dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
+```
+
+The installer recognizes `dsh.bundle` and adds the bundle layer. After install/upgrade, prefer HMR; if restart is required or behavior is unchanged, restart the target instance and **refresh the browser**. Editing source or packing alone never updates a running profile whose dependency points to another snapshot directory (as the local `F:\dsh` profile currently does). An unauthenticated request to `http://127.0.0.1:4080/` returning HTTP 401 is normal token protection.
+
+### UI locations
+
+| Location | What it does |
+| --- | --- |
+| **Settings → Delegation (专家委派)** | Global defaults: master switch, specialists-first, strategy, main effort & Auto, role schemes, council, trusted read-only MCP. Click **Save changes** to apply to the next relevant operation; sent requests and active meetings are untouched, and revision conflicts refuse to overwrite. Sticky footer offers bilingual hover/focus help. |
+| **Model menu → Auto Slim** | Current session's `enabled` switch and `mainEffort` only; never writes global settings. Enabling sets Dynamic Auto. Persists through `storageDomain` when available, otherwise in process memory. |
+| **Delegation progress dock** | Read-only recent snapshot of task stages, attempts/fallbacks, and steer receipts. `running` needs real start evidence; a blank dock does not prove nothing started. |
+| **Conversation `Tokens` / `Token 用量` tab** | Token overview/groups, council drill-down, Auto Level stats, Auto Token overhead. Loads on open/session change, then manual **Refresh usage** only. |
+
+## Slim: specialist delegation guide
+
+### Defaults and quick start
+
+Fresh defaults: master switch on, `specialistsFirst` on, strategy `balanced`; all six specialists enabled with **`model: 'inherit'` + `effort: 'default'`** (parent's model at dispatch, child model's default effort); main `mainEffort: 'dynamic'` with `auto.mode: 'local'`; council enabled in independent-synthesizer mode with `alpha`/`beta`/`gamma` enabled (`delta`/`epsilon` off), all seats and synthesizer `inherit`/`inherit`.
+
+**So a fresh install makes zero Auto judge or task-card calls:** main uses local effort rules, ordinary specialists use model-default effort, and council never starts uninvited.
+
+1. Adjust role models or effort modes in Settings → Delegation and save.
+2. Ask naturally, e.g.: “Use `explorer` read-only to trace the session-refresh call chain,” “Have `fixer` handle null tokens in `src/auth/` and add regression tests with exact commands and exit codes,” “Let `designer` fix overlapping mobile buttons,” or “Use `librarian` to find which release added this API and cite official docs.”
+3. Follow progress above the composer and click **Refresh usage** on the Tokens tab to inspect consumption.
+
+### Roles, permissions, and model priorities
+
+Model priorities are **advice for configuring models and choosing roles**—the plugin does not automatically pick models from a leaderboard. Actual routes come from the active scheme.
+
+| Role | Best for | Tools and permissions | Model priority |
+| --- | --- | --- | --- |
+| **`explorer`** | Fast search, call chains, codebase recon, long-context reading | **Read-only:** `read`/`glob`/`grep`, `report_to_parent`, approved read-only MCP | Speed and cost first |
+| **`oracle`** | Architecture, root causes, risk review, repeated-failure analysis (not routine checks) | **Read-only:** same as `explorer` | Capability first |
+| **`designer`** | Frontend implementation, layout, visual/motion design, responsive and UX polish | May edit files and run assigned commands/checks with host permission | Frontend/visual capability first |
+| **`fixer`** | Bounded edits from a clear spec; **writes/extends and runs tests**, reporting exact commands, exit codes and skips | Same write-capable surface as `designer` | Cost-performance first; escalate on failure |
+| **`observer`** | Role concept is visual/PDF interpretation and OCR | **Read-only:** same as `explorer`; currently **no `read_image`**, Shell, or attachment forwarding | Visual capability first |
+| **`librarian`** | Official docs, version differences, primary-source examples with citations | **Read-only, no execution:** `read`/`glob`/`grep`, host-provided `web_search`/`web_fetch`/`exa_search`/`exa_fetch`, `report_to_parent`, approved read-only MCP | Cost-performance first |
+
+Shared rules:
+
+- Children never receive parent chat history (`inheritContext: true` is rejected); write self-contained `prompt`s. Every plugin child is barred from re-delegation (`subagent`/`subagent_fork`/`workflow`/`orchestrator`/`slim_council`) and `ask_user_question`. Final results come back as ordinary final answers.
+- Mid-run feedback uses `report_to_parent` (ordinary specialists only; `kind` + `message` ≤4,000 chars): `blocker` and `decision_needed` use urgent delivery and may wake the parent; `evidence` queues quietly with no wake (failing honestly if quiet send is unavailable, never switching to waking delivery). `accepted` only means delivery was requested—never read or complete. Direct root `send_message` to plugin children is blocked by the ownership guard in favor of `orchestrator` with `childId`.
+- **Custom prompts** (up to **8,000 chars** per role/seat/synthesizer) append advisory guidance to built-in rules and grant no permissions. Leave blank for defaults; omit secrets.
+- **Read-only MCP requires dual opt-in plus host permission:** role `externalTools` and global `externalToolPolicies[service] = 'read-only'` must both allow it (these fields govern read-only MCP only, not web tools or write roles). **Once a service is marked read-only, all of its `mcp__*` tools pass this filter** regardless of `get_`/`delete_` naming—so trust only services whose entire toolset is genuinely read-only. An empty global trust list blocks all read-only MCP.
+
+### Models, effort, fallbacks, and schemes
+
+- **Model:** `inherit` (parent's provider/model at dispatch) or fixed `{ provider, model }`.
+- **Effort is independent of model source:** `default` (model default), `inherit` (parent's resolved request-header effort when parent's current route matches and target supports it; else child default with a reason), `dynamic` (Dynamic Auto), native `auto` (only if provided by the model), or a catalog manual tier. Manual tiers are strictly validated—unsupported fails rather than silently downgrading. Ordinary roles default to `default`; council seats/synthesizer default to `inherit`.
+- **Fallbacks:** up to 3 entries (4 candidates including primary), each with its own `effort`, allowed with an inherited primary. Exact provider/model/effort duplicates are skipped; same model at a different effort is distinct; blank entries are skipped at resolution.
+- **Schemes** bundle all six ordinary role assignments. Create, duplicate, rename, switch, or delete non-factory schemes (`default` is permanent). Switching affects new ordinary delegations only, not council or running tasks.
+
+**Fallback safety:** allowed after preflight failure, proven-unstarted startup rejection with released claim, or verified non-abort failure of a started read-only role. A started `fixer`/`designer` may fall back only with verified `start`+`end` evidence and **only `read`/`glob`/`grep` tool calls** (any write, Shell, MCP, or unknown tool blocks it). Never after cancellation/`aborted`, unverified start/terminal state, ledger refusal/write failure, or once a background child is confirmed running. Also, if the adapter ends the verified current child turn with **`AMBIGUOUS_DELIVERY`** (provider receipt is uncertain), fallback is disabled for **both read-only and write roles**: result is `CHILD_ERROR` with `causeCode: 'AMBIGUOUS_DELIVERY'` and fixed verify-before-retry guidance (never raw provider error text; background settlement notice likewise carries only the fixed cause and next action), and progress shows “Request delivery uncertain; verify before retrying”. Failure does not transfer task ownership; only explicit user cancellation or reassignment does.
+
+### Strategy, scopes, and orchestrator calls
+
+- `specialistsFirst` (default on) hides native `subagent`/`subagent_fork`/`workflow` on roots; if the host cannot mask them, `orchestrator` refuses to register (turn it off to coexist). `conservative` and `balanced` (default: delegate self-contained subtasks and parallelize independent ones) are prompt guidance only. `aggressive` also gates each user turn: until one `orchestrator` result is `completed` or `accepted`, root write/patch aliases, Shell, code execution, and native spawn tools are blocked (read-only tools allowed). `accepted` unlocks the turn even if the child later fails; plain-text answers still bypass it.
+- **New task:** `role` + self-contained `prompt` is minimal; add `scope` for writes and optional short `description` (child title `<role>: <description>`). Omit unused optional fields—no `childId: ""` or `pipeline: []`—and follow returned `field`/`nextAction` instead of replaying invalid arguments.
+- **Scope and write coordination:** overlapping non-empty declared scopes fail before dispatch with `SCOPE_CONFLICT` (physical paths, resolving case and links). `scope` is not a sandbox and does not block all writes or Shell. Runtime lease coordination covers **only** exact native `edit`/`write` `file_path` by active local `fixer`/`designer` children: targets overlapping other active declared scopes or leases are denied before writing; allowed writes take provisional leases without expanding permission. Shell, `apply_patch`, write aliases, MCP, parent writes, and remote hosts are outside it. Denials never auto-retry/merge/revert; parents get deduplicated metadata-only `file_conflict` notices, and permitted callers must re-read after release. `scopeAudit` is an advisory post-run call summary only for completed write-role first dispatches (or completed pipeline stages) with non-empty scope.
+- **Same `childId`:**
+
+| State / `intent` | Behavior and limits |
+| --- | --- |
+| Running (omitted or `'append'`) | **Steer** queued as `next-step`; no new child, attempt, lock, model, or effort change. Non-empty `scope` refused (`SCOPE_ESCALATION`). Optional `replaceMessageId` replaces a still-pending steer of the same child/task/parent. State mismatch on explicit `append` returns `CHILD_RUN_STATE_CHANGED` without side effects |
+| Verified idle (omitted or `'continue'`) | **Continuation** with increment prompt and a new execution lock: same verified parent, role, provider and model (start a new task to change model); effort may change on the child. Inherits cwd and original scope (narrow-only when original scope is non-empty) |
+| `'spawn'` | New ordinary first dispatch only; no `childId`, `replaceMessageId`, or `pipeline` |
+
+  Continuations and `append` return `accepted` (queued/accepted, not done). Steer receipts track `queued` → `delivered` (only on a matching admitted `user/message`—input admission, not reading/acting) / `not_delivered` (confirmed pre-admission removal) / `unconfirmed` (non-terminal ambiguity). Withdrawal on idle/dispose is best-effort. Receipts update progress only and never wake the parent.
+- **`pipeline`:** serial `{ role, prompt }` stages, each re-reading config and using its own model/fallbacks/effort/locks. Later stages get previous stage text (up to 8,000 chars) as input, not parent history; top-level `scope` applies to stages. Stops on the first non-`completed` stage or abort and returns `stages`. Incompatible with `childId` and background waits.
+- **Waiting and capacity:** a direct first spawn waits up to **10 s after verified running**: finishing inside it returns the real terminal result inline with no extra notice; still running returns `accepted` and gets **one** plugin `subagent-settled` notice after verified settlement, ledger terminal write, and lock release. `waitMode: 'background'` (direct spawn only) returns `accepted` as soon as running is confirmed, with the same single notice. Preflight/judging/startup are outside the 10 s window. After `accepted`, aborting the original tool signal does not cancel the child (plugin disposal cleans up). **`accepted` is never completion.** Ordinary dispatch never queues for capacity: full/unknown capacity returns `NO_CAPACITY`/`CAPACITY_UNAVAILABLE` before judge spend. There is no hard execution timeout.
+- **Progress dock:** shows `running` only with matching ledger state and host `subagent/start`; refreshes about every 1.8 s while active, ~12 s slow discovery when quiet but parent is running, pauses/clears when hidden, and clears stale running labels on errors. Observation only—never takeover authorization.
+
+## Council review
+
+- **Explicit requests only:** e.g. “Please run a council review of this plan” or `/council review …`. `/council` is a recognized text prefix, **not a registered slash command**; questions do not trigger it. When plugin and council are enabled and `slim_council` is registered, an explicit request locks the root's first tool call to `slim_council` (PTC-only roots may call `tools.slim_council` inside `run_code`) until the tool body is entered. Ordinary specialists need not be enabled.
+- **Seats and tools:** five seats `alpha`–`epsilon` (first three enabled by default); choose **2–5 enabled seats** (omit `seats` for all enabled). Each seat gets `question`, shared optional `evidence`, and its own prompt, and sees no other seat's answer. Built-in tools are **only `read`/`glob`/`grep`**—no MCP, Shell, writes, messaging, delegation, or `report_to_parent`.
+- **Models:** configured under `council` (independent of schemes, no `fallbacks`), default `inherit` model and effort—so default seats likely use the same model and raise a `sameModel` warning. Configure distinct providers/models for diversity (recommended priority, not automatic).
+- **Admission and retry:** `admissionWaitMs` defaults to **30,000 ms** (1–2,147,483,647) on one event-driven meeting deadline. Timeout stops only waiting (running seats continue), but an unadmitted seat fails admission for the meeting. Each seat gets at most **2 attempts (one retry)** on retryable preflight failures, proven-unstarted rejections, or verified non-abort failures with the same resolved route; cancellation, admission failure, unverified state, or ledger refusal never retries.
+- **Strict synthesis gate:** any unstarted/unadmitted seat, ledger refusal, or unverified terminal state blocks **all synthesis and `ready_for_main`**—no partial stitching. Once every selected seat started and reached verified terminal (including explicit failure), at least **1** non-empty verified completed opinion is required: one is flagged `singleOpinion` (not consensus), zero fails. Cancellation returns `aborted`.
+
+| Mode | Behavior |
+| --- | --- |
+| **Independent synthesizer** (default `useMain: false`) | Configured by `council.synthesizer` (default inherit). Only host-verified `read`/`grep`/`glob` to locate and check **already-cited** sources; missing sources/tools or weak evidence stay **unverified**, and citation checks never imply tests ran. No commands, tests, writes, MCP/LSP, messaging, or delegation. Oversized input is refused without truncation; one attempt (no retry) and immediate capacity required. On success the model-facing result contains only synthesized text (no raw seat replay) and root is instructed to present it as-is; failures are reported honestly. |
+| **Main-model synthesis** (`useMain: true`) | Skips the independent synthesizer (settings retained) and returns `ready_for_main` with seat originals, attempt history, failures, and instructions (**not a final answer**). Main verifies even unanimous claims and may delegate authorized checks via `orchestrator` to enabled `fixer`/`oracle`/`designer`. **Code fixes require prior user authorization**, never councillor text. `council.mainEffort` (default `inherit`) temporarily adjusts main effort and restores it afterward unless the user changes selection (user wins); `dynamic` reuses the main task's judge budget. |
+
+## Auto Level: adaptive reasoning effort
+
+### Layers and local rules
+
+- Main `mainEffort`: `follow` (host/manual, no override), `default` (model default), `dynamic` (Dynamic Auto), native `'auto'` (the model adapter's own tier, **not** plugin Auto), or a manual tier. `auto.mode`: `'local'` (default, pure rules, zero judge calls) or `'model'` (judge model).
+- Ordinary roles default `effort: 'default'` and council `'inherit'`, so only actors explicitly set to `dynamic` use Auto. Role/council `dynamic` still uses shared `auto` settings even when main `mainEffort` is `follow`. Every dynamic choice only changes effort on the target model, **never the model**.
+
+| Priority | Local pattern | Choice (must be in target's declared tiers) |
+| --- | --- | --- |
+| 1 | Standalone small question (greetings, thanks, time/date/weather facts, polite/format modifiers) | `low` (does not pollute prior context) |
+| 2 | Short follow-up/acknowledgement (≤24 compact chars, e.g. “continue”, “ok”, “still failing”) | Reuse `previousEffort` only if present and supported; else model default |
+| 3 | Architecture, system design, root cause, cross-module, trade-offs | `max` |
+| 4 | ≥2 distinct file targets (URLs excluded) or multi-file/refactor/debug/analysis keywords | `high` |
+| 5 | Typo/rename/format/lint/small config or one file target | `low` |
+| 6–7 | Question/failure hints or >120 chars → default; other ≤40 chars → `low` | `low` or model default (41–120 unmatched → default) |
+
+- Local rules emit literal `low`/`high`/`max` (or a prior literal tier) with **no synonym mapping**; models without those exact declared ids (or with no declared tiers) fall back to model default.
+- **Cross-turn context lives only in main-session memory:** `previousEffort` is the last committed non-small dynamic explicit tier (model-default selection clears it; small questions never overwrite it); `previousSummary` is the standing task's redacted summary (≤200 chars, kept across follow-ups). **Specialists and council do not receive this context**—an isolated “continue” delegated locally falls back to default. Keep delegated prompts self-contained.
+
+### Judge model, fallback, and budget
+
+- **Judge route:** `judgeModel: 'model'` (default) follows the **current task candidate** (main task uses main model; a role candidate uses its own model). Fixed `{ provider, model }` receives the redacted summary for judging only and never replaces the task model.
+- **Input and call:** strips code, URLs, logs, stacks, and common secret/token patterns, then takes at most 3 sentences and **≤200 chars**, plus non-text counts and re-sanitized context. No safe prose means judge is skipped (never send truncated raw text). Tool-free, `maxTokens: 256`, no `sessionId`, preferred `reasoningEffort: 'off'` (one omit retry on `UNSUPPORTED_REASONING_EFFORT`), timeout `auto.timeoutMs` (default **5,000 ms**, 100–60,000). Answer must match a declared id exactly or uniquely case-insensitively with normal finish, else it fails.
+- **Fallback:** skipped/failed judges obey `auto.failure`: `'local'` (default) runs local compatibility fallback, `'default'` uses model default. Exceptions that always try local compatibility once even with `'default'`: a judge verdict naming an undeclared target tier, or final host rejection of the chosen dynamic tier. A short follow-up judged `'off'` keeps a supported non-`'off'` previous tier when available.
+- **One budget per logical task:** deduplicated by `taskId` (`revision` is metadata only), concurrent callers share one in-flight call, and cached outcomes (including failures) are reused and revalidated per candidate target. Main supplements/retries and correction continuations share task identity; each council seat and independent synthesis has its own task id; main synthesis reuses the main task budget.
+- **Persistent budget never re-judges after uncertainty:** writes `pending` before calling; a `pending` record found after restart yields `judge-pending` and fallback **forever for that task id** (no TTL). Retention keeps at most 2,048 completed non-pending task records by default (bounded dedup). Only total absence of `storageDomain` selects memory mode; existing storage failure/corruption/migration requirement fails closed (refuses judge and scheduling).
+
+### Main message flow and manual priority
+
+- Main Auto wraps `followup`/`steer` before host inbox enqueue (never touches prepared/sent requests), judges only genuine user text, and delivers in order at most once. Busy `followup` waits for idle; busy `steer` passes through synchronously unchanged. Timeout or failure still delivers the original message once (explicit manual-tier failure marks session `failed`). Dynamic outer timeout is normalized `timeoutMs + 1s` grace.
+- **Manual selection takes over immediately** (“Follow manual selection”, stored `manual`): tuning judge, roles, council, or global defaults never resumes Auto. To resume Dynamic Auto, reselect **Auto** in that session's menu or toggle Auto Slim off/on. Plugin's own selections and council temporary changes do not count as manual. Session-menu writes re-decide unprepared held work once under the newest intent. Disable/close hands accepted held messages to the host unchanged in order (`whenIdle()` is not wrapped and may return early).
+- **Task card `taskCard`** (default off): needs main `dynamic` + `auto.mode: 'model'` + `taskCard: true`; updates once asynchronously after an uncancelled turn end (skips and keeps old card on short follow-ups/small questions). Uses redacted user/assistant summaries (≤200 chars each), no tools, `maxTokens: 160`, timeout `clamp(timeoutMs, 2000, 10000)` ms, `'off'` preferred with omit retry, output one line **≤120 chars**. Memory-only; failure keeps old card; late stale results cannot overwrite newer state.
+
+## Token usage and Auto statistics
+
+### On-demand refresh, scope, and attribution
+
+- Loads on entering **Tokens**, switching session, or connection epoch change; afterwards **only Refresh usage** recounts it (**no polling**). Uses owner-authenticated `no-store` routes. Refresh is single-flight; unchanged `dataVersion` keeps search, expanded rows, and focus without re-rendering stats; failures keep the last good report and timestamp with a stale warning.
+- **Scope:** root plus durable `origin: 'subagent'` descendants with matching `parentSession`. Excludes forks, side, and rewind branches and inherited events before `inheritedEventCount`. Candidates lacking trusted headers are marked `unreadable` without opening their logs; external/missing/unreadable logs are listed in `unavailable`, never counted as zero. Rejected non-subagent catalog links appear in `excludedNonSubagentCount` (undiscovered forks are not claimed enumerated).
+- **Attribution:** `totals = rootTotals + subagentTotals`. Group by model (`provider/model`), Agent type, or effort—each partitions the same calls (model and type rows expand into effort subrows; search only filters display). `main` is root; matching-parent trusted registration (`registered`) or canonical child name `role`/`role-*` (`derived`) maps to roles/seats/`council`; everything else goes to **`other`** without guessing from display names. Cache eviction can degrade old rows to `derived`/`other`.
+- **Non-additive council drill-down:** **Council only** under Agent type shows confirmed council roles' usage **already included** in totals—never add it again. Main synthesis tokens belong to `main`; independent synthesizer to `council`; seats to their own roles.
+
+### Metrics and cache hit rate
+
+- Route follows `request/header.config` (`model/selection` never changes it). `assistant/message` uses direct `usage` or the last valid embedded stream usage chunk (never sums chunks; invalid direct values are not replaced); `assistant/attempt` counts positive usage only (positive failed retries count, all-zero ignored); `compaction/summary` uses its own route and usage; other usage events take effort only from their own recorded field.
+- `inputTokens` is **uncached input**; valid usage needs finite non-negative `inputTokens`/`outputTokens`. Omitted cache fields sum as 0 but count as unreported for coverage (explicit 0 is reported; invalid values invalidate the record). Provider `totalTokens` is ignored:
+
+```text
+Input total = uncached input + cache read + cache write
+Total tokens = input total + output (reasoning is already in output—never add twice)
+```
+
+- **Explicit 0 ≠ missing:** missing assistant usage increments `assistantWithoutUsage`, unattributed valid usage `unattributedUsageCalls`, and invalid usage `invalidUsageCalls` (shown in `range` with session/call counts). Partial cache/reasoning coverage uses `*` and hover counts; unreported reasoning is not estimated.
+- **Joint-sample hit rate:** uses only calls reporting both cache fields: `hit rate = sample cache reads ÷ sample (uncached + cache read + cache write)`. Full coverage with positive denominator shows a plain percentage (including `0%`); partial coverage with positive denominator shows **`≈` plus striped bar and sample count** (unsampled calls excluded from both sides); no sample or zero denominator shows `—`.
+  - Example: one call with input `50`, cache read `50`, cache write `0`, plus another with input `900` and cache omitted gives sample `1/2` and **`≈50%`** (`50/150`), not `50/1050 ≈ 5%`.
+
+### Auto Level and Auto Token overhead panels
+
+- **Auto Level stats** are bounded in-process memory only (main/delegation/council dynamic tasks; main synthesis creates no separate task), never reconstructed from old logs, and count requests from real `assistant-stream` starts (reused headers are not requests).
+
+| Metric | Meaning |
+| --- | --- |
+| Auto triggers / Confirmed applications / Unconfirmed | Dynamic logical tasks / tasks with at least one valid-config observed stream start / exact difference |
+| Fallbacks | Tasks seeing at least one fallback reason (**can overlap with applied**) |
+| Observed requests | Stream starts deduplicated by (request session, turn, step, attemptId)—can exceed task count |
+| Judge model calls | Total recorded `auto-judge` calls (reported + unreported + pending), not task count |
+
+  Final efforts come from actual request status (explicit tier or `model-default` shown as Model default without guessing adapter internals, or unconfirmed; mismatches record `selection-mismatch`). Fallback reasons count tasks; recent requests show the last 12 without prompts or IDs; overflow warns of truncation.
+- **Auto Token overhead** has two cards—**Effort judgement** (`auto-judge`) and **Task card** (`task-card`)—recording **only started streams** (preflight skips excluded), deduplicated by stable `callId` in `dsh_auto_slim_aux_usage` per-record storage (hashed keys, no card text), with monotonic status and conflict-safe replay.
+  - Card tokens sum reported usage only; **Recorded calls** = reported + unreported (including invalid) + pending. Overhead is **excluded from session totals and all session/council groups**—check session totals plus Auto overhead together and mind gaps. Legacy untyped callbacks appear only in a separate compatibility table, also outside totals.
+  - Without `storageDomain`, a bounded memory store (4,096 calls) is labeled as memory-only. Unopenable persistent domains, unrecoverable state, or failed snapshot reads are marked `unavailable`; ordinary write failures and conflicting replays are reported as `unreconciled` warnings. Neither case falls back to partial memory or overwrites prior durable totals. History before tracking existed is marked `untraceable`—never treated as zero or guessed.
+
+## Persistence, migration, rollback, and verification
+
+### State storage at a glance
+
+| Data | Where and failure policy |
+| --- | --- |
+| Global settings | Host settings store + frozen snapshots; read failure keeps last committed snapshot/revision |
+| Session overrides (`dsh_auto_slim_sessions`) | Falls back to process memory if domain missing/unopenable |
+| Task/judge ledger (`dsh_auto_slim_tasks`, `per-record`) | Stores state, hashed scope digest, judge slot only; memory only if storage service absent; existing storage failure is fail-closed |
+| Auto overhead (`dsh_auto_slim_aux_usage`, per-record) | Counters and attribution only; bounded memory without facility; `unavailable` on persistent open/read failure, `unreconciled` on write/replay conflicts |
+| Locks, leases, progress, receipts, Auto stats, cross-turn context/cards | **Process memory only**, not durable queues |
+
+### Offline legacy JSON ledger migration (source checkout only)
+
+When a legacy `dsh_auto_slim_tasks.json` exists without a `tasks/` directory, the ledger refuses to open (`ledger-migration-required`) rather than auto-migrating. The script is **only in the source checkout** (excluded from the runtime package) and handles only that JSON v1 `single` layout.
+
+1. **Stop all DSH instances and writers** using that storage, back up storage and configuration, and confirm the absolute JSON storage root (often `<DSH_HOME>/storages`, verify profile routing).
+2. Run read-only preflight, then offline apply while still stopped:
+
+```sh
+node scripts/migrate-task-ledger.mjs --storage-root "<absolute-storage-root>"
+node scripts/migrate-task-ledger.mjs --storage-root "<absolute-storage-root>" --apply --offline
+```
+
+Original file stays untouched; backup, lock, journal, and verified staging on the same volume are retained and published by rename. Existing target or lock refuses any merge. Unsafe keys become deterministic hashes while preserving original `taskId`. After an error, keep all artifacts and inspect—**do not blindly rerun**. `pending` judgements remain occupied. Non-JSON backends are unsupported.
+
+Back up old package, profile metadata, and storage before upgrades and test in a separate profile first. Rollback: stop target instance → restore known-good package/configuration (or disable/remove this package) → if the ledger was migrated, restore the original single-file backup into a **separate recovery storage root**, verify record counts, and switch the old version to it (post-migration writes in the new tree do not merge backward) → restart and refresh browser.
+
+### Verification
+
+```sh
+node scripts/build-client.mjs --check
+npm test                                  # without DSH_HOST_ROOT, one host-JSON storage probe skips
+DSH_HOST_ROOT=F:/dsh npm test             # PowerShell: $env:DSH_HOST_ROOT = 'F:/dsh'
+npm run test:regression
+npm run test:perf                         # config read/invalidation semantics, not a latency benchmark
+npm run test:host -- --require-host --host F:/dsh
+npm run test:host:migration -- --host F:/dsh
+npm run check
+```
+
+- **Use `--require-host` in CI and release checks.** Without it, an unconfigured host makes `test:host` print `SKIP` and exit 0 (and `npm run check` can pass with `SKIP`). `--host` overrides `DSH_HOST_ROOT`; `--keep` preserves isolated temp profiles for inspection (do not publish them).
+- Host smoke uses a temporary profile and local in-memory models—no external models and no touching the running `4080` GUI—covering real loading, PTC tool surfaces, native/PTC entry diagnostics, file-conflict denial, routing, and restart-persistent judge ledger behavior. Migration probe separately checks legacy refusal, offline conversion, restart without new judge calls, and rollback. Browser probes are manual-only.
+- **Measured during this documentation pass** (current working tree: baseline commit `638686c` plus documentation/package-list changes; host `F:/dsh` at `0.3.0-rc.4`): `--check` passed; `npm test` without host root was **999 passed / 1 skipped / 0 failed**, and with `DSH_HOST_ROOT=F:/dsh` was **1000/1000 passed, 0 skipped**; strict `test:host` and `test:host:migration` both **PASS (exit 0)**. This does **not** mean the running `4080` instance has loaded this checkout.
+
+## Known limitations
+
+- **P0-05 / S-01 unmet:** no deterministic natural-language task-attribution gate before execution; ordinary delegation relies on explicit `orchestrator` calls and plain-text answers cannot be reliably intercepted. Aggressive mode also unlocks once per turn.
+- **Observer's tools are narrower than its label:** no `read_image` or attachment forwarding; visual inputs must be reachable through allowed read-only/MCP tools.
+- **No hard task timeout**, **cross-turn Auto context only in main sessions**, in-memory locks/progress/receipts/Auto stats/cards, and scope/lease coordination that is not an OS sandbox.
+- **Usage reflects reported data only**, and headline totals exclude Auto overhead. Exact **DSH `0.3.0-rc.4`** target with **single-process** coordination; host permissions and sandboxes are the final boundary.

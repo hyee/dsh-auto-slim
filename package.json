@@ -17,7 +17,9 @@
     "lib/",
     "cordis.patch.yml",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "DESIGN.md",
+    "README_en.md"
   ],
   "scripts": {
     "build:client": "node scripts/build-client.mjs",

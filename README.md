@@ -1,117 +1,237 @@
 # dsh-auto-slim
 
-`dsh-auto-slim 0.1.0-alpha.6` 是面向 DeepSeek Harness（DSH）0.3.0-rc.4 的独立派生包；仅作本地研究构建，alpha.6 不在公网发布。设计与验收矩阵见 [dsh-slim-integration-plan.md](dsh-slim-integration-plan.md)。
+[English](README_en.md) · **设计文档：[DESIGN.md](DESIGN.md)**
 
-## 已知未满足（P0-05 / S-01）
+`dsh-auto-slim 0.1.0-alpha.6` 是面向 **DeepSeek Harness（DSH）`0.3.0-rc.4`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
 
-- **P0-05 / S-01 未满足**：本版是本地研究构建，不具备执行前确定性归属门控。DSH rc.4 有 `agent/pre-step` 拒绝点，但没有可靠的聊天归属判定；技能与工具守卫不会拦截模型直接回答已归属任务。
-- 讨论中的替代方向是独立显式命令、可信归属登记和前置拒绝/补派；它们不是现有功能，本版不宣称已保障归属。
+## 用途与来源
 
-## 配置入口与角色选项
+- **Slim（专家委派）**：以 [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) 的角色分工理念为蓝本、直接派生自 [dsh-opencode-slim 1.1.5](https://github.com/liuliwang/dsh-opencode-slim)（上游谱系还包含 [oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode)）的 DSH 版本。它让主模型（Orchestrator）专注规划、权衡、整合与决策，把边界清楚的自包含子任务交给不同专长的子代理，减少主会话上下文膨胀。Slim 不是模型压缩。
+- **Auto Level**：按任务为既定目标模型选择推理强度（`reasoningEffort`），只调档位、不换模型；支持无额外调用的本地规则与可选判断模型，并以逻辑任务预算去重。
+- **Token 用量**：按需汇总当前会话及真实子代理会话树的已上报 Token、缓存命中率和模型/角色/强度分布，单独展示 Auto Level 统计与选档判断/任务便签的 Token 开销；不计算价格。
+- **议会评审**：只在用户明确要求时召开，由多个只读席位独立作答，再由独立合成器或主模型核验汇总。
 
-- 客户端设置页的“专家委派”提供默认配置；会话模型窗口的“Auto Slim”开关仅为当前会话覆盖，禁止写入全局配置，未覆盖的会话使用设置页默认。二者都是配置级入口，不等同于模型已切换、任务已委派或议会已启动；实际动作以显式工具调用和宿主事件为准。
-- 显式开启 Auto Slim 后，主强度选为 Auto（按动态 Auto，不当作模型原生 auto）；模型窗口的思考等级下拉可选 Auto，rc4 原生目录没有扩展项时该下拉由插件菜单提供。会话覆盖通过宿主 `storageDomain` 的 `dsh_auto_slim_sessions` 域持久化：刷新页面、插件 HMR 重载或宿主重启后仍保留，未覆盖的会话继续使用设置页默认；宿主不提供 `storageDomain`（或无法打开）时才退回仅进程内保存。插件 HMR 重挂后会枚举现有 live 主会话并重新挂接主强度控制器，已有会话不会因热重载静默失去动态 Auto。
-- 每个角色（含议会席位、独立合成模式下的专用合成器）可分别设置推理强度；即使模型跟随主模型，强度也可独立设置。每个角色可附加自定义指导，最长 8000 字符，只改提示文本，不改变工具、文件、命令、网络等权限。
-- 手动选择优先：判断或校验尚未结束时改档，待发消息按最新选择投递一次；已准备或已发出的请求不回写。宿主手动选档后显示“跟随手动”，修改判断超时、失败策略或角色配置不会恢复 Auto。可在当前会话重选 Auto 或关闭再开启；也可直接选其他档位。
-- 新配置的默认策略是动态 Auto（`dynamic`），升级保留已有显式配置。模型原生 `auto` 是独立档位，只有适配器支持时才可用。菜单会提示不支持、暂时无法验证或实际应用失败；不能仅凭菜单选中状态判断请求已经改档。
-- 设置页底部 sticky 操作栏提供共用说明区：鼠标悬停、键盘聚焦或停留在禁用控件上时显示对应选项的中英双语说明；原生下拉选项也带悬停标题。
-- 动态 Auto 支持跨轮上下文：本地规则下，短追问（如“继续”“还是不对”）沿用上一轮有效强度，独立小问题（如问候、致谢、单句事实提问及短格式/礼貌约束）保持 `low` 且不污染上一轮上下文，未命中词表的歧义消息回退模型默认。
-- 判断模型与可选任务便签（`config.auto.taskCard`，默认关闭）优先请求 `reasoningEffort: 'off'`；遇 `UNSUPPORTED_REASONING_EFFORT` 自动回退省略重试。`taskCard` 仅在 `auto.mode === 'model'` 且显式开启时于非中断轮次后异步更新（短追问与独立小问题跳过模型调用；脱敏、最多 120 字、无工具、无 `sessionId`、仅存内存），Token 用量按实际调用记录，和选档判断分开显示，不计入主／子会话小计。
-- 判断模型若在无小问题特征的短追问上误选 `off`，且存在高于 `off` 的 `previousEffort` 并受目标模型支持时，会保留上一轮强度作为护栏。
-- `mimo-v2.6-flash` 仅在 4080 现有目录中没有公开的 `reasoning.efforts`，不能据此断言模型原生不支持推理强度；它只是目录示例，实际支持以当前目录和适配器解析为准。
-- 角色模型选择优先级（配置页“专家委派”同步显示）：Orchestrator（主会话）综合推理、任务规划、指令遵循，能力优先；Oracle 深度推理、架构分析、复杂代码理解，能力优先；Explorer 快速阅读、代码检索、长上下文，速度与成本优先；Librarian 工具调用、联网研究、资料归纳，性价比优先；Designer 前端开发、视觉审美、交互设计，能力优先；Fixer 代码生成、准确执行、工具调用，性价比优先、失败再升级，并承担测试编写与执行；Observer 多模态视觉理解、OCR，视觉能力优先；Councillor 独立分析、不同模型的观点差异，模型多样性优先；Council 长文本理解、逻辑归纳、分歧分析，综合能力与成本平衡。
-- 第六普通专家 `librarian`：只读检索官方资料与版本并给出可追溯引用；无网时明确说明检索受限，不编造来源。不能写入文件，也不能再委派子代理。
-- 旧五角色方案保留，`librarian` 作为第六个普通专家追加；不改变其他角色或议会席位权限。其强度、提示词自定义与备选策略与其他角色同等可用。
+上游与派生说明见 [NOTICE](NOTICE)（本项目未获上游作者背书），许可见 [LICENSE](LICENSE)。完整设计、状态机与精确边界见 **[DESIGN.md](DESIGN.md)**。
 
-## 委派边界
+## 安装与界面入口
 
-- 委派由显式 `orchestrator` 入口触发，不保证识别纯自然语言中的委派意图。`delegationStrategy: 'aggressive'` 在 orchestrator 工具与角色已注册时启用运行时门控：每个真实用户轮次中，主会话在第一次尝试自己执行 `edit`/`write`/`apply_patch`/`bash`/`pwsh`/`powershell`/`cua_run_code` 等自执行工具（或宿主原生 `subagent`/`subagent_fork`/`workflow`）时会被 ToolGuard 拒绝，并提示先调用 `orchestrator`；一次 `completed` 或 `accepted` 的 orchestrator 执行结果解除该轮门控，失败/中止不算。`read`/`glob`/`grep` 等只读查询仍允许用于框定任务与核验。PTC-only 根（表层只暴露一个 `run_code`）的 `run_code` 是外层传输，会被放行；程序内的 SDK 绑定（`tools.edit`/`tools.bash`/`tools.orchestrator` 等）以真实工具名逐个重新经过同一个 ToolGuard。`balanced`/`conservative` 仍只做提示；插件或会话关闭、orchestrator 未注册时门控不生效。
-- 委派时声明的 `scope` 用于**并行派发防冲突与限定条件下的完成后提醒**：同一时间两个活跃写任务的 `scope` 重叠会被拒绝（`SCOPE_CONFLICT`）；同一父会话续派时沿用首派工作目录和声明范围，可显式收窄，扩大须重新授权。相同输入只在任务活跃时去重；账本另行拒绝已记录的同一请求回放。
-- 运行期**不再**按声明的 `scope` 本身硬拦全部文件写入，也不封禁父子 Shell/终端工具，使 `fixer`/`designer` 可以在同一委派内完成改代码、写测试和跑检查，减少把低难度验证交回主模型；但显式原生 `write`/`edit` 的实测目标受下面的运行时租约协调约束。只有写能力角色在**首派**（或流水线中已完成阶段）声明了**非空** `scope`，且该次运行以 `completed` 结束时，结果才可能附带只读的 `scopeAudit`：它只基于该次运行观察到的工具调用，提示越界写入目标、目标不明的写工具或 Shell/终端调用，**不证明文件实际变更**（Shell 路径未检查），不适用于空 `scope`、只读角色、失败/中止的运行或 `accepted` 续派回执，也不是 `accepted` 续派的完成报告。它仅作事后提示，不是 OS 沙箱，最终权限由宿主控制。只读角色、议会席位禁写/禁命令、禁子代理再委派、禁绕过 `orchestrator` 直接发 `send_message` 以及 `parentSession` 一致性校验均保持不变。
-- **运行期文件协调与声明 `scope` 不同**：`scope` 用于并行派发预检、续派范围约束和事后 `scopeAudit`；运行时租约只跟踪经校验的活跃普通 `fixer`/`designer` 子代理通过精确原生 `write`/`edit` 与原生 `file_path` 实际触及的目标。第一个被允许的显式写入会记入该活跃任务的进程内目标租约（包括无 `scope` 或落在声明范围之外的写入，但绝不扩张 `scope`、授权或权限）。只要持有任务仍活跃，另一活跃任务对同一目标或与该租约重叠的声明范围发起精确原生 `write`/`edit`，ToolGuard 会在工具体执行前拒绝，并返回含工具、目标路径、同父持有者标识及“不要重试／先重新读取最新状态／由主编排器协调”的拒绝说明；该次调用不会改动原文件。同一任务重复写自己的目标幂等，无关目标仍可写；新派发或续派声明的范围若与活跃租约重叠，同样以 `SCOPE_CONFLICT` 拒绝。租约是**临时的运行期预留，不是声明范围、文件锁或授权**：随任务 `finish`／`rollback`／`forget` 或调度器释放而释放，不持久化、不跨重启继承；若一次已记入租约的调用随后又被其他守卫或宿主拒绝，租约仍保守保留到该任务释放。路径按宿主物理身份新鲜解析（含 Windows 大小写与链接别名）；无法解析、有歧义或首尾带空白的 `file_path` 不做猜测归一化，按原边界放行且不记租约。
-- 运行期协调**不覆盖** `apply_patch`、其他写别名、Shell/终端/代码执行、父会话、只读角色、议会席位、已结束或身份不一致的调用者、远程执行及并非本插件经校验子代理的会话；宿主权限与沙箱仍是最终边界。冲突被拒后**不会自动重试、合并、回滚、重放、转移所有权或扩张范围**，子代理也不得自行重试；须由主会话或编排器协调，释放后由获准的调用者手动重新读取最新文件状态，再显式发起新的写入。通知只发给经校验的相关父会话：父会话收到一条以 `agent-message` 中继、`reportKind: 'file_conflict'` 标识的元数据消息，包含被拒工具、目标路径、请求子代理／角色／任务，以及同父时可选的原持有者任务与子代理标识；不含文件内容、旧／新文本、提示词或任务正文。通知不是授权、重试、完成或释放信号，入队不保证父模型已读或已处理；同一请求任务、目标与阻塞持有者的重复拒绝仅通知一次，通知队列也不是持久 outbox。
-- 六个普通专家（`explorer`/`oracle`/`observer`/`fixer`/`designer`/`librarian`，含只读角色）的子代理模型可见工具面额外提供受限子作用域工具 `report_to_parent`：参数为 `kind`（`blocker`、`decision_needed`、`evidence` 之一）与 `message`，只向已校验的直接父会话上报；根会话、议会席位与独立合成器不提供此工具，它也不授予写、命令、再委派或其他宿主权限。`accepted`/已排队（queued）只表示插件受理或排入待处理队列，不代表宿主已接纳投递、父模型已读、已处理或任务有结论；应区分已排队、宿主实际接纳投递、确认未投递和无法确认，不能把未知当成功或失败。该反馈队列不是持久 outbox：重启、加载器重载或进程退出不保证保留或补投。
-- `childId` 为随机 ID。若子代理仍在运行（本插件有活跃任务且宿主 Agent 为 `running`），`orchestrator` 的 `childId` 请求会作为下一次 step 的 **steer** 写入该子代理的待处理队列：不抢占或中断当前 step，只可能在当前 step 结束后的下一次 step 被消费；不新建 child、attempt 或任务锁，也不修改当前模型/思考强度，非空 `scope` 会被拒绝。该请求可带可选顶层参数 `replaceMessageId`（同一 child 的同一任务仍活跃时，取先前某次 steer 回执的 `messageId`）：仅当旧条目仍在待处理队列且已确认可从宿主 inbox 移除时才替换它，避免堆积多个待处理更新；替换不保证原子回滚，移除失败或状态无法确认时旧消息可能仍在队列，不能假定已撤销。返回 `accepted`/`delivery:'steer'`/`messageId` 仅表示插件已请求排队，不表示宿主已实际接纳或投递、父模型已读或任务完成；结果须区分已排队（queued）、宿主实际接纳投递、确认未投递和无法确认，不能把未知当成功；这些送达状态只并入下方的进度快照，不另发父会话通知或唤醒父模型。若当前运行在消费前结束，插件会在子代理转 idle 或调度器 dispose 时尽力从宿主待处理队列（next-step，或已被 claim 后退回 next-turn 的同一消息）撤回，避免它在以后无关回合突然生效；宿主 inbox 拒绝移除时撤回可能失败，此时应等完成通知后再按需重发或续派。待处理的 steer 只在进程内，不是持久 outbox；重启、加载器重载或进程退出不保证保留或补投。子代理结束后，`childId` 恢复原有有账本/锁的续派语义；仅强度变化时可在同一空闲子会话改档续派，供应商或模型变化、子会话失效时须显式重建并取得新 ID，不能静默复用旧结果。
-- `orchestrator` 还接受可选的顶层 `intent`，用于明确已有 `childId` 请求的动作：`spawn` 只创建一次新的普通首派，不得同时传 `childId`、`replaceMessageId` 或 `pipeline`；`append` 必须带 `childId`，只向同一已确认且仍在运行的子代理排入下一次 step 的更新（可带 `replaceMessageId`，不得带 `pipeline`）；`continue` 必须带 `childId`，只为已建立且经核验空闲的子代理开启新一次执行（不得带 `replaceMessageId` 或 `pipeline`）。省略 `intent` 保留旧调用按当前状态自动路由及使用 `pipeline` 的兼容语义。显式 `append` 发现没有活跃运行、运行状态无法核验或子代理已不处于 `running`，以及显式 `continue` 发现子代理仍在运行或无法核验为空闲时，返回 `CHILD_RUN_STATE_CHANGED`（含 `field: 'childId'` 与可执行 `nextAction`），不会隐式改成另一种意图或新建执行；显式 `append` 在状态核验后、实际入队前发生同类变化时也返回该拒绝，不自动转为 `continue` 或 `spawn`。`replaceMessageId` 只可与显式 `append` 或省略 `intent` 的活动运行 steer 兼容路径同用，不能把空闲子会话重新变成续派。无效 `intent`、缺少 `childId`、`pipeline` 与显式意图混用等参数错误会返回对应的 `field` 与 `nextAction`，按提示纠正，不要原样重试或猜测意图。
-- 默认（省略 `waitMode`）的普通直接首派只在真实宿主确认子代理已启动（有账本时记录 `dispatched`/`running`）后开始约 10 秒的默认等待窗口；窗口内完成返回真实终态，超时返回明确的 `accepted`（带真实 `childId`/`taskId`，不冒充完成）。预检和宿主启动本身不计入这个窗口，可能耗时更久。子代理继续后台运行，插件在终态对账和释放任务锁后向父会话投递一次完成通知；快速完成只返回工具结果，不重复通知。流水线、续派与议会仍按原有等待/接收语义运行。普通专家子代理标题统一为 `<role>: <description>`（如 `fixer: 修复问题`），不改变 childId、name、授权或去重身份。
-- `orchestrator` 接受可选顶层 `waitMode`；唯一显式值为 `'background'`，仅用于省略 `intent` 或 `intent: 'spawn'` 的直接普通首派（不得同时有 `childId` 或 `pipeline`）。只有真实宿主已确认子代理启动（`subagent/start`，有账本时还记录到 `dispatched`/`running`）后才可返回 `accepted`；该模式在确认后不再执行默认的约 10 秒后确认等待，可立即返回 `accepted`。预检/启动仍可更久，确认前不会返回 `accepted`。无效值或与 `append`/`continue`/`pipeline`/`childId` 混用返回 `INVALID_ARGUMENT`、`field: 'waitMode'` 和 `nextAction`，且不派发。默认或 `background` 的 `accepted` 都不是完成结果；后台子代理仍只在终态唤醒一次，不自动重发。
-- 普通首派最少只传 `role` 和 `prompt`，省略未使用的可选字段，不填 `childId: ""` 或 `pipeline: []`。遇到确定性参数错误请根据结果修正一次；需要续派时必须使用真实的 `childId`，不要删掉 ID 重发成新任务。详见 [首派参数与错误反馈](docs/orchestrator-delegation-failure-review.md)。
-- 容量已满时返回 `NO_CAPACITY`，无法确认容量时返回 `CAPACITY_UNAVAILABLE`；两者都带 `field: 'capacity'` 和 `nextAction`，且不会创建尝试或子代理、不会排队或自动重试。已知容量满时等已有子代理结束；容量未知时先核对宿主容量信号，且只有真实状态变化的证据才重试。
-- 普通专家以最终答复交付，不直接向用户提问；需要用户决定时通过 `report_to_parent` 告知父会话。同步返回或异步通知无法证实启动或完成时，先对账；未知不算失败，也不原样重发。发现原样重提无效参数时，提示仅供纠错，不改变校验结果或触发派发。
-- 同角色按既有备选策略自动故障转移不改变任务所有权；前次可能已写入或状态未知时不得盲目重派，须先对账或报告。
-- 仅用户显式取消或改派可释放或替换任务归属；容量不足、派发失败、仍在执行均不算完成，主模型不得因这些情况自行跨角色接管。
-- Auto 判断预算通过宿主 `storageDomain` 落盘，在同一进程内重开后复用；旧任务未对账时保守拒绝；宿主无此服务时仅在进程内生效。不承诺重启后自动续派或跨进程强一致。
-- 主任务的排队补充和重试共用一次判断预算。子任务、各席和独立合成各有自己的预算，纠错续派沿用原子任务的预算。主模型合成复用主任务 ID；无法确认该 ID 时只走本地规则或模型默认，不另发判断请求。
-- 拒绝 `inheritContext`；不自动复制父对话、父历史或无关上下文，需要时显式传入。
-- 该版本不支持硬超时，不提供自动终止保证；失败或不可用须如实报告。
+### 安装与隔离
 
-## 委派进度显示
+- 仅声明兼容 **DSH `0.3.0-rc.4`**。请用**独立 profile** 安装试用并备份配置。不要与 `dsh-opencode-slim`、`oh-my-dsh-slim`、`dsh-auto-effort`、`dsh-token-usage` 同时启用，或与其他占用 `orchestrator`、`pipeline`、`council`/`councillor` 工具名的插件并存；检测到冲突时插件会拒绝挂载相应入口。
+- Web/自建 profile 使用官方 `dsh plugin`（内部调用 pnpm）。桌面版 `desktop` profile 由桌面应用管理，npm CLI 会拒绝，请用桌面应用内插件管理。执行前确认 `DSH_HOME` 指向目标环境；无全局 `dsh` 时可用 `node <DSH安装目录>/node_modules/@deepseek-ai/dsh/lib/bin.js` 代替。
 
-- 原生 `conversation.input.dock` 在输入框上方展示当前会话的委派进度，按会话隔离。只有在宿主或账本确认任务已启动后，才显示为执行中；可显示等待容量、实际模型判断、重试与备选、失败原因、取消与未对账等状态。
-- 进度由轻量 `GET /api/dsh-auto-slim/progress?sessionId=…` 读取当前进程的近期状态，不是历史记录；不依赖模型输出或 `tool/call` 事件推断。界面只在页面可见且有活动时受控刷新；瞬时事件或每一次判断不保证都会被记录或可见。
-- 该显示不是任务归属门控，也不会自动重派任务；空白或滞后不能作为任务未启动、未完成或可接管的依据，归属与对账仍以委派边界和账本记录为准。
-- 普通专家运行中 steer 的送达回执并入同一进度快照：有记录时才出现 `messages` 数组（空则省略），每项仅有 `messageId`、`itemId`（对应同一 `items[].id`）、`childId`、`state`（`queued`／`delivered`／`not_delivered`／`unconfirmed`）与 `at`（毫秒时间戳），不含指令正文或子代理输出。`queued` 只表示插件已请求排队，`delivered` 只表示宿主记录了同一子代理、同一 `messageId` 的已接纳输入，不代表已读、已处理或任务完成；任务阶段与消息状态分开记录，任务完成不会改写或清除已确认的送达证据。排队、送达、确认未投递或无法确认的普通回执只更新这份只读进度，不向父会话投递通知消息、不唤醒父模型；真实阻塞上报与终态结果通知仍按原有路径送达。该消息证据仅在当前进程内按会话有界保存，不是持久 outbox：重启、插件重载或进程退出后不保留，也不保证补投或自动重发。
-- `auto-slim/evidence` 保留原有 `dispatch.requested`，并新增仅元数据的 `dispatch.phase`：阶段为 `preflight`、`start-confirmed`、`returned`，包含 `type`、`taskId`、`stage`、`state`、`at` 以及适用时的 `attemptId`、`childId`、`reason`。两类事件按宿主证据记录实际的 `sessionId`、`callId`、`rootCallId`；无对应证据的字段省略，不猜测。事件区分预检、宿主确认启动与公开返回，不记录提示词或子代理输出，也不改变调度结果或唤醒次数；时间戳只用于本地观测，不是时延或性能保证。
+```sh
+# 本地目录 link 安装（开发用，pnpm link 到源码目录）
+dsh plugin --profile <profile> add /绝对路径/dsh-auto-slim
 
-## 议会与 Token
+# 或离线打包安装（安装的是包副本）
+npm pack --offline --ignore-scripts
+dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
+```
 
-- `/council` 是系统指引中的显式请求写法，不表示已注册 slash 指令。对于明确的议会请求（含 `/council` 请求，或以“启动/召开/使用…议会”“start/convene a council”等祈使句开头的消息；“为什么没启动议会？”这类提问不算），根会话在 `slim_council` 调用前会被运行时 ToolGuard 锁定：调用其他任何工具都会被拒绝，并提示立即先调用 `slim_council`。席位有各自的只读工具（read/glob/grep），主模型不需要先做侦察或准备完整证据包。PTC-only 根的表层 `run_code` 会被放行，`tools.slim_council(...)` 内部绑定再经过同一守卫；其他被包裹的 `tools.*` 调用仍会被拒绝。议会或插件关闭、`slim_council` 未注册时不锁定。
-- 议会默认使用独立合成器：各席独立作答，全部选定席位结束或明确失败后，合成器才依据席位原文与失败状态汇总。
-- **I.6 独立合成**：独立合成器只能使用宿主的 `read`、`grep`、`glob` 查找并核对席位提供的引用来源。查找或核对失败，或所需工具不可用或被拒时，相关主张标为“未核实”。合成器不能执行 Shell 命令或测试、写文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）；核对引用不等于运行过命令或测试，也不证明测试通过。席位的权限与独立性、主模型合成模式均不变。本地 DSH 0.3.0-rc.4 隔离烟测验证了实际 `glob` → `grep` → `read` 核对夹具，以及主模型模式下零次独立合成调用；隔离验证不代表运行中的 Web 实例（端口 4080）已加载此版本。
-- 可选的“由主模型合成”模式下，主会话须等全部选定席位真实启动且全部终态或明确失败，收到 `ready_for_main` 后读取全席原文与失败状态，核验共识、分歧和关键主张（含全票一致），证据优先、不盲从多数；此后仅根主模型可按需通过 `orchestrator` 委派**已启用**专家：`fixer` 做已授权的复现/测试，`oracle` 做只读风险分析，`designer` 做界面检查。修复必须已有用户原本授权，席位文字本身不构成授权，不得因议员文字自动执行；主模型须等子任务终态、评估可信证据并负责最终裁决，不重跑已证实例行工作；不得跳过席位或直接合成。权限不足或不可验证时显式标待证。
-- “由主模型合成”时，独立供应商与合成模型仍禁用、独立配置保留；思考等级可选，使用单独的 `council.mainEffort`（默认 `inherit`），合成时真实生效，结束后恢复原等级，不覆盖用户手动选择。
-- 议会席位是只读角色；权限无法落实时应拒绝，不得扩大权限。宿主以 PTC 根提供子代理工具时，插件只对认领的只读/零工具子代理，在其自身作用域把经角色策略过滤后的已解析 bindings 暴露为原生工具，不暴露可执行任意代码的 `run_code` 入口，也不改动原 PTC 根、写角色或其他会话。宿主以原生根提供工具但可见面含 own-layer 额外工具（例如 `dsh-cua` 的 `cua_run_code`）时，插件同样安装只暴露角色策略允许项的子作用域原生根；这些额外工具不会穿过该根，原生 ToolGuard 继续拒绝它们。PTC bindings 无法读取或子作用域原生根无法安装时仍拒绝创建子代理。
-- `council.admissionWaitMs` 限制等候空闲席位的时间（1–2147483647 毫秒，默认 30000），可在设置页议会区直接调整；修改仅影响下一场，不会强行终止已运行的席位。取消会议或等待超时后不做部分合成。保留各席尝试历史，原文超限时明确报告，不静默截断。
-- Token 统计只在进入用量页/切换会话时加载一次，之后仅由用户点击“刷新用量”手动统计；不轮询、不自动重算、不计价。页面按模型、Agent 类型、思考强度三个视角展示，模型与 Agent 类型行内再按实际思考强度细分。每个汇总行和强度子行都显示输入合计（未缓存输入 + 缓存读 + 缓存写）、缓存命中量、命中率、输出、推理（已含于输出，不重复加总）和调用数，并可展开查看未缓存输入明细、缺失覆盖与原始口径。主模型归 `main`；通过派发器真实创建并登记（或仅从已知角色名前缀推导且标明来源）的专家分别归 `explorer`/`oracle`/`designer`/`fixer`/`observer`/`librarian`/`councillor-*`/`council`；无法可靠归类的子代理——包括未启用 Auto Slim 时或其他机制创建的子代理——统一归 `other`，页面显示“其他”。报告区分无调用、未上报、部分上报、显式 0 和不可读，缺报不等于 0。汇总和表格用温度计图展示命中率：缓存读写完整上报且有输入时为完整值；上报不完整（覆盖率不完整）但已有可用读数时，以 ≈ 与斜纹显示已上报部分的近似值，未上报部分不计入；没有输入或没有可估算的上报时显示 —，不按 0 计。表格的覆盖缺口只用短内联星号标记，完整说明在悬停标题和无障碍标签中；`range` 额外计数无法归因/非法的 usage。命中率的两侧只使用同时上报未缓存输入、缓存读和缓存写的调用，并显示联合样本数。Auto Level 面板分别展示动态任务触发、实际应用、回退和未确认，以及实际请求的最终档位分布；Auto Token 开销按选档判断／任务便签分别列出，不计入主／子会话总量。历史或存储缺口不会算作零。详见 [Auto Level 与 Token 用量评审](docs/auto-level-token-usage-review.md)。已确认的议会席位和独立合成器归入 `council` 分组下钻展示，不二次累加。主模型合成时不创建独立合成调用；主模型自行执行的合成、核验与测试的 Token 归主会话，席位调用归实际席位；若主模型再委派专家，专家调用归对应子会话。
-- 活跃会话按事件游标增量读取；冷会话缓存 15 秒，TTL 到期后若宿主 `stat.revision` 和身份均未变可复用已折叠状态，`refresh=1` 始终强制重读冷会话。报告响应带 `schemaVersion`、`sessionId`、`generatedAt` 和语义数据哈希 `dataVersion`；手动刷新若版本相同则不重绘统计区、不丢搜索/展开/焦点，失败保留上次成功数据并标明时间。API 以 `unavailable` 标示不可读、外部执行和缺日志，以 `range` 标示缺失用量和已发现链路中的排除数；优先使用宿主子树接口，不为计算排除数额外遍历全库。
+安装器会识别 `dsh.bundle` 并加入组合包列表。安装/更新后优先走 HMR；若提示需重启或未生效，重启目标实例并**刷新浏览器**。仅改源码或打包不会自动更新正在运行的 profile——尤其当它的依赖链接到另一个快照目录时（本机 `F:\dsh` 当前即如此）。无启动令牌直接访问 `4080` 返回 HTTP 401 是正常保护。
 
-## 验证
+### 界面入口
 
-在包目录运行（`DSH_ROOT` 为本地 DSH 安装目录，按所用 shell 设置环境变量）。客户端仍以 `client.js` 作为宿主 Classic 入口；修改草稿源模块后用 `npm run build:client` 更新其生成区。`node scripts/build-client.mjs --check` 只校验，不改文件。
+| 位置 | 作用 |
+| --- | --- |
+| **设置 → 专家委派 / Delegation** | 全局默认：总开关、专家优先、策略、主强度与 Auto、角色方案、议会、可信只读 MCP。点“保存更改”后下次相关操作生效，不改已发请求或进行中会议；并发修订冲突拒绝覆盖。底部固定栏提供中英双语悬停/聚焦帮助。 |
+| **模型菜单 → Auto Slim** | 仅当前会话的开关 `enabled` 与思考等级 `mainEffort`，不写全局配置。开启开关即设为动态 Auto；有 `storageDomain` 时持久化，否则仅进程内存。 |
+| **输入框上方委派进度** | 子任务阶段、尝试/备选与 steer 回执的只读近期快照。`running` 需真实启动证据；空白不代表未启动。 |
+| **会话 `Token 用量` / `Tokens` 标签页** | Token 总览与分组、议会下钻、Auto Level 统计、Auto Token 开销。打开/切会话读一次，之后仅手动刷新。 |
+
+## Slim：专家委派指南
+
+### 默认行为与快速开始
+
+默认总开关开、`specialistsFirst` 开、策略 `balanced`；六名专家全启用且都是 **`model: 'inherit'` + `effort: 'default'`**（用主模型、子模型默认强度）；主模型 `mainEffort: 'dynamic'` 且 `auto.mode: 'local'`；议会开启独立合成，启用 `alpha`/`beta`/`gamma` 三席，席位和合成器均为 `inherit`/`inherit`。
+
+**因此默认没有选档判断或任务便签的额外模型调用**：主模型用本地规则调档，专家默认仍用默认强度，议会不请不开。
+
+1. 在设置页按需给角色固定模型或改强度并保存。
+2. 对话中说明分工，例如：“用 `explorer` 只读定位登录刷新的调用链”、“让 `fixer` 在 `src/auth/` 内修空值并补测试，报告命令和退出码”、“让 `designer` 修移动端按钮重叠”、“用 `librarian` 查该 API 的引入版本并引用官方文档”。
+3. 在输入框上方看进度；需要用量数据时打开 Token 页点“刷新用量”。
+
+### 角色、权限与选模型建议
+
+模型优先级是**选角色和配模型的建议**，插件不会自动按排行榜替你换模型；实际模型由方案的模型来源和备选决定。
+
+| 角色 | 适合任务 | 权限与实际工具 | 模型建议 |
+| --- | --- | --- | --- |
+| **`explorer`**（探索） | 快速检索、调用链、代码库摸底、长上下文阅读 | **只读**：`read`/`glob`/`grep`、`report_to_parent`、获准只读 MCP | 速度与成本优先 |
+| **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：同 `explorer` | 能力优先 |
+| **`designer`**（设计） | 前端实现、布局/视觉/动效/响应式与交互打磨 | 可写文件、可在宿主授权下运行命令/检查 | 前端/视觉能力优先 |
+| **`fixer`**（实现） | 按明确规格做有界修改，**编写/补充并运行测试**，报告精确命令、退出码与跳过项 | 同 `designer`（可写、可跑测试） | 性价比优先，失败再升级 |
+| **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `explorer`；当前**无 `read_image`**、Shell 或附件转发 | 视觉能力优先 |
+| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：`read`/`glob`/`grep`、宿主已有的 `web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`report_to_parent`、获准只读 MCP | 性价比优先 |
+
+共通规则：
+
+- 子代理**看不到父会话历史**（`inheritContext: true` 拒绝），`prompt` 必须自包含。所有插件子代理都不能再委派（`subagent`/`subagent_fork`/`workflow`/`orchestrator`/`slim_council`）或调用 `ask_user_question` 直接问用户；最终结果以普通答复交付。
+- 中途上报用普通专家专属的 `report_to_parent`（`kind` + `message` ≤4,000 字符）：`blocker`/`decision_needed` 走紧急通道、可唤醒父会话；`evidence` 静默排队、不唤醒（不支持静默发送则报错，不改走唤醒通道）。`accepted` 只表示请求投递，不表示父已读或任务完成。根会话直接给插件子代理发 `send_message` 会被守卫拦截，改走 `orchestrator` + `childId`。
+- 每角色/席位/合成器可填最多 **8,000 字符**附加提示词，附加在内置规则后，**只给建议、不改权限**；留空用默认，勿写密钥。
+- **只读 MCP 需双重许可 + 宿主允许**：角色 `externalTools` 允许服务且全局 `externalToolPolicies` 把该服务标为 `read-only`（它只限制只读角色的 MCP，不管网页检索或写角色）。**服务一旦标为只读，其全部 `mcp__*` 工具都会通过本插件过滤**，不看 `get_`/`delete_` 前缀——只把整套工具确实只读的服务加入全局可信列表（列表为空则只读角色无 MCP）。
+
+### 模型、强度、备选与方案
+
+- **模型**：`inherit`（派发瞬间的主模型）或固定 `{ provider, model }`。
+- **强度独立设置**（模型 `inherit` 时也能改）：`default`（模型默认）、`inherit`（读父会话已解析请求头的有效档位，父当前模型须与请求头一致且子模型支持，否则回子模型默认）、`dynamic`（动态 Auto）、原生 `auto`（仅模型提供时）或目录手动档位。手动档严格复核、不支持即报错不偷降。注意普通角色默认 `default`，议会默认 `inherit`。
+- **备选**：最多 3 条（连主选最多 4 个候选），每条有独立 `effort`，可配在 `inherit` 主模型上；完全相同的供应商/模型/强度去重，同模型不同强度算不同备选，空白项解析时跳过。
+- **方案（Scheme）**：打包六名普通专家设置，可新建/复制/重命名/切换/删除非默认方案；默认方案 `default` 不可删。切换方案只影响之后的新委派，不改议会和运行中任务。
+
+**备选安全条件**：预检失败、证明未启动且释放认领的启动拒绝、只读角色启动后的已核实非取消失败可切换。`fixer`/`designer` 启动后失败还须真实 `start`+`end` 证据且只调用过 `read`/`glob`/`grep`（有写、Shell、MCP 或未知工具即不重派）。取消/`aborted`、状态未核实、台账拒绝/写盘失败、后台模式已确认运行之后都不切换。此外，若已核实的当前子轮由适配器报告 **`AMBIGUOUS_DELIVERY`**（供应商是否已收到请求不确定），**只读和写角色都禁止自动换备选或重放**，返回 `CHILD_ERROR` + `causeCode: 'AMBIGUOUS_DELIVERY'` 与固定核对指引（不回传供应商原始错误，后台结算通知同样只带固定原因与指引），进度显示“请求送达不确定，请核对后再试”。容量满或失败不转移归属，只有用户明确取消或改派才释放。
+
+### 策略、范围与调用方式
+
+- `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册 `orchestrator` 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到 `orchestrator` 的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
+- **新任务**：最少 `role` + 自包含 `prompt`，写任务建议给 `scope`；`description` 只是标签。未用可选参数省略，不传 `childId: ""`、`pipeline: []`，按返回的 `field`/`nextAction` 修正而非原样重发。
+- **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
+- **`childId` 继续工作**：
+
+| 子会话状态 / `intent` | 行为与边界 |
+| --- | --- |
+| 正在运行（省略 `intent` 或 `'append'`） | **Steer** 排入 `next-step`，不新建 child/attempt/锁、不改模型强度；拒绝非空 `scope`；可用 `replaceMessageId` 替换同任务未投递旧 steer。显式 `append` 状态不符报 `CHILD_RUN_STATE_CHANGED`，不自动转为其他意图 |
+| 已结束且确认空闲（省略或 `'continue'`） | **续派**只发增量并新建执行锁；须原父会话、同角色、同供应商/模型（换模型请新开），宿主支持改档 API 时强度可改；默认继承原 cwd 与范围（原范围非空时只能收窄） |
+| `'spawn'` | 强制新开普通首派，不得与 `childId`/`replaceMessageId`/`pipeline` 同用 |
+
+  续派和 `append` 返回 `accepted` 仅表示已排队/受理。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新进度、不唤醒父模型。
+- **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
+- **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后补**一次** `subagent-settled` 结算通知。`waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样补一次。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**。普通首派容量满/未知分别报 `NO_CAPACITY`/`CAPACITY_UNAVAILABLE`，不排队、不先花判断预算。没有硬超时保证。
+- **进度显示**：`running` 需台账运行写入与真实 `subagent/start` 对应；活跃项约 1.8 秒刷新，安静但父会话运行时约 12 秒慢发现，页面隐藏暂停清空，读取失败不留过期“执行中”。进度只供观测，不作接管依据。
+
+## 议会评审（Council）
+
+- **触发**：说“请用议会评审这个方案”或写 `/council 评审…`（`/council` 只是文本前缀，**不是注册的 slash 命令**；疑问句不触发）。插件与议会开启且工具已注册时，明确请求把根会话首个工具锁定为 `slim_council`（PTC-only 根可在 `run_code` 内调 `tools.slim_council`），进入工具体即解锁；不要求普通专家启用。
+- **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（省略则全选启用席）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只有 `read`/`glob`/`grep`**，无 MCP/Shell/写入/消息/委派/`report_to_parent`。
+- **模型**：独立于普通方案且无 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
+- **入场与重试**：`admissionWaitMs` 默认 **30,000 ms**（1–2,147,483,647），整场共享一个事件驱动截止；超时只停未入场的等待、不停运行中席位，但未入场即启动失败。每席最多 **2 次尝试（一次重试）**，仅可重试预检失败、证明未启动的拒绝或已核实非取消失败，沿用同一路由；取消、入场失败、未核实或台账拒绝不重试。
+- **严格出结论门槛**：任一席位未启动/未入场、台账拒绝、终态未核实，整场**不合成也不给 `ready_for_main`**（不做部分拼接）。全部选定席实际启动且终态核实（含明确失败）后，须有 **≥1** 份非空有效完成意见：1 份标 `singleOpinion`（非共识），0 份失败；取消整场为 `aborted`。
+
+| 模式 | 行为 |
+| --- | --- |
+| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。只准用宿主核实的 `read`/`grep`/`glob` 查找核对**已引用**来源；查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/MCP/LSP/消息/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
+| **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。`council.mainEffort`（默认 `inherit`）合成时临时改主强度并在轮末恢复，用户中途改选优先；`dynamic` 复用主任务判断预算。 |
+
+## Auto Level：自动推理强度
+
+### 分层与本地规则
+
+- 主 `mainEffort`：`follow`（跟随宿主/手动，不接管）、`default`（模型默认）、`dynamic`（动态 Auto）、原生 `'auto'`（模型自己的档位）或手动档。`auto.mode`：`'local'`（默认，纯规则无判断调用）或 `'model'`（判断模型）。原生 `'auto'` 与插件动态 Auto 完全不同。
+- 普通角色默认 `effort: 'default'`、议会默认 `'inherit'`，要显式设为 `dynamic` 才用 Auto；只要角色是 `dynamic`，即使主模型 `follow` 也会用全局共享的 `auto` 判断设置。所有动态选择只产出目标模型的强度，**绝不换模型**。
+
+| 优先级 | 本地规则特征 | 结果（须在目标声明档位中） |
+| --- | --- | --- |
+| 1 | 独立小问题（问候、致谢、时间/日期/天气等短事实，含礼貌/格式后缀） | `low`，不污染上下文 |
+| 2 | 短追问/确认（≤24 紧凑字符的短语或短分句，如“继续/好的/还是不对/continue”） | 有 `previousEffort` 且目标支持才沿用，否则模型默认 |
+| 3 | 架构、系统设计、根因、跨模块、方案权衡 | `max` |
+| 4 | ≥2 个文件路径（不含 URL）或跨文件/重构/排查/分析/设计等词 | `high` |
+| 5 | 拼写/改名/格式化/小配置等或 1 个文件路径 | `low` |
+| 6–7 | 疑问/异常暗示或 >120 字 → 默认；其余 ≤40 字 → `low` | `low` 或模型默认（41–120 未命中回默认） |
+
+- 本地规则只产字面 `low`/`high`/`max`（或沿用前档），不做 `medium`→`high` 等映射；模型没声明对应字面档位或没声明任何档位时回模型默认。
+- **跨轮上下文只在主会话内存维护**：`previousEffort` 是上次已提交的非小问题动态显式档位（选模型默认会清空；小问题的 `low` 不覆盖它）；`previousSummary` 是当前任务脱敏摘要（≤200 字，追问不覆盖）。**子代理和议会不带这些上下文**，本地模式给子任务孤立一句“继续”会回默认，提示词要自包含。
+
+### 判断模型、回退与预算
+
+- **判断模型**：`judgeModel: 'model'`（默认）跟随**当前目标任务候选**（主任务用主模型，专家候选用它自己的模型）；固定 `{ provider, model }` 只把脱敏摘要发到该供应商用于判断，不替换执行模型。
+- **输入与调用**：剔除代码、URL、日志、堆栈、常见密钥/令牌后取最多 3 句、**≤200 字**摘要，附非文本计数与重新脱敏上下文；无安全正文则跳过判断，绝不发截断原文。请求无工具、`maxTokens: 256`、不带 `sessionId`，优先 `reasoningEffort: 'off'`（`UNSUPPORTED_REASONING_EFFORT` 时省略重试一次），超时 `auto.timeoutMs`（默认 **5000 ms**，100–60,000）。输出须精确或唯一大小写匹配声明档位且正常结束，否则失败。
+- **回退**：判断跳过/超时/请求或输出失败按 `auto.failure`——`'local'`（默认）走本地兼容回退，`'default'` 直接用模型默认。例外：判断给出目标未声明档位、或宿主最终拒绝所选动态档位时，即使 `'default'` 也先做一次本地兼容备选再回默认。短追问误选 `'off'` 且存在受支持的非 `'off'` 前档时保留前档。
+- **每逻辑任务一次判断预算**：按 `taskId` 去重（`revision` 仅作元数据），并发共享一次调用，结果（含失败）复用并对各候选目标复核支持性。主任务补充/重试、纠错续派共用任务 ID；议会各席和独立合成各有任务 ID；主模型合成复用主任务预算。
+- **持久账本不重发**：调用前先写 `pending`，重启后仍为 `pending` 的返回 `judge-pending` 并走回退，永不自动补判（无 TTL）。默认最多保留 2,048 条无 pending 完成记录，清理最旧项（非无限去重）。只有完全没有 `storageDomain` 才用内存账本；存储存在但故障/损坏/待迁移时拒绝判断和调度（fail closed）。
+
+### 主会话手动优先与任务便签
+
+- 主 Auto 在进收件箱前包装 `followup`/`steer`（不改已发请求），只判断真实用户文本并按序恰好投递一次；忙碌 `followup` 等空闲，忙碌 `steer` 同步直通不延迟。超时/失败仍原样投递消息一次（显式手动档失败标记会话 `failed`）；动态外层超时为规范化 `timeoutMs + 1s`。
+- **手动改档立即接管**为“跟随手动”（记录 `manual`），此后改判断参数/角色/议会/全局默认都不恢复；要恢复动态 Auto，在该会话菜单重新选择 **Auto** 或关闭再开启会话开关。插件自身选档与议会临时改档不算手动。会话菜单写入会让未提交判断按最新选择重判一次；已提交/已发不改。关闭或卸载时暂存消息按序原样交给宿主（`whenIdle()` 未包装，可能提前为真）。
+- **任务便签 `taskCard`**（默认关）：需主 `dynamic` + `auto.mode: 'model'` + `taskCard: true`，在非中止轮末异步更新；短追问/小问题跳过不覆盖。用户/助手脱敏摘要各 ≤200 字，无工具、`maxTokens: 160`、超时 `clamp(timeoutMs, 2000, 10000)` ms、同样 `'off'` 优先可省略重试，输出一行 **≤120 字**。仅存内存、失败留旧卡、晚到旧结果不覆盖新状态。
+
+## Token 用量与 Auto 统计
+
+### 刷新、范围与归属
+
+- 打开 **Token 用量**、切会话或连接 epoch 变化时读一次，之后**只点“刷新用量”重算，不轮询**。走 owner 认证接口（`no-store`）；刷新单飞，`dataVersion` 不变就不重绘统计区、保留搜索/展开/焦点；失败保留上次数据和时间并提示过期。
+- **范围**：根会话 + 持久头核实 `origin: 'subagent'` 且 `parentSession` 匹配的子代理。排除 fork/side/rewind 及其后代和 `inheritedEventCount` 之前的继承前缀。无可靠头部的候选标 `unreadable` 且不打开日志；外部执行/缺日志/不可读在 `unavailable` 单列，不当 0。被拒绝的非子代理目录链接计入 `excludedNonSubagentCount`（不声称枚举了未发现的 fork）。
+- **归属**：`totals = rootTotals + subagentTotals`。按模型（`provider/model`）、Agent 类型或思考强度分组，都是同一批调用的划分（模型和类型行可展开强度子行；搜索只改显示）。`main` 是根会话；父匹配的可信角色登记（`registered`）或规范子名称 `role`/`role-*`（`derived`）才归对应角色/席位/`council`，其余统一归 **`other`（其他）**，不猜显示名。角色缓存淘汰后旧行可能退回 `derived`/`other`。
+- **议会下钻非累加**：Agent 类型视图里的 **Council only** 只列确认角色的议会数据，已包含在总量中，**不能再加**。主模型合成 Token 归 `main`，独立合成器归 `council`，席位归各席。
+
+### 指标与缓存命中率
+
+- 路由看 `request/header.config`（`model/selection` 不改归因）。`assistant/message` 用直接 `usage` 或内嵌流最后一个有效 usage（不累加流块；直接值非法不顶替）；`assistant/attempt` 只计正用量（失败正用量计入、全零忽略）；`compaction/summary` 用自己的路由与用量；其他带用量事件强度只取自身记录。
+- `inputTokens` 是未缓存输入；有效用量需非负有限的 `inputTokens`/`outputTokens`。缓存字段省略时总和按 0 但记未上报（显式 0 算已上报；非法值整条无效），提供方 `totalTokens` 忽略：
+
+```text
+输入合计 = 未缓存输入 + 缓存读 + 缓存写
+总 Token = 输入合计 + 输出（推理已含在输出内，不重复相加）
+```
+
+- **显式 0 ≠ 缺报**：全 0 是真实调用；缺助手用量记 `assistantWithoutUsage`、无路由有效用量记 `unattributedUsageCalls`、非法用量记 `invalidUsageCalls`（均见 `range`）。部分缓存/推理覆盖用 `*` 和悬停覆盖次数提示，推理未报不估算。
+- **命中率联合样本**：只用同时报了两个缓存字段的调用：`命中率 = 样本缓存读之和 ÷ 样本（未缓存输入+缓存读+缓存写）之和`。完整覆盖且分母 >0 显示普通百分比（含 `0%`）；覆盖不全但分母 >0 显示 **`≈` + 斜纹条 + 样本数**，未报调用不进两侧；无样本/分母为 0 显示 `—`。
+  - 例：一笔输入 `50`/缓存读 `50`/缓存写 `0`，另一笔输入 `900`/缓存未报，样本 `1/2` 显示 **`≈50%`**（`50/150`），而不是 `50/1050 ≈ 5%`。
+
+### Auto Level 与 Auto Token 开销面板
+
+- **Auto Level 统计**只在当前插件进程内存有界保留，覆盖选 `dynamic` 的主会话/委派/议会动态任务（主模型合成不另建任务），不从旧日志补算。以真实 `assistant-stream` 开始作请求证据（请求头会被复用不算请求）。
+
+| 指标 | 读法 |
+| --- | --- |
+| Auto 触发 / 实际应用 / 未确认 | 动态逻辑任务数 / 至少一次带有效请求配置的流开始的任务数 / 两者之差 |
+| 回退 | 至少遇到一次回退原因的任务数（**可与实际应用重叠**） |
+| 实际请求 | 按（请求会话、轮次、步骤、`attemptId`）去重的流开始数（一个任务可有多步，故可大于任务数） |
+| 判断模型调用 | `auto-judge` 已记录调用总数（已上报+未上报+待确认），不是任务数 |
+
+  “最终档位”只统计实际请求的显式档位或 `model-default`（统一显示模型默认，不猜适配器默认的具体值）/未确认；不一致记 `selection-mismatch`。回退原因按任务数计；最近请求显示最近 12 条（不含提示词与 ID），超容量上限会提示截断。
+- **Auto Token 开销**：`选档判断`（`auto-judge`）与 `任务便签`（`task-card`）两卡，**只记真正开始的流**（预检跳过不计），按稳定 `callId` 在 `dsh_auto_slim_aux_usage` 逐记录去重（键哈希、不存便签文本），状态从 `pending` 单调升级，冲突重放不覆盖并告警。
+  - 卡片 Token 只汇总已上报；`已记录调用` = 已上报 + 未上报（含非法）+ 待确认 `pending`。它们**不进会话总量或任何会话/议会分组**；算总消耗要把会话总量与 Auto 开销一起核对并留意缺口。旧未分型回调只在兼容表单列。
+  - 无 `storageDomain` 用有界内存（4,096 条）并注明；持久域打不开、状态不可信或读取校验失败时标为不可用并警告，单次写入失败或冲突重放则计入未对账并告警，绝不拿部分内存冒充全量；启用记账前的历史标为不可追溯（不当零、不猜补）。
+
+## 持久化、迁移、回滚与验证
+
+### 存储速查
+
+| 数据 | 位置与异常策略 |
+| --- | --- |
+| 全局设置 | 宿主设置存储 + 深冻结快照；读取失败保留上次已提交快照与修订号 |
+| 会话覆盖 `dsh_auto_slim_sessions` | 存储缺失/打不开可退回进程内存 |
+| 任务与判断账本 `dsh_auto_slim_tasks`（`per-record`） | 只存状态/哈希范围摘要/判断槽；完全无存储服务才内存模式，存储故障则 fail closed |
+| Auto 开销 `dsh_auto_slim_aux_usage`（逐记录） | 只存计数与归属；无设施用有界内存，持久故障标不可用、写入/重放冲突记未对账 |
+| 锁、租约、进度、回执、Auto 统计、跨轮上下文/便签 | **仅进程内存**，不是持久队列 |
+
+### 旧 JSON 单文件账本迁移（源码仓库内、停机执行）
+
+若旧 `dsh_auto_slim_tasks.json` 存在且无新 `tasks/` 目录，账本拒绝打开并提示 `ledger-migration-required`，不自动迁移。脚本只在源码仓库（不在精简运行时包），仅支持该 JSON v1 `single` 格式。
+
+1. **停止所有使用该存储的 DSH 实例和其他写入者**，备份存储与配置，确认绝对存储根（常为 `<DSH_HOME>/storages`，以 profile 存储配置为准）。
+2. 先只读预检，确认后停机执行：
+
+```sh
+node scripts/migrate-task-ledger.mjs --storage-root "<绝对存储根路径>"
+node scripts/migrate-task-ledger.mjs --storage-root "<绝对存储根路径>" --apply --offline
+```
+
+原文件不改，保留备份/锁/日志并在同卷暂存校验后原子发布；已有目标或锁拒绝，绝不自动合并；不规范键哈希化但保留原 `taskId`。出错后保留现场先核对，**不要盲目重跑**；`pending` 迁移后仍不释放。非 JSON 后端勿用。
+
+升级与回滚同样先备份旧包、profile 配置和存储并先在独立 profile 验证。回滚：停目标实例 → 恢复已知可用旧包/配置（或停用本包）→ 若迁移过账本格式，从原备份把旧单文件恢复到**独立恢复存储根**核对记录数后再切给旧版（新树后续写入不自动合并回旧文件）→ 重启并刷新浏览器核对。
+
+### 验证
 
 ```sh
 node scripts/build-client.mjs --check
-npm test
+npm test                                  # 未设 DSH_HOST_ROOT 时 1 项宿主存储探针跳过
+DSH_HOST_ROOT=F:/dsh npm test             # PowerShell: $env:DSH_HOST_ROOT = 'F:/dsh'
 npm run test:regression
-npm run test:perf
-npm run test:host -- --require-host --host "$DSH_ROOT"
-npm run test:host:migration -- --host "$DSH_ROOT"
+npm run test:perf                         # 配置读取/失效语义，不是延迟基准
+npm run test:host -- --require-host --host F:/dsh
+npm run test:host:migration -- --host F:/dsh
 npm run check
 ```
 
-- `test:perf` 验证配置读取次数与失效／规范化语义，不是时延或费用基准。
-- 本地可选门禁：`npm run test:host` 或 `npm run check` 在无 `--host` 且无 `DSH_HOST_ROOT` 时打印 `SKIP` 并返回 0，不能当宿主通过。发布 CI 先跑 `npm test`，再跑 `npm run test:host -- --require-host --host "$DSH_ROOT"`（也可设置 `DSH_HOST_ROOT` 后仅传 `--require-host`）与独立迁移探针；未配置宿主、版本不符或探针失败均返回非零。`--keep` 保留隔离临时 profile 供取证，不应上传成含用户数据的发布产物。
-- 宿主烟测使用临时隔离 profile、本地内存模型 adapter 和真实子代理。`probe-ptc.mjs` 是烟测的必需源文件：它验证官方 PTC 根下只读普通专家只得到 `read`／`glob`／`grep` 与模型可见的 `report_to_parent` 反馈工具（不暴露 `run_code` 或其他越权工具），并实际执行 `read`。`probe-file-conflict.mjs` 也是烟测的必需源文件：它在隔离临时工作区经真实挂载的 `orchestrator` 与宿主工具管线启动两个活跃普通 `fixer` 子代理（由本地内存模型 fixture 驱动，无外部模型），第一个真实原生 `edit` 共享临时文件并保持任务活跃；第二个对同一文件的精确原生 `edit` 与 `write` 均在修改前被运行期文件协调拒绝，文件仍保持第一个写入的内容，无关文件仍可写，经校验父会话收到 `reportKind: 'file_conflict'` 的仅元数据通知，且父模型在后续请求中实际看到它。只有在第一个子代理被释放并已产生结算通知后，第二个才手动 `read` 最新内容并成功 `write`；探针只验证这一显式原生工具场景，不表示 Shell／`apply_patch` 等被覆盖。浏览器探针另行手动使用，不属于 CI，不会被烟测自动连接到运行中的 Web 实例。
-- 不得使用未授权路由、账号或代理调用真实模型；真实调用必须有独立明确授权。本地探针不承诺外部模型行为、费用或线上时延。
-- 主模型合成反例验证公开交接、权限、失败尝试与核验指引，不证明任意外部模型一定遵守。
+- **正式验收/CI 必须加 `--require-host`**：不加时若无宿主，`test:host` 打印 `SKIP` 且退出 0，`npm run check` 也会带 SKIP 通过。`--host` 优先于 `DSH_HOST_ROOT`；`--keep` 保留隔离临时 profile 供排查（勿上传发布）。
+- 宿主烟测使用临时 profile 和本地内存模型，不调外部模型、不碰运行中的 `4080`；覆盖真实加载、PTC 工具面、原生/PTC 入口诊断、文件冲突拒写、路由和跨重启账本。迁移探针独立验证旧格式拒绝、离线迁移、重启零补判和回滚恢复。浏览器探针仅手动授权运行。
+- **本次实测**（当前工作区基于 `638686c` 加文档与打包清单改动，宿主 `F:/dsh` 为 `0.3.0-rc.4`）：`--check` 通过；`npm test` 未设宿主根为 **999 过 / 1 跳过 / 0 败**，设 `DSH_HOST_ROOT=F:/dsh` 为 **1000/1000 通过、0 跳过**；严格 `test:host` 与 `test:host:migration` 均 **PASS（退出 0）**。这不代表运行中的 `4080` 已加载本工作区版本。
 
-### rc.4 委派入口与派发诊断（第二阶段）
+## 已知边界
 
-隔离真实宿主烟测（临时 profile、本地内存模型，无外部供应商/网络，不接触当前 GUI 或部署）新增 `scripts/probe-delegation-entry.mjs`，由 `scripts/smoke-host.mjs` 执行。使用真实原生根与官方 `PtcToolRegistry` 根（真实 `run_code` 外层分发与内层调用，不以直接调用原生工具体冒充 PTC）：
-
-- 正常显式首派：原生与 PTC 各恰好 1 条 `dispatch.requested`、1 次真实 `subagent/start`。原生按宿主实际 `tool/call` id 匹配；PTC 按宿主 `tool/ptc-dispatch` 的 `subCallId` 与其 outer `rootCallId` 匹配，并产生 `entry.observed`／`entry.result`（`native`／`ptc-inner`）与 `entry.observation`（`ptc-outer`）。外层 `run_code` 成功本身不算委派启动。
-- 同一 P2 历史无效参数（显式 `spawn` 同时带 `childId`）：原生与 PTC 都实际进入 `orchestrator`，返回 `INVALID_ARGUMENT`、`field: childId` 与 `nextAction`，0 次 `dispatch.requested`／启动；按提示纠正后各 1 次请求／启动。PTC 单个程序中的 3 个内层调用各自绑定实际 `subCallId`；其中一个被宿主 guard 拒绝并抛错、再由程序捕获后，外层 `run_code` 仍成功，只有有效调用产生 1 次请求／启动。该 guard 拒绝在宿主侧是没有结构化审批码的 `isError` 工具结果，`entry.result` 保持 `unknown`，不伪标为 `blocked`／`returned`／`failed`。
-- 不可用／冲突夹具：宿主没有公开的逐 binding 撤回或替换 API，因此仅在专用 fixture agent 上临时覆盖官方 PTC registry 的有效 binding 视图（随后恢复），不把两项说成自然触发的宿主状态。缺失 binding 时提示有效 binding 不含本插件 `orchestrator`，`entry.surface` 为 `missing`，程序实际看到 `tools.orchestrator` 为 undefined；外层 `run_code` 成功但无内层调用，`entry.observation` 为 `no-call`，0 次请求／启动。同名冲突时有效 binding 解析到外部 `orchestrator` 定义，`entry.surface` 为 `conflict`，实际内层调用只进入外部定义且不产生插件 `entry.observed`、请求或启动，提示不推荐调用该绑定。
-- 持有模型步骤声明的旧工具快照，同时关闭该会话委派配置使注册被移除：旧步骤的 `orchestrator` 调用被宿主以 `UNKNOWN_TOOL` 拒绝，`entry.result` 为 `unavailable`，无正文进入、无重放、无新 `dispatch.requested`／启动；已有后台子代理仍为 running、进度快照项不变；`tools/change` 复核后收敛，没有循环。重新开启后新步骤重新看到同一插件定义及正常指引。
-- 只对一次调用生效的包装延迟真实 `subagents.startActivation`：释放前只见 `entry.observed`、`dispatch.requested` 与 `phase: preflight`，没有 `start-confirmed`／`subagent/start`／`entry.result`；释放后出现真实 `subagent/start`、`start-confirmed` 与 `returned`，仍只有 1 次请求与 1 次启动。
-
-### rc.4 JSON 旧任务账本迁移
-
-只针对宿主的 JSON `single` 快照（`dsh_auto_slim_tasks.json`，版本 1），不是任意存储后端的迁移。**先停止使用该存储的全部 DSH 实例及其它写入者**，确认从当前 profile 的实际 JSON 配置找到存储根（默认是 `DSH_HOME/storages`），并另存完整存储与配置备份。不要在运行中的 profile 上执行写入。还没有任务目录的旧 JSON 账本会拒绝开启，产生 `ledger.open.failed`／`ledger-migration-required`；不会让 rc.4 把未验证的旧键直接展开。
-
-```sh
-node scripts/migrate-task-ledger.mjs --storage-root "$STORAGE_ROOT"
-node scripts/migrate-task-ledger.mjs --storage-root "$STORAGE_ROOT" --apply --offline
-```
-
-- 第一条只读预检记录数、格式和目标键冲突。第二条先保留原版快照及日志，将经过校验的逐记录文件在同卷目录暂存并校验读回，再发布新目录；原单文件不改。使用规范键保存旧的非安全 taskId，记录仍保留原 ID。目标目录或迁移锁存在时拒绝，不自动合并既有树，也不自动清理现场。若工具报告异常，请保留锁、备份、日志和暂存目录先核对，不盲目重跑。
-- 已有 `tasks/` 逐记录树以现有树为准。用过旧版自动迁移且怀疑不全时，**不要**覆盖或重新导入旧快照；应在独立副本比较记录并对账。自定义非 JSON 后端先按其布局/导出契约另外验证，不使用这个 JSON 工具。
-- 回滚：停机，保全已经迁移的整树和迁移日志，使用隔离副本把原样备份恢复到旧版存储根，再用旧布局核对原记录数与历史。确认旧版可读才切回。此步骤回到**升级前**快照；升级期间写入新树的记录不会自动合并到旧数据。
-- 遗留 `judge-pending` 代表前次判断是否实际调用仍未知。重启、等待超时或迁移不会自动腾出该预算，避免为同一任务重复发起调用；也不当作判定成功。
-
-## 兼容、许可与回滚
-
-- 本地安装包可用 `npm pack --offline --ignore-scripts` 生成。升级前保存旧包和当前配置；只有在宿主加载、菜单和实际请求验证通过后，才将新版设为回滚基线。
-- 使用独立 profile；不要与旧插件同时安装或启用，也不要把 alpha.6 装入旧 profile。保留旧 profile 作为回滚路径。
-- 本项目沿用 MIT 许可；部分实现来自上游 MIT 项目，来源与版权声明见 [LICENSE](LICENSE)、[NOTICE](NOTICE)；`upstream/` 仅作开发参考，不随发布包分发。
-- 升级前备份当前 profile 配置，并记录当前已知可用版本。回滚步骤：停用或移除 alpha.6 包 → 恢复升级前的配置备份并安装已知可用版本 → 重新加载 DSH，核对角色强度、委派、议会与 Token 配置；旧 profile 仍可作为最后退路。
+- **P0-05 / S-01 未满足**：没有确定性的自然语言任务归属门控；普通委派靠模型显式调用 `orchestrator`，纯文本直答无法可靠前置拦截；`aggressive` 也有当轮解锁边界。
+- **Observer 工具面窄于定位**：无 `read_image` 与附件转发，图像须能经允许的只读/MCP 工具读取。
+- **无硬超时保证**；跨轮 Auto 上下文只覆盖主会话；锁/进度/回执/Auto 统计/便签多为内存态；`scope` 与租约不是 OS 沙箱。
+- **统计只基于上报**且总览不含 Auto 开销；精确锁定 **DSH `0.3.0-rc.4`** 且按**单进程**协调，宿主权限与沙箱是最终边界。
