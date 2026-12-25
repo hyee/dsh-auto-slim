@@ -19,7 +19,7 @@ const catalog = { ok: true, value: {
 
 // Minimal synchronous function-component renderer. Re-render explicitly after
 // each action. All changes go through the actual settings slot and controls.
-function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
+function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.models', ...globals } = {}) {
   let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
@@ -55,7 +55,9 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
   assert.equal(modules.length, 1)
   assert.equal(modules[0].id, 'dsh-auto-slim')
   const plugin = modules[0].factory(name => { assert.equal(name, 'react'); return React })
-  assert.ok(plugin.inject.includes('remote.models'))
+  assert.equal(plugin.inject.includes('remote.models'), false)
+  assert.equal(plugin.inject.includes('remote:models'), false)
+  assert.ok(plugin.inject.includes('remote'))
   const push = patch => {
     snapshot = { ...snapshot, ...patch }
     for (const fn of subscriptions) fn()
@@ -146,8 +148,10 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       host.render()
     },
   }
+  const modelsService = { catalog() { calls++; return host.catalog() } }
   plugin.apply({
     effect(fn) { effects.push(fn()) }, on,
+    get(name) { return name === modelsKey ? modelsService : undefined },
     locale: {
       register(ns, dicts) { assert.equal(ns, 'auto-slim'); dictionaries = dicts; return () => {} },
       bind: () => key => dictionaries.zh[key],
@@ -172,7 +176,7 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       }
       return host.directories.get(id)
     } },
-    remote: { $on: on, models: { catalog() { calls++; return host.catalog() } } },
+    remote: { $on: on, models: modelsService },
   })
   assert.equal(slot.id, 'auto-slim')
   assert.equal(slot.name, 'settings.section')
@@ -214,6 +218,16 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.page().dirty, false)
   assert.equal(host.calls, 0)
   assert.equal(host.requests.length, 0, 'saving settings never starts a model check')
+})
+
+test('model catalog resolves both the 0.3 dot key and the 0.4 colon namespace key', async t => {
+  for (const modelsKey of ['remote.models', 'remote:models']) {
+    const host = fixture(t, defaultConfig(), { modelsKey })
+    host.render()
+    await host.click('Refresh models')
+    assert.equal(host.calls, 1, modelsKey)
+    assert.equal(host.page().catalog.status, 'ready', modelsKey)
+  }
 })
 
 test('model check lives in Advanced tools and tests unsaved settings', async t => {

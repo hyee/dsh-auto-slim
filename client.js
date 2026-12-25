@@ -898,6 +898,25 @@ window.__ModuleLoader__.load({
         && report.rows.every((row, index) => row?.id === plan.targets[index].id && valid(row.modelCheck))
     }
 
+    // DSH 0.3 registers this namespace as `remote.models`; DSH 0.4 uses
+    // `remote:models` and temporarily normalizes the legacy spelling. Resolve
+    // it on demand through ctx.get() instead of a static associated-service
+    // inject, so one Client bundle works before and after that compatibility
+    // layer is removed. `modelDirectories` still gates activation on the
+    // namespace being present.
+    function modelCatalogOf(ctx) {
+      for (const key of ['remote:models', 'remote.models']) {
+        try {
+          const service = ctx.get(key)
+          if (service !== null && (typeof service === 'object' || typeof service === 'function')
+            && typeof service.catalog === 'function') return service
+        } catch {
+          // Try the other version's spelling.
+        }
+      }
+      return undefined
+    }
+
     function controller(ctx) {
       const form = ctx.configForms.get(ns)
       const listeners = new Set()
@@ -939,7 +958,9 @@ window.__ModuleLoader__.load({
         catalog = { ...idle(), status: 'loading' }
         publish()
         try {
-          const result = await ctx.remote.models.catalog()
+          const models = modelCatalogOf(ctx)
+          if (models === undefined) throw new Error()
+          const result = await models.catalog()
           if (id !== request) return
           if (!result.ok || !Array.isArray(result.value.groups)) throw new Error()
           const { groups, failures, routableProviders } = result.value
@@ -2421,7 +2442,7 @@ window.__ModuleLoader__.load({
         data && h(StableReport, { data, t, locale: t('localeTag') }))
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.models', 'configForms', 'modelDirectories'],
+      inject: ['slots', 'locale', 'remote', 'configForms', 'modelDirectories'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, { zh: dictionary(0), en: dictionary(1) }), 'auto-slim: locale')
         const t = ctx.locale.bind(ns)
