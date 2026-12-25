@@ -123,7 +123,7 @@ DSH profiles may expose tools natively or through a PTC root whose only outer to
 - **Inner binding:** inner calls are correlated by real `subCallId`/`callId` and outer `rootCallId` when the host provides them. Inner `ToolGuard` checks run under the binding's real tool name.
 - **Definition ownership:** a visible name is insufficient. Where possible, the plugin compares the resolved definition (or its `origin` chain) against its own registered definition, and pins per-step declarations when a model step captured a snapshot.
 
-Verified PTC-only roots get prompt guidance naming `tools.orchestrator(...)` or `tools.slim_council(...)` inside `run_code`. Missing bindings, same-name shadowing, opaque wrappers without readable bindings, or stale step snapshots produce explicit unavailability wording rather than recommending an unverified call. Runtime aggressive gating still refuses unknown `run_code` surfaces rather than treating them as harmless transport.
+Verified PTC-only roots get prompt guidance naming `tools.orchestrator(...)` or `tools.slim_council(...)` inside `run_code`. Missing bindings, same-name shadowing, opaque wrappers without readable bindings, or stale step snapshots produce explicit unavailability wording rather than recommending an unverified call. An opaque or otherwise unverified entry does not justify an aggressive self-work lock. This does not authorize any tool or substitute a delegation entry.
 
 ### Compatibility and conflict policy
 
@@ -452,7 +452,7 @@ Aggressive gating exists only while the plugin is enabled, `orchestrator` is reg
 
 Only an `orchestrator` result with `status === 'completed'` or `'accepted'` sets `delegationUsed`. That means an `accepted` background receipt unlocks self-work for the rest of the turn even if the child later fails. The gate is a turn-level delegation-before-self-work rule, **not** a persistent proof that every task was delegated or completed.
 
-On a confirmed PTC-only root, outer `run_code` is allowed through so the program can call `tools.orchestrator`, and inner bindings re-enter guards by their real names. Ownership verification of the effective binding controls the denial wording; if ownership/surface is unverified, the denial still stands and tells the model not to substitute unverified bindings. Unexpected internal errors in this convenience gate abstain (fail open) rather than breaking tool execution.
+On a confirmed PTC-only root, outer `run_code` is allowed through so the program can call `tools.orchestrator`, and inner bindings re-enter guards by their real names. Ordinary root self-work is not blocked by the aggressive policy when its delegation entry is missing, shadowed, stale, or unverified. A later verified step enforces delegate-first again; abstention never counts as successful delegation and never substitutes native delegation. Unexpected internal errors in this convenience gate abstain (fail open) rather than breaking tool execution.
 
 ### Declared scopes, runtime leases, and conflict notices
 

@@ -246,7 +246,7 @@ test('shared self-work names cover write/shell aliases without blocking read-onl
   assert.equal(PTC_TRANSPORT_TOOL_NAMES.includes('run_code'), true)
 })
 
-test('ownership wording keeps every original aggressive denial but only verified native/PTC entries get call guidance', () => {
+test('aggressive self-work requires verified delegation while native substitution remains denied', () => {
   const session = { id: 'session-owned' }
   const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
   let proof
@@ -264,10 +264,10 @@ test('ownership wording keeps every original aggressive denial but only verified
   const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
   gate.observeUserMessage(session, '实现这个改动')
 
-  // No ownership channel result: legacy wording is unchanged and still denies.
+  // The resolver is wired but could not prove the entry.
   proof = undefined
-  assert.match(gate.check(exec('bash')), /First call orchestrator for the clear subtask/)
-  assert.match(gate.check(exec('subagent')), /orchestrator tool is available\. Do not use subagent/)
+  assert.equal(gate.check(exec('bash')), undefined)
+  assert.match(gate.check(exec('subagent')), /could not be verified/)
 
   // Verified native ownership keeps the exact original guidance.
   proof = { route: 'native', state: 'own', stale: false }
@@ -293,14 +293,21 @@ test('ownership wording keeps every original aggressive denial but only verified
   assert.match(ptcNative, /inside run_code, call tools\.orchestrator with role/)
   assert.match(ptcNative, /Do not call an outer orchestrator tool directly/)
 
-  // A stale held entry keeps the denial but never points at a call target.
+  // Do not self-lock the root when Slim cannot verify its own entry.
+  proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper' }
+  assert.equal(gate.check(exec('bash')), undefined)
+  assert.equal(gate.check(exec('edit')), undefined)
+  assert.match(gate.check(exec('subagent')), /do not substitute built-in subagent or workflow tools/)
+
+  // A stale held entry keeps the native delegation denial.
   for (const stale of [
     { route: 'native', state: 'own', stale: true },
     { route: 'ptc', state: 'own', stale: true },
     { route: 'native', state: 'conflict', stale: true },
   ]) {
     proof = stale
-    for (const name of ['bash', 'subagent']) {
+    assert.equal(gate.check(exec('bash')), undefined)
+    for (const name of ['subagent']) {
       const denied = gate.check(exec(name))
       assert.equal(typeof denied, 'string', name)
       assert.match(denied, /stale because the effective tool surface changed during this model step/)
@@ -321,7 +328,8 @@ test('ownership wording keeps every original aggressive denial but only verified
     [{ route: 'unknown', state: 'unknown' }, /could not be verified/],
   ]) {
     proof = sample
-    for (const name of ['bash', 'edit', 'subagent', 'workflow']) {
+    for (const name of ['bash', 'edit', 'write', 'run_code']) assert.equal(gate.check(exec(name)), undefined, name)
+    for (const name of ['subagent', 'workflow']) {
       const denied = gate.check(exec(name))
       assert.equal(typeof denied, 'string', `${sample.route}/${sample.state} ${name}`)
       assert.match(denied, reason)
@@ -332,10 +340,12 @@ test('ownership wording keeps every original aggressive denial but only verified
     }
   }
 
-  // A throwing ownership probe falls back to legacy wording but still denies.
+  // A throwing ownership probe is also unverified, not proof of availability.
   proof = 'throw'
-  assert.match(gate.check(exec('bash')), /First call orchestrator for the clear subtask/)
-  assert.match(gate.check(exec('subagent')), /orchestrator tool is available/)
+  assert.equal(gate.check(exec('bash')), undefined)
+  assert.match(gate.check(exec('subagent')), /could not be verified/)
+  proof = { route: 'ptc', state: 'own', stale: false }
+  assert.match(gate.check(exec('bash')), /first call tools\.orchestrator/)
 
   // Ownership is consulted only for denied self-work/native-delegation tools.
   const before = observed.length
@@ -368,10 +378,8 @@ test('PTC outer transport and council-first policy stay exactly as before with o
   assert.equal(gate.check(ptc), undefined, 'confirmed PTC outer transport is still reachable')
   assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined, 'orchestrator name exemption unchanged')
   assert.equal(ownershipCalls, 0)
-  // Inner self-work still denied with the unverified PTC wording, no guidance.
-  const inner = gate.check({ ...ptc, name: 'bash' })
-  assert.match(inner, /could not be verified/)
-  assert.doesNotMatch(inner, /tools\.orchestrator|First call orchestrator/)
+  // An unverified PTC binding does not block ordinary inner self-work.
+  assert.equal(gate.check({ ...ptc, name: 'bash' }), undefined)
   assert.equal(ownershipCalls, 1)
 
   // Opaque wrapper: outer transport still confirmed through the existing raw

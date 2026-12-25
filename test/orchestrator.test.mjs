@@ -5349,20 +5349,12 @@ test('opaque wrapper roots keep runtime compatibility but get no unverified SDK 
   // the opaque wrapper classification itself never adds or removes one.
   assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name).sort(), [ORCHESTRATOR_TOOL_NAME, COUNCIL_TOOL_NAME])
   assert.equal(h.activeTools(root).filter(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).length, 1)
-  assert.equal(root.state.rootCalls.length, 0)
 
-  // Aggressive mode still refuses self-work, but without recommending an
-  // unverified entry and without substituting native delegation.
+  // Self-work can reach the host; native substitution still cannot.
   h.emit('session/event', root.agent.session, policyUserEvent('修复这个工作区的缺陷'))
-  const denied = guard({ agent: root.agent, name: 'bash' })
-  assert.equal(typeof denied, 'string')
-  assert.match(denied, /could not be verified/)
-  assert.match(denied, /Do not use bash/)
-  assert.doesNotMatch(denied, /call orchestrator|tools\.orchestrator/)
-  assert.doesNotMatch(denied, /(?:call|use|switch to|fall back to)\s+(?:native\s+)?(?:subagent|workflow)/i)
-  assert.match(denied, /do not substitute built-in subagent or workflow tools/)
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  assert.match(guard({ agent: root.agent, name: 'subagent' }), /do not substitute built-in subagent or workflow tools/)
 
-  // The raw-registration compatibility gate for the outer PTC transport and
   // inner council binding remains exactly as before for the wrapper.
   const outer = guard({ agent: root.agent, name: 'run_code' })
   assert.equal(outer, undefined, 'confirmed opaque PTC transport still reaches runtime')
@@ -5554,35 +5546,28 @@ test('stale orchestrator executions report metadata-only surface proofs with act
     : originalGet.call(tools, name, scope)
   noteBehavior = 'throw'
   denied = guard(staleExec)
-  assert.equal(typeof denied, 'string', 'diagnostics failure never relaxes the gate')
-  assert.match(denied, /stale because the effective tool surface changed during this model step/)
-  assert.match(denied, /Do not use bash/)
-  assert.doesNotMatch(denied, /call orchestrator|tools\.orchestrator|First call/)
+  assert.equal(denied, undefined, 'stale ownership abstains independently of diagnostics')
   assert.equal(notes.length, 0)
 
   noteBehavior = 'reject'
   denied = guard({ ...staleExec, callId: 'call-stale-2' })
-  assert.match(denied, /stale because the effective tool surface changed/)
+  assert.equal(denied, undefined)
   await settleMicrotasks()
   assert.equal(notes.length, 0)
 
   noteBehavior = 'ok'
   denied = guard({ ...staleExec, callId: 'call-stale-3', rootCallId: 'root-stale-3' })
-  assert.match(denied, /stale because the effective tool surface changed/)
+  assert.equal(denied, undefined)
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'own', stale: true,
     callId: 'call-stale-3', rootCallId: 'root-stale-3', sessionId: 'root-1',
   })
   assert.equal(Object.keys(notes.at(-1)).sort().join(','), 'callId,rootCallId,route,sessionId,stale,state')
 
-  // A missing root surface after replacement is a current conflict, not stale,
-  // and still keeps the identical denial policy with conflict wording.
+  // An unreadable root surface abstains while still reporting diagnostics.
   tools.getAll = () => { throw new Error('registry exploded') }
   denied = guard({ ...staleExec, callId: 'call-unknown' })
-  assert.equal(typeof denied, 'string')
-  assert.match(denied, /could not be verified/)
-  assert.match(denied, /Do not use bash/)
-  assert.doesNotMatch(denied, /call orchestrator|tools\.orchestrator|First call/)
+  assert.equal(denied, undefined)
   assert.deepEqual(notes.at(-1), {
     route: 'unknown', state: 'unknown', callId: 'call-unknown', rootCallId: 'root-stale', sessionId: 'root-1',
   })
