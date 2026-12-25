@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
-      helpSynthesizer: ['独立合成器只汇总意见，不调用工具。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer uses no tools. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
+      helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob 查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       helpMainUsed: ['主模型负责合成，独立合成器设置已保留。取消勾选后可编辑。', 'The main model synthesizes. Independent settings are kept. Uncheck to edit.'],
       helpCouncilOff: ['请先启用议会，再设置席位和合成方式。', 'Enable council first to edit seats and synthesis.'],
       timing: ['总开关控制专家委派、议会和主模型 Auto。可在模型菜单单独调整当前会话的开关与强度。保存后从下次相关操作生效。', 'This switch controls delegation, council and main-model Auto. The model menu can override the switch and effort per session. Changes apply on the next operation.'],
@@ -192,7 +192,8 @@ window.__ModuleLoader__.load({
       meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件，不使用 MCP。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and no MCP.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认由独立合成器汇总，不调用工具。勾选后改由主模型审查各席原文并裁决，独立设置保留。', 'The independent synthesizer normally combines opinions with no tools. Check below for the main model to review original replies and decide instead. Saved settings are kept.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob 查找并核对引用来源。勾选后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools to find and check cited sources. Check below for the main model to review original replies and decide instead. Saved settings are kept.'],
+      synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。合成器不能运行 Shell 命令或测试、写入文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. The synthesizer cannot run shell commands or tests, write files, use MCP or LSP, or call agent tools (including messaging and delegation). A citation check does not show that a command or test ran.'],
       synthesisReset: ['此强度只用于主模型合成，合成后恢复原档位。', 'The previous level is restored after synthesis.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
       mainUsed: ['使用主模型合成，不调用独立合成器。', 'Uses the main model without calling an independent synthesizer.'],
@@ -1028,6 +1029,7 @@ window.__ModuleLoader__.load({
               note(t('synthesisReset')), note(t('verify'))),
             h('fieldset', { disabled: useMain || !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
               h('h3', { className: useMain ? 'muted' : undefined, ...describe(synthHint || t('helpSynthesizer')) }, t('synthesizer')),
+              !useMain && note(t('synthesizerLimits')),
               h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: useMain || !enabled, disabledHint: synthHint, hideEffort: useMain,
                 update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })))))
     }

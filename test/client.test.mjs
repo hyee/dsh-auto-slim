@@ -693,14 +693,33 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(zh, /总开关.*议会.*不依赖.*专家/)
   assert.match(zh, /默认.*全部已启用.*MCP/)
   assert.match(zh, /未启动.*无法核实.*不合成/)
-  assert.match(zh, /独立合成器.*不调用工具/)
+  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*只能用宿主的 read、grep、glob 查找并核对引用来源/)
   const en = report('en')
   assert.match(en, /both.*switch.*council.*specialist/i)
   assert.match(en, /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /independent synthesizer.*no tools/i)
+  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools to find and check cited sources/i)
+  const limits = [
+    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
+      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob 查找并核对引用来源.*未核实/, /合成后.*恢复/],
+    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use MCP or LSP.*call agent tools.*messaging and delegation/i,
+      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools to find and check cited sources.*unverified/i, /restored after synthesis/i],
+  ]
+  for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
+    host.render(lang)
+    const note = textOf(host.find('fieldset', label))
+    assert.match(note, unverified)
+    assert.match(note, restricted)
+    assert.match(note, noRunClaim)
+    assert.match(host.find('h3', label)['aria-description'], help)
+  }
   host.useMain(true)
-  assert.match(report('zh'), /合成后.*恢复/)
-  assert.match(report('en'), /restored after synthesis/)
+  for (const [lang, label, unverified, , , , restored] of limits) {
+    assert.match(report(lang), restored)
+    const fieldset = host.find('fieldset', label)
+    assert.equal(fieldset.disabled, true)
+    assert.doesNotMatch(textOf(fieldset), unverified)
+  }
+  assert.equal(host.calls, 0)
   assert.equal(host.writes.length, 0)
 })
 

@@ -91,6 +91,25 @@ function contentText(content) {
   return content.map(block => block !== null && typeof block === 'object' && typeof block.text === 'string' ? block.text : '').join('\n')
 }
 
+function measureJsonShape(value) {
+  try {
+    const text = JSON.stringify(value)
+    let nodes = 0
+    const walk = (item) => {
+      nodes += 1
+      if (Array.isArray(item)) {
+        for (const child of item) walk(child)
+      } else if (item !== null && typeof item === 'object') {
+        for (const key of Object.keys(item)) walk(item[key])
+      }
+    }
+    walk(value)
+    return { bytes: new TextEncoder().encode(text).length, nodes }
+  } catch {
+    return { bytes: -1, nodes: -1 }
+  }
+}
+
 function sessionEventText(event) {
   if (event === null || typeof event !== 'object') return ''
   const data = event.data ?? {}
@@ -198,6 +217,66 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       if (callId === undefined) return true
       return record.callId === callId || record.rootCallId === callId
     })
+  }
+
+  /** Scoped dynamic context name owned by the borrowing-plan notice helper. */
+  const DELEGATION_CONTEXT_NAME = 'auto-slim:delegation-feedback'
+
+  const FEEDBACK_MARKER = 'Auto Slim runtime feedback:'
+  const NON_ENTRY_MARKER = 'That particular call did not enter the Auto Slim plugin and started no Auto Slim task.'
+  const UNCLASSIFIED_MARKER = 'the cause is unclassified'
+  const ADVISORY_MARKER = 'Auto Slim runtime advisory:'
+  const ADVISORY_REPEAT_MARKER = 'returned the same deterministic invalid result 3 consecutive times'
+
+  function delegationContextFlagsFromMessages(messages) {
+    let nonEmpty = false
+    let sectionCount = 0
+    let snapshotSeen = false
+    let combined = ''
+    if (Array.isArray(messages)) {
+      for (const message of messages) {
+        const source = message !== null && typeof message === 'object' ? message.source : undefined
+        if (source?.kind !== 'runtime-context' || source?.form !== 'snapshot') continue
+        snapshotSeen = true
+        // Only the latest retained snapshot is current; older snapshots stay
+        // in conversation history and must not keep a cleared notice alive.
+        nonEmpty = false
+        sectionCount = 0
+        combined = ''
+        if (!Array.isArray(source.sections)) continue
+        for (const section of source.sections) {
+          if (section === null || typeof section !== 'object' || section.name !== DELEGATION_CONTEXT_NAME) continue
+          sectionCount += 1
+          if (typeof section.text === 'string' && section.text.trim() !== '') {
+            nonEmpty = true
+            combined += section.text + '\n'
+          }
+        }
+      }
+    }
+    return {
+      snapshotSeen,
+      sectionCount,
+      nonEmpty,
+      feedbackSeen: combined.includes(FEEDBACK_MARKER),
+      nonEntrySeen: combined.includes(NON_ENTRY_MARKER),
+      unclassifiedSeen: combined.includes(UNCLASSIFIED_MARKER),
+      advisorySeen: combined.includes(ADVISORY_MARKER),
+      advisoryRepeatSeen: combined.includes(ADVISORY_REPEAT_MARKER),
+    }
+  }
+
+  /** Runtime-context snapshots observed for one session after an event cursor. */
+  function delegationContextSnapshots(sessionId, sinceEventIndex = 0) {
+    const result = []
+    for (const entry of observed.events.slice(sinceEventIndex)) {
+      if (entry.sessionId !== sessionId || entry.type !== 'user/message') continue
+      const source = entry.data?.source
+      if (source?.kind !== 'runtime-context' || source?.form !== 'snapshot') continue
+      const flags = delegationContextFlagsFromMessages([{ source }])
+      result.push({ seq: entry.seq ?? null, ...flags })
+    }
+    return result
   }
 
   function evidenceOfType(records, type, extra = {}) {
@@ -541,6 +620,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         value: result?.isError === false ? result.value : undefined,
         contentText: contentText(result?.content),
         argsDescription: typeof argsDescription === 'string' ? argsDescription : undefined,
+        hasMeta: result?.meta !== undefined,
+        meta: result?.meta,
+        additionalContexts: Array.isArray(result?.additionalContexts) ? result.additionalContexts : undefined,
+        concludesTurn: result?.concludesTurn === true,
+        resultKeys: result !== null && typeof result === 'object' ? Object.keys(result).sort() : [],
+        resultJsonShape: measureJsonShape(result),
       }
     }
 
@@ -562,14 +647,24 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const tools = toolNamesOf(options?.tools)
         const system = typeof options?.system === 'string' ? options.system : ''
         const messages = JSON.stringify(options?.messages ?? [])
+        const prompt = system + '\n' + messages
+        const delegationContext = delegationContextFlagsFromMessages(options?.messages)
         const call = {
           index: mockCalls.length,
           sessionId,
           tools,
           hasSystem: system.length > 0,
-          prompt: system + '\n' + messages,
+          prompt,
           messages,
           isParentHandler: sessionId !== null && handlers.has(sessionId),
+          delegationContextNonEmpty: delegationContext.nonEmpty,
+          delegationContextSectionCount: delegationContext.sectionCount,
+          runtimeContextSnapshotSeen: delegationContext.snapshotSeen,
+          delegationFeedbackSeen: delegationContext.feedbackSeen,
+          delegationNonEntrySeen: delegationContext.nonEntrySeen,
+          delegationUnclassifiedSeen: delegationContext.unclassifiedSeen,
+          delegationAdvisorySeen: delegationContext.advisorySeen,
+          delegationAdvisoryRepeatSeen: delegationContext.advisoryRepeatSeen,
         }
         mockCalls.push(call)
         const handler = sessionId === null ? undefined : handlers.get(sessionId)
@@ -958,6 +1053,10 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(evidenceOfType(p2SessionEvidence, 'entry.observed', { callId: outerCallId }).length === 0,
           'ptc p2: outer call id was recorded as entered')
         expect(startsForParent(sessionId, startIndex).length === 1, 'ptc p2: expected one real start after invalid/guard')
+        const nextAfterOuter = h.records[1]
+        const pendingGuardFeedbackSeen = nextAfterOuter?.delegationFeedbackSeen === true || nextAfterOuter?.delegationNonEntrySeen === true
+        expect(pendingGuardFeedbackSeen === false,
+          'ptc p2: caught guard non-entry feedback was not cleared by the changed valid call in the same outer')
         details.innerCallIds = innerIds
         details.checks = {
           innerDispatchStarts: starts.length,
@@ -967,6 +1066,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           oneDispatchRequestedInFlow: records.filter(record => record.type === 'dispatch.requested').length,
           guardEvidenceState: guardId === undefined ? null : evidenceOfType(evidenceFor(sessionId, guardId, evIndex), 'entry.result')[0]?.state ?? null,
           caughtRejection: true,
+          nextStepSawClearedGuardFeedback: pendingGuardFeedbackSeen === false,
         }
         expect(unexpectedChildCalls.length === 0, 'ptc p2 unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
       } finally {
@@ -1197,6 +1297,429 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         else delete ptcRegistry.bindings
         if (hadOwnBindingMethod) ptcRegistry.binding = originalBindingMethod
         else delete ptcRegistry.binding
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+
+    // ── 6b. Guard-before-body refusal: owned native root ───────────────
+    await scenario('guard-before-body-native', async (details) => {
+      const sessionId = 'de-entry-guard-native-' + id
+      const handle = await createAgent(sessionId, 'guard-native')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const guardDescription = 'DE_NATIVE_GUARD_REFUSAL_' + id
+      const forbiddenChild = 'DE_NATIVE_GUARD_CHILD_' + id
+      forbiddenChildMarkers.push(forbiddenChild)
+      const state = { callId: null }
+      const h = addHandler(sessionId, async function* ({ n }) {
+        if (n === 0) {
+          state.callId = 'de-native-guard-call-' + randomUUID()
+          yield* emitToolCall(state.callId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: guardDescription,
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_GUARD_NATIVE_' + id)
+      })
+      let guardOff
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard native: orchestrator registration')
+        guardOff = ctx.tools.guard((exec) => {
+          try {
+            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.agent?.session?.id !== sessionId) return undefined
+            if (exec?.arguments?.description !== guardDescription) return undefined
+            return GUARD_MESSAGE
+          } catch {
+            return undefined
+          }
+        })
+        if (typeof guardOff !== 'function') throw new Error('guard native: host guard disposer unavailable')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const createdIndex = observed.created.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_GUARD_NATIVE_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'guard native: final model call')
+        await idle(parent)
+        const callId = state.callId
+        const hostResult = hostResultOf(sessionId, callId)
+        expect(hostResult !== undefined && hostResult.isError === true, 'guard native: host denial result missing or not error')
+        expect(hostResult?.errorMessage === GUARD_MESSAGE, 'guard native: original guard denial message changed')
+        expect(hostResult?.contentText.includes(GUARD_MESSAGE) === true, 'guard native: original guard denial content missing')
+        const records = evidenceFor(sessionId, callId, evIndex)
+        expect(evidenceOfType(records, 'entry.observed', { callId }).length === 0, 'guard native: body was entered despite guard')
+        const resultEvents = evidenceOfType(records, 'entry.result', { callId })
+        expectCount(resultEvents, 1, 'guard native entry.result')
+        if (resultEvents[0] !== undefined) {
+          expect(resultEvents[0].state === 'unknown' && resultEvents[0].layer === 'native' && resultEvents[0].rootCallId === callId,
+            'guard native: entry.result fields: ' + evidenceSummary(resultEvents[0]))
+        }
+        expect(evidenceOfType(records, 'dispatch.requested', { callId }).length === 0, 'guard native: dispatched after guard')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'guard native: child started despite guard')
+        const created = observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length
+        expect(created === 0, 'guard native: child agent created despite guard')
+        const snapshots = delegationContextSnapshots(sessionId, eventIndex)
+        const feedbackSnapshots = snapshots.filter(item => item.feedbackSeen)
+        expect(feedbackSnapshots.length >= 1, 'guard native: no quiet runtime feedback snapshot')
+        expect(feedbackSnapshots.some(item => item.nonEntrySeen && item.unclassifiedSeen),
+          'guard native: feedback lacks non-entry/unclassified meaning')
+        expect(feedbackSnapshots.every(item => item.advisorySeen === false), 'guard native: refusal feedback was mistaken for repeat advisory')
+        const nextCall = h.records[1]
+        expect(nextCall?.delegationFeedbackSeen === true && nextCall?.delegationNonEntrySeen === true
+          && nextCall?.delegationUnclassifiedSeen === true && nextCall?.delegationAdvisorySeen === false,
+        'guard native: next model step did not see truthful quiet non-entry feedback')
+        await delay(60)
+        expect(h.calls === 2, 'guard native: quiet feedback caused an extra model call/wake')
+        details.checks = {
+          hostDeniedPreserved: true,
+          noBodyEntry: true,
+          noDispatch: true,
+          noChild: true,
+          feedbackSnapshots: feedbackSnapshots.length,
+          nextStepSawFeedback: nextCall?.delegationFeedbackSeen === true,
+          nextStepSawNonEntry: nextCall?.delegationNonEntrySeen === true,
+          nextStepSawUnclassified: nextCall?.delegationUnclassifiedSeen === true,
+          noAdvisory: nextCall?.delegationAdvisorySeen !== true,
+          wakeFree: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'guard native unexpected child calls')
+      } finally {
+        if (typeof guardOff === 'function') {
+          try { guardOff() } catch (error) { failures.push('guard native guard dispose: ' + errorMessage(error)) }
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 6c. Guard-before-body refusal: official PTC inner binding ──────
+    await scenario('guard-before-body-ptc', async (details) => {
+      const sessionId = 'de-entry-guard-ptc-' + id
+      plannedPtc.add(sessionId)
+      const handle = await createAgent(sessionId, 'guard-ptc')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const guardDescription = 'DE_PTC_GUARD_REFUSAL_' + id
+      const forbiddenChild = 'DE_PTC_GUARD_CHILD_' + id
+      forbiddenChildMarkers.push(forbiddenChild)
+      const state = { outerCallId: null }
+      const h = addHandler(sessionId, async function* ({ n }) {
+        if (n === 0) {
+          state.outerCallId = 'de-ptc-guard-outer-' + randomUUID()
+          const guardArgs = { role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: guardDescription }
+          const code = 'await tools.orchestrator(' + JSON.stringify(guardArgs) + ')'
+          yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry PTC guard-before-body' })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_GUARD_PTC_' + id)
+      })
+      let guardOff
+      try {
+        await waitFor(() => {
+          try { return ptcRegistry.bindings(parent).some(tool => tool.name === 'orchestrator') } catch { return false }
+        }, SETTLE_TIMEOUT_MS, 'guard ptc: orchestrator binding')
+        guardOff = ctx.tools.guard((exec) => {
+          try {
+            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.agent?.session?.id !== sessionId) return undefined
+            if (exec?.arguments?.description !== guardDescription) return undefined
+            return GUARD_MESSAGE
+          } catch {
+            return undefined
+          }
+        })
+        if (typeof guardOff !== 'function') throw new Error('guard ptc: host guard disposer unavailable')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const createdIndex = observed.created.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_GUARD_PTC_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'guard ptc: final model call')
+        await idle(parent)
+        const outerCallId = state.outerCallId
+        const starts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
+          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+        expectCount(starts, 1, 'guard ptc dispatch-start')
+        expectCount(settles, 1, 'guard ptc dispatch settle')
+        const innerId = starts[0]?.data?.subCallId
+        expect(typeof innerId === 'string' && innerId.length > 0 && innerId !== outerCallId, 'guard ptc: inner subCallId missing')
+        expect(settles[0]?.data?.isError === true, 'guard ptc: inner PTC dispatch did not fail')
+        expect(contentText(settles[0]?.data?.content).includes(GUARD_MESSAGE) === true, 'guard ptc: original inner denial content lost')
+        const innerHost = hostResultOf(sessionId, innerId)
+        expect(innerHost?.isError === true && innerHost?.errorMessage === GUARD_MESSAGE, 'guard ptc: original inner host denial lost')
+        const outerResultEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === outerCallId)
+        expect(outerResultEvent?.data?.message?.isError === true, 'guard ptc: uncaught outer run_code did not fail')
+        const records = evidenceFor(sessionId, innerId, evIndex)
+        expect(evidenceOfType(records, 'entry.observed', { callId: innerId }).length === 0, 'guard ptc: plugin body entered despite guard')
+        const resultEvents = evidenceOfType(records, 'entry.result', { callId: innerId })
+        expectCount(resultEvents, 1, 'guard ptc entry.result')
+        if (resultEvents[0] !== undefined) {
+          expect(resultEvents[0].state === 'unknown' && resultEvents[0].layer === 'ptc-inner' && resultEvents[0].rootCallId === outerCallId,
+            'guard ptc: entry.result fields: ' + evidenceSummary(resultEvents[0]))
+        }
+        expect(evidenceOfType(records, 'dispatch.requested', { callId: innerId }).length === 0, 'guard ptc: dispatched after guard')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'guard ptc: child started despite guard')
+        const created = observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length
+        expect(created === 0, 'guard ptc: child agent created despite guard')
+        const snapshots = delegationContextSnapshots(sessionId, eventIndex)
+        const feedbackSnapshots = snapshots.filter(item => item.feedbackSeen)
+        expect(feedbackSnapshots.length >= 1, 'guard ptc: no quiet runtime feedback snapshot')
+        expect(feedbackSnapshots.some(item => item.nonEntrySeen && item.unclassifiedSeen),
+          'guard ptc: feedback lacks non-entry/unclassified meaning')
+        const nextCall = h.records[1]
+        expect(nextCall?.delegationFeedbackSeen === true && nextCall?.delegationNonEntrySeen === true
+          && nextCall?.delegationUnclassifiedSeen === true && nextCall?.delegationAdvisorySeen === false,
+        'guard ptc: next model step did not see truthful quiet non-entry feedback')
+        await delay(60)
+        expect(h.calls === 2, 'guard ptc: quiet feedback caused an extra model call/wake')
+        details.checks = {
+          hostDeniedPreserved: true,
+          noBodyEntry: true,
+          noDispatch: true,
+          noChild: true,
+          feedbackSnapshots: feedbackSnapshots.length,
+          nextStepSawFeedback: nextCall?.delegationFeedbackSeen === true,
+          nextStepSawNonEntry: nextCall?.delegationNonEntrySeen === true,
+          nextStepSawUnclassified: nextCall?.delegationUnclassifiedSeen === true,
+          noAdvisory: nextCall?.delegationAdvisorySeen !== true,
+          wakeFree: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'guard ptc unexpected child calls')
+      } finally {
+        if (typeof guardOff === 'function') {
+          try { guardOff() } catch (error) { failures.push('guard ptc guard dispose: ' + errorMessage(error)) }
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 6d. Plain guard fault: unclassified, original result preserved ─
+    await scenario('plain-guard-fault-unclassified', async (details) => {
+      const sessionId = 'de-entry-guard-fault-' + id
+      const handle = await createAgent(sessionId, 'guard-fault')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const faultDescription = 'DE_NATIVE_GUARD_FAULT_' + id
+      const faultMessage = 'delegation-entry probe plain guard fault ' + id
+      const forbiddenChild = 'DE_NATIVE_GUARD_FAULT_CHILD_' + id
+      forbiddenChildMarkers.push(forbiddenChild)
+      const state = { callId: null }
+      const h = addHandler(sessionId, async function* ({ n }) {
+        if (n === 0) {
+          state.callId = 'de-native-fault-call-' + randomUUID()
+          yield* emitToolCall(state.callId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: faultDescription,
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_GUARD_FAULT_' + id)
+      })
+      let guardOff
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard fault: orchestrator registration')
+        guardOff = ctx.tools.guard((exec) => {
+          try {
+            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.agent?.session?.id !== sessionId) return undefined
+            if (exec?.arguments?.description !== faultDescription) return undefined
+          } catch {
+            return undefined
+          }
+          throw new Error(faultMessage)
+        })
+        if (typeof guardOff !== 'function') throw new Error('guard fault: host guard disposer unavailable')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const createdIndex = observed.created.length
+        const startIndex = observed.starts.length
+        followup(parent, 'DE_PARENT_PROMPT_GUARD_FAULT_' + id)
+        await waitFor(() => h.calls >= 2, FLOW_TIMEOUT_MS, 'guard fault: final model call')
+        await idle(parent)
+        const callId = state.callId
+        const hostResult = hostResultOf(sessionId, callId)
+        expect(hostResult !== undefined && hostResult.isError === true, 'guard fault: host error result missing')
+        expect(hostResult?.errorMessage === faultMessage, 'guard fault: original error message changed: ' + String(hostResult?.errorMessage))
+        expect(hostResult?.errorCode === null || hostResult?.errorCode === undefined, 'guard fault: plain fault gained a structured code')
+        expect(hostResult?.contentText === 'Error: ' + faultMessage, 'guard fault: original error content changed')
+        const records = evidenceFor(sessionId, callId, evIndex)
+        expect(evidenceOfType(records, 'entry.observed', { callId }).length === 0, 'guard fault: plugin body entered on thrown guard')
+        const resultEvents = evidenceOfType(records, 'entry.result', { callId })
+        if (resultEvents.length > 0) {
+          expect(resultEvents.length === 1 && resultEvents[0].layer === 'native', 'guard fault: unexpected entry.result count/layer')
+          expect(resultEvents[0].state === 'unknown', 'guard fault: plain fault was classified as blocked/returned/failed')
+        }
+        expect(evidenceOfType(records, 'dispatch.requested', { callId }).length === 0, 'guard fault: dispatched after thrown guard')
+        expect(startsForParent(sessionId, startIndex).length === 0, 'guard fault: child started after thrown guard')
+        const created = observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length
+        expect(created === 0, 'guard fault: child agent created after thrown guard')
+        const snapshots = delegationContextSnapshots(sessionId, eventIndex)
+        const feedbackSnapshots = snapshots.filter(item => item.feedbackSeen)
+        expect(feedbackSnapshots.length >= 1, 'guard fault: no quiet runtime feedback snapshot')
+        expect(feedbackSnapshots.some(item => item.nonEntrySeen && item.unclassifiedSeen),
+          'guard fault: plain fault was not left unclassified with non-entry meaning')
+        expect(feedbackSnapshots.every(item => item.advisorySeen === false), 'guard fault: plain fault produced a repeat advisory')
+        const nextCall = h.records[1]
+        expect(nextCall !== undefined && nextCall.delegationFeedbackSeen === true && nextCall.delegationNonEntrySeen === true
+          && nextCall.delegationUnclassifiedSeen === true && nextCall.delegationAdvisorySeen === false,
+        'guard fault: next model step did not see honest unclassified non-entry feedback')
+        await delay(60)
+        expect(h.calls === 2, 'guard fault: unexpected extra model call/wake')
+        details.checks = {
+          originalResultPreserved: true,
+          noBodyEntry: true,
+          causeUnclassified: true,
+          nextStepSawUnclassified: nextCall?.delegationUnclassifiedSeen === true,
+          nextStepSawNonEntry: nextCall?.delegationNonEntrySeen === true,
+          feedbackSnapshots: feedbackSnapshots.length,
+          noRepeatAdvisory: nextCall?.delegationAdvisorySeen !== true,
+          noChild: true,
+          noDispatch: true,
+          wakeFree: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'guard fault unexpected child calls')
+      } finally {
+        if (typeof guardOff === 'function') {
+          try { guardOff() } catch (error) { failures.push('guard fault guard dispose: ' + errorMessage(error)) }
+        }
+        await disposeHandle(handles.find(entry => entry.handle === handle))
+      }
+    })
+
+    // ── 6e. Repeat identical deterministic invalid calls: advisory at 3 ─
+    await scenario('repeated-invalid-advisory', async (details) => {
+      const sessionId = 'de-entry-repeat-' + id
+      const handle = await createAgent(sessionId, 'repeat-invalid')
+      const parent = handle.agent
+      details.parentSessionId = sessionId
+      const childMarker = 'DE_CHILD_REPEAT_VALID_' + id
+      const invalidPrompt = 'DE_REPEAT_INVALID_PROMPT_' + id
+      const invalidChildId = 'de-repeat-not-a-child-' + id
+      const invalidArgs = {
+        role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: invalidChildId,
+        description: 'DE_REPEAT_INVALID_' + id,
+      }
+      addChildPrompt(childMarker, 'DE_CHILD_DONE_REPEAT_VALID_' + id)
+      forbiddenChildMarkers.push(invalidPrompt)
+      const state = {
+        invalidCallIds: [], validCallId: null, startsBeforeValid: null, createdBeforeValid: null,
+        advisorySeenAtThreshold: false, repeatSeenAtThreshold: false,
+      }
+      const h = addHandler(sessionId, async function* ({ n, call }) {
+        if (n < 3) {
+          const invalidId = 'de-repeat-invalid-call-' + n + '-' + randomUUID()
+          state.invalidCallIds.push(invalidId)
+          yield* emitToolCall(invalidId, 'orchestrator', invalidArgs)
+          return
+        }
+        if (n === 3) {
+          state.startsBeforeValid = observed.starts.filter(info => info.parentSessionId === sessionId).length
+          state.createdBeforeValid = observed.created.filter(item => item.parentSession === sessionId).length
+          state.advisorySeenAtThreshold = call.delegationAdvisorySeen === true
+          state.repeatSeenAtThreshold = call.delegationAdvisoryRepeatSeen === true
+          state.validCallId = 'de-repeat-valid-call-' + randomUUID()
+          yield* emitToolCall(state.validCallId, 'orchestrator', {
+            role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_REPEAT_VALID_' + id,
+          })
+          return
+        }
+        yield* emitText('DE_PARENT_FINAL_REPEAT_' + id)
+      })
+      try {
+        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'repeat: orchestrator registration')
+        const evIndex = observed.evidence.length
+        const eventIndex = observed.events.length
+        const startIndex = observed.starts.length
+        const createdIndex = observed.created.length
+        followup(parent, 'DE_PARENT_PROMPT_REPEAT_' + id)
+        await waitFor(() => h.calls >= 5, FLOW_TIMEOUT_MS, 'repeat: final model call after valid')
+        await idle(parent)
+        expect(state.invalidCallIds.length === 3 && typeof state.validCallId === 'string', 'repeat: expected three invalid calls then one valid')
+        const invalidHosts = state.invalidCallIds.map(callId => hostResultOf(sessionId, callId))
+        for (const [index, host] of invalidHosts.entries()) {
+          expect(host !== undefined && host.isError === false, 'repeat: invalid #' + (index + 1) + ' host result missing/error')
+          expect(host?.value?.status === 'failed' && host?.value?.code === 'INVALID_ARGUMENT' && host?.value?.field === 'childId'
+            && typeof host?.value?.nextAction === 'string' && host.value.nextAction.length > 0,
+          'repeat: invalid #' + (index + 1) + ' deterministic contract mismatch: ' + JSON.stringify(host?.value))
+        }
+        const sameInvalidResult = invalidHosts.length === 3 && invalidHosts.every(host =>
+          isDeepStrictEqual(host.value, invalidHosts[0].value) && host.contentText === invalidHosts[0].contentText)
+        expect(sameInvalidResult, 'repeat: identical invalid arguments did not produce identical host results')
+        const sameInvalidMeta = invalidHosts.length === 3 && invalidHosts.every(host =>
+          isDeepStrictEqual(host.meta, invalidHosts[0].meta)
+          && isDeepStrictEqual(host.additionalContexts, invalidHosts[0].additionalContexts)
+          && host.concludesTurn === invalidHosts[0].concludesTurn
+          && isDeepStrictEqual(host.resultKeys, invalidHosts[0].resultKeys))
+        const resultShapes = invalidHosts.map(host => host.resultJsonShape)
+        for (const invalidId of state.invalidCallIds) {
+          checkEnteredCall(sessionId, invalidId, invalidId, 'native', evIndex, startIndex, { requireNotDispatched: true })
+        }
+        const invalidRequested = observed.evidence.slice(evIndex).filter(record => record.type === 'dispatch.requested'
+          && state.invalidCallIds.includes(record.callId))
+        expect(invalidRequested.length === 0, 'repeat: invalid calls produced dispatch requests')
+        expect(state.startsBeforeValid === 0, 'repeat: a child started before the valid call')
+        expect(state.createdBeforeValid === 0, 'repeat: a child agent was created before the valid call')
+        const beforeThresholdCalls = [h.records[1], h.records[2]]
+        expect(beforeThresholdCalls.every(call => call?.delegationAdvisorySeen === false && call?.delegationAdvisoryRepeatSeen === false),
+          'repeat: advisory appeared before the third identical invalid result')
+        expect(h.records[3]?.delegationAdvisorySeen === true && h.records[3]?.delegationAdvisoryRepeatSeen === true,
+          'repeat: advisory did not appear at the confirmed threshold')
+        expect(state.advisorySeenAtThreshold && state.repeatSeenAtThreshold, 'repeat: threshold record did not carry both advisory booleans')
+        expect(h.records[4]?.delegationAdvisorySeen === false && h.records[4]?.delegationAdvisoryRepeatSeen === false,
+          'repeat: changed valid call did not clear the stale advisory')
+        const validId = state.validCallId
+        checkEnteredCall(sessionId, validId, validId, 'native', evIndex, startIndex)
+        const validRecords = evidenceFor(sessionId, validId, evIndex)
+        expect(evidenceOfType(validRecords, 'dispatch.requested', { callId: validId }).length === 1,
+          'repeat: valid call did not produce exactly one dispatch.requested')
+        expect(observed.evidence.slice(evIndex).filter(record => record.type === 'dispatch.requested'
+          && record.sessionId === sessionId).length === 1, 'repeat: more than one dispatch request in the sequence')
+        expect(startsForParent(sessionId, startIndex).length === 1, 'repeat: expected exactly one start for the changed valid call')
+        const createdForParent = observed.created.slice(createdIndex).filter(item => item.parentSession === sessionId).length
+        expect(createdForParent === 1, 'repeat: expected exactly one child agent for the valid call, got ' + createdForParent)
+        const validHost = hostResultOf(sessionId, validId)
+        expect(validHost?.isError === false && typeof validHost?.value?.childId === 'string',
+          'repeat: valid call did not complete with a real child')
+        expect(String(validHost?.contentText ?? '').includes('DE_CHILD_DONE_REPEAT_VALID_' + id),
+          'repeat: valid child completion text did not reach the tool result')
+        const snapshots = delegationContextSnapshots(sessionId, eventIndex)
+        const advisorySnapshots = snapshots.filter(item => item.advisorySeen)
+        expect(advisorySnapshots.length >= 1 && advisorySnapshots.some(item => item.advisoryRepeatSeen),
+          'repeat: no quiet runtime advisory snapshot at threshold')
+        const lastSnapshot = snapshots[snapshots.length - 1]
+        expect(lastSnapshot === undefined || lastSnapshot.advisorySeen === false,
+          'repeat: last runtime-context snapshot kept the cleared advisory')
+        await delay(60)
+        expect(h.calls === 5, 'repeat: unexpected extra model call/wake after closure')
+        details.checks = {
+          invalidCalls: 3,
+          identicalInvalidArguments: true,
+          identicalInvalidResults: sameInvalidResult,
+          identicalResultExtras: sameInvalidMeta,
+          resultJsonBytesAndNodes: resultShapes.map(shape => Boolean(shape.bytes > 0) && shape.bytes <= 8192 && shape.nodes <= 256),
+          maxResultJsonBytes: Math.max(...resultShapes.map(shape => shape.bytes)),
+          maxResultJsonNodes: Math.max(...resultShapes.map(shape => shape.nodes)),
+          stepFlags: h.records.slice(0, 5).map(call => [
+            Boolean(call?.delegationContextNonEmpty), Boolean(call?.delegationFeedbackSeen),
+            Boolean(call?.delegationAdvisorySeen), Boolean(call?.runtimeContextSnapshotSeen),
+          ]),
+          feedbackSnapshots: snapshots.filter(item => item.feedbackSeen).length,
+          totalDelegationSnapshots: snapshots.length,
+          noStartsBeforeValid: state.startsBeforeValid === 0,
+          noCreatedBeforeValid: state.createdBeforeValid === 0,
+          advisoryBeforeThreshold: beforeThresholdCalls.some(call => call?.delegationAdvisorySeen === true),
+          advisoryAtThreshold: h.records[3]?.delegationAdvisorySeen === true,
+          repeatPhraseAtThreshold: h.records[3]?.delegationAdvisoryRepeatSeen === true,
+          clearedAfterValid: h.records[4]?.delegationAdvisorySeen === false && h.records[4]?.delegationAdvisoryRepeatSeen === false,
+          validStarts: startsForParent(sessionId, startIndex).length,
+          validRequests: evidenceOfType(validRecords, 'dispatch.requested', { callId: validId }).length,
+          advisorySnapshots: advisorySnapshots.length,
+          wakeFree: true,
+        }
+        expect(unexpectedChildCalls.length === 0, 'repeat unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
+      } finally {
         await disposeHandle(handles.find(entry => entry.handle === handle))
       }
     })

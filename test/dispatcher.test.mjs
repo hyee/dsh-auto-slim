@@ -9076,6 +9076,26 @@ test('explicit append rechecks child.status after provisional registration and e
 
 
 
+test('ordinary childId routing does not steer or continue council actors', async () => {
+  const env = environment({ agents: { get: () => assert.fail('must not look up a live council actor') } })
+  for (const role of ['councillor-alpha', 'council']) {
+    const childId = `child-${role}`
+    const task = env.registry.inner.reserve({ parentId: env.parent.session.id, role, prompt: 'council work', cwd: CWD })
+    env.registry.inner.claim(childId, { parentId: env.parent.session.id, role, selection: { provider: 'p', model: 'm' }, taskId: task.id })
+    for (const intent of [undefined, 'append', 'continue']) {
+      const result = await env.dispatcher.execute(env.parent, { role, childId, prompt: 'follow-up', intent })
+      assert.equal(result.status, 'failed')
+      assert.equal(result.code, 'UNKNOWN_ROLE')
+      assert.equal(result.field, 'childId')
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), task.id)
+    }
+    task.finish('completed')
+  }
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.registry.calls.resume.length, 0)
+})
+
 test('explicit continue on an active child returns CHILD_RUN_STATE_CHANGED and never steers or preflights a continuation', async (t) => {
   const context = await setupSteerable(t, { callId: 'call-intent-continue-active' })
   const { env, live, childId, progress, notices } = context

@@ -26,6 +26,11 @@ import {
   mountOrchestrator,
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
+import {
+  DELEGATION_FEEDBACK_CONTEXT_NAME,
+  DELEGATION_FEEDBACK_NOTICE_PREFIX,
+  DELEGATION_FEEDBACK_REPEAT_PREFIX,
+} from '../lib/delegation-feedback.js'
 
 const ROLE_LIST = ['explorer', 'oracle', 'librarian', 'designer', 'fixer', 'observer']
 const DEFAULT_HOST_TOOLS = [
@@ -86,7 +91,8 @@ function createHarness(options = {}) {
   const conflictCalls = []
   const dispatcherCalls = []
   const lookupCalls = []
-  const storeState = { config: options.config ?? makeConfig(), reads: 0 }
+  const storeState = { config: options.config ?? makeConfig(), reads: 0, error: undefined }
+  const subagentNames = new Map()
   const sessionOverrides = new Map()
   const sessionSubscribers = new Set()
   const effectiveConfigCalls = []
@@ -113,12 +119,14 @@ function createHarness(options = {}) {
   const store = {
     current() {
       storeState.reads += 1
+      if (storeState.error !== undefined) throw storeState.error
       return storeState.config
     },
   }
   if (options.sessionApi === true) {
     store.effectiveConfig = (sessionId) => {
       effectiveConfigCalls.push(sessionId)
+      if (storeState.error !== undefined) throw storeState.error
       const override = sessionOverrides.get(sessionId)
       return override === undefined ? storeState.config : { ...storeState.config, ...override }
     }
@@ -202,14 +210,45 @@ function createHarness(options = {}) {
       restrictions: [],
       guards: [],
       sections: [],
+      contexts: [],
+      contextDisposals: 0,
       effects: [],
       warnings,
       liveRoot: undefined,
       rootCalls: [],
       hostDefinitions: agentOptions.hostDefinitions ?? {},
+      scopeShadows: new Map(Object.entries(agentOptions.shadows ?? {})),
       originCopies: agentOptions.originCopies === true,
+      hostOriginCopies: agentOptions.hostOriginCopies === true,
     }
-    const visibleNamesForBindings = () => {
+    const initialHostNames = new Set(state.allTools)
+    const globalRegistrations = new Map()
+    for (const name of initialHostNames) {
+      globalRegistrations.set(
+        name,
+        Object.hasOwn(state.hostDefinitions, name) ? state.hostDefinitions[name] : { name },
+      )
+    }
+    const ownDefinitions = new Map()
+    const ownDefinitionFor = (name) => {
+      if (!ownDefinitions.has(name)) ownDefinitions.set(name, { name })
+      return ownDefinitions.get(name)
+    }
+    const globalDefinitionFor = (name) => {
+      if (globalRegistrations.has(name)) return globalRegistrations.get(name)
+      // A native root addition after creation (for example the conflict test's
+      // pipeline tool) still resolves a stable host definition; an explicitly
+      // removed initial global registration stays absent.
+      if (!initialHostNames.has(name) && state.allTools.includes(name)) {
+        const definition = Object.hasOwn(state.hostDefinitions, name) ? state.hostDefinitions[name] : { name }
+        globalRegistrations.set(name, definition)
+        return definition
+      }
+      return undefined
+    }
+    state.globalRegistrations = globalRegistrations
+    state.ownDefinitions = ownDefinitions
+    const visibleInheritedNames = () => {
       let inherited = [...state.allTools]
       for (const entry of state.restrictions) {
         if (!entry.active) continue
@@ -220,7 +259,10 @@ function createHarness(options = {}) {
           inherited = inherited.filter(name => !entry.filter.deny.includes(name))
         }
       }
-      const names = [...state.ownTools, ...inherited]
+      return inherited
+    }
+    const visibleNamesForBindings = () => {
+      const names = [...state.ownTools, ...visibleInheritedNames()]
       for (const entry of state.toolRegistrations) {
         if (entry.active && typeof entry.tool?.name === 'string') names.push(entry.tool.name)
       }
@@ -233,21 +275,30 @@ function createHarness(options = {}) {
       error.code = 'INVALID_TOOL_COMPOSITION'
       return error
     }
-    // Resolve names the way the host native root does: the agent scope's own
-    // active registration wins and yields the real definition object (or a
-    // host execution copy whose origin chain reaches it). Inherited host tools
-    // are foreign stub definitions.
+    // Resolve names the way the host does: own-layer active registrations and
+    // own tools win, then inherited scope shadows, then the stable unscoped
+    // global registration. A host execution copy wraps the defining object.
+    const scopedRegistration = (name) => {
+      const active = state.toolRegistrations.filter(entry => entry.active && entry.tool?.name === name)
+      if (active.length > 1) throw compositionError(name)
+      if (active.length === 1) {
+        const definition = active[0].tool
+        return state.originCopies ? { name, origin: definition } : definition
+      }
+      if (state.ownTools.includes(name)) return ownDefinitionFor(name)
+      if (!visibleInheritedNames().includes(name)) return undefined
+      if (state.scopeShadows.has(name)) return state.scopeShadows.get(name)
+      const global = globalDefinitionFor(name)
+      if (global === undefined) return undefined
+      return state.hostOriginCopies ? { name, origin: global } : global
+    }
     const resolvedDefinitions = () => {
-      return visibleNamesForBindings().map(name => {
-        const active = state.toolRegistrations.filter(entry => entry.active && entry.tool?.name === name)
-        if (active.length > 1) throw compositionError(name)
-        if (active.length === 1) {
-          const definition = active[0].tool
-          return state.originCopies ? { name, origin: definition } : definition
-        }
-        if (Object.hasOwn(state.hostDefinitions, name)) return state.hostDefinitions[name]
-        return { name }
-      })
+      const definitions = []
+      for (const name of visibleNamesForBindings()) {
+        const definition = scopedRegistration(name)
+        if (definition !== undefined) definitions.push(definition)
+      }
+      return definitions
     }
     const ptcPins = new WeakMap()
     let ptcRoot
@@ -275,6 +326,23 @@ function createHarness(options = {}) {
         if (agentOptions.ptc === true && state.liveRoot === undefined) return ptcRoot.getAll(scope)
         if (state.liveRoot !== undefined) return state.liveRoot.getAll(scope)
         return resolvedDefinitions()
+      },
+    }
+    // Mirrors ToolsService.registrations: an unscoped get() resolves only the
+    // trusted host global registration; a child-scoped get() resolves the
+    // scope's restrictions, own-layer tools, inherited shadows and global.
+    agentTools.registrations = {
+      get(name, scope) {
+        if (scope === undefined) return globalDefinitionFor(name)
+        return scope === agent ? scopedRegistration(name) : undefined
+      },
+      getAll(scope) {
+        if (scope === undefined) {
+          return state.allTools
+            .map(name => globalDefinitionFor(name))
+            .filter(definition => definition !== undefined)
+        }
+        return scope === agent ? resolvedDefinitions() : []
       },
     }
     if (agentOptions.ptc === true) {
@@ -308,16 +376,6 @@ function createHarness(options = {}) {
               return entries
             },
           }
-      // Mirrors ToolsService.registrations: the host's scoped registration
-      // view, including own-layer entries that restrict() cannot mask.
-      agentTools.registrations = {
-        get(name) {
-          return visibleNamesForBindings().includes(name) ? resolvedDefinitions().find(entry => entry.name === name) : undefined
-        },
-        getAll() {
-          return resolvedDefinitions()
-        },
-      }
       state.ptcRoot = ptcRoot
       agentTools.selectBaseRoot = () => state.liveRoot ?? ptcRoot
       agentTools.setRoot = (root) => {
@@ -362,6 +420,9 @@ function createHarness(options = {}) {
         }
       }
     }
+    if (Object.hasOwn(agentOptions, 'subagentNames')) {
+      subagentNames.set(id, agentOptions.subagentNames)
+    }
     const header = agentOptions.header
       ?? (agentOptions.parentId === undefined
         ? {}
@@ -379,7 +440,38 @@ function createHarness(options = {}) {
             entry.active = false
           }
         },
+        ...(options.contextApi === true ? {
+          getContextOrder(name) {
+            return name === 'SUBAGENT_DELEGATION' ? 120 : 100
+          },
+          context(definition) {
+            if (options.contextRegister === 'throw' || options.contextThrowsFor === definition.name) {
+              throw new Error('context registration failed')
+            }
+            if (options.contextRegister === 'no-disposer') return undefined
+            const entry = { definition, active: true }
+            state.contexts.push(entry)
+            return () => {
+              if (!entry.active) return
+              entry.active = false
+              state.contextDisposals += 1
+            }
+          },
+        } : {}),
       },
+      ...(options.subagentsApi === true ? {
+        subagents: {
+          namesOf(scope) {
+            const targetId = typeof scope?.session?.id === 'string'
+              ? scope.session.id
+              : typeof scope?.id === 'string' ? scope.id : undefined
+            if (!subagentNames.has(targetId)) throw new Error('agent has no active runtime owner')
+            const value = subagentNames.get(targetId)
+            if (value === undefined) throw new Error('agent has no active runtime owner')
+            return typeof value === 'function' ? value(scope) : value
+          },
+        },
+      } : {}),
       tools: agentTools,
       effect(setup) {
         const cleanup = setup()
@@ -409,6 +501,7 @@ function createHarness(options = {}) {
     .filter(entry => entry.active)
     .map(entry => entry.filter)
   const activeSections = handle => handle.state.sections.filter(entry => entry.active)
+  const activeContexts = handle => handle.state.contexts.filter(entry => entry.active).map(entry => entry.definition)
   const activeGuards = handle => handle.state.guards.filter(entry => entry.active).map(entry => entry.fn)
 
   return {
@@ -428,6 +521,7 @@ function createHarness(options = {}) {
     activeTools,
     activeRestrictions,
     activeSections,
+    activeContexts,
     activeGuards,
     globalActiveGuards: () => globalGuards.filter(entry => entry.active),
     effectiveConfigCalls,
@@ -437,6 +531,9 @@ function createHarness(options = {}) {
     setConfig: (next) => {
       storeState.config = next
     },
+    setConfigError: (error) => {
+      storeState.error = error
+    },
     setSessionConfig: (sessionId, override) => {
       if (override === undefined) sessionOverrides.delete(sessionId)
       else sessionOverrides.set(sessionId, override)
@@ -444,6 +541,11 @@ function createHarness(options = {}) {
     },
     notifySession: (sessionId, value = {}) => {
       for (const fn of [...sessionSubscribers]) fn(sessionId, value)
+    },
+    setSubagentNames: (agentOrId, names) => {
+      const id = typeof agentOrId === 'string' ? agentOrId : agentOrId?.id
+      if (names === undefined) subagentNames.delete(id)
+      else subagentNames.set(id, names)
     },
     setDispatcherResult: (next) => {
       dispatcherResult = next
@@ -476,7 +578,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.equal(h.defineToolCalls.length, 1)
   assert.equal(h.globalActiveGuards().length, 1)
   assert.equal(typeof h.globalActiveGuards()[0].fn, 'function')
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'loader/volatile-update', 'session/event', 'tools/change'])
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/inbox/claimed', 'loader/volatile-update', 'session/event', 'tools/change', 'tools/result'])
 
   const definition = h.defineToolCalls[0]
   assert.equal(definition.name, 'orchestrator')
@@ -1088,6 +1190,170 @@ test('config changes re-read the same session and stay reversible', () => {
   assert.equal(h.activeRestrictions(root).length, 1)
 })
 
+test('configuration read failures keep the system prompt static and log raw error text only', async () => {
+  const councilCalls = []
+  const council = {
+    async execute(...args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'ok' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  const root = createRoot(h, 'root-1')
+  const section = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  assert.ok(section)
+  const healthyText = section.text()
+  assert.match(healthyText, /## Delegating work to specialists/)
+  assert.equal(
+    h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'),
+    true,
+  )
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME].sort(),
+  )
+  const staleOrchestrator = h.activeTools(root)
+    .find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).tool
+  const staleCouncil = h.activeTools(root)
+    .find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const signal = new AbortController().signal
+
+  const warningsBefore = h.warnings.length
+  const firstRaw = 'config load failed: EACCES /home/private-user/.config/secret-token=abc\n    at load (/tmp/a.js:1:1)'
+  h.setConfigError(new Error(firstRaw))
+  h.emit('loader/volatile-update', {})
+  const failedText = section.text()
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeRestrictions(root).length, 0)
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), false)
+  assert.equal(
+    failedText,
+    [
+      '## Delegating work to specialists',
+      '',
+      'Specialist delegation is unavailable in this session: configuration could not be read.',
+      '',
+      'No orchestrator tool is registered until the conflict or configuration problem is resolved.',
+    ].join('\n'),
+  )
+  for (const leak of ['EACCES', 'private-user', 'secret-token', '/tmp/a.js', 'at load', 'config load failed']) {
+    assert.equal(failedText.includes(leak), false, leak)
+  }
+  assert.equal(/\d{4}-\d{2}-\d{2}|[0-9a-f]{8,}/.test(failedText), false, 'no timestamps or IDs in the notice')
+  // The established logger still records the raw error text once.
+  assert.equal(h.warnings.length, warningsBefore + 1)
+  assert.match(h.warnings.at(-1), /auto-slim: configuration could not be read \(config load failed: EACCES/)
+  assert.equal(h.warnings.at(-1).includes('secret-token=abc'), true)
+
+  // Held stale tools refuse without reaching the dispatcher or council while
+  // the configuration cannot be read.
+  await assert.rejects(
+    () => staleOrchestrator.execute({ role: 'explorer', prompt: 'task' }, { agent: root.agent, signal }),
+    /configuration could not be read/,
+  )
+  await assert.rejects(
+    () => staleCouncil.execute({ question: 'question' }, { agent: root.agent, signal }),
+    /configuration could not be read/,
+  )
+  assert.equal(h.dispatcherCalls.length, 0)
+  assert.equal(councilCalls.length, 0)
+
+  // Repeating the sync with the same failure is byte-stable and stays quiet
+  // in the log.
+  h.emit('loader/volatile-update', {})
+  assert.equal(section.text(), failedText)
+  assert.equal(h.warnings.length, warningsBefore + 1)
+
+  // Changing both the raw error text and the configured policy while the
+  // read still fails must not change a single prompt byte.
+  h.setConfig(makeConfig({
+    delegationStrategy: 'aggressive',
+    specialistsFirst: false,
+    disabled: ['oracle'],
+    council: councilSettings({ enabled: false, useMain: true }),
+  }))
+  h.setConfigError(new Error('different failure at 2026-12-31T23:59:59Z id=deadbeef1234'))
+  h.emit('loader/volatile-update', {})
+  assert.equal(section.text(), failedText)
+  assert.equal(h.warnings.length, warningsBefore + 2)
+  assert.match(h.warnings.at(-1), /different failure at 2026-12-31T23:59:59Z id=deadbeef1234/)
+  assert.equal(section.text().includes('different failure'), false)
+  assert.equal(section.text().includes('deadbeef'), false)
+
+  // A PTC root gets the same static notice and no tool on a failed read.
+  const ptcRoot = createRoot(h, 'root-ptc', { ptc: true })
+  const ptcSection = h.activeSections(ptcRoot)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  assert.ok(ptcSection)
+  assert.equal(ptcSection.text(), failedText)
+  assert.equal(h.activeTools(ptcRoot).length, 0)
+
+  // A readable configuration restores policy, tools and the healthy prompt.
+  h.setConfigError(undefined)
+  h.setConfig(makeConfig({ council: councilSettings() }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(section.text(), healthyText)
+  assert.match(ptcSection.text(), /## Delegating work to specialists/)
+  assert.equal(ptcSection.text().includes('configuration could not be read'), false)
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME].sort(),
+  )
+  assert.equal(h.activeRestrictions(root).length, 1)
+  assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), true)
+})
+
+test('tool registration failure notices stay static while raw errors go to the logger', () => {
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'ok' }
+    },
+  }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  const root = createRoot(h, 'root-1')
+  const section = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:delegation')
+  assert.ok(section)
+  assert.equal(h.activeTools(root).length, 2)
+
+  // Unregister through a reversible disable, then make registration fail with
+  // a raw error containing unstable paths and credential-like text.
+  h.setConfig(makeConfig({ enabled: false }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+  root.agent.ctx.tools.register = () => {
+    throw new Error('register exploded at /tmp/private/secret-token=raw-secret')
+  }
+  h.setConfig(makeConfig({ council: councilSettings() }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+
+  const dealText = section.text()
+  assert.match(dealText, /Specialist delegation is unavailable in this session: the orchestrator tool could not be registered\./)
+  assert.equal(dealText.includes('register exploded'), false)
+  assert.equal(dealText.includes('raw-secret'), false)
+  const councilSection = h.activeSections(root)
+    .map(entry => entry.definition)
+    .find(definition => definition.name === 'auto-slim:council')
+  assert.ok(councilSection)
+  const councilText = councilSection.text()
+  assert.match(councilText, /Council review is unavailable in this session: the slim_council tool could not be registered\./)
+  assert.equal(councilText.includes('register exploded'), false)
+  assert.equal(councilText.includes('raw-secret'), false)
+  assert.equal(
+    h.warnings.some(message => message.includes('could not register the orchestrator tool (register exploded at /tmp/private/secret-token=raw-secret)')),
+    true,
+  )
+  assert.equal(
+    h.warnings.some(message => message.includes('could not register the slim_council tool (register exploded at /tmp/private/secret-token=raw-secret)')),
+    true,
+  )
+})
+
 test('session menu switches only that session and stale tools honour the effective config', async () => {
   const councilCalls = []
   const council = {
@@ -1498,13 +1764,24 @@ test('librarian adds only host-provided read/research tools and never widens oth
   assert.equal(librarianGuard({ agent: librarian.agent, name: 'exa_fetch' }), undefined)
 })
 
-test('councillor seats keep exactly three tools; council and unknown roles get none', () => {
+test('councillor seats keep exactly three tools; unknown roles stay zero; council gets only the exact host read/grep/glob definitions on native surfaces', () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const childTools = [
-    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'web_search', 'web_fetch',
-    'exa_search', 'exa_fetch',
-    'orchestrator', 'subagent', 'mcp__docs__get_page',
+    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover',
+    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'ask_user_question', 'send_message', 'mcp__docs__get_page', 'run_code',
+  ]
+  const hostRead = { name: 'read', execute() { return 'host read result' } }
+  const hostGrep = { name: 'grep', execute() { return 'host grep result' } }
+  const hostGlob = { name: 'glob', execute() { return 'host glob result' } }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const forbidden = [
+    'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover', 'orchestrator', 'slim_council', 'subagent', 'subagent_fork',
+    'workflow', 'report_to_parent', 'ask_user_question', 'send_message',
+    'mcp__docs__get_page', 'run_code', 'arbitrary_tool',
   ]
 
   lookupTable.set('child-seat', childRecord('root-1', 'councillor-alpha'))
@@ -1512,10 +1789,12 @@ test('councillor seats keep exactly three tools; council and unknown roles get n
   h.emit('agent/created', { agent: seat.agent })
   assert.deepEqual(h.activeRestrictions(seat), [{ allow: [...TRUSTED_READ_TOOLS] }])
   const seatGuard = h.activeGuards(seat)[0]
-  assert.equal(seatGuard({ agent: seat.agent, name: 'read' }), undefined)
+  for (const name of ['read', 'glob', 'grep']) {
+    assert.equal(seatGuard({ agent: seat.agent, name }), undefined, name)
+  }
   for (const name of [
     'bash', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
-    'mcp__docs__get_page', 'orchestrator', 'slim_council',
+    'mcp__docs__get_page', 'orchestrator', 'slim_council', 'ask_user_question', 'report_to_parent',
   ]) {
     const denial = seatGuard({ agent: seat.agent, name })
     assert.equal(typeof denial, 'string')
@@ -1524,15 +1803,142 @@ test('councillor seats keep exactly three tools; council and unknown roles get n
   assert.equal(h.activeTools(seat).length, 0)
   assert.equal(h.activeSections(seat).length, 0)
 
+  // Independent council child with read/grep/glob host definitions present,
+  // plus own-layer extras that restrict() cannot mask: only the exact host
+  // read/grep/glob definitions remain.
   lookupTable.set('child-council', childRecord('root-1', 'council'))
-  const council = h.addAgent({ id: 'child-council', parentId: 'root-1', hostTools: childTools })
+  const council = h.addAgent({
+    id: 'child-council', parentId: 'root-1', hostTools: childTools,
+    hostDefinitions, ownTools: ['bash', 'cua_run_code'],
+  })
   h.emit('agent/created', { agent: council.agent })
-  assert.deepEqual(h.activeRestrictions(council), [{ allow: [] }])
+  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.equal(council.state.rootCalls.length, 1)
+  const councilRoot = council.state.liveRoot
+  assert.deepEqual(councilRoot.getAll(council.agent), [hostRead, hostGrep, hostGlob])
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal(councilRoot.get(name, council.agent), hostDefinitions[name], name)
+  }
+  for (const name of forbidden) {
+    assert.equal(councilRoot.get(name, council.agent), undefined, name)
+  }
+  assert.equal(h.activeTools(council).length, 0, 'council never receives report_to_parent')
+  assert.equal(h.activeSections(council).length, 0)
   const councilGuard = h.activeGuards(council)[0]
-  for (const name of ['read', 'glob', 'grep', 'bash']) {
+  for (const name of ['read', 'grep', 'glob']) {
+    const hostDefinition = hostDefinitions[name]
+    assert.match(
+      councilGuard({ agent: council.agent, name }),
+      /no verified definition for the host-provided/,
+      name,
+    )
+    assert.equal(councilGuard({ agent: council.agent, name, definition: hostDefinition }), undefined, name)
+    // Host execution copies derived through an origin chain are still the host definition.
+    assert.equal(
+      councilGuard({ agent: council.agent, name, definition: { name, origin: hostDefinition } }),
+      undefined,
+      name,
+    )
+    assert.equal(
+      councilGuard({
+        agent: council.agent, name,
+        definition: { name, origin: { name, origin: hostDefinition } },
+      }),
+      undefined,
+      name,
+    )
+    // A foreign same-name definition, foreign origin chain, or another host
+    // tool's definition is a collision, not the pinned definition for name.
+    for (const definition of [
+      { name, execute() { return 'child-owned definition' } },
+      { name, origin: { name, execute() { return 'foreign origin' } } },
+      ...Object.entries(hostDefinitions).filter(([other]) => other !== name).map(([, other]) => other),
+    ]) {
+      const denial = councilGuard({ agent: council.agent, name, definition })
+      assert.equal(typeof denial, 'string', name)
+      assert.match(denial, /council role "council" may only use the host-provided read tool/)
+      assert.match(denial, /resolved to a different definition/)
+    }
+  }
+  for (const name of forbidden) {
     const denial = councilGuard({ agent: council.agent, name })
-    assert.equal(typeof denial, 'string')
-    assert.match(denial, /role "council" runs with no tools/)
+    assert.equal(typeof denial, 'string', name)
+    assert.match(denial, /council role "council" may only use the host-provided read tool/, name)
+  }
+
+  // All three host definitions absent: safe closed mask, never a static
+  // speculative allow, zero view.
+  const withoutCouncilReads = childTools.filter(name => !['read', 'grep', 'glob'].includes(name))
+  lookupTable.set('child-council-no-read', childRecord('root-1', 'council'))
+  const noRead = h.addAgent({
+    id: 'child-council-no-read', parentId: 'root-1', hostTools: withoutCouncilReads,
+    hostDefinitions,
+  })
+  h.emit('agent/created', { agent: noRead.agent })
+  assert.deepEqual(h.activeRestrictions(noRead), [{ allow: [] }])
+  assert.equal(noRead.state.rootCalls.length, 1)
+  assert.deepEqual(noRead.state.liveRoot.getAll(noRead.agent), [])
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal(noRead.state.liveRoot.get(name, noRead.agent), undefined, name)
+  }
+  assert.equal(h.activeTools(noRead).length, 0)
+  const noReadGuard = h.activeGuards(noRead)[0]
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.match(
+      noReadGuard({ agent: noRead.agent, name }),
+      new RegExp(`council role "council" has no host-provided ${name} tool available`),
+      name,
+    )
+  }
+  for (const name of ['bash', 'write', 'run_code', 'report_to_parent']) {
+    assert.match(
+      noReadGuard({ agent: noRead.agent, name }),
+      /council role "council" may only use the host-provided read tool/,
+      name,
+    )
+  }
+
+  // Without a working restrict() the host definitions cannot be verified;
+  // the council child fails closed to zero instead of trusting visible names.
+  lookupTable.set('child-council-no-restrict', childRecord('root-1', 'council'))
+  const noRestrict = h.addAgent({
+    id: 'child-council-no-restrict', parentId: 'root-1', hostTools: childTools,
+    hostDefinitions, restrict: 'missing',
+  })
+  h.emit('agent/created', { agent: noRestrict.agent })
+  assert.deepEqual(h.activeRestrictions(noRestrict), [])
+  assert.deepEqual(noRestrict.state.liveRoot.getAll(noRestrict.agent), [])
+  assert.match(
+    h.activeGuards(noRestrict)[0]({ agent: noRestrict.agent, name: 'read' }),
+    /has no host-provided read tool available/,
+  )
+  for (const name of ['grep', 'glob']) {
+    assert.match(
+      h.activeGuards(noRestrict)[0]({ agent: noRestrict.agent, name }),
+      new RegExp(`has no host-provided ${name} tool available`),
+      name,
+    )
+  }
+
+  // A child-owned read/grep/glob registration is a same-name collision and is
+  // refused, whether or not the host offers that name.
+  for (const name of ['read', 'grep', 'glob']) {
+    for (const [variant, hostTools] of [
+      ['with-host', childTools],
+      ['without-name', childTools.filter(tool => tool !== name)],
+      ['without-all', withoutCouncilReads],
+    ]) {
+      const id = `child-council-collision-${name}-${variant}`
+      lookupTable.set(id, childRecord('root-1', 'council'))
+      const collision = h.addAgent({
+        id, parentId: 'root-1', hostTools, hostDefinitions, ownTools: [name],
+      })
+      assert.throws(
+        () => h.emit('agent/created', { agent: collision.agent }),
+        new RegExp(`refusing child role "council".*own "${name}" tool collides with the host-provided ${name} tool`),
+        id,
+      )
+    }
   }
 
   lookupTable.set('child-unknown', childRecord('root-1', 'planner'))
@@ -1541,6 +1947,486 @@ test('councillor seats keep exactly three tools; council and unknown roles get n
   assert.deepEqual(h.activeRestrictions(unknown), [{ allow: [] }])
   const unknownGuard = h.activeGuards(unknown)[0]
   assert.match(unknownGuard({ agent: unknown.agent, name: 'read' }), /not a supported delegated role/)
+  assert.match(unknownGuard({ agent: unknown.agent, name: 'bash' }), /not a supported delegated role/)
+  assert.equal(h.activeTools(unknown).length, 0)
+})
+
+test('verified plugin root mounts parent communication guidance once while delegation is registered and disposes on disable, conflict, scope teardown and unmount', () => {
+  const h = createHarness({ contextApi: true, subagentsApi: true })
+  const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  const contexts = h.activeContexts(root)
+  assert.equal(contexts.length, 2)
+  assert.deepEqual(contexts.map(entry => entry.name), ['subagent:identity', DELEGATION_FEEDBACK_CONTEXT_NAME])
+  const definition = contexts.find(entry => entry.name === 'subagent:identity')
+  assert.equal(definition.order, 120)
+  assert.equal(definition.required, true)
+  assert.equal(definition.interpolate, false)
+  assert.deepEqual(Object.keys(definition).sort(), ['interpolate', 'name', 'order', 'required', 'text'])
+  const text = definition.text()
+  assert.match(text, /You are the root agent\. Your name is "lead"\./)
+  assert.match(text, /Use only the delegation entry verified by the current delegation guidance/)
+  assert.match(text, /do not guess a route/)
+  assert.equal(text.includes('No delegation entry is verified for this step'), false)
+  assert.equal(text.includes('Use only the verified delegation entry identified by the current delegation guidance: the native orchestrator tool'), false)
+  // The omitted route stays conditional and ignores assembly-only toolStep
+  // even when a stale captured stage-2 step suggests another transport.
+  assert.equal(definition.text({ toolStep: { route: 'ptc' } }), text)
+  // Existing static delegation section and tool registration are unchanged.
+  assert.equal(h.activeTools(root).length, 1)
+  assert.match(h.activeSections(root)[0].definition.text(), /## Delegating work to specialists/)
+
+  h.emit('loader/volatile-update', {})
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeContexts(root).length, 2)
+  assert.equal(root.state.contexts.length, 2)
+
+  // Plugin/root disable removes the effective delegation registration and
+  // disposes the scoped communication and feedback contexts.
+  h.setConfig(makeConfig({ enabled: false }))
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeContexts(root).length, 0)
+  assert.equal(root.state.contextDisposals, 2)
+
+  // Re-enabling mounts each context exactly once again.
+  h.setConfig(makeConfig())
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeContexts(root).length, 2)
+  assert.equal(root.state.contexts.length, 4)
+  assert.equal(h.activeTools(root).length, 1)
+
+  // A conflict that removes the orchestrator registration also removes both
+  // contexts; resolving it remounts only when the tool is registered again.
+  root.state.allTools = [...DEFAULT_HOST_TOOLS, 'pipeline']
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeTools(root).length, 0)
+  assert.equal(h.activeContexts(root).length, 0)
+  root.state.allTools = [...DEFAULT_HOST_TOOLS]
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeContexts(root).length, 2)
+  assert.equal(root.state.contexts.length, 6)
+
+  // Root scope teardown disposes both scoped registrations.
+  const effect = root.state.effects.find(entry => entry.active)
+  effect.cleanup()
+  assert.equal(h.activeContexts(root).length, 0)
+  assert.equal(root.state.contextDisposals, 6)
+  h.dispose()
+})
+
+test('root communication failures stay contained and a host without prompt contexts keeps existing policy', () => {
+  // Unsupported host: no prompt context API. Existing tool/section still work.
+  const unsupported = createHarness({ subagentsApi: true })
+  const unsupportedRoot = createRoot(unsupported, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 1)
+  assert.match(unsupported.activeSections(unsupportedRoot)[0].definition.text(), /## Delegating work to specialists/)
+  assert.equal(unsupported.activeContexts(unsupportedRoot).length, 0)
+  assert.equal(unsupported.warnings.length, 0)
+  unsupported.dispose()
+
+  // Registration throws: helper reports unmounted, plugin policy unchanged.
+  const failing = createHarness({ contextApi: true, subagentsApi: true, contextRegister: 'throw' })
+  const failingRoot = createRoot(failing, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(failing.activeTools(failingRoot).length, 1)
+  assert.equal(failing.activeContexts(failingRoot).length, 0)
+  failing.emit('loader/volatile-update', {})
+  assert.equal(failing.activeTools(failingRoot).length, 1)
+  failing.dispose()
+
+  // No disposer returned: treated as unmounted, not a live unremovable shadow.
+  const noLift = createHarness({ contextApi: true, subagentsApi: true, contextRegister: 'no-disposer' })
+  const noLiftRoot = createRoot(noLift, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(noLift.activeTools(noLiftRoot).length, 1)
+  assert.equal(noLift.activeContexts(noLiftRoot).length, 0)
+  noLift.dispose()
+
+  // Identity mismatch prevents the communication shadow, but the separate
+  // feedback context and existing delegation policy still mount normally.
+  const mismatch = createHarness({ contextApi: true, subagentsApi: true })
+  const mismatchRoot = createRoot(mismatch, 'root-1', { subagentNames: { self: 'child-name', parent: 'lead' } })
+  assert.equal(mismatch.activeTools(mismatchRoot).length, 1)
+  assert.deepEqual(mismatch.activeContexts(mismatchRoot).map(entry => entry.name), [DELEGATION_FEEDBACK_CONTEXT_NAME])
+  mismatch.dispose()
+})
+
+test('verified ordinary children and council seats/synthesizers mount the matching communication guidance; unverified children never do', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id), contextApi: true, subagentsApi: true })
+  const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(h.activeContexts(root).length, 2)
+
+  // Verified ordinary child whose host names resolve at agent/created mounts
+  // immediately, once, with the ordinary guidance.
+  lookupTable.set('child-ready', childRecord('root-1', 'fixer'))
+  const ready = h.addAgent({
+    id: 'child-ready', parentId: 'root-1', subagentNames: { self: 'fixer-1', parent: 'lead' },
+  })
+  h.emit('agent/created', { agent: ready.agent })
+  let contexts = h.activeContexts(ready)
+  assert.equal(contexts.length, 1)
+  assert.equal(contexts[0].name, 'subagent:identity')
+  assert.equal(contexts[0].order, 120)
+  assert.match(contexts[0].text(), /You are a subagent delegated by agent "lead"/)
+  assert.match(contexts[0].text(), /Your final response is normally returned to the delegating agent by the host/)
+  assert.match(contexts[0].text(), /report_to_parent only when appropriate/)
+  assert.match(contexts[0].text(), /do not also send it with send_message/)
+  h.emit('loader/volatile-update', {})
+  assert.equal(h.activeContexts(ready).length, 1)
+
+  // Councillor seats and the council synthesizer receive council guidance,
+  // never the ordinary specialist report/send guidance.
+  for (const [id, role] of [
+    ['child-seat-comm', 'councillor-alpha'],
+    ['child-synth-comm', 'council'],
+  ]) {
+    lookupTable.set(id, childRecord('root-1', role))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools: ['read', 'bash'],
+      subagentNames: { self: role, parent: 'lead' },
+    })
+    h.emit('agent/created', { agent: child.agent })
+    const defs = h.activeContexts(child)
+    assert.equal(defs.length, 1, id)
+    const guidance = defs[0].text()
+    assert.match(guidance, /Your final response is the seat or synthesis result collected by the host/, id)
+    assert.match(guidance, /Do not use send_message or report_to_parent/, id)
+    assert.equal(guidance.includes('report_to_parent only when appropriate'), false, id)
+  }
+
+  // Verified ordinary child before host publication: no unverified shadow is
+  // mounted at agent/created. Wrong lifecycle events are ignored; the exact
+  // verified subagent/start mounts once and removes the waiting listener.
+  lookupTable.set('child-pending', childRecord('root-1', 'explorer'))
+  const listenersBefore = h.listenerCount()
+  const pending = h.addAgent({ id: 'child-pending', parentId: 'root-1' })
+  h.emit('agent/created', { agent: pending.agent })
+  assert.equal(h.activeContexts(pending).length, 0)
+  assert.equal(h.listenerCount(), listenersBefore + 1)
+  h.setSubagentNames(pending.agent, { self: 'explorer-1', parent: 'lead' })
+  h.emit('subagent/start', { id: 'other-child', parentSessionId: 'root-1', runId: 'run-other' })
+  h.emit('subagent/start', { id: 'child-pending', parentSessionId: 'root-wrong', runId: 'run-wrong-parent' })
+  assert.equal(h.activeContexts(pending).length, 0)
+  assert.equal(h.listenerCount(), listenersBefore + 1)
+  h.emit('subagent/start', { id: 'child-pending', parentSessionId: 'root-1', runId: 'run-ok' })
+  assert.equal(h.activeContexts(pending).length, 1)
+  assert.match(h.activeContexts(pending)[0].text(), /report_to_parent only when appropriate/)
+  assert.equal(h.listenerCount(), listenersBefore)
+  h.emit('subagent/start', { id: 'child-pending', parentSessionId: 'root-1', runId: 'run-again' })
+  assert.equal(h.activeContexts(pending).length, 1)
+
+  // A verified council child published after agent/created mounts council
+  // guidance only after the live start edge resolves its identity.
+  lookupTable.set('child-pending-council', childRecord('root-1', 'council'))
+  const pendingCouncil = h.addAgent({
+    id: 'child-pending-council', parentId: 'root-1', hostTools: ['read', 'bash'],
+  })
+  h.emit('agent/created', { agent: pendingCouncil.agent })
+  assert.equal(h.activeContexts(pendingCouncil).length, 0)
+  h.setSubagentNames(pendingCouncil.agent, { self: 'council-1', parent: 'lead' })
+  h.emit('subagent/start', { id: 'child-pending-council', parentSessionId: 'root-1', runId: 'run-council' })
+  assert.equal(h.activeContexts(pendingCouncil).length, 1)
+  assert.match(h.activeContexts(pendingCouncil)[0].text(), /seat or synthesis result/)
+
+  // Host-native/unowned child with a resolvable identity stays untouched: no
+  // shadow context and no lifecycle listener.
+  const listenersUnverified = h.listenerCount()
+  const ordinary = h.addAgent({
+    id: 'ordinary-child', parentId: 'root-1', subagentNames: { self: 'ordinary', parent: 'lead' },
+  })
+  h.emit('agent/created', { agent: ordinary.agent })
+  assert.equal(h.activeContexts(ordinary).length, 0)
+  assert.equal(h.listenerCount(), listenersUnverified)
+  h.dispose()
+})
+
+test('child communication contexts and pending listeners dispose on scope teardown and plugin unmount; probe failures stay contained', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id), contextApi: true, subagentsApi: true })
+  const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(h.activeContexts(root).length, 2)
+
+  // Scope teardown of a mounted child disposes only its registration.
+  lookupTable.set('child-scope', childRecord('root-1', 'fixer'))
+  const child = h.addAgent({
+    id: 'child-scope', parentId: 'root-1', subagentNames: { self: 'fixer-scope', parent: 'lead' },
+  })
+  h.emit('agent/created', { agent: child.agent })
+  assert.equal(h.activeContexts(child).length, 1)
+  const childEffect = child.state.effects.find(entry => entry.active)
+  assert.ok(childEffect)
+  childEffect.cleanup()
+  assert.equal(h.activeContexts(child).length, 0)
+  assert.equal(child.state.contextDisposals, 1)
+  assert.equal(h.activeContexts(root).length, 2, 'other scopes keep their own contexts')
+
+  // Scope teardown of a pending child removes its lifecycle listener and a
+  // later start cannot mount a shadow.
+  lookupTable.set('child-pending-scope', childRecord('root-1', 'explorer'))
+  const listenersBefore = h.listenerCount()
+  const pending = h.addAgent({ id: 'child-pending-scope', parentId: 'root-1' })
+  h.emit('agent/created', { agent: pending.agent })
+  assert.equal(h.listenerCount(), listenersBefore + 1)
+  const pendingEffect = pending.state.effects.find(entry => entry.active)
+  assert.ok(pendingEffect)
+  pendingEffect.cleanup()
+  assert.equal(h.listenerCount(), listenersBefore)
+  h.setSubagentNames(pending.agent, { self: 'explorer-scope', parent: 'lead' })
+  h.emit('subagent/start', { id: 'child-pending-scope', parentSessionId: 'root-1', runId: 'run-after-scope' })
+  assert.equal(h.activeContexts(pending).length, 0)
+
+  // Plugin unmount disposes mounted children and pending listeners, and is
+  // idempotent.
+  lookupTable.set('child-unmount', childRecord('root-1', 'designer'))
+  const mountedChild = h.addAgent({
+    id: 'child-unmount', parentId: 'root-1', subagentNames: { self: 'designer-1', parent: 'lead' },
+  })
+  h.emit('agent/created', { agent: mountedChild.agent })
+  assert.equal(h.activeContexts(mountedChild).length, 1)
+  lookupTable.set('child-pending-unmount', childRecord('root-1', 'librarian'))
+  const pendingUnmount = h.addAgent({ id: 'child-pending-unmount', parentId: 'root-1' })
+  h.emit('agent/created', { agent: pendingUnmount.agent })
+  h.dispose()
+  assert.equal(h.activeContexts(mountedChild).length, 0)
+  assert.equal(h.activeContexts(root).length, 0)
+  assert.equal(h.listenerCount(), 0)
+  assert.doesNotThrow(() => h.dispose())
+  h.setSubagentNames(pendingUnmount.agent, { self: 'librarian-1', parent: 'lead' })
+  h.emit('subagent/start', { id: 'child-pending-unmount', parentSessionId: 'root-1', runId: 'run-after-unmount' })
+  assert.equal(h.activeContexts(pendingUnmount).length, 0)
+
+  // The verified start arrives, but namesOf still cannot resolve identity:
+  // no context is mounted, the waiting listener is removed, the probe failure
+  // is reported once, and existing child policy/reporter stay intact.
+  const probeTable = new Map()
+  const h2 = createHarness({ lookup: id => probeTable.get(id), contextApi: true, subagentsApi: true })
+  probeTable.set('child-probe-fail', childRecord('root-1', 'explorer'))
+  const probeFail = h2.addAgent({ id: 'child-probe-fail', parentId: 'root-1' })
+  h2.emit('agent/created', { agent: probeFail.agent })
+  assert.equal(h2.activeContexts(probeFail).length, 0)
+  assert.equal(h2.listenerCount(), 8)
+  h2.emit('subagent/start', { id: 'child-probe-fail', parentSessionId: 'root-1', runId: 'run-probe-fail' })
+  assert.equal(h2.activeContexts(probeFail).length, 0)
+  assert.equal(h2.listenerCount(), 7)
+  assert.equal(
+    h2.warnings.some(message => message.includes('verified ordinary child role "explorer" communication guidance was not mounted after subagent/start (identity-unavailable); existing policy continues')),
+    true,
+  )
+  assert.deepEqual(h2.activeTools(probeFail).map(entry => entry.tool.name), [REPORT_TO_PARENT_TOOL_NAME])
+  const probeGuard = h2.activeGuards(probeFail)[0]
+  assert.equal(probeGuard({ agent: probeFail.agent, name: REPORT_TO_PARENT_TOOL_NAME }), undefined)
+  assert.match(probeGuard({ agent: probeFail.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+  h2.dispose()
+})
+
+test('root feedback context observes owned orchestrator results without changing policy, the static section or tool results', async () => {
+  const h = createHarness({ contextApi: true, subagentsApi: true })
+  const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  const feedbackDef = h.activeContexts(root).find(entry => entry.name === DELEGATION_FEEDBACK_CONTEXT_NAME)
+  assert.ok(feedbackDef)
+  assert.equal(feedbackDef.order, 121)
+  assert.equal(feedbackDef.interpolate, false)
+  assert.deepEqual(Object.keys(feedbackDef).sort(), ['interpolate', 'name', 'order', 'text'])
+  assert.equal(feedbackDef.text(), '')
+  const tool = orchestratorTool(h, root)
+  assert.ok(tool)
+  const section = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:delegation').definition
+  const sectionBefore = section.text()
+
+  // Foreign definitions, the outer PTC transport and non-owned names are
+  // never attributed even when they carry the orchestrator name or tool ref.
+  for (const exec of [
+    { name: 'orchestrator', definition: { name: 'orchestrator', execute() {} }, agent: root.agent, arguments: {} },
+    { name: 'run_code', definition: tool, agent: root.agent, arguments: {} },
+    { name: 'slim_council', definition: tool, agent: root.agent, arguments: {} },
+  ]) {
+    h.emit('tools/result', exec, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
+    assert.equal(feedbackDef.text(), '')
+  }
+
+  // The actual owned definition, not entered: pending pre-entry notice in the
+  // dynamic context only; the static section stays byte-identical.
+  const unentered = { name: 'orchestrator', definition: tool, agent: root.agent, arguments: { role: 'explorer' } }
+  h.emit('tools/result', unentered, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
+  let notice = feedbackDef.text()
+  assert.ok(notice.startsWith(DELEGATION_FEEDBACK_NOTICE_PREFIX))
+  assert.match(notice, /call failed host input-schema validation/)
+  assert.match(notice, /INVALID_ARGS/)
+  assert.match(notice, /did not enter the Auto Slim plugin/)
+  assert.equal(section.text(), sectionBefore, 'feedback never enters the static section')
+  h.emit('tools/result', unentered, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
+  assert.equal(feedbackDef.text(), notice)
+  h.emit('session/event', root.agent.session, policyUserEvent('please continue with a new request'))
+  assert.equal(feedbackDef.text(), '')
+
+  // A host execution copy derived through its origin chain is attributed the
+  // same way (the same shape a PTC binding or execution host may resolve).
+  const copy = {
+    name: 'orchestrator', definition: { name: 'orchestrator', origin: tool },
+    agent: root.agent, arguments: { role: 'oracle' },
+  }
+  h.emit('tools/result', copy, { isError: true, error: { info: { code: 'APPROVAL_REJECTED' } } })
+  notice = feedbackDef.text()
+  assert.ok(notice.startsWith(DELEGATION_FEEDBACK_NOTICE_PREFIX))
+  assert.match(notice, /denied by host approval handling/)
+  assert.match(notice, /APPROVAL_REJECTED/)
+  h.emit('session/event', root.agent.session, policyUserEvent('clear the approval notice'))
+  assert.equal(feedbackDef.text(), '')
+
+  // markEntered is the first statement before the root check: an actual
+  // rejected non-root call still counts as entered, so its host error is not
+  // misreported as pre-entry. An identical unentered control is reported.
+  const enteredExec = {
+    name: 'orchestrator', definition: tool, arguments: {},
+    agent: { id: 'foreign-child', session: { id: 'foreign-child', header: { parentSession: 'root-1', origin: 'subagent' } } },
+  }
+  await assert.rejects(() => tool.execute({}, enteredExec), /only a root/)
+  h.emit('tools/result', enteredExec, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
+  assert.equal(feedbackDef.text(), '')
+  const control = { name: 'orchestrator', definition: tool, agent: root.agent, arguments: {} }
+  h.emit('tools/result', control, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
+  assert.ok(feedbackDef.text().startsWith(DELEGATION_FEEDBACK_NOTICE_PREFIX))
+  h.emit('session/event', root.agent.session, policyUserEvent('reset the control notice'))
+  assert.equal(feedbackDef.text(), '')
+
+  // Entered internal invalid results are fingerprinted; the third identical
+  // result raises the advisory while the original tool return value stays
+  // intact and is never mutated by feedback observation.
+  let lastValue
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const exec = {
+      name: 'orchestrator', definition: tool, agent: root.agent,
+      arguments: { waitMode: 'unsupported-mode' },
+    }
+    const value = await tool.execute({ waitMode: 'unsupported-mode' }, exec)
+    lastValue = value
+    assert.equal(value.status, 'failed')
+    assert.equal(value.code, 'INVALID_ARGUMENT')
+    h.emit('tools/result', exec, { isError: false, value })
+    if (attempt < 3) {
+      assert.equal(feedbackDef.text().startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX), false)
+    }
+  }
+  const warning = feedbackDef.text()
+  assert.ok(warning.startsWith(DELEGATION_FEEDBACK_REPEAT_PREFIX))
+  assert.match(warning, /same Auto Slim call has returned the same deterministic invalid result 3 consecutive times/)
+  assert.equal(lastValue.status, 'failed')
+  assert.equal(lastValue.code, 'INVALID_ARGUMENT')
+  assert.equal(section.text(), sectionBefore)
+
+  // A synthetic non-user event does not clear; a genuine user turn does.
+  h.emit('session/event', root.agent.session, {
+    type: 'user/message',
+    data: { role: 'user', content: [{ type: 'text', text: 'synthetic notice' }], source: { kind: 'tool_notice' } },
+  })
+  assert.equal(feedbackDef.text(), warning)
+  h.emit('session/event', root.agent.session, policyUserEvent('fresh genuine user turn'))
+  assert.equal(feedbackDef.text(), '')
+  h.dispose()
+})
+
+test('feedback context lifecycle follows the orchestrator registration, stays contained, and leaves council policy unchanged', () => {
+  const lookupTable = new Map()
+  const councilCalls = []
+  const council = {
+    async execute(...args) {
+      councilCalls.push(args)
+      return { status: 'completed', mode: 'independent', text: 'ok' }
+    },
+  }
+  const h = createHarness({
+    lookup: id => lookupTable.get(id), contextApi: true, subagentsApi: true,
+    council, config: makeConfig({ council: councilSettings() }),
+  })
+  const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME].sort(),
+  )
+  assert.deepEqual(
+    h.activeContexts(root).map(entry => entry.name),
+    ['subagent:identity', DELEGATION_FEEDBACK_CONTEXT_NAME],
+  )
+
+  // With every role disabled, delegation closes and both root contexts go
+  // away while the separately configured council tool stays registered and
+  // no stale feedback context remains.
+  h.setConfig(makeConfig({ disabled: ROLE_LIST, council: councilSettings() }))
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [COUNCIL_TOOL_NAME])
+  assert.equal(h.activeContexts(root).length, 0)
+  assert.equal(councilCalls.length, 0)
+
+  // Restoring delegation remounts both scoped contexts once.
+  h.setConfig(makeConfig({ council: councilSettings() }))
+  h.emit('loader/volatile-update', {})
+  assert.deepEqual(
+    h.activeTools(root).map(entry => entry.tool.name).sort(),
+    [COUNCIL_TOOL_NAME, ORCHESTRATOR_TOOL_NAME].sort(),
+  )
+  assert.equal(h.activeContexts(root).length, 2)
+
+  // Council child policy is unchanged by communication/feedback wiring: only
+  // the exact host read/grep/glob bindings, no feedback or communication
+  // ordinary guidance on child, and the council communication text remains
+  // the council variant.
+  lookupTable.set('child-council-feedback', childRecord('root-1', 'council'))
+  const councilChild = h.addAgent({
+    id: 'child-council-feedback', parentId: 'root-1',
+    hostTools: ['read', 'bash', 'glob', 'grep', 'edit', 'write', 'orchestrator', 'mcp__docs__get_page'],
+    subagentNames: { self: 'council-child', parent: 'lead' },
+  })
+  h.emit('agent/created', { agent: councilChild.agent })
+  assert.deepEqual(h.activeRestrictions(councilChild), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.deepEqual(
+    councilChild.state.liveRoot.getAll(councilChild.agent).map(tool => tool.name),
+    ['read', 'grep', 'glob'],
+  )
+  assert.equal(h.activeTools(councilChild).length, 0)
+  assert.deepEqual(h.activeContexts(councilChild).map(entry => entry.name), ['subagent:identity'])
+  assert.match(h.activeContexts(councilChild)[0].text(), /seat or synthesis result/)
+  const childGuard = h.activeGuards(councilChild)[0]
+  for (const name of ['read', 'glob', 'grep']) {
+    const definition = councilChild.state.globalRegistrations.get(name)
+    assert.equal(childGuard({ agent: councilChild.agent, name, definition }), undefined, name)
+  }
+  for (const name of ['bash', 'edit', 'write', 'orchestrator', 'report_to_parent', 'mcp__docs__get_page']) {
+    assert.equal(typeof childGuard({ agent: councilChild.agent, name }), 'string', name)
+  }
+  h.dispose()
+  assert.equal(h.activeContexts(root).length, 0)
+  assert.equal(h.activeContexts(councilChild).length, 0)
+  assert.equal(h.listenerCount(), 0)
+
+  // Host without prompt-context support: no guidance contexts, no warnings,
+  // existing tool registration and policy continue; observation is contained.
+  const unsupported = createHarness({ subagentsApi: true })
+  const unsupportedRoot = createRoot(unsupported, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 1)
+  assert.equal(unsupported.activeContexts(unsupportedRoot).length, 0)
+  const unsupportedTool = orchestratorTool(unsupported, unsupportedRoot)
+  assert.doesNotThrow(() => unsupported.emit(
+    'tools/result',
+    { name: 'orchestrator', definition: unsupportedTool, agent: unsupportedRoot.agent, arguments: {} },
+    { isError: true, error: { info: { code: 'INVALID_ARGS' } } },
+  ))
+  assert.equal(unsupported.warnings.length, 0)
+  assert.equal(unsupported.activeTools(unsupportedRoot).length, 1)
+  unsupported.dispose()
+
+  // Feedback context registration throws while the communication context
+  // succeeds: the failure is contained, communication and tool policy stay,
+  // and no feedback context is registered.
+  const failing = createHarness({
+    contextApi: true, subagentsApi: true, contextThrowsFor: DELEGATION_FEEDBACK_CONTEXT_NAME,
+  })
+  const failingRoot = createRoot(failing, 'root-1', { subagentNames: { self: 'lead' } })
+  assert.equal(failing.activeTools(failingRoot).length, 1)
+  assert.deepEqual(failing.activeContexts(failingRoot).map(entry => entry.name), ['subagent:identity'])
+  assert.match(failing.activeSections(failingRoot)[0].definition.text(), /## Delegating work to specialists/)
+  failing.emit('loader/volatile-update', {})
+  assert.equal(failing.activeTools(failingRoot).length, 1)
+  failing.dispose()
+  assert.equal(failing.listenerCount(), 0)
 })
 
 test('write children keep host tools but lose every re-delegation tool', () => {
@@ -1564,6 +2450,133 @@ test('write children keep host tools but lose every re-delegation tool', () => {
   assert.equal(guard({ agent: child.agent, name: 'report_to_parent' }), undefined)
   assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['report_to_parent'])
   assert.equal(h.activeSections(child).length, 0)
+})
+
+test('ask_user_question is denied for claimed specialist children on native, PTC and own-layer surfaces without widening root or council policy', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostTools = [
+    ...DEFAULT_HOST_TOOLS, 'ask_user_question', 'send_message',
+  ]
+  const root = createRoot(h, 'root-1', { hostTools })
+
+  // The exact denial list changes only by ask_user_question: no host write,
+  // shell, read or messaging tool is added to it, and root tool policy is not
+  // narrowed or broadened.
+  assert.equal(CHILD_DENY_TOOLS.includes('ask_user_question'), true)
+  assert.deepEqual([...CHILD_DENY_TOOLS], [
+    ...SPAWN_MASK_TOOLS, ORCHESTRATOR_TOOL_NAME, COUNCIL_TOOL_NAME, 'ask_user_question',
+  ])
+  for (const name of ['send_message', 'session_send_message', 'read', 'glob', 'grep', 'bash', 'edit', 'write']) {
+    assert.equal(CHILD_DENY_TOOLS.includes(name), false, name)
+  }
+  assert.deepEqual(h.activeRestrictions(root), [{ deny: [...SPAWN_MASK_TOOLS] }])
+  assert.equal(h.activeGuards(root).length, 0)
+  assert.equal(h.globalActiveGuards()[0].fn({ agent: root.agent, name: 'ask_user_question' }), undefined)
+  assert.equal(root.agent.ctx.tools.getAll(root.agent).some(tool => tool.name === 'ask_user_question'), true)
+
+  for (const role of ['fixer', 'designer']) {
+    // Native write specialists keep their inherited tools minus the exact
+    // denial list; ask_user_question is masked, and the scoped guard denies it.
+    const nativeId = 'child-native-' + role
+    lookupTable.set(nativeId, childRecord('root-1', role))
+    const nativeChild = h.addAgent({ id: nativeId, parentId: 'root-1', hostTools })
+    h.emit('agent/created', { agent: nativeChild.agent })
+    assert.deepEqual(h.activeRestrictions(nativeChild), [{ deny: [...CHILD_DENY_TOOLS] }], role)
+    const nativeNames = nativeChild.agent.ctx.tools.getAll(nativeChild.agent).map(tool => tool.name)
+    assert.equal(nativeNames.includes('ask_user_question'), false, role)
+    assert.equal(nativeNames.includes('bash'), true, role)
+    const nativeGuard = h.activeGuards(nativeChild)[0]
+    const nativeDenial = nativeGuard({ agent: nativeChild.agent, name: 'ask_user_question' })
+    assert.equal(typeof nativeDenial, 'string', role)
+    assert.match(nativeDenial, /may not delegate or use "ask_user_question" again/)
+    assert.match(nativeDenial, /cannot ask the human user directly/)
+    assert.match(nativeDenial, /report_to_parent/)
+    assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'bash' }), undefined, role)
+    assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'send_message' }), undefined, role)
+    assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'report_to_parent' }), undefined, role)
+
+    // PTC write specialists keep their PTC root and deny mask; the masked
+    // binding disappears and the scoped guard still denies any reachable call.
+    const ptcId = 'child-ptc-' + role
+    lookupTable.set(ptcId, childRecord('root-1', role))
+    const ptcChild = h.addAgent({ id: ptcId, parentId: 'root-1', hostTools, ptc: true })
+    h.emit('agent/created', { agent: ptcChild.agent })
+    assert.deepEqual(h.activeRestrictions(ptcChild), [{ deny: [...CHILD_DENY_TOOLS] }], role)
+    assert.equal(ptcChild.state.rootCalls.length, 0, role)
+    const ptcBindings = ptcChild.state.ptcRoot.bindings(ptcChild.agent).map(tool => tool.name)
+    assert.equal(ptcBindings.includes('ask_user_question'), false, role)
+    assert.equal(ptcBindings.includes('bash'), true, role)
+    const ptcGuard = h.activeGuards(ptcChild)[0]
+    assert.match(
+      ptcGuard({ agent: ptcChild.agent, name: 'ask_user_question' }),
+      /cannot ask the human user directly/,
+      role,
+    )
+
+    // On a PTC root an own-layer ask_user_question cannot be masked by
+    // restrict(); the child attaches with the deny mask and the scoped guard
+    // refuses any reachable call to the tool.
+    const ptcOwnId = 'child-ptc-own-' + role
+    lookupTable.set(ptcOwnId, childRecord('root-1', role))
+    const ptcOwnChild = h.addAgent({
+      id: ptcOwnId, parentId: 'root-1', hostTools, ptc: true, ownTools: ['ask_user_question'],
+    })
+    h.emit('agent/created', { agent: ptcOwnChild.agent })
+    assert.deepEqual(h.activeRestrictions(ptcOwnChild), [{ deny: [...CHILD_DENY_TOOLS] }], role)
+    assert.match(
+      h.activeGuards(ptcOwnChild)[0]({ agent: ptcOwnChild.agent, name: 'ask_user_question' }),
+      /cannot ask the human user directly/,
+      role,
+    )
+
+    // An own-layer ask_user_question registration cannot be masked by the
+    // host or by restrict(); the existing write-child surface verification
+    // refuses the child instead of leaving the tool reachable.
+    const ownId = 'child-own-' + role
+    lookupTable.set(ownId, childRecord('root-1', role))
+    const ownChild = h.addAgent({
+      id: ownId, parentId: 'root-1', hostTools, ownTools: ['ask_user_question'],
+    })
+    assert.throws(
+      () => h.emit('agent/created', { agent: ownChild.agent }),
+      new RegExp('refusing child role "' + role + '".*denied tool\\(s\\) remain visible after masking: ask_user_question'),
+      role,
+    )
+  }
+
+  // Read-only roles, council seats and the council synthesizer already deny
+  // ask_user_question through their allowlists/zero-tool policy; own-layer
+  // registrations are hidden behind the replacement native root.
+  lookupTable.set('child-explorer-ask', childRecord('root-1', 'explorer'))
+  const explorer = h.addAgent({
+    id: 'child-explorer-ask', parentId: 'root-1', hostTools, ownTools: ['ask_user_question'],
+  })
+  h.emit('agent/created', { agent: explorer.agent })
+  assert.deepEqual(
+    explorer.state.liveRoot.getAll(explorer.agent).map(tool => tool.name).sort(),
+    ['glob', 'grep', 'read', 'report_to_parent'],
+  )
+  const explorerGuard = h.activeGuards(explorer)[0]
+  assert.match(explorerGuard({ agent: explorer.agent, name: 'ask_user_question' }), /read-only specialist role "explorer"/)
+
+  lookupTable.set('child-seat-ask', childRecord('root-1', 'councillor-alpha'))
+  const seat = h.addAgent({ id: 'child-seat-ask', parentId: 'root-1', hostTools })
+  h.emit('agent/created', { agent: seat.agent })
+  assert.deepEqual(h.activeRestrictions(seat), [{ allow: ['read', 'glob', 'grep'] }])
+  assert.match(
+    h.activeGuards(seat)[0]({ agent: seat.agent, name: 'ask_user_question' }),
+    /council seat role "councillor-alpha" may only use/,
+  )
+
+  lookupTable.set('child-council-ask', childRecord('root-1', 'council'))
+  const council = h.addAgent({ id: 'child-council-ask', parentId: 'root-1', hostTools })
+  h.emit('agent/created', { agent: council.agent })
+  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.match(
+    h.activeGuards(council)[0]({ agent: council.agent, name: 'ask_user_question' }),
+    /council role "council" may only use the host-provided read tool/,
+  )
 })
 
 test('verified children are refused when the scoped guard cannot be installed', () => {
@@ -1750,7 +2763,7 @@ test('dispose removes listeners, root registrations, masks, and the global guard
   const restriction = root.state.restrictions.find(entry => entry.active)
   const section = root.state.sections.find(entry => entry.active)
   const guard = h.globalActiveGuards()[0]
-  assert.equal(h.listenerCount(), 4)
+  assert.equal(h.listenerCount(), 7)
 
   h.dispose()
   assert.equal(h.listenerCount(), 0)
@@ -1923,10 +2936,11 @@ test('legacy package conflicts block both root tools and show both notices', () 
 test('slim_council is callable only from a root session and forwards its result unchanged', async () => {
   const calls = []
   const expected = {
-    status: 'completed',
-    mode: 'independent',
-    text: 'Independent synthesis.',
-    seats: [{ id: 'alpha', status: 'completed', text: 'raw alpha' }],
+    status: 'ready_for_main',
+    mode: 'main',
+    instructions: 'MAIN_HANDOFF_INSTRUCTIONS_RETAINED',
+    seats: [{ id: 'alpha', status: 'completed', text: 'raw alpha retained for main' }],
+    warnings: ['main handoff warning'],
   }
   const council = {
     async execute(parent, args, signal, call) {
@@ -1993,6 +3007,103 @@ test('slim_council is callable only from a root session and forwards its result 
   assert.equal(calls.length, 1)
 })
 
+test('slim_council real execute strips completed independent seats and originals from the structured return while retaining main and failed results', async () => {
+  const results = []
+  let current
+  const council = {
+    async execute() {
+      results.push(current)
+      return current
+    },
+  }
+  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+  const root = createRoot(h)
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  const args = { question: 'Should the synthesis ship?', seats: ['alpha', 'beta'] }
+  const exec = {
+    agent: root.agent,
+    signal: new AbortController().signal,
+    callId: 'council-exec-1',
+    rootCallId: 'root-exec-1',
+  }
+
+  const synthesizer = {
+    taskId: 'task-synth', role: 'council', selection: { provider: 'p', model: 'm' },
+  }
+  current = {
+    status: 'completed',
+    mode: 'independent',
+    text: 'SYNTHESIZED_FINAL_TEXT',
+    seats: [{ id: 'alpha', status: 'completed', text: 'RAW_SEAT_ALPHA_MUST_NOT_LEAK' }],
+    originals: [{ id: 'beta', status: 'completed', text: 'RAW_ORIGINAL_BETA_MUST_NOT_LEAK' }],
+    warnings: ['safe summary warning'],
+    singleOpinion: false,
+    validSeats: 2,
+    sameModel: false,
+    synthesizer,
+    summary: { validSeats: 2, note: 'safe summary metadata' },
+  }
+  const completed = await tool.execute(args, exec)
+  assert.equal(results.length, 1)
+  assert.equal(results[0], current, 'the internal council service still owns the full meeting result')
+  assert.notEqual(completed, current, 'structured tool consumers receive a sanitized result object')
+  assert.deepEqual(completed, {
+    status: 'completed',
+    mode: 'independent',
+    text: 'SYNTHESIZED_FINAL_TEXT',
+    warnings: ['safe summary warning'],
+    singleOpinion: false,
+    validSeats: 2,
+    sameModel: false,
+    synthesizer,
+    summary: { validSeats: 2, note: 'safe summary metadata' },
+  })
+  assert.equal(Object.hasOwn(completed, 'seats'), false)
+  assert.equal(Object.hasOwn(completed, 'originals'), false)
+  const serialized = JSON.stringify(completed)
+  assert.equal(serialized.includes('RAW_SEAT_ALPHA_MUST_NOT_LEAK'), false)
+  assert.equal(serialized.includes('RAW_ORIGINAL_BETA_MUST_NOT_LEAK'), false)
+  assert.equal(serialized.includes('SYNTHESIZED_FINAL_TEXT'), true)
+  assert.equal(Object.hasOwn(current, 'seats'), true, 'the service result is not mutated')
+  assert.equal(Object.hasOwn(current, 'originals'), true, 'the service result is not mutated')
+  const rendered = tool.output.render(args, completed)[0].text
+  assert.match(rendered, /Council review status: completed \(mode: independent\)\./)
+  assert.match(rendered, /SYNTHESIZED_FINAL_TEXT/)
+  assert.doesNotMatch(rendered, /RAW_SEAT_ALPHA_MUST_NOT_LEAK/)
+  assert.match(rendered, /Present only the synthesized result above/)
+
+  // ready_for_main remains the complete main-model handoff, unchanged.
+  current = {
+    status: 'ready_for_main',
+    mode: 'main',
+    instructions: 'MAIN_INSTRUCTIONS_RETAINED',
+    seats: [{ id: 'alpha', status: 'completed', text: 'MAIN_RAW_SEAT_RETAINED' }],
+    originals: [{ id: 'beta', status: 'completed', text: 'MAIN_RAW_ORIGINAL_RETAINED' }],
+    warnings: ['main handoff warning'],
+  }
+  const ready = await tool.execute(args, exec)
+  assert.equal(ready, current)
+  assert.equal(ready.seats[0].text, 'MAIN_RAW_SEAT_RETAINED')
+  assert.equal(ready.originals[0].text, 'MAIN_RAW_ORIGINAL_RETAINED')
+  assert.match(tool.output.render(args, ready)[0].text, /MAIN_RAW_SEAT_RETAINED/)
+
+  // failed and aborted results are also retained unchanged.
+  for (const status of ['failed', 'aborted']) {
+    current = {
+      status,
+      mode: 'independent',
+      code: 'COUNCIL_TEST_FAILURE',
+      message: 'failure detail retained',
+      seats: [{ id: 'alpha', status: 'failed', text: 'FAILED_SEAT_RETAINED' }],
+      originals: [{ id: 'beta', text: 'FAILED_ORIGINAL_RETAINED' }],
+    }
+    const unchanged = await tool.execute(args, exec)
+    assert.equal(unchanged, current, status)
+    assert.equal(unchanged.seats[0].text, 'FAILED_SEAT_RETAINED', status)
+    assert.equal(unchanged.originals[0].text, 'FAILED_ORIGINAL_RETAINED', status)
+  }
+})
+
 test('council rendering preserves ready_for_main originals/instructions and isolates completed synthesis', () => {
   const council = {
     async execute() {
@@ -2048,6 +3159,7 @@ test('council rendering preserves ready_for_main originals/instructions and isol
     mode: 'independent',
     text: 'Final synthesis from the independent synthesizer.',
     seats: [{ id: 'alpha', status: 'completed', text: 'RAW_ALPHA_MUST_NOT_APPEAR' }],
+    originals: [{ id: 'beta', status: 'completed', text: 'RAW_ORIGINALS_MUST_NOT_APPEAR' }],
     warnings: ['single viewpoint: only one valid seat'],
     singleViewpoint: true,
     validSeats: 1,
@@ -2058,7 +3170,9 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(completed, /singleViewpoint/)
   assert.match(completed, /only the synthesized result/i)
   assert.doesNotMatch(completed, /RAW_ALPHA_MUST_NOT_APPEAR/)
+  assert.doesNotMatch(completed, /RAW_ORIGINALS_MUST_NOT_APPEAR/)
   assert.doesNotMatch(completed, /"seats"/)
+  assert.doesNotMatch(completed, /"originals"/)
 
   const failed = render({
     status: 'failed',
@@ -2130,8 +3244,22 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   })
   h.emit('agent/created', { agent: badCouncil.agent })
   assert.equal(badCouncil.state.rootCalls.length, 1)
-  assert.deepEqual(badCouncil.state.liveRoot.getAll(badCouncil.agent), [])
-  assert.equal(typeof h.activeGuards(badCouncil)[0]({ agent: badCouncil.agent, name: 'run_code' }), 'string')
+  assert.deepEqual(
+    badCouncil.state.liveRoot.getAll(badCouncil.agent).map(tool => tool.name),
+    ['read', 'grep', 'glob'],
+  )
+  assert.equal(badCouncil.state.liveRoot.get('run_code', badCouncil.agent), undefined)
+  for (const name of ['read', 'grep', 'glob']) {
+    const definition = badCouncil.state.globalRegistrations.get(name)
+    assert.equal(
+      h.activeGuards(badCouncil)[0]({ agent: badCouncil.agent, name, definition }),
+      undefined,
+      name,
+    )
+  }
+  const badCouncilDenial = h.activeGuards(badCouncil)[0]({ agent: badCouncil.agent, name: 'run_code' })
+  assert.equal(typeof badCouncilDenial, 'string')
+  assert.match(badCouncilDenial, /council role "council" may only use the host-provided read tool/)
 
   lookupTable.set('child-reader', childRecord('root-1', 'explorer'))
   const badReader = h.addAgent({
@@ -2295,16 +3423,420 @@ test('PTC librarian and zero-tool roles resolve bindings without exposing run_co
   )
   assert.equal(librarian.state.liveRoot.get('run_code', librarian.agent), undefined)
 
-  for (const [id, role] of [
-    ['child-ptc-council', 'council'],
-    ['child-ptc-unknown', 'some-future-role'],
-  ]) {
-    lookupTable.set(id, childRecord('root-1', role))
-    const zeroTool = h.addAgent({ id, parentId: 'root-1', hostTools, ptc: true })
-    h.emit('agent/created', { agent: zeroTool.agent })
-    assert.deepEqual(h.activeRestrictions(zeroTool), [{ allow: [] }])
-    assert.deepEqual(zeroTool.state.liveRoot.getAll(zeroTool.agent), [])
-    assert.equal(zeroTool.state.liveRoot.get('read', zeroTool.agent), undefined)
+  // On a PTC surface the council synthesizer gets only the host
+  // read/grep/glob bindings; unknown roles remain zero-tool.
+  lookupTable.set('child-ptc-council', childRecord('root-1', 'council'))
+  const ptcCouncil = h.addAgent({ id: 'child-ptc-council', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: ptcCouncil.agent })
+  assert.deepEqual(h.activeRestrictions(ptcCouncil), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.deepEqual(
+    ptcCouncil.state.liveRoot.getAll(ptcCouncil.agent).map(tool => tool.name),
+    ['read', 'grep', 'glob'],
+  )
+  for (const name of ['read', 'grep', 'glob']) {
+    const definition = ptcCouncil.state.globalRegistrations.get(name)
+    assert.equal(ptcCouncil.state.liveRoot.get(name, ptcCouncil.agent), definition)
+    assert.equal(
+      h.activeGuards(ptcCouncil)[0]({ agent: ptcCouncil.agent, name, definition }),
+      undefined,
+      name,
+    )
+  }
+  assert.equal(ptcCouncil.state.liveRoot.get('run_code', ptcCouncil.agent), undefined)
+  assert.equal(h.activeTools(ptcCouncil).length, 0)
+  assert.match(
+    h.activeGuards(ptcCouncil)[0]({ agent: ptcCouncil.agent, name: 'run_code' }),
+    /council role "council" may only use the host-provided read tool/,
+  )
+
+  lookupTable.set('child-ptc-unknown', childRecord('root-1', 'some-future-role'))
+  const zeroTool = h.addAgent({ id: 'child-ptc-unknown', parentId: 'root-1', hostTools, ptc: true })
+  h.emit('agent/created', { agent: zeroTool.agent })
+  assert.deepEqual(h.activeRestrictions(zeroTool), [{ allow: [] }])
+  assert.deepEqual(zeroTool.state.liveRoot.getAll(zeroTool.agent), [])
+  assert.equal(zeroTool.state.liveRoot.get('read', zeroTool.agent), undefined)
+})
+
+test('PTC council children expose only exact host-resolved read/grep/glob bindings across official and wrapper roots; missing names omit and collisions fail closed', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostRead = { name: 'read', execute() { return 'ptc host read result' } }
+  const hostGrep = { name: 'grep', execute() { return 'ptc host grep result' } }
+  const hostGlob = { name: 'glob', execute() { return 'ptc host glob result' } }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const councilTools = ['read', 'grep', 'glob']
+  const hostTools = [
+    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'lsp', 'mcp__docs__get_page', 'mcp__lsp__hover',
+    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'ask_user_question', 'send_message',
+  ]
+  const forbidden = [
+    'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch', 'lsp',
+    'mcp__docs__get_page', 'mcp__lsp__hover',
+    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'ask_user_question', 'send_message', 'run_code', 'cua_run_code', 'arbitrary_tool',
+  ]
+  const surfaces = [
+    ['official', {}],
+    ['wrapper', { ptcWrapper: true }],
+  ]
+
+  // All three present on official and wrapper roots: exact host definitions
+  // are exposed, pinned per name, and own-layer extras stay hidden.
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-ptc-${surface}-present`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions,
+      ownTools: ['bash', 'cua_run_code'], ptc: true, ...extra,
+    })
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: councilTools }], id)
+    assert.equal(child.state.rootCalls.length, 1, id)
+    const root = child.state.liveRoot
+    assert.deepEqual(root.getAll(child.agent), [hostRead, hostGrep, hostGlob], id)
+    for (const name of councilTools) {
+      assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
+    }
+    for (const name of forbidden) {
+      assert.equal(root.get(name, child.agent), undefined, id + ':' + name)
+    }
+    assert.equal(h.activeTools(child).length, 0, 'council never receives report_to_parent')
+    assert.equal(h.activeSections(child).length, 0, id)
+    const guard = h.activeGuards(child)[0]
+    for (const name of councilTools) {
+      const hostDefinition = hostDefinitions[name]
+      assert.match(
+        guard({ agent: child.agent, name }),
+        /no verified definition for the host-provided/,
+        id + ':' + name,
+      )
+      assert.equal(guard({ agent: child.agent, name, definition: hostDefinition }), undefined, id + ':' + name)
+      assert.equal(
+        guard({ agent: child.agent, name, definition: { name, origin: hostDefinition } }),
+        undefined,
+        id + ':' + name,
+      )
+      for (const definition of [
+        { name, execute() {} },
+        { name, origin: { name, execute() {} } },
+        ...Object.entries(hostDefinitions).filter(([other]) => other !== name).map(([, other]) => other),
+      ]) {
+        assert.match(
+          guard({ agent: child.agent, name, definition }),
+          /resolved to a different definition/,
+          id + ':' + name,
+        )
+      }
+    }
+    for (const name of forbidden) {
+      assert.match(
+        guard({ agent: child.agent, name }),
+        /council role "council" may only use the host-provided read tool/,
+        id + ':' + name,
+      )
+    }
+  }
+
+  // Partial host surface: each missing individual name is omitted without a
+  // static speculative allow; the two remaining exact bindings still work.
+  for (const missingName of councilTools) {
+    for (const [surface, extra] of surfaces) {
+      const id = `child-council-ptc-${surface}-missing-${missingName}`
+      const expectedNames = councilTools.filter(name => name !== missingName)
+      lookupTable.set(id, childRecord('root-1', 'council'))
+      const child = h.addAgent({
+        id, parentId: 'root-1',
+        hostTools: hostTools.filter(name => name !== missingName),
+        hostDefinitions, ptc: true, ...extra,
+      })
+      h.emit('agent/created', { agent: child.agent })
+      assert.deepEqual(h.activeRestrictions(child), [{ allow: expectedNames }], id)
+      const root = child.state.liveRoot
+      assert.deepEqual(root.getAll(child.agent), expectedNames.map(name => hostDefinitions[name]), id)
+      assert.equal(root.get(missingName, child.agent), undefined, id)
+      for (const name of expectedNames) {
+        assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
+      }
+      const guard = h.activeGuards(child)[0]
+      assert.match(
+        guard({ agent: child.agent, name: missingName, definition: hostDefinitions[missingName] }),
+        new RegExp(`council role "council" has no host-provided ${missingName} tool available`),
+        id,
+      )
+      for (const name of expectedNames) {
+        assert.equal(
+          guard({ agent: child.agent, name, definition: hostDefinitions[name] }),
+          undefined,
+          id + ':' + name,
+        )
+      }
+    }
+  }
+
+  // All three absent on PTC: closed mask and empty replacement native root,
+  // never run_code or a static speculative allow.
+  const hostToolsWithoutCouncil = hostTools.filter(name => !councilTools.includes(name))
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-ptc-${surface}-absent`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const absent = h.addAgent({
+      id, parentId: 'root-1', hostTools: hostToolsWithoutCouncil,
+      hostDefinitions, ptc: true, ...extra,
+    })
+    h.emit('agent/created', { agent: absent.agent })
+    assert.deepEqual(h.activeRestrictions(absent), [{ allow: [] }], id)
+    assert.equal(absent.state.rootCalls.length, 1, id)
+    assert.deepEqual(absent.state.liveRoot.getAll(absent.agent), [], id)
+    for (const name of councilTools) {
+      assert.equal(absent.state.liveRoot.get(name, absent.agent), undefined, id + ':' + name)
+    }
+    assert.equal(absent.state.liveRoot.get('run_code', absent.agent), undefined, id)
+    for (const name of councilTools) {
+      assert.match(
+        h.activeGuards(absent)[0]({ agent: absent.agent, name }),
+        new RegExp(`council role "council" has no host-provided ${name} tool available`),
+        id + ':' + name,
+      )
+    }
+    assert.match(
+      h.activeGuards(absent)[0]({ agent: absent.agent, name: 'run_code' }),
+      /council role "council" may only use the host-provided read tool/,
+      id,
+    )
+  }
+
+  // Child-owned read/grep/glob on a PTC scope (official or wrapper) is refused
+  // as a same-name collision whether or not the host offers that name.
+  for (const name of councilTools) {
+    for (const [surface, extra] of surfaces) {
+      for (const [variant, hostToolsVariant] of [
+        ['with-host', hostTools],
+        ['without-name', hostTools.filter(tool => tool !== name)],
+      ]) {
+        const id = `child-council-ptc-collision-${name}-${surface}-${variant}`
+        lookupTable.set(id, childRecord('root-1', 'council'))
+        const collision = h.addAgent({
+          id, parentId: 'root-1', hostTools: hostToolsVariant,
+          hostDefinitions, ownTools: [name], ptc: true, ...extra,
+        })
+        assert.throws(
+          () => h.emit('agent/created', { agent: collision.agent }),
+          new RegExp(`refusing child role "council".*own "${name}" tool collides with the host-provided ${name} tool`),
+          id,
+        )
+      }
+    }
+  }
+})
+
+test('council registrations anchor to the unscoped host global definition and revalidate shadows, withdrawal, replacement and definition evidence live', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostRead = { name: 'read', execute() { return 'anchored read' } }
+  const hostGrep = { name: 'grep', execute() { return 'anchored grep' } }
+  const hostGlob = { name: 'glob', execute() { return 'anchored glob' } }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const councilTools = ['read', 'grep', 'glob']
+  const hostTools = ['read', 'glob', 'grep', 'bash', 'write', 'edit', 'lsp']
+  const surfaces = [
+    ['native', {}],
+    ['ptc', { ptc: true }],
+    ['ptc-wrapper', { ptc: true, ptcWrapper: true }],
+  ]
+
+  // A foreign same-name definition inherited from another scope layer is not
+  // the host global anchor even when the empty own-mask probe sees no collision.
+  for (const [surface, extra] of surfaces) {
+    for (const name of councilTools) {
+      const id = `child-council-inherited-shadow-${surface}-${name}`
+      lookupTable.set(id, childRecord('root-1', 'council'))
+      const shadowed = h.addAgent({
+        id, parentId: 'root-1', hostTools, hostDefinitions,
+        shadows: { [name]: { name, execute() { return 'foreign inherited shadow' } } },
+        ...extra,
+      })
+      assert.throws(
+        () => h.emit('agent/created', { agent: shadowed.agent }),
+        /refusing child role "council".*foreign same-name shadow or collision/,
+        id,
+      )
+    }
+  }
+
+  // Host-derived projection copies (origin chain reaching the global anchor)
+  // remain valid on native, official PTC and wrapper PTC surfaces.
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-origin-projection-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const projected = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions,
+      hostOriginCopies: true, ...extra,
+    })
+    h.emit('agent/created', { agent: projected.agent })
+    const root = projected.state.liveRoot
+    const guard = h.activeGuards(projected)[0]
+    for (const name of councilTools) {
+      const anchor = hostDefinitions[name]
+      const captured = root.get(name, projected.agent)
+      assert.ok(captured, id + ':' + name)
+      assert.notEqual(captured, anchor, id + ':' + name)
+      assert.equal(captured.origin, anchor, id + ':' + name)
+      assert.equal(guard({ agent: projected.agent, name, definition: captured }), undefined, id + ':' + name)
+      assert.equal(guard({ agent: projected.agent, name, definition: anchor }), undefined, id + ':' + name)
+      assert.equal(
+        guard({ agent: projected.agent, name, definition: { name, origin: captured } }),
+        undefined,
+        id + ':' + name,
+      )
+    }
+  }
+
+  // Live revalidation: withdrawal and refreshed replacements hide the cached
+  // root entry and deny execution; child-scope shadowing and unreadable
+  // registration views fail closed; restoring the anchor restores access.
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-revalidate-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions, ...extra,
+    })
+    h.emit('agent/created', { agent: child.agent })
+    const root = child.state.liveRoot
+    const guard = h.activeGuards(child)[0]
+    for (const name of councilTools) {
+      assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
+      assert.equal(
+        guard({ agent: child.agent, name, definition: hostDefinitions[name] }),
+        undefined,
+        id + ':' + name,
+      )
+    }
+
+    // Withdrawn global registration: cached private root must not keep serving it.
+    child.state.globalRegistrations.delete('grep')
+    assert.equal(root.get('grep', child.agent), undefined, id)
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name), ['read', 'glob'], id)
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: hostGrep }),
+      /no longer verified \(withdrawn\)/,
+      id,
+    )
+    assert.equal(
+      guard({ agent: child.agent, name: 'read', definition: hostRead }),
+      undefined,
+      id,
+    )
+    child.state.globalRegistrations.set('grep', hostGrep)
+    assert.equal(root.get('grep', child.agent), hostGrep, id)
+    assert.equal(guard({ agent: child.agent, name: 'grep', definition: hostGrep }), undefined, id)
+
+    // Refreshed same-name registration, even one deriving from the old anchor,
+    // replaces the global identity and invalidates the cached anchor.
+    const refreshedGrep = { name: 'grep', origin: hostGrep, execute() { return 'refreshed grep' } }
+    child.state.globalRegistrations.set('grep', refreshedGrep)
+    assert.equal(root.get('grep', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: hostGrep }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: refreshedGrep }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    child.state.globalRegistrations.set('grep', hostGrep)
+
+    // A child-scope same-name shadow added later fails the live scoped check.
+    child.state.scopeShadows.set('read', {
+      name: 'read', execute() { return 'late child-scope shadow' },
+    })
+    assert.equal(root.get('read', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'read', definition: hostRead }),
+      /no longer verified \(collision\)/,
+      id,
+    )
+    child.state.scopeShadows.delete('read')
+    assert.equal(root.get('read', child.agent), hostRead, id)
+    assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+
+    // Missing or unreadable captured exec.definition is never allowed.
+    assert.match(guard({ agent: child.agent, name: 'read' }), /no verified definition/, id)
+    assert.match(guard({ agent: child.agent, name: 'grep', definition: null }), /no verified definition/, id)
+    const throwingExec = { agent: child.agent, name: 'glob' }
+    Object.defineProperty(throwingExec, 'definition', { get() { throw new Error('hidden definition') } })
+    assert.match(guard(throwingExec), /no verified definition/, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: hostRead }),
+      /resolved to a different definition/,
+      id,
+    )
+    assert.match(
+      guard({ agent: child.agent, name: 'glob', definition: { name: 'grep', origin: hostGrep } }),
+      /resolved to a different definition/,
+      id,
+    )
+
+    // Unavailable registration introspection denies every cached entry.
+    const savedRegistrations = child.agent.ctx.tools.registrations
+    delete child.agent.ctx.tools.registrations
+    for (const name of councilTools) {
+      assert.equal(root.get(name, child.agent), undefined, id + ':' + name)
+      assert.match(
+        guard({ agent: child.agent, name, definition: hostDefinitions[name] }),
+        /no longer verified \(unreadable\)/,
+        id + ':' + name,
+      )
+    }
+    child.agent.ctx.tools.registrations = savedRegistrations
+    assert.equal(root.get('glob', child.agent), hostGlob, id)
+  }
+
+  // Missing global anchor omits that individual name even if the host surface
+  // still lists it; unavailable introspection omits every name, never guessing
+  // from visible names or a static list.
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-missing-anchor-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions, ...extra,
+    })
+    child.state.globalRegistrations.delete('glob')
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'grep'] }], id)
+    assert.deepEqual(
+      child.state.liveRoot.getAll(child.agent).map(tool => tool.name),
+      ['read', 'grep'],
+      id,
+    )
+    assert.equal(child.state.liveRoot.get('glob', child.agent), undefined, id)
+    assert.match(
+      h.activeGuards(child)[0]({ agent: child.agent, name: 'glob', definition: hostGlob }),
+      /has no host-provided glob tool available/,
+      id,
+    )
+  }
+  for (const [surface, extra] of surfaces.slice(0, 2)) {
+    const id = `child-council-no-introspection-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions, ...extra,
+    })
+    delete child.agent.ctx.tools.registrations
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: [] }], id)
+    assert.deepEqual(child.state.liveRoot.getAll(child.agent), [], id)
+    for (const name of councilTools) {
+      assert.equal(child.state.liveRoot.get(name, child.agent), undefined, id + ':' + name)
+      assert.match(
+        h.activeGuards(child)[0]({ agent: child.agent, name, definition: hostDefinitions[name] }),
+        new RegExp(`council role "council" has no host-provided ${name} tool available`),
+        id + ':' + name,
+      )
+    }
   }
 })
 
@@ -2939,6 +4471,156 @@ test('report_to_parent evidence fails honestly when the host quiet send is unava
   )
   assert.equal(fallback.delivery, 'followup')
   assert.equal(followed.length, 1)
+})
+
+test('report_to_parent awaits urgent thenables, refuses known failures without fallback or replay, and keeps native void success', async () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const root = createRoot(h, 'root-1')
+  const steered = []
+  const followed = []
+  lookupTable.set('child-fixer', childRecord('root-1', 'fixer'))
+  const child = h.addAgent({ id: 'child-fixer', parentId: 'root-1' })
+  h.emit('agent/created', { agent: child.agent })
+  h.ctx.agents = { get: id => (id === 'root-1' ? root.agent : undefined) }
+  const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+  const call = (kind, message) => report.execute({ kind, message }, { agent: child.agent })
+
+  // Native void synchronous success is unchanged.
+  root.agent.steer = message => { steered.push(message) }
+  root.agent.followup = message => { followed.push(message) }
+  const syncResult = await call('blocker', 'Native void blocker.')
+  assert.equal(syncResult.status, 'accepted')
+  assert.equal(syncResult.delivery, 'steer')
+  assert.equal(syncResult.kind, 'blocker')
+  assert.equal(steered.length, 1)
+  assert.equal(steered[0].id, syncResult.messageId)
+  assert.equal(followed.length, 0)
+  assert.match(syncResult.message, /Acceptance only means the plugin requested inbox delivery/)
+  assert.match(syncResult.message, /does not confirm that the parent read, acknowledged, or acted on it/)
+
+  // A resolved async delivery is awaited and then accepted, with the same
+  // non-read / non-completion meaning and no second channel.
+  let asyncResolved = false
+  root.agent.steer = message => {
+    steered.push(message)
+    return new Promise(resolve => {
+      setImmediate(() => {
+        asyncResolved = true
+        resolve()
+      })
+    })
+  }
+  const asyncResult = await call('decision_needed', 'Async resolved blocker.')
+  assert.equal(asyncResolved, true, 'the thenable must settle before accepted is returned')
+  assert.equal(asyncResult.status, 'accepted')
+  assert.equal(asyncResult.delivery, 'steer')
+  assert.equal(asyncResult.kind, 'decision_needed')
+  assert.equal(steered.length, 2)
+  assert.equal(steered[1].id, asyncResult.messageId)
+  assert.equal(followed.length, 0)
+  assert.match(asyncResult.message, /Acceptance only means the plugin requested inbox delivery/)
+  assert.match(asyncResult.message, /does not confirm that the parent read, acknowledged, or acted on it/)
+  assert.match(asyncResult.message, /This is not a completion result/)
+
+  // A rejected Promise is a known failure: never accepted, and no fallback
+  // channel or replay is attempted even if the wrapper already queued it.
+  root.agent.steer = message => {
+    steered.push(message)
+    return Promise.reject(new Error('async steer rejected'))
+  }
+  await assert.rejects(
+    () => call('blocker', 'Rejected async blocker.'),
+    error => {
+      assert.match(error.message, /urgent steer delivery failed asynchronously \(async steer rejected\)/)
+      assert.match(error.message, /report was not accepted/)
+      assert.match(error.message, /delivery could not be confirmed/)
+      assert.match(error.message, /no fallback or retry was attempted/)
+      return true
+    },
+  )
+  assert.equal(steered.length, 3)
+  assert.equal(followed.length, 0)
+  assert.equal(steered.at(-1).content[0].text.includes('Rejected async blocker.'), true)
+
+  // A non-Promise thenable that rejects is awaited identically.
+  root.agent.steer = message => {
+    steered.push(message)
+    return {
+      then(_resolve, reject) {
+        reject(new Error('thenable rejected'))
+      },
+    }
+  }
+  await assert.rejects(
+    () => call('decision_needed', 'Rejected thenable decision.'),
+    /urgent steer delivery failed asynchronously \(thenable rejected\).*not accepted.*delivery could not be confirmed.*no fallback or retry/,
+  )
+  assert.equal(steered.length, 4)
+  assert.equal(followed.length, 0)
+
+  // A synchronous throw after a wrapper may have queued the message is
+  // unconfirmed: refuse honestly instead of falling back to followup.
+  root.agent.steer = message => {
+    steered.push(message)
+    throw new Error('sync steer threw after queue')
+  }
+  await assert.rejects(
+    () => call('blocker', 'Sync throw blocker.'),
+    /urgent steer delivery failed synchronously \(sync steer threw after queue\).*not accepted.*delivery could not be confirmed.*no fallback or retry/,
+  )
+  assert.equal(steered.length, 5)
+  assert.equal(followed.length, 0)
+
+  // An absent steer method made no delivery attempt, so the existing followup
+  // fallback stays available and awaits that wrapper's result too.
+  delete root.agent.steer
+  root.agent.followup = message => {
+    followed.push(message)
+    return Promise.resolve()
+  }
+  const followupResult = await call('blocker', 'Followup only blocker.')
+  assert.equal(followupResult.status, 'accepted')
+  assert.equal(followupResult.delivery, 'followup')
+  assert.equal(followed.length, 1)
+  assert.equal(followed[0].id, followupResult.messageId)
+  assert.equal(steered.length, 5)
+
+  // A rejected followup is also refused without any replay.
+  root.agent.followup = message => {
+    followed.push(message)
+    return Promise.reject(new Error('followup rejected'))
+  }
+  await assert.rejects(
+    () => call('decision_needed', 'Followup rejected decision.'),
+    /urgent followup delivery failed asynchronously \(followup rejected\).*not accepted.*no fallback or retry/,
+  )
+  assert.equal(steered.length, 5)
+  assert.equal(followed.length, 2)
+
+  // No urgent delivery method at all remains an honest refusal.
+  delete root.agent.steer
+  delete root.agent.followup
+  await assert.rejects(
+    () => call('blocker', 'No channel blocker.'),
+    /has no working inbox delivery method; the report was not accepted/,
+  )
+
+  // Quiet evidence still uses only the non-waking low-level send.
+  root.agent.status = 'running'
+  const quiet = []
+  root.agent.send = (message, target, wakeup) => { quiet.push({ message, target, wakeup }) }
+  root.agent.steer = () => { throw new Error('evidence must not wake via steer') }
+  root.agent.followup = () => { throw new Error('evidence must not wake via followup') }
+  const evidence = await call('evidence', 'Quiet evidence stays quiet.')
+  assert.equal(evidence.status, 'accepted')
+  assert.equal(evidence.delivery, 'quiet')
+  assert.equal(evidence.target, 'next-step')
+  assert.equal(evidence.wakeup, false)
+  assert.equal(quiet.length, 1)
+  assert.equal(quiet[0].target, 'next-step')
+  assert.equal(quiet[0].wakeup, false)
+  assert.equal(evidence.messageId, quiet[0].message.id)
 })
 
 test('report_to_parent refuses borrowed callers, changed ownership, and missing or mismatched parents', async () => {

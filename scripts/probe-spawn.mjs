@@ -8,7 +8,13 @@
  * feedback tool on ordinary specialist children) and prompt isolation, checks
  * cancellation with a paused mock stream, and verifies the loaded plugin's public progress
  * snapshot for a real in-flight then completed child in an isolated parent
- * session. All model calls are local.
+ * session. All model calls are local. The actual adapter request messages are
+ * also sampled for the runtime `subagent:identity` context: verified plugin
+ * children keep their identity but not the native finish `send_message` line,
+ * with plugin final-response/report_to_parent guidance; direct host-native
+ * children keep the original host guidance. Claimed writer model tools omit
+ * `ask_user_question` while the root retains the actual registered host tool
+ * or, when the base host mounts none, a probe-only local no-op named fixture.
  */
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, realpathSync } from 'node:fs'
@@ -46,6 +52,14 @@ const READONLY_TOOLS = ['read', 'glob', 'grep']
 // appear on roots, council seats, or a synthesizer.
 const FEEDBACK_TOOL = 'report_to_parent'
 const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
+const ASK_USER_TOOL = 'ask_user_question'
+// Stable host rc.4 source fragments (dsh-tool-subagent-control) used to tell
+// the original host identity guidance from the plugin-scoped replacement.
+const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
+const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
+const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
+// Stable plugin role-prompt fragment: ordinary children finish with a final answer.
+const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council']
 const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
 const ROLE_PROMPT_KEYS = {
@@ -158,6 +172,55 @@ function visibleToolNames(tools, scope) {
     return undefined
   }
 }
+function askUserDefinitionVisible(tools, scope) {
+  try {
+    const definition = typeof tools?.get === 'function' ? tools.get(ASK_USER_TOOL, scope) : undefined
+    return definition?.name === ASK_USER_TOOL && typeof definition?.execute === 'function'
+  } catch {
+    return false
+  }
+}
+function modelInputFacts(messages) {
+  const identityTexts = []
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      const sections = message?.source?.sections
+      if (!Array.isArray(sections)) continue
+      for (const section of sections) {
+        if (section?.name === 'subagent:identity' && typeof section.text === 'string') identityTexts.push(section.text)
+      }
+    }
+  }
+  const identity = [...new Set(identityTexts)].join('\n')
+  const messageText = JSON.stringify(messages ?? [])
+  return {
+    identitySection: identityTexts.length > 0,
+    identity: {
+      child: identity.includes(HOST_CHILD_IDENTITY),
+      root: identity.includes(HOST_ROOT_IDENTITY),
+      finishSendMessage: identity.includes(HOST_CHILD_FINISH_GUIDANCE),
+      reportToParent: identity.includes(FEEDBACK_TOOL),
+      finalResponse: /final (?:answer|response)/i.test(identity),
+      sendMessage: identity.includes('send_message'),
+      orchestrator: identity.includes('orchestrator'),
+      nativeOrUnowned: /native|unowned/i.test(identity),
+      hostMessageGuidance: identity.includes('To message other agents, use send_message('),
+      hostNativeOrUnownedOnly: identity.includes('host-native or unowned agents'),
+      subjectToGuards: identity.includes('subject to the host tools, permissions, and guards'),
+      pluginOwnedBlocked: identity.includes('plugin-owned')
+        && identity.includes('ownership guard blocks send_message'),
+      noDirectGuess: identity.includes('do not use it for them or guess another direct route'),
+      routeNative: identity.includes('the native orchestrator tool'),
+      routePtc: identity.includes('tools.orchestrator'),
+      routeUnavailable: identity.includes('No delegation entry is verified for this step'),
+      listAgents: identity.includes('list_agents({})'),
+      ordinaryFinalResponse: identity.includes('do not also send it with send_message'),
+      ordinaryReportGuidance: identity.includes('use report_to_parent only when appropriate'),
+    },
+    reportGuidance: messageText.includes(FEEDBACK_TOOL),
+    finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
+  }
+}
 function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarkers) {
   return new (class SpawnProbeAdapter extends LlmAdapter {
     async listModels(provider) {
@@ -183,6 +246,8 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: messageText.includes(forbidden),
         promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
+        // Presence flags sampled from the real adapter request messages only.
+        input: modelInputFacts(options?.messages),
       })
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`spawn probe mock adapter received non-local provider "${String(options?.provider)}"`)
       const gate = gateQueue[0]
@@ -213,6 +278,15 @@ export async function probeSpawn(ctx, hostRequire) {
   const expect = (condition, message) => { if (!condition) failures.push(message) }
   const calls = []
   const evidence = []
+  const writerToolSamples = []
+  const pluginIdentitySamples = []
+  const hostNativeIdentitySamples = []
+  let hostRootAskUserQuestion = null
+  let hostRegisteredAskUserQuestion = null
+  let askUserQuestionFixtureInstalled = null
+  let askUserQuestionFixtureInvoked = false
+  let rootAskUserQuestionVisible = null
+  let disposeAskUserFixture = null
   const gates = []
   const gateQueue = []
   const dropGate = gate => {
@@ -335,8 +409,46 @@ export async function probeSpawn(ctx, hostRequire) {
       if (route === undefined) throw new Error(`role ${ROLE} route is not explicit`)
       return route
     }
+    const sampleInput = (samples, label, call) => {
+      const input = call?.input ?? null
+      samples.push({
+        label,
+        identity: input?.identity ?? null,
+        reportGuidance: input?.reportGuidance === true,
+        finalResponseGuidance: input?.finalResponseGuidance === true,
+      })
+    }
+    const requirePluginChildInput = (label, call) => {
+      const input = call?.input
+      sampleInput(pluginIdentitySamples, label, call)
+      expect(input?.identitySection === true, `${label}: model input has no runtime subagent:identity context`)
+      expect(input?.identity?.child === true, `${label}: ordinary plugin child lost the host subagent identity`)
+      expect(input?.identity?.finishSendMessage === false, `${label}: ordinary plugin child still receives the host finish send_message instruction`)
+      expect(input?.identity?.reportToParent === true, `${label}: ordinary plugin child identity lacks report_to_parent guidance`)
+      expect(input?.identity?.ordinaryFinalResponse === true, `${label}: ordinary plugin child identity lacks final-response guidance`)
+      expect(input?.reportGuidance === true, `${label}: ordinary plugin child model input lacks report_to_parent guidance`)
+      expect(input?.finalResponseGuidance === true, `${label}: ordinary plugin child model input lacks final-answer guidance`)
+    }
+    const requireHostNativeChildInput = (label, call) => {
+      const input = call?.input
+      sampleInput(hostNativeIdentitySamples, label, call)
+      expect(input?.identitySection === true, `${label}: model input has no runtime subagent:identity context`)
+      expect(input?.identity?.child === true, `${label}: host-native child lost the host subagent identity`)
+      expect(input?.identity?.finishSendMessage === true, `${label}: host-native child lost the host finish send_message instruction`)
+      expect(input?.identity?.hostMessageGuidance === true, `${label}: host-native child lost the original host send_message guidance`)
+      expect(input?.identity?.ordinaryFinalResponse === false && input?.identity?.pluginOwnedBlocked === false,
+        `${label}: host-native child received plugin-scoped communication guidance instead of the original host guidance`)
+    }
+    const recordClaimedWriterTools = (label, role, tools) => {
+      if (role !== 'fixer' && role !== 'designer') return
+      const sampled = Array.isArray(tools) && tools.length > 0
+      const askUserQuestionVisible = sampled && tools.includes(ASK_USER_TOOL)
+      writerToolSamples.push({ label, role, sampled, askUserQuestionVisible })
+      expect(sampled, `${label}: claimed writer ${role} had no sampled model tools`)
+      expect(!askUserQuestionVisible, `${label}: claimed writer ${role} still sees host ${ASK_USER_TOOL} in model tools ${JSON.stringify(tools)}`)
+    }
     const inspectChildStart = (label, child, childId, expectedSelection, expectedEffective, options = {}) => {
-      const { readOnly = false, forbidDelegation = false, promptText, promptRole, allowedTools, hostTools } = options
+      const { readOnly = false, forbidDelegation = false, promptText, promptRole, allowedTools, hostTools, role, pluginChild = false, hostNative = false } = options
       const events = child.session.snapshotEvents()
       const eventsText = JSON.stringify(events)
       const header = child.session.header
@@ -353,6 +465,11 @@ export async function probeSpawn(ctx, hostRequire) {
       const toolsOutsideAllowed = allowedTools === undefined ? undefined : tools.filter(name => !allowedTools.includes(name))
       const promptVisible = promptText === undefined ? null : eventsText.includes(promptText)
       const promptCheck = promptRole === undefined ? undefined : ROLE_PROMPT_KEYS[promptRole]
+      if (pluginChild) {
+        requirePluginChildInput(label, childCall)
+        recordClaimedWriterTools(label, role, tools)
+      }
+      if (hostNative) requireHostNativeChildInput(label, childCall)
       let promptIsolation
       expect(header?.parentSession === parentSessionId, `${label}: parentSession ${JSON.stringify(header?.parentSession)} != ${JSON.stringify(parentSessionId)}`)
       expectRoute(selection, expectedSelection, `${label}: model/selection`)
@@ -422,7 +539,7 @@ export async function probeSpawn(ctx, hostRequire) {
       const child = agents.get(activation.childId)
       if (child === undefined) throw new Error(`spawn ${label}: child agent not live after start`)
       const result = await withTimeout(activation.result, TURN_TIMEOUT_MS, `spawn ${label} result`)
-      const report = inspectChildStart(`spawn ${label}`, child, activation.childId, expectedSelection, expectedEffective)
+      const report = inspectChildStart(`spawn ${label}`, child, activation.childId, expectedSelection, expectedEffective, { hostNative: true })
       const end = eventOf(activation.childId, 'subagent/end')
       report.evidence.end = end ? { stopReason: end.stopReason } : null
       expect(result?.stopReason === 'completed', `spawn ${label}: result ${JSON.stringify(result?.stopReason)}, expected completed`)
@@ -435,6 +552,50 @@ export async function probeSpawn(ctx, hostRequire) {
     if (hostTools !== undefined) {
       expect(!hostTools.has(FEEDBACK_TOOL),
         `parent root unexpectedly exposes the child-only feedback tool ${FEEDBACK_TOOL}`)
+    }
+    // A `userQuestions` service can exist without the host ask tool being
+    // registered (for example, no usable human approval channel in this rc.4
+    // base smoke). Only an actual visible tool definition proves the root
+    // capability; otherwise install a known local no-op named binding before
+    // any child request so writer-tool quarantine is still exercised.
+    hostRootAskUserQuestion = askUserDefinitionVisible(parentTools, parent)
+    hostRegisteredAskUserQuestion = hostRootAskUserQuestion || visibleToolNames(parentTools)?.has(ASK_USER_TOOL) === true
+    askUserQuestionFixtureInstalled = false
+    if (hostRegisteredAskUserQuestion) {
+      expect(hostRootAskUserQuestion,
+        `parent root lost the registered host ${ASK_USER_TOOL} tool definition: ${JSON.stringify([...(visibleToolNames(parentTools, parent) ?? [])])}`)
+    } else {
+      try {
+        const { defineTool } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href)
+        const toolsService = (typeof ctx.get === 'function' ? ctx.get('tools') : undefined) ?? ctx.tools
+        if (toolsService === undefined || typeof toolsService.register !== 'function') {
+          throw new Error('ctx.tools.register is unavailable for the synthetic probe tool')
+        }
+        const probeAskTool = defineTool({
+          name: ASK_USER_TOOL,
+          host: 'independent',
+          description: 'Probe-only local no-op ask_user_question binding for visibility checks. It asks no human and must never be called.',
+          parameters: { probe: { type: 'string', description: 'Unused probe argument.' } },
+          output: {
+            schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          async execute() {
+            askUserQuestionFixtureInvoked = true
+            throw new Error('probe-only no-op ask_user_question fixture must never be executed')
+          },
+        })
+        disposeAskUserFixture = toolsService.register(probeAskTool)
+        if (typeof disposeAskUserFixture !== 'function') throw new Error('ctx.tools.register returned no disposer')
+        askUserQuestionFixtureInstalled = true
+      } catch (error) {
+        failures.push(`ask_user_question local fixture setup: ${errorMessage(error)}`)
+      }
+    }
+    rootAskUserQuestionVisible = askUserDefinitionVisible(parentTools, parent)
+    if (hostRegisteredAskUserQuestion || askUserQuestionFixtureInstalled === true) {
+      expect(rootAskUserQuestionVisible,
+        `parent root does not show the verified ${ASK_USER_TOOL} tool definition to its model while plugin writer children are quarantined`)
     }
     let orchestratorTool
     try {
@@ -497,6 +658,8 @@ export async function probeSpawn(ctx, hostRequire) {
         return
       }
       const startReport = inspectChildStart(`orchestrator ${label}`, child, childId, expectedSelection, expectedEffective, {
+        pluginChild: true,
+        role,
         readOnly: options.readOnly === true,
         forbidDelegation: options.forbidDelegation === true,
         promptText: taskText,
@@ -740,6 +903,8 @@ export async function probeSpawn(ctx, hostRequire) {
       const childCall = childCalls.at(-1)
       expect(childCall?.tools?.includes(FEEDBACK_TOOL) === true,
         `${label}: ordinary specialist child model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${FEEDBACK_TOOL}`)
+      requirePluginChildInput(label, childCall)
+      recordClaimedWriterTools(label, args.role, childCall?.tools)
       if (options.expectedChildId !== undefined) {
         expect(childId === options.expectedChildId,
           `${label}: continuation changed childId from ${JSON.stringify(options.expectedChildId)} to ${JSON.stringify(childId)}`)
@@ -1146,6 +1311,7 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(firstCalls.length === 1,
         `host effort round 1: adapter calls ${firstCalls.length}, expected 1`)
       expectRoute(projectRoute(firstCalls[0]), hostSelectionLow, 'host effort round 1 request')
+      requireHostNativeChildInput('host effort round 1', firstCalls[0])
 
       const selected = await withTimeout(subagents.selectModel(
         hostChildId,
@@ -1218,6 +1384,9 @@ export async function probeSpawn(ctx, hostRequire) {
         `host effort: adapter calls ${hostCalls.length}, expected 2 (${JSON.stringify(hostCalls.map(call => projectRoute(call)))})`)
       expectRoute(projectRoute(hostCalls[0]), hostSelectionLow, 'host effort request 1')
       expectRoute(projectRoute(hostCalls[1]), hostSelectionHigh, 'host effort request 2')
+      for (const [index, hostCall] of hostCalls.entries()) {
+        requireHostNativeChildInput(`host effort request ${index + 1}`, hostCall)
+      }
       expect(starts.length === 2 && ends.length === 2,
         `host effort: raw lifecycle starts=${starts.length} ends=${ends.length}, expected 2 each`)
       expect(pluginStarts.length === 2 && pluginEnds.length === 2,
@@ -1482,6 +1651,16 @@ export async function probeSpawn(ctx, hostRequire) {
     } catch {}
     guard.guardCheckBlocked = guardCheckBlocked
     expect(guardCheckBlocked, 'non-local llm/stream guard check failed')
+    expect(writerToolSamples.some(sample => sample.role === 'designer' && sample.sampled === true),
+      'designer claimed-writer ask_user_question model-tool sampling did not run')
+    expect(writerToolSamples.some(sample => sample.role === 'fixer' && sample.sampled === true),
+      'fixer claimed-writer ask_user_question model-tool sampling did not run')
+    expect(pluginIdentitySamples.length > 0, 'no ordinary plugin child model input was sampled for communication guidance')
+    expect(hostNativeIdentitySamples.length > 0, 'no host-native child model input was sampled for unchanged guidance')
+    expect(askUserQuestionFixtureInvoked === false, 'the probe-only no-op ask_user_question fixture was invoked')
+    expect(askUserQuestionFixtureInstalled !== null, 'ask_user_question fixture decision did not run')
+    expect(rootAskUserQuestionVisible === true,
+      `parent root does not expose a verified ${ASK_USER_TOOL} tool definition to its model`)
   } catch (error) {
     failures.push(`probe-spawn: ${errorMessage(error)}`)
   } finally {
@@ -1506,6 +1685,7 @@ export async function probeSpawn(ctx, hostRequire) {
       ['raw-start', offRawStart],
       ['raw-end', offRawEnd],
       ['guard', offGuard],
+      ['ask-user-fixture', disposeAskUserFixture],
       ['adapter', disposeAdapter],
     ]) {
       if (typeof dispose !== 'function') continue
@@ -1524,12 +1704,26 @@ export async function probeSpawn(ctx, hostRequire) {
     orchestratorCancellation,
     continuation,
     progress,
+    communication: {
+      rootAskUserQuestion: {
+        hostRegistered: hostRegisteredAskUserQuestion,
+        hostVisible: hostRootAskUserQuestion,
+        localFixtureInstalled: askUserQuestionFixtureInstalled,
+        fixtureInvoked: askUserQuestionFixtureInvoked,
+        visible: rootAskUserQuestionVisible,
+      },
+      writerTools: writerToolSamples,
+      pluginChildren: pluginIdentitySamples,
+      hostNativeChildren: hostNativeIdentitySamples,
+    },
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
       'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible report_to_parent feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch and feedback (no write, command or delegation tools). The root does not expose report_to_parent.',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
       'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
       'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',
+      'Communication guidance is asserted from boolean presence flags over the actual adapter options.messages, isolating the runtime subagent:identity section: claimed plugin children at least the real designer and fixer retain their host identity, omit the native finish send_message instruction, and show report_to_parent plus final-response guidance; directly spawned host-native children keep the original host identity and finish send_message line. modelInputFacts does not print prompt text.',
+      'A userQuestions service is never treated as proof of a usable ask_user_question tool. When the host exposes no registered/visible ask tool, the probe installs a probe-only local no-op ask_user_question binding globally (executing it throws) and disposes it; the parent root must see the actual tool definition and claimed fixer/designer model tool lists sampled from real adapter requests omit it. No new model call is added and the fixture is never invoked.',
     ],
     failures,
   }

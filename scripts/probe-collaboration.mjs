@@ -26,6 +26,17 @@
  * Their timestamps describe two observed intervals (startup and return) for
  * this controlled fixture, not performance claims. All scenario transitions
  * use promise gates, host events and watchdog timeouts, never timed sleeps.
+ *
+ * The real adapter request messages are also sampled for the runtime
+ * `subagent:identity` context: the plugin root (all five parent calls) is not
+ * advised to send_message to its plugin-owned child, reserves send_message for
+ * host-native/unowned agents and retains orchestrator delegation guidance
+ * without the shadow alone claiming a route; the
+ * ordinary explorer child keeps its identity without the native finish
+ * send_message instruction, with final-response and report_to_parent guidance.
+ * The root model tools retain a verified ask_user_question definition (the
+ * host's registered tool or a probe-only local no-op named fixture) and the
+ * read-only plugin child still does not see it.
  */
 import { randomUUID } from 'node:crypto'
 import { realpathSync, writeFileSync } from 'node:fs'
@@ -37,7 +48,14 @@ const MOCK_PROVIDER = 'collaboration-probe'
 const MODEL = 'collaboration-probe-model'
 const ROLE = 'explorer'
 const REPORT_TOOL = 'report_to_parent'
+const ASK_USER_TOOL = 'ask_user_question'
 const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'orchestrator', 'slim_council', 'run_code']
+// Stable host rc.4 source fragments (dsh-tool-subagent-control) used to tell
+// the original host identity guidance from the plugin-scoped replacement.
+const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
+const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
+const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
+const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const CREATE_TIMEOUT_MS = 15_000
 const FLOW_TIMEOUT_MS = 40_000
 const DISPOSE_TIMEOUT_MS = 5_000
@@ -78,6 +96,69 @@ function eventText(event) {
   }
   if (data.content !== undefined) return contentText(data.content)
   return ''
+}
+
+function askUserDefinitionVisible(tools, scope) {
+  try {
+    const definition = typeof tools?.get === 'function' ? tools.get(ASK_USER_TOOL, scope) : undefined
+    return definition?.name === ASK_USER_TOOL && typeof definition?.execute === 'function'
+  } catch {
+    return false
+  }
+}
+function modelInputFacts(messages) {
+  const identityTexts = []
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      const sections = message?.source?.sections
+      if (!Array.isArray(sections)) continue
+      for (const section of sections) {
+        if (section?.name === 'subagent:identity' && typeof section.text === 'string') identityTexts.push(section.text)
+      }
+    }
+  }
+  const identity = [...new Set(identityTexts)].join('\n')
+  const messageText = JSON.stringify(messages ?? [])
+  return {
+    identitySection: identityTexts.length > 0,
+    identity: {
+      child: identity.includes(HOST_CHILD_IDENTITY),
+      root: identity.includes(HOST_ROOT_IDENTITY),
+      finishSendMessage: identity.includes(HOST_CHILD_FINISH_GUIDANCE),
+      reportToParent: identity.includes(REPORT_TOOL),
+      finalResponse: /final (?:answer|response)/i.test(identity),
+      sendMessage: identity.includes('send_message'),
+      orchestrator: identity.includes('orchestrator'),
+      nativeOrUnowned: /native|unowned/i.test(identity),
+      hostMessageGuidance: identity.includes('To message other agents, use send_message('),
+      hostNativeOrUnownedOnly: identity.includes('host-native or unowned agents'),
+      subjectToGuards: identity.includes('subject to the host tools, permissions, and guards'),
+      pluginOwnedBlocked: identity.includes('plugin-owned')
+        && identity.includes('ownership guard blocks send_message'),
+      noDirectGuess: identity.includes('do not use it for them or guess another direct route'),
+      routeNative: identity.includes('the native orchestrator tool'),
+      routePtc: identity.includes('tools.orchestrator'),
+      routeUnavailable: identity.includes('No delegation entry is verified for this step'),
+      listAgents: identity.includes('list_agents({})'),
+      ordinaryFinalResponse: identity.includes('do not also send it with send_message'),
+      ordinaryReportGuidance: identity.includes('use report_to_parent only when appropriate'),
+    },
+    reportGuidance: messageText.includes(REPORT_TOOL),
+    finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
+  }
+}
+
+function visibleToolNames(tools, scope) {
+  if (typeof tools?.getAll !== 'function') return undefined
+  try {
+    const listed = scope === undefined ? tools.getAll() : tools.getAll(scope)
+    if (!Array.isArray(listed)) return undefined
+    return new Set(listed
+      .map(entry => typeof entry === 'string' ? entry : entry?.name)
+      .filter(name => typeof name === 'string' && name !== ''))
+  } catch {
+    return undefined
+  }
 }
 
 function eventsOf(agent) {
@@ -165,6 +246,12 @@ export async function probeCollaboration(ctx, hostRequire) {
 
   const failures = []
   const expect = (condition, message) => { if (!condition) failures.push(message) }
+  let hostRootAskUserQuestion = null
+  let hostRegisteredAskUserQuestion = null
+  let askUserQuestionFixtureInstalled = null
+  let askUserQuestionFixtureInvoked = false
+  let rootAskUserQuestionVisible = null
+  let disposeAskUserFixture = null
   const id = randomUUID()
   const markers = {
     parentTask: `COLLAB_PARENT_TASK_${id}`,
@@ -390,6 +477,8 @@ export async function probeCollaboration(ctx, hostRequire) {
         const call = {
           index: callIndex, participant: isParent ? 'parent' : isChild ? 'child' : 'unexpected',
           sessionId, tools, toolsCount: tools.length,
+          // Presence flags sampled from the real adapter request messages only.
+          input: modelInputFacts(options?.messages),
         }
         adapterState.modelCalls.push(call)
         if (!isParent && !isChild) {
@@ -590,6 +679,51 @@ export async function probeCollaboration(ctx, hostRequire) {
       meta: { cwd: process.cwd() },
     }), CREATE_TIMEOUT_MS, 'collaboration probe parent creation')
     parent = parentHandle.agent
+    // A `userQuestions` service can exist without the host ask tool being
+    // registered (for example, no usable human approval channel in this rc.4
+    // base smoke). Only an actual visible tool definition proves the root
+    // capability; otherwise install a known local no-op named binding before
+    // the first parent model call so root visibility and child absence are
+    // still exercised without any human interaction.
+    hostRootAskUserQuestion = askUserDefinitionVisible(parent.ctx.tools, parent)
+    hostRegisteredAskUserQuestion = hostRootAskUserQuestion || visibleToolNames(parent.ctx.tools)?.has(ASK_USER_TOOL) === true
+    askUserQuestionFixtureInstalled = false
+    if (hostRegisteredAskUserQuestion) {
+      expect(hostRootAskUserQuestion,
+        `collaboration probe root lost the registered host ${ASK_USER_TOOL} tool definition: ${JSON.stringify([...(visibleToolNames(parent.ctx.tools, parent) ?? [])])}`)
+    } else {
+      try {
+        const { defineTool } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href)
+        const toolsService = (typeof ctx.get === 'function' ? ctx.get('tools') : undefined) ?? ctx.tools
+        if (toolsService === undefined || typeof toolsService.register !== 'function') {
+          throw new Error('ctx.tools.register is unavailable for the synthetic probe tool')
+        }
+        const probeAskTool = defineTool({
+          name: ASK_USER_TOOL,
+          host: 'independent',
+          description: 'Probe-only local no-op ask_user_question binding for visibility checks. It asks no human and must never be called.',
+          parameters: { probe: { type: 'string', description: 'Unused probe argument.' } },
+          output: {
+            schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          async execute() {
+            askUserQuestionFixtureInvoked = true
+            throw new Error('probe-only no-op ask_user_question fixture must never be executed')
+          },
+        })
+        disposeAskUserFixture = toolsService.register(probeAskTool)
+        if (typeof disposeAskUserFixture !== 'function') throw new Error('ctx.tools.register returned no disposer')
+        askUserQuestionFixtureInstalled = true
+      } catch (error) {
+        failures.push(`collaboration probe ask_user_question local fixture setup: ${errorMessage(error)}`)
+      }
+    }
+    rootAskUserQuestionVisible = askUserDefinitionVisible(parent.ctx.tools, parent)
+    if (hostRegisteredAskUserQuestion || askUserQuestionFixtureInstalled === true) {
+      expect(rootAskUserQuestionVisible,
+        `collaboration probe root does not show the verified ${ASK_USER_TOOL} tool definition to its model`)
+    }
     await captureProgress('empty')
 
     try {
@@ -989,6 +1123,45 @@ export async function probeCollaboration(ctx, hostRequire) {
       `collaboration probe guard blocked ${guard.blockedNonLocal} non-local provider request(s)`)
     expect(adapterState.modelCalls.every(call => call.sessionId === parentSessionId || call.sessionId === adapterState.childId),
       'collaboration probe made a model request outside the two probe sessions')
+
+    // Communication guidance is sampled from the actual request messages sent
+    // to the in-memory adapter. The parent is the plugin root; the child is a
+    // real plugin-dispatched ordinary specialist (explorer).
+    const parentModelCalls = adapterState.modelCalls.filter(call => call.participant === 'parent')
+    const childModelCalls = adapterState.modelCalls.filter(call => call.participant === 'child')
+    expect(parentModelCalls.length > 0 && parentModelCalls.every(call => call.input?.identitySection === true
+      && call.input?.identity?.root === true),
+      `collaboration probe parent model input lost the runtime subagent:identity context: ${JSON.stringify(parentModelCalls.map(call => call.input ?? null))}`)
+    expect(childModelCalls.length > 0 && childModelCalls.every(call => call.input?.identitySection === true
+      && call.input?.identity?.child === true),
+      `collaboration probe ordinary plugin child model input lost the runtime subagent:identity context: ${JSON.stringify(childModelCalls.map(call => call.input ?? null))}`)
+    expect(childModelCalls.every(call => call.input?.identity?.finishSendMessage === false),
+      'collaboration probe ordinary plugin child model input still receives the host finish send_message instruction')
+    expect(childModelCalls.every(call => call.input?.identity?.reportToParent === true
+      && call.input?.identity?.ordinaryFinalResponse === true),
+      'collaboration probe ordinary plugin child identity lacks report_to_parent or final-response guidance')
+    expect(childModelCalls.every(call => call.input?.reportGuidance === true && call.input?.finalResponseGuidance === true),
+      'collaboration probe ordinary plugin child model input lacks report_to_parent or final-answer guidance')
+    const parentGuidanceFlags = call => call.input?.identity ?? {}
+    expect(parentModelCalls.every((call) => {
+      const identity = parentGuidanceFlags(call)
+      return identity.hostMessageGuidance === false
+        && identity.hostNativeOrUnownedOnly === true
+        && identity.subjectToGuards === true
+        && identity.pluginOwnedBlocked === true
+        && identity.noDirectGuess === true
+        && identity.orchestrator === true
+        && identity.listAgents === true
+        && identity.routeUnavailable === false
+    }), `collaboration probe parent identity does not reserve send_message for host-native/unowned agents, block it for plugin-owned children, and retain usable orchestrator delegation guidance: ${JSON.stringify(parentModelCalls.map(parentGuidanceFlags))}`)
+    expect(rootAskUserQuestionVisible === true,
+      `collaboration probe root does not expose a verified ${ASK_USER_TOOL} tool definition to its model`)
+    expect(parentModelCalls.length > 0 && parentModelCalls.every(call => call.tools.includes(ASK_USER_TOOL)),
+      `collaboration probe root model tools lack ${ASK_USER_TOOL} while its verified tool definition is visible: ${JSON.stringify(parentModelCalls.map(call => call.tools))}`)
+    expect(!adapterState.childTools.includes(ASK_USER_TOOL),
+      `collaboration probe scoped read-only child unexpectedly sees ${ASK_USER_TOOL}`)
+    expect(askUserQuestionFixtureInvoked === false, 'the probe-only no-op ask_user_question fixture was invoked')
+    expect(askUserQuestionFixtureInstalled !== null, 'ask_user_question fixture decision did not run')
     // waitMode background returns as soon as start is confirmed, so the parent
     // gets one normal post-result interim turn before the blocker wake. After
     // that come the post-append turn and exactly one terminal wake. Routine
@@ -1004,6 +1177,16 @@ export async function probeCollaboration(ctx, hostRequire) {
       role: ROLE,
       childTools: adapterState.childTools,
       childHeader: adapterState.childHeader,
+      communication: {
+        rootAskUserQuestion: {
+          hostRegistered: hostRegisteredAskUserQuestion,
+          hostVisible: hostRootAskUserQuestion,
+          localFixtureInstalled: askUserQuestionFixtureInstalled,
+          fixtureInvoked: askUserQuestionFixtureInvoked,
+          rootVisible: rootAskUserQuestionVisible,
+          modelVisible: parentModelCalls.length > 0 && parentModelCalls.every(call => call.tools.includes(ASK_USER_TOOL)),
+        },
+      },
       markers,
       receipts: { initial: initialReceipt, steer: steerReceipt, report: reportReceipt },
       progress: adapterState.progress,
@@ -1066,6 +1249,9 @@ export async function probeCollaboration(ctx, hostRequire) {
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'collaboration probe parent dispose') }
       catch (error) { failures.push(`collaboration probe parent dispose: ${errorMessage(error)}`) }
+    }
+    if (typeof disposeAskUserFixture === 'function') {
+      try { disposeAskUserFixture() } catch (error) { failures.push(`collaboration probe ask-user fixture cleanup: ${errorMessage(error)}`) }
     }
     if (typeof disposeAdapter === 'function') {
       try { disposeAdapter() } catch (error) { failures.push(`collaboration probe adapter cleanup: ${errorMessage(error)}`) }

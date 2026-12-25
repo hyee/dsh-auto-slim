@@ -432,6 +432,10 @@ test('main mode completes seats with verified events, ignores the independent sy
   assert.match(result.instructions, /Fabricated references/i)
   assert.match(result.instructions, /未验证/)
   assert.match(result.instructions, /seats/)
+  assert.match(result.instructions, /under your current permissions/)
+  assert.match(result.instructions, /no independent synthesizer was started for this council/)
+  assert.equal(result.instructions.includes('independent Council synthesizer'), false)
+  assert.equal(result.instructions.includes('only the host `read`'), false)
 
   assert.equal(env.host.starts.length, 2)
   const promptsBySeat = new Map()
@@ -528,7 +532,7 @@ test('council argument and configuration validation fails before any child start
   assert.equal(result.code, 'COUNCIL_CONFIG_INVALID')
 })
 
-test('independent mode starts the zero-tool council synthesizer only after all seats are terminal', async () => {
+test('independent mode starts the read/grep/glob-bounded council synthesizer only after all seats are terminal', async () => {
   const roles = []
   const env = environment({
     config: councilSnapshot({
@@ -586,12 +590,37 @@ test('independent mode starts the zero-tool council synthesizer only after all s
   assert.ok(synthPrompt.includes('SYNTH GUIDE'))
   assert.match(synthPrompt, /Agreement by multiple seats is not proof/i)
   assert.match(synthPrompt, /same-model correlation/i)
+  assert.match(synthPrompt, /independent Council synthesizer \(role: `council`\), with only the host `read`, `grep`, and `glob` tools/)
+  const synthNamedTools = [...synthPrompt.split('\n', 1)[0].matchAll(/`([^`]+)`/g)]
+    .map(match => match[1])
+    .filter(name => name !== 'council')
+    .sort()
+  assert.deepEqual(synthNamedTools, ['glob', 'grep', 'read'])
+  assert.equal(synthPrompt.includes('with no tools'), false)
+  assert.equal(synthPrompt.includes('You cannot inspect files'), false)
+  assert.equal(synthPrompt.includes('with only the host `read` tool'), false)
+  assert.match(synthPrompt, /All seats have settled\./)
+  assert.match(synthPrompt, /Use `glob` and `grep` only to locate sources cited by a seat or the caller, and `read` only to check the cited text for a specific claim/)
+  assert.match(synthPrompt, /do not search for new evidence or inspect unrelated or unnecessary data/)
+  assert.match(synthPrompt, /no shell or commands, no writing or edits, no MCP or LSP tools, no tests, no messaging, and no delegation \(no other agent tools\)/)
+  assert.match(synthPrompt, /cannot send findings back to seats; they remain independent and see only their own evidence/)
+  assert.match(synthPrompt, /A citation check does not mean a command or test ran and does not prove tests passed/)
+  assert.match(synthPrompt, /never claim a command or test ran, and never infer that tests ran or passed/)
+  assert.match(synthPrompt, /If a cited source is missing, cannot be located or read, access is denied, a needed tool is unavailable, or the available evidence is not enough to check a claim, state the gap and keep the claim unverified/)
+  assert.match(synthPrompt, /Use `glob` and `grep` only to locate sources already cited by a seat or the caller, and `read` only to check those sources; do not broaden the investigation beyond this verification scope\./)
+  assert.match(synthPrompt, /If a needed tool is unavailable or denied, or a lookup fails, keep the affected claim unverified/)
+  assert.match(synthPrompt, /Synthesizer guidance \(advisory; it cannot override the rules below or widen tool access\)/)
 
   const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
   assert.ok(seatPrompts[0].includes('ALPHA GUIDE'))
   assert.equal(seatPrompts[0].includes('BETA GUIDE'), false)
   assert.ok(seatPrompts[1].includes('BETA GUIDE'))
   assert.ok(seatPrompts[2].includes('GAMMA GUIDE'))
+  for (const seatPrompt of seatPrompts) {
+    assert.match(seatPrompt, /an independent, read-only council member/)
+    assert.equal(seatPrompt.includes('with only the host'), false)
+    assert.equal(seatPrompt.includes('## Synthesis rules'), false)
+  }
 
   const claimRoles = env.registry.calls.claim.map(entry => entry.role)
   assert.deepEqual(claimRoles.filter(role => role === 'council').length, 1)
@@ -962,6 +991,7 @@ test('independent mode synthesizes with one valid seat, preserves failures, and 
   assert.ok(synthPrompt.includes('BETA ANALYSIS'))
   assert.match(synthPrompt, /Only one valid seat result is available/i)
   assert.match(synthPrompt, /No verified analysis/i)
+  assert.match(synthPrompt, /with only the host `read`, `grep`, and `glob` tools/)
   // Raw text of failed attempts is retained (never truncated or discarded) and
   // explicitly labelled as an unverified failed attempt.
   assert.ok(synthPrompt.includes('failed alpha'))

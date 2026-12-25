@@ -2005,30 +2005,72 @@ test('onProgress identifies independent synthesizer capacity refusal with role c
   assert.equal(failed[0].taskId, stableTaskId('council-synthesis', result.councilRunId))
 })
 
-test('onProgress closes a retry admission timeout that has no new ledger attempt', async () => {
+test('onProgress closes a retry admission timeout that has no new ledger attempt', { timeout: 5000 }, async (t) => {
   const progress = []
+  // Hold beta's activation open and fire the admission deadline explicitly:
+  // alpha's retry must wait behind beta and then time out, rather than racing
+  // a short delayed alpha failure against a wall-clock deadline.
+  const pendingTimers = new Map()
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    const handle = { unref() {} }
+    pendingTimers.set(handle, { callback, delay })
+    return handle
+  })
+  t.mock.method(globalThis, 'clearTimeout', handle => { pendingTimers.delete(handle) })
+  let betaTools
+  let settleBeta
+  let betaStartedResolve
+  const betaStarted = new Promise(resolve => { betaStartedResolve = resolve })
+  let alphaWaitingResolve
+  let alphaFailedResolve
+  const alphaWaiting = new Promise(resolve => { alphaWaitingResolve = resolve })
+  const alphaFailed = new Promise(resolve => { alphaFailedResolve = resolve })
   const env = createEnvironment({
     config: councilSnapshot({
       useMain: true,
       synthesizer: null,
-      admissionWaitMs: 40,
+      admissionWaitMs: 5000,
       seats: { gamma: seat({ enabled: false }) },
     }),
     host: {
       limit: 1,
-      start(spec) {
+      start(spec, tools) {
         const text = spec.prompt[0].text
-        if (text.includes('Council seat alpha')) return delayedActivation(spec.childId, 'ALPHA RAW', 5, 'error')
-        if (text.includes('Council seat beta')) return delayedActivation(spec.childId, 'BETA OK', 120)
+        if (text.includes('Council seat alpha')) return settledActivation(spec.childId, 'ALPHA RAW', 'error')
+        if (text.includes('Council seat beta')) {
+          tools.manual()
+          tools.startEvent()
+          betaTools = tools
+          betaStartedResolve()
+          return {
+            childId: spec.childId,
+            result: new Promise(resolve => { settleBeta = resolve }),
+            async dispose() {},
+          }
+        }
         throw new Error('unexpected start')
       },
     },
     createLedger: true,
     collectEvents: true,
-    onProgress: event => { progress.push(event) },
+    onProgress: event => {
+      progress.push(event)
+      if (event.role === 'councillor-alpha' && event.stage === 'waiting' && event.attempt === 2) alphaWaitingResolve()
+      if (event.role === 'councillor-alpha' && event.stage === 'failed' && event.attempt === 2) alphaFailedResolve()
+    },
   })
   try {
-    const result = await env.council.execute(env.parent, { question: 'retry wait progress' })
+    const execution = env.council.execute(env.parent, { question: 'retry wait progress' })
+    await Promise.all([alphaWaiting, betaStarted])
+    assert.equal(pendingTimers.size, 1, 'the admission gate holds one deadline timer')
+    const [deadlineHandle, deadline] = pendingTimers.entries().next().value
+    pendingTimers.delete(deadlineHandle)
+    deadline.callback()
+    await alphaFailed
+    // Alpha's retry timed out while beta still holds the only capacity permit.
+    betaTools.endEvent('completed')
+    settleBeta({ output: [{ type: 'text', text: 'BETA OK' }], stopReason: 'completed' })
+    const result = await execution
     const alpha = result.seats.find(entry => entry.id === 'alpha')
     const beta = result.seats.find(entry => entry.id === 'beta')
     assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
@@ -2054,6 +2096,15 @@ test('onProgress closes a retry admission timeout that has no new ledger attempt
       true,
     )
     assert.equal(env.diagnostics.some(event => event.taskId === alpha.taskId && event.type === 'task.recorded'), true)
+    assert.equal(
+      env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length,
+      1,
+      'the timed-out retry must never start a second alpha child',
+    )
+    assert.equal(
+      env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat beta')).length,
+      1,
+    )
   } finally {
     await env.ledger.close()
   }

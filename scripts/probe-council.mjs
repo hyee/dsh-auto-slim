@@ -1,10 +1,14 @@
 /**
  * Real rc.4 stage-3 council probe: main-model and independent synthesis modes,
- * read-only seats, zero-tool synthesis, usage attribution, and a real parent
- * turn that exercises council.mainEffort during main-model synthesis.
+ * read-only seats, read-only independent synthesis with a real glob -> grep -> read
+ * fixture check, usage attribution, and a real parent turn that exercises
+ * council.mainEffort during main-model synthesis.
  */
 import { randomUUID } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'council-probe'
@@ -31,7 +35,22 @@ const INDEPENDENT_SEATS = [
   'INDEPENDENT_ALPHA_OPINION',
   'INDEPENDENT_BETA_OPINION',
 ]
-const SYNTH_TEXT = 'INDEPENDENT_SYNTHESIS_RESULT'
+// The independent synthesizer may verify evidence with exactly the host's
+// built-in glob, grep and read tools (this expected set is sorted). Seats keep
+// their read-only policy and main keeps its handoff.
+const SYNTH_TOOLS = Object.freeze(['glob', 'grep', 'read'])
+const SYNTH_FIXTURE_FILENAME = 'council-synthesis-read-fixture-i6.txt'
+const SYNTH_FIXTURE_TOKEN = 'COUNCIL_SYNTH_READ_FIXTURE_TOKEN_I6'
+const SYNTH_FIXTURE_FACT = '2 + 2 = 4'
+const SYNTH_FIXTURE_FINDING = 'Fixture fact: 2 + 2 = 4 (seat claim 2 + 2 = 5 is refuted)'
+const SYNTH_FIXTURE_CONTENT = [SYNTH_FIXTURE_TOKEN, SYNTH_FIXTURE_FINDING, ''].join('\n')
+const SYNTH_TEXT = `INDEPENDENT_SYNTHESIS_RESULT: ${SYNTH_FIXTURE_TOKEN}; ${SYNTH_FIXTURE_FINDING}.`
+// The mock model drives only these schema-valid argument shapes of the actual
+// host tools: glob locates the fixture without naming it in its pattern, grep
+// finds the cited line, and read loads its full content before synthesis.
+const SYNTH_GLOB_ARGS = Object.freeze({ pattern: 'council-synthesis-*i6.txt' })
+const SYNTH_GREP_ARGS = Object.freeze({ pattern: SYNTH_FIXTURE_TOKEN, path: SYNTH_FIXTURE_FILENAME })
+const SYNTH_GREP_LINE = `Line 1: ${SYNTH_FIXTURE_TOKEN}`
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -77,15 +96,33 @@ function createMockAdapter(LlmAdapter, calls, state) {
       }
     }
     async *stream(options) {
-      const tools = Array.isArray(options?.tools)
-        ? options.tools.map(tool => (tool !== null && typeof tool === 'object' && typeof tool.name === 'string' ? tool.name : '')).filter(Boolean)
+      const toolSchemas = Array.isArray(options?.tools)
+        ? options.tools
+          .filter(tool => tool !== null && typeof tool === 'object' && typeof tool.name === 'string')
+          .map(tool => ({
+            name: tool.name,
+            description: typeof tool.description === 'string' ? tool.description : null,
+            parameters: tool.parameters === undefined ? null : JSON.parse(JSON.stringify(tool.parameters)),
+          }))
         : []
+      const tools = toolSchemas.map(tool => tool.name)
       const sessionId = typeof options?.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : null
       const reasoningEffort = typeof options?.reasoningEffort === 'string' && options.reasoningEffort.length > 0
         ? options.reasoningEffort
         : undefined
+      const messagesText = JSON.stringify(options?.messages ?? [])
+      // Only tool-role results count as observed evidence: prompt text or a
+      // previous assistant tool call's arguments must never satisfy the check.
+      const toolMessagesText = JSON.stringify(Array.isArray(options?.messages)
+        ? options.messages.filter(message => message?.role === 'tool')
+        : [])
       const isTurnParent = sessionId !== null && typeof state.parentSessionId === 'string' && sessionId === state.parentSessionId
-      const kind = isTurnParent ? 'parent' : tools.length === 0 ? 'synth' : 'seat'
+      const isKnownSeat = state.seatCalls.some(seat => seat.sessionId === sessionId)
+      const kind = isTurnParent
+        ? 'parent'
+        : state.mode === 'independent' && (state.synthSessionId === sessionId || (!isKnownSeat && state.seatIndex >= 2))
+          ? 'synth'
+          : 'seat'
       const callIndex = calls.length
       const usage = {
         inputTokens: 10 + callIndex,
@@ -94,7 +131,7 @@ function createMockAdapter(LlmAdapter, calls, state) {
         cacheWriteTokens: 0,
         reasoningTokens: kind === 'synth' ? 2 : kind === 'parent' ? 2 : 1,
       }
-      const call = { sessionId, model: options?.model, provider: options?.provider, reasoningEffort, tools, kind, usage, finished: false }
+      const call = { sessionId, model: options?.model, provider: options?.provider, reasoningEffort, tools, toolSchemas, kind, usage, finished: false }
       calls.push(call)
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`council probe mock adapter received non-local provider "${String(options?.provider)}"`)
       if (kind === 'parent') {
@@ -118,13 +155,64 @@ function createMockAdapter(LlmAdapter, calls, state) {
       let text
       if (kind === 'synth') {
         call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
+        call.fixturePathVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_FILENAME)
+        call.fixtureTokenVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_TOKEN)
+        call.fixtureFindingVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_FINDING)
+        call.fixtureLineVisibleInMessages = toolMessagesText.includes(SYNTH_GREP_LINE)
+        if (state.synthSessionId === undefined) state.synthSessionId = sessionId
+        if (sessionId === null || sessionId !== state.synthSessionId) throw new Error('council probe independent synthesis changed its model session')
+        const synthIndex = state.synthCalls.length
+        state.synthCalls.push(call)
+        call.synthRequest = synthIndex + 1
+        const toolRequests = [
+          { name: 'glob', args: SYNTH_GLOB_ARGS },
+          { name: 'grep', args: SYNTH_GREP_ARGS },
+          { name: 'read', args: { file_path: state.fixturePath } },
+        ]
+        const expectedObservations = [
+          { path: false, token: false, line: false, finding: false },
+          { path: true, token: false, line: false, finding: false },
+          { path: true, token: true, line: true, finding: false },
+          { path: true, token: true, line: true, finding: true },
+        ]
+        const observed = {
+          path: call.fixturePathVisibleInMessages,
+          token: call.fixtureTokenVisibleInMessages,
+          line: call.fixtureLineVisibleInMessages,
+          finding: call.fixtureFindingVisibleInMessages,
+        }
+        if (synthIndex > toolRequests.length) throw new Error(`council probe saw unexpected synthesis model request ${synthIndex + 1}`)
+        if (JSON.stringify(observed) !== JSON.stringify(expectedObservations[synthIndex])) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROBE_FIXTURE_NOT_OBSERVED', message: `council probe synthesis request ${synthIndex + 1} observed fixture state ${JSON.stringify(observed)} instead of ${JSON.stringify(expectedObservations[synthIndex])}` } } }
+          call.finished = true
+          return
+        }
+        if (synthIndex < toolRequests.length) {
+          if (typeof state.fixturePath !== 'string' || state.fixturePath.length === 0) throw new Error('council probe synthesis fixture path is unavailable')
+          const request = toolRequests[synthIndex]
+          const id = `council-probe-${request.name}-${randomUUID()}`
+          const args = JSON.stringify(request.args)
+          call.toolCall = true
+          call.toolCallId = id
+          call.toolCallName = request.name
+          call.toolCallArguments = args
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id, name: request.name, argumentsDelta: args }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: request.name, arguments: args } }
+          yield { type: 'usage', usage }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          call.finished = true
+          return
+        }
         text = SYNTH_TEXT
       } else if (kind === 'parent') {
         text = call.text
       } else {
         const texts = state.mode === 'main' ? MAIN_SEATS : INDEPENDENT_SEATS
-        text = texts[state.seatIndex]
+        const ownIndex = state.seatIndex
+        text = texts[ownIndex]
         if (text === undefined) throw new Error(`council probe saw unexpected seat call ${state.seatIndex + 1}`)
+        call.seesPeerOpinion = texts.some((peerText, index) => index !== ownIndex && messagesText.includes(peerText))
         state.seatIndex += 1
         state.seatCalls.push(call)
       }
@@ -146,7 +234,11 @@ export async function probeCouncil(ctx, hostRequire) {
   const expect = (condition, message) => { if (!condition) failures.push(message) }
   const calls = []
   const evidence = []
-  const adapterState = { mode: 'main', seatIndex: 0, seatCalls: [], parentSessionId: undefined, parentCalls: 0 }
+  const fixturePath = join(process.cwd(), SYNTH_FIXTURE_FILENAME)
+  const adapterState = {
+    mode: 'main', seatIndex: 0, seatCalls: [], synthCalls: [], synthSessionId: undefined, fixturePath,
+    parentSessionId: undefined, parentCalls: 0,
+  }
   const guard = {
     blockedNonLocal: 0, blockedOther: 0, guardCheckBlocked: false,
     auxiliaryBlocked: false, parentBlocked: false, mainTurnParentBlocked: false,
@@ -177,6 +269,11 @@ export async function probeCouncil(ctx, hostRequire) {
     expect(llm && typeof llm.registerAdapter === 'function' && typeof llm.stream === 'function', 'ctx.llm is unavailable')
     expect(agents && typeof agents.create === 'function' && typeof agents.get === 'function', 'ctx.agents is unavailable')
     if (!llm || !agents || typeof LlmAdapter !== 'function') throw new Error('required host services are unavailable')
+
+    // A single real file in this isolated workspace is the source the
+    // independent synthesizer must locate with glob, match with grep, and
+    // inspect with read through the host's built-in tools.
+    writeFileSync(fixturePath, SYNTH_FIXTURE_CONTENT, 'utf8')
 
     offGuard = ctx.on('llm/stream', (options, next) => {
       const provider = typeof options?.provider === 'string' ? options.provider : ''
@@ -230,6 +327,28 @@ export async function probeCouncil(ctx, hostRequire) {
     }
     toolAvailable = councilTool !== undefined && typeof parentTools?.execute === 'function'
     expect(toolAvailable, `${TOOL_NAME} tool is not mounted on the parent tools root`)
+
+    // The synthesized tool list must carry the host's real definitions, not
+    // probe-local schema stubs: compare each offered schema to the definition
+    // the live host tool registry returns for read, grep and glob.
+    const hostSynthSchemas = new Map()
+    for (const name of SYNTH_TOOLS) {
+      let definition
+      try {
+        definition = parentTools?.get(name, parent) ?? parentTools?.get(name)
+      } catch (error) {
+        failures.push(`host ${name} tool lookup: ${errorMessage(error)}`)
+      }
+      if (definition === undefined) {
+        failures.push(`host tool ${name} is not registered on the parent tools root`)
+        continue
+      }
+      hostSynthSchemas.set(name, {
+        name: definition.name,
+        description: definition.description,
+        parameters: definition.parameters,
+      })
+    }
 
     const bucketFields = ['calls', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'totalTokens', 'reasoningTokens']
     const pickBucket = bucket => Object.fromEntries(bucketFields.filter(field => bucket?.[field] !== undefined).map(field => [field, bucket[field]]))
@@ -402,6 +521,8 @@ export async function probeCouncil(ctx, hostRequire) {
       adapterState.mode = useMain ? 'main' : 'independent'
       adapterState.seatIndex = 0
       adapterState.seatCalls = []
+      adapterState.synthCalls = []
+      adapterState.synthSessionId = undefined
       const before = calls.length
       const controller = new AbortController()
       const batch = await withTimeout(parentTools.execute({
@@ -426,6 +547,13 @@ export async function probeCouncil(ctx, hostRequire) {
       const modeCalls = calls.slice(before)
       const seatCalls = modeCalls.filter(call => call.kind === 'seat')
       const synthCalls = modeCalls.filter(call => call.kind === 'synth')
+      const synthToolCalls = synthCalls.filter(call => call.toolCall === true)
+      const [synthGlobCall, synthGrepCall, synthReadCall, synthFinalCall] = synthCalls
+      const synthExpectedToolCalls = [
+        { name: 'glob', args: JSON.stringify(SYNTH_GLOB_ARGS) },
+        { name: 'grep', args: JSON.stringify(SYNTH_GREP_ARGS) },
+        { name: 'read', args: JSON.stringify({ file_path: fixturePath }) },
+      ]
       const childIds = new Set(modeCalls.filter(call => call.sessionId !== null && call.sessionId !== parentSessionId).map(call => call.sessionId))
       const value = toolResult.value
       const serialized = JSON.stringify(value) + JSON.stringify(toolResult.content)
@@ -438,8 +566,19 @@ export async function probeCouncil(ctx, hostRequire) {
       for (const call of seatCalls) {
         expect(call.tools.length > 0, `${label}: seat ${call.sessionId} has no tools`)
         expect(call.tools.every(tool => READ_ONLY_TOOLS.has(tool)), `${label}: seat ${call.sessionId} tools ${JSON.stringify(call.tools)} are not read/glob/grep`)
+        expect(call.seesPeerOpinion === false, `${label}: seat ${call.sessionId} request observed a peer seat's original opinion`)
       }
-      for (const call of synthCalls) expect(call.tools.length === 0, `${label}: synth ${call.sessionId} tools ${JSON.stringify(call.tools)} are not empty`)
+      for (const call of synthCalls) {
+        const sortedTools = [...call.tools].sort()
+        expect(sortedTools.length === SYNTH_TOOLS.length && sortedTools.every((tool, index) => tool === SYNTH_TOOLS[index]),
+          `${label}: synth ${call.sessionId} tools ${JSON.stringify(call.tools)} are not exactly the sorted set ${JSON.stringify(SYNTH_TOOLS)}`)
+        for (const name of SYNTH_TOOLS) {
+          const offered = Array.isArray(call.toolSchemas) ? call.toolSchemas.find(schema => schema?.name === name) : undefined
+          const actualHost = hostSynthSchemas.get(name)
+          expect(offered !== undefined && actualHost !== undefined && isDeepStrictEqual(offered, actualHost),
+            `${label}: synth ${call.sessionId} ${name} schema does not match the actual host tool definition`)
+        }
+      }
       let instructions
       if (useMain) {
         expect(seatCalls.length === 2, `${label}: seat calls ${seatCalls.length}, expected 2`)
@@ -475,28 +614,63 @@ export async function probeCouncil(ctx, hostRequire) {
         }
       } else {
         expect(seatCalls.length === 2, `${label}: seat calls ${seatCalls.length}, expected 2`)
-        expect(synthCalls.length === 1, `${label}: synth calls ${synthCalls.length}, expected 1`)
+        expect(synthCalls.length === 4, `${label}: synth model calls ${synthCalls.length}, expected 4 for glob, grep, read and one final answer`)
         expect(childIds.size === 3, `${label}: child sessions ${childIds.size}, expected 3`)
-        expect(modeCalls.length === 3, `${label}: mode calls ${modeCalls.length}, expected 3`)
+        expect(modeCalls.length === 6, `${label}: mode calls ${modeCalls.length}, expected 6`)
         expect(value?.mode === 'independent', `${label}: mode ${JSON.stringify(value?.mode)}, expected independent`)
         expect(value?.validSeats === 2, `${label}: validSeats ${JSON.stringify(value?.validSeats)}, expected 2`)
         expect(value?.singleOpinion === false, `${label}: singleOpinion ${JSON.stringify(value?.singleOpinion)}, expected false`)
         expect(serialized.includes(SYNTH_TEXT), `${label}: result is missing the synthesis text`)
         expect(value?.text === SYNTH_TEXT, `${label}: completed text ${JSON.stringify(value?.text)}, expected the synthesis text`)
         expect(contentText.includes(SYNTH_TEXT), `${label}: model-facing content is missing the synthesis text`)
+        expect(typeof value?.text === 'string' && value.text.includes(SYNTH_FIXTURE_TOKEN)
+          && value.text.includes(SYNTH_FIXTURE_FACT) && /refut/i.test(value.text),
+          `${label}: synthesis does not report the observed fixture token, observed fact, and refuted seat claim`)
         expect(!contentText.includes(INDEPENDENT_SEATS[0]) && !contentText.includes(INDEPENDENT_SEATS[1]),
           `${label}: completed content replayed raw seat originals`)
-        const synthCall = synthCalls[0]
-        expect(synthCall?.tools?.length === 0, `${label}: synthesis call did not have zero tools`)
-        expect(synthCall?.seatsFinishedBeforeStart === true, `${label}: synthesis started before both seats finished`)
+        expect(synthToolCalls.length === 3,
+          `${label}: synthesis issued ${synthToolCalls.length} tool call request(s), expected exactly three`)
+        for (let index = 0; index < synthExpectedToolCalls.length; index += 1) {
+          const expected = synthExpectedToolCalls[index]
+          const call = synthCalls[index]
+          expect(call?.toolCall === true && call?.toolCallName === expected.name,
+            `${label}: synthesis request ${index + 1} did not issue the built-in ${expected.name} tool call`)
+          expect(call?.toolCallArguments === expected.args,
+            `${label}: synthesis ${expected.name} arguments ${JSON.stringify(call?.toolCallArguments)} did not equal ${JSON.stringify(expected.args)}`)
+        }
+        expect(synthGlobCall?.fixturePathVisibleInMessages === false
+          && synthGlobCall?.fixtureTokenVisibleInMessages === false
+          && synthGlobCall?.fixtureLineVisibleInMessages === false
+          && synthGlobCall?.fixtureFindingVisibleInMessages === false,
+          `${label}: synthesis fixture markers were already visible before the glob tool ran`)
+        expect(synthGrepCall?.fixturePathVisibleInMessages === true
+          && synthGrepCall?.fixtureTokenVisibleInMessages === false
+          && synthGrepCall?.fixtureLineVisibleInMessages === false
+          && synthGrepCall?.fixtureFindingVisibleInMessages === false,
+          `${label}: grep request did not observe only the real fixture path from the glob result`)
+        expect(synthReadCall?.fixturePathVisibleInMessages === true
+          && synthReadCall?.fixtureTokenVisibleInMessages === true
+          && synthReadCall?.fixtureLineVisibleInMessages === true
+          && synthReadCall?.fixtureFindingVisibleInMessages === false,
+          `${label}: read request did not observe the real fixture path and grep line before reading it`)
+        expect(synthFinalCall?.fixturePathVisibleInMessages === true
+          && synthFinalCall?.fixtureTokenVisibleInMessages === true
+          && synthFinalCall?.fixtureLineVisibleInMessages === true
+          && synthFinalCall?.fixtureFindingVisibleInMessages === true,
+          `${label}: final synthesis request did not observe the real fixture path, grep line, token and finding through glob, grep and read`)
+        expect(synthCalls.every(call => call?.seatsFinishedBeforeStart === true),
+          `${label}: synthesis started before both seats finished`)
+        expect(synthGlobCall?.sessionId !== null
+          && synthCalls.every(call => call?.sessionId === synthGlobCall?.sessionId),
+          `${label}: glob, grep, read and final synthesis requests did not use the same independent synthesis actor`)
         expect(value?.synthesizer?.status === 'completed', `${label}: synthesizer status ${JSON.stringify(value?.synthesizer?.status)}, expected completed`)
         expect(value?.synthesizer?.role === 'council', `${label}: synthesizer role ${JSON.stringify(value?.synthesizer?.role)}, expected council`)
-        expect(value?.synthesizer?.childId === synthCall?.sessionId, `${label}: synthesizer childId ${JSON.stringify(value?.synthesizer?.childId)} does not match ${JSON.stringify(synthCall?.sessionId)}`)
-        if (synthCall !== undefined) {
-          const synthIndex = calls.indexOf(synthCall)
+        expect(value?.synthesizer?.childId === synthGlobCall?.sessionId, `${label}: synthesizer childId ${JSON.stringify(value?.synthesizer?.childId)} does not match ${JSON.stringify(synthGlobCall?.sessionId)}`)
+        if (synthGlobCall !== undefined) {
+          const synthIndex = calls.indexOf(synthGlobCall)
           for (const seatCall of seatCalls) expect(synthIndex > calls.indexOf(seatCall), `${label}: synthesis did not follow seat ${seatCall.sessionId}`)
         }
-        expect(synthCall !== undefined && seatCalls.every(seat => seat.sessionId !== synthCall.sessionId), `${label}: synthesis reused a seat session`)
+        expect(synthGlobCall !== undefined && seatCalls.every(seat => seat.sessionId !== synthGlobCall.sessionId), `${label}: synthesis reused a seat session`)
       }
       await withTimeout(parent.whenIdle(), RUN_TIMEOUT_MS, `${label} parent idle`)
       const usage = await checkUsage(label, useMain)
@@ -505,14 +679,55 @@ export async function probeCouncil(ctx, hostRequire) {
         instructions: instructions ?? null,
         originals: useMain ? MAIN_SEATS : null,
         synthText: useMain ? null : SYNTH_TEXT,
+        synthesisVerification: useMain ? null : {
+          actorChildId: synthGlobCall?.sessionId ?? null,
+          modelCalls: synthCalls.length,
+          toolsPerRequest: synthCalls.map(call => call.tools),
+          toolsPerRequestSorted: synthCalls.map(call => [...call.tools].sort()),
+          toolCalls: synthToolCalls.length,
+          glob: synthGlobCall === undefined ? null : {
+            id: synthGlobCall.toolCallId ?? null,
+            tool: synthGlobCall.toolCallName ?? null,
+            arguments: synthGlobCall.toolCallArguments ?? null,
+          },
+          grep: synthGrepCall === undefined ? null : {
+            id: synthGrepCall.toolCallId ?? null,
+            tool: synthGrepCall.toolCallName ?? null,
+            arguments: synthGrepCall.toolCallArguments ?? null,
+          },
+          read: synthReadCall === undefined ? null : {
+            id: synthReadCall.toolCallId ?? null,
+            tool: synthReadCall.toolCallName ?? null,
+            arguments: synthReadCall.toolCallArguments ?? null,
+          },
+          fixture: {
+            path: fixturePath,
+            token: SYNTH_FIXTURE_TOKEN,
+            finding: SYNTH_FIXTURE_FINDING,
+            grepLine: SYNTH_GREP_LINE,
+            pathReachedGrepRequest: synthGrepCall?.fixturePathVisibleInMessages === true,
+            lineReachedReadRequest: synthReadCall?.fixtureLineVisibleInMessages === true,
+            tokenReachedSynthesisModel: synthFinalCall?.fixtureTokenVisibleInMessages === true,
+            findingReachedSynthesisModel: synthFinalCall?.fixtureFindingVisibleInMessages === true,
+          },
+        },
         childIds: [...childIds],
         calls: modeCalls.map(call => ({
           sessionId: call.sessionId,
           model: call.model,
           tools: call.tools,
+          toolsSorted: [...call.tools].sort(),
           kind: call.kind,
           usage: call.usage,
           seatsFinishedBeforeStart: call.seatsFinishedBeforeStart ?? null,
+          toolCallId: call.toolCallId ?? null,
+          toolCallName: call.toolCallName ?? null,
+          toolCallArguments: call.toolCallArguments ?? null,
+          seesPeerOpinion: call.seesPeerOpinion ?? null,
+          fixturePathVisibleInMessages: call.fixturePathVisibleInMessages ?? null,
+          fixtureTokenVisibleInMessages: call.fixtureTokenVisibleInMessages ?? null,
+          fixtureLineVisibleInMessages: call.fixtureLineVisibleInMessages ?? null,
+          fixtureFindingVisibleInMessages: call.fixtureFindingVisibleInMessages ?? null,
         })),
         usage,
       }
@@ -544,6 +759,8 @@ export async function probeCouncil(ctx, hostRequire) {
       adapterState.mode = 'main'
       adapterState.seatIndex = 0
       adapterState.seatCalls = []
+      adapterState.synthCalls = []
+      adapterState.synthSessionId = undefined
       const callsBefore = calls.length
       const evidenceBefore = evidence.length
       const blockedBefore = { nonLocal: guard.blockedNonLocal, other: guard.blockedOther }
@@ -600,6 +817,8 @@ export async function probeCouncil(ctx, hostRequire) {
       expectRoutes(streams, 'main-effort turn stream routes')
       expect(seatCalls.length === 2 && synthCalls.length === 0 && childCalls.length === 2,
         `main-effort turn: child calls seats=${seatCalls.length}, synth=${synthCalls.length}, total=${childCalls.length}`)
+      expect(seatCalls.every(call => call.tools.every(tool => READ_ONLY_TOOLS.has(tool)) && call.seesPeerOpinion === false),
+        'main-effort turn: a seat observed a peer opinion or gained a tool outside read/glob/grep')
       const parentEvents = turnParent.session.snapshotEvents()
       const sessionHeaderRoutes = parentEvents.filter(event => event.type === 'request/header')
         .map(event => projectRoute(event.data?.header?.config))
@@ -702,6 +921,14 @@ export async function probeCouncil(ctx, hostRequire) {
     main,
     independent,
     mainEffortTurn,
+    synthesisFixture: {
+      path: fixturePath,
+      content: SYNTH_FIXTURE_CONTENT,
+      token: SYNTH_FIXTURE_TOKEN,
+      fact: SYNTH_FIXTURE_FACT,
+      finding: SYNTH_FIXTURE_FINDING,
+      expectedSynthTools: [...SYNTH_TOOLS],
+    },
     guard: {
       blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0),
       blockedOther: guard.blockedOther - (guard.auxiliaryBlocked ? 1 : 0) - (guard.parentBlocked ? 1 : 0) - (guard.mainTurnParentBlocked ? 1 : 0),
@@ -712,6 +939,8 @@ export async function probeCouncil(ctx, hostRequire) {
     },
     notes: [
       'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_council tool call.',
+      'The independent synthesis actor exposes exactly the host glob, grep and read tools on every request (checked as a sorted set against host definitions, including their actual schemas): it uses glob to locate one real fixture, grep to find its cited line, then read to load its content; each subsequent request must observe the earlier real result, and only a final request that has seen the path, grep line, token and finding may return the synthesis; the finding refutes the seats\' 2 + 2 = 5 claim.',
+      'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
       'The main-effort turn uses a separate parent session and asserts request/header, llm/stream and adapter routes: original low, council mainEffort high for the next main request, then the restored original low; it also requires no independent synthesis call.',
       'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort turn uses a separate parent and does not alter those reports.',
       'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort turn scenario.',

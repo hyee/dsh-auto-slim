@@ -3362,3 +3362,42 @@ test('runtime notices omit an unclaimed owner child and re-notify when the block
   assert.equal(notices.length, 2)
   assert.equal(caller.finish('completed'), true)
 })
+
+test('root-to-child message denial names role, childId, prompt and explicit intent guidance without changing allow/deny', () => {
+  const registry = createTaskRegistry()
+  const fixer = reserveFor(registry)
+  claimFor(registry, fixer, 'child-1')
+  const oracle = reserveFor(registry, { role: 'oracle', prompt: 'Review docs', scope: ['/repo/docs'] })
+  registry.claim('child-oracle', { parentId: 'parent-1', role: 'oracle', selection: SELECTION, taskId: oracle.id })
+
+  const direct = registry.guard(execFor('send_message', { agent: 'child-1', message: 'more' }, 'parent-1'))
+  assert.match(direct, /blocked native send_message to childId "child-1" \(registered role "fixer"\)/)
+  assert.match(direct, /with role "fixer", childId "child-1", a non-empty prompt/)
+  assert.match(direct, /explicit intent "append" if the child is running, or "continue" if it is an eligible idle child/)
+  assert.match(direct, /Do not guess its state/)
+  assert.match(direct, /native orchestrator tool, or tools\.orchestrator inside run_code when that is the verified PTC entry/)
+  assert.match(direct, /visible and verified for this turn/)
+  assert.match(direct, /This denial sent nothing and does not resend automatically/)
+  assert.match(direct, /bypass orchestrator/)
+
+  const oracleDenial = registry.guard(execFor('send_message', { agent: 'child-oracle', message: 'more' }, 'parent-1'))
+  assert.match(oracleDenial, /childId "child-oracle" \(registered role "oracle"\)/)
+  assert.match(oracleDenial, /with role "oracle", childId "child-oracle"/)
+
+  const sessionDenial = registry.guard(execFor('session_send_message', { session_id: 'child-1', message: 'more' }, 'parent-1'))
+  assert.match(sessionDenial, /blocked session_send_message to childId "child-1" \(registered role "fixer"\)/)
+  assert.match(sessionDenial, /intent "append" if the child is running/)
+  assert.match(sessionDenial, /tools\.orchestrator inside run_code/)
+
+  // Allow/deny predicates are unchanged: the child may report upward, while
+  // a sibling, non-parent, or unrelated target keeps its original outcome.
+  assert.equal(registry.guard(execFor('send_message', { agent: 'parent-1', message: 'report' }, 'child-1', '/repo', { parentSession: 'parent-1' })), undefined)
+  const sibling = registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'child-oracle', '/repo', { parentSession: 'parent-1' }))
+  assert.match(sibling, /blocked native send_message/)
+  assert.match(sibling, /not a verified direct parent/)
+  assert.equal(/registered role/.test(sibling), false)
+  assert.equal(/intent "append"/.test(sibling), false)
+  assert.match(registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'parent-2')), /blocked native send_message/)
+  assert.equal(registry.guard(execFor('send_message', { agent: 'other', message: 'hi' }, 'parent-1')), undefined)
+  assert.equal(registry.guard(execFor('send_message', { agent: 'unclaimed', message: 'hi' }, 'unrelated-agent')), undefined)
+})

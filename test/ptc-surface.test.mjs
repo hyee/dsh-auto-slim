@@ -436,6 +436,24 @@ test('captured PTC steps use pinned bindings and compare them with the live surf
   assert.equal(noProgram.capturedStep, true)
 })
 
+test('a replacement PTC root cannot certify an old step even when both roots bind the owned tool', () => {
+  const owned = { name: ORCHESTRATOR }
+  const surface = ptcSurface({ liveBindings: [owned] })
+  const step = stepFor(surface.agent, [surface.runCode])
+  const replacement = ptcSurface({ liveBindings: [owned] })
+  assert.notEqual(replacement.runCode, surface.runCode)
+  const before = replacement.calls.length
+  const proof = classifyToolOwnership({
+    tools: replacement.tools, agent: surface.agent, name: ORCHESTRATOR, owned,
+    registered: true, toolStep: step,
+  })
+  assert.equal(proof.route, 'ptc')
+  assert.equal(proof.state, 'missing')
+  assert.equal(proof.source, 'ptc-step-outer-replaced')
+  assert.equal(proof.stale, true)
+  assert.equal(replacement.calls.slice(before).some(call => call[0] === 'bindings' && call[2] === step), false)
+})
+
 test('unreadable selected roots and malformed definitions stay unknown, not falsely owned', () => {
   const owned = { name: ORCHESTRATOR }
   const surface = ptcSurface({ liveBindings: [owned] })
