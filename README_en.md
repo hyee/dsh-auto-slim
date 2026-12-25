@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **Design document: [DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0-alpha.6` is a **DeepSeek Harness (DSH) `0.3.0-rc.4`** plugin for specialist delegation (**Slim**), explicit council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under MIT license.
+`dsh-auto-slim 0.1.0-alpha.6` is a **DeepSeek Harness (DSH) `0.3.0-rc.3` to `<0.5.0`** plugin for specialist delegation (**Slim**), explicit council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under MIT license.
 
 ## Purpose and lineage
 
@@ -17,7 +17,7 @@ See [NOTICE](NOTICE) for upstream/derivative attribution (upstream authors do no
 
 ### Install in an isolated profile
 
-- Only **DSH `0.3.0-rc.4`** is declared supported. Use a dedicated profile and back up configuration. Do not enable alongside `dsh-opencode-slim`, `oh-my-dsh-slim`, `dsh-auto-effort`, or `dsh-token-usage`, or plugins exposing colliding `orchestrator`, `pipeline`, or `council`/`councillor` tool names; conflicts cause affected entry points to be refused rather than mixed.
+- Declared compatible with **DSH `^0.3.0-rc.3 || ^0.4.0-alpha.1`** (`0.3.0-rc.3` through `<0.5.0`). Use a dedicated profile and back up configuration. Do not enable alongside `dsh-opencode-slim`, `oh-my-dsh-slim`, `dsh-auto-effort`, or `dsh-token-usage`, or plugins exposing colliding `orchestrator`, `pipeline`, or `council`/`councillor` tool names; conflicts cause affected entry points to be refused rather than mixed.
 - Web/custom profiles use `dsh plugin` (which forwards to pnpm). Desktop-managed `desktop` profiles reject npm CLI plugin commands—use the desktop UI or bundled desktop command. Set `DSH_HOME` to the target environment; if `dsh` is not on `PATH`, use `node <DSH-install>/node_modules/@deepseek-ai/dsh/lib/bin.js`.
 
 ```sh

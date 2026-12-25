@@ -2,7 +2,7 @@
 
 [English](README_en.md) · **设计文档：[DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0-alpha.6` 是面向 **DeepSeek Harness（DSH）`0.3.0-rc.4`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
+`dsh-auto-slim 0.1.0-alpha.6` 是面向 **DeepSeek Harness（DSH）`0.3.0-rc.3` 至 `<0.5.0`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
 
 ## 用途与来源
 
@@ -17,7 +17,7 @@
 
 ### 安装与隔离
 
-- 仅声明兼容 **DSH `0.3.0-rc.4`**。请用**独立 profile** 安装试用并备份配置。不要与 `dsh-opencode-slim`、`oh-my-dsh-slim`、`dsh-auto-effort`、`dsh-token-usage` 同时启用，或与其他占用 `orchestrator`、`pipeline`、`council`/`councillor` 工具名的插件并存；检测到冲突时插件会拒绝挂载相应入口。
+- 声明兼容 **DSH `^0.3.0-rc.3 || ^0.4.0-alpha.1`**（`0.3.0-rc.3` 起至 `<0.5.0`）。请用**独立 profile** 安装试用并备份配置。不要与 `dsh-opencode-slim`、`oh-my-dsh-slim`、`dsh-auto-effort`、`dsh-token-usage` 同时启用，或与其他占用 `orchestrator`、`pipeline`、`council`/`councillor` 工具名的插件并存；检测到冲突时插件会拒绝挂载相应入口。
 - Web/自建 profile 使用官方 `dsh plugin`（内部调用 pnpm）。桌面版 `desktop` profile 由桌面应用管理，npm CLI 会拒绝，请用桌面应用内插件管理。执行前确认 `DSH_HOME` 指向目标环境；无全局 `dsh` 时可用 `node <DSH安装目录>/node_modules/@deepseek-ai/dsh/lib/bin.js` 代替。
 
 ```sh

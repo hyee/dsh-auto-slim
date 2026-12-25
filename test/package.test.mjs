@@ -569,7 +569,7 @@ test('publishes only runtime files and keeps private, host engine, MIT license a
   assert.equal(manifest.private, true)
   assert.equal(manifest.version, '0.1.0-alpha.6')
   assert.equal(manifest.license, 'MIT')
-  assert.equal(manifest.engines?.dsh, '0.3.0-rc.4')
+  assert.equal(manifest.engines?.dsh, '^0.3.0-rc.3 || ^0.4.0-alpha.1')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
 
   const files = manifest.files
