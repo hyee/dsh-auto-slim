@@ -124,7 +124,7 @@ function fixture(t, value = defaultConfig(), { window = {}, ...globals } = {}) {
       host.render()
     },
     page: () => face.hooks.page.getSnapshot(),
-    expand(index) { nodes.filter(n => n['aria-expanded'] === false)[index].onClick() },
+    expand(index) { nodes.filter(n => hasClass(n, 'role-toggle') && n['aria-expanded'] === false)[index].onClick() },
     find(type, label, index = 0) {
       const matches = nodes.filter(n => n.tag === type && (label == null || (n['aria-label'] || n.children[0]) === label))
       assert.ok(matches[index], `missing ${type} ${label} ${index}`)
@@ -234,6 +234,8 @@ test('model check lives in Advanced tools and tests unsaved settings', async t =
   const advanced = findNode(view, node => hasClass(node, 'advanced-tools') || hasClass(node, 'advanced-settings'))
   assert.ok(advanced, 'model testing belongs to the Advanced tools disclosure')
   assert.ok(findNode(advanced, node => hasClass(node, 'model-check')), 'model check stays available inside Advanced tools')
+  assert.ok(findNode(advanced, node => node.tag === 'button' && textOf(node) === 'Test models'),
+    'the explicit Test models action stays inside Advanced tools')
   assert.doesNotMatch(readingView(view), /Test models|Cancel test/)
   assert.equal(host.requests.length, 0)
   host.change('Decision method', 'model')
@@ -280,6 +282,42 @@ test('cancelling model checks aborts the request and ignores late results', asyn
   host.requests[0].fail({ error: 'busy' })
   await pending
   assert.equal(host.page().modelCheck.state, 'cancelled')
+})
+
+test('overview model check shortcut opens Advanced tools without starting a model check', t => {
+  const host = fixture(t)
+  const view = host.render()
+  const visible = readingView(view)
+  assert.match(visible, /Model availability check/)
+  assert.match(visible, /Tests the current draft and may incur provider usage\./)
+  assert.doesNotMatch(visible, /Test models|Cancel test/)
+
+  const overview = findNode(view, node => hasClass(node, 'overview-panel'))
+  const shortcuts = findNode(overview, node => node.tag === 'div' && hasClass(node, 'overview-shortcuts'))
+  const shortcut = host.find('button', 'Model availability check')
+  assert.ok(findNode(shortcuts, node => node === shortcut), 'shortcut lives in the overview card')
+  assert.equal(shortcut.type, 'button')
+  assert.equal(shortcut['aria-controls'], 'auto-slim-advanced-tools')
+  assert.equal(shortcut['aria-expanded'], false)
+  assert.match(textOf(shortcuts), /Tests the current draft and may incur provider usage\./)
+
+  const advanced = findNode(view, node => node.tag === 'details' && node.id === 'auto-slim-advanced-tools')
+  assert.equal(advanced.open, false)
+  const modelCheck = findNode(advanced, node => node.id === 'auto-slim-model-check')
+  assert.ok(Object.hasOwn(modelCheck, 'data-auto-slim-model-check'))
+  assert.equal(modelCheck['data-auto-slim-model-check'], '')
+  assert.equal(modelCheck.tabIndex, -1)
+  assert.equal(host.requests.length, 0)
+
+  host.click('Model availability check')
+  const opened = host.render()
+  assert.equal(findNode(opened, node => node.tag === 'details' && node.id === 'auto-slim-advanced-tools').open, true)
+  assert.equal(host.find('button', 'Model availability check')['aria-expanded'], true)
+  const openedModelCheck = findNode(opened, node => node.id === 'auto-slim-model-check')
+  assert.equal(openedModelCheck['data-auto-slim-model-check'], '')
+  assert.equal(openedModelCheck.tabIndex, -1)
+  assert.equal(host.requests.length, 0, 'revealing the model check never starts a check')
+  assert.equal(host.writes.length, 0)
 })
 
 test('settings put core controls first and keep diagnostics, policies and role details one disclosure away', t => {
@@ -683,7 +721,7 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
     const guide = textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === guideTitle))
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
-    const rows = descendants(section).filter(item => item['aria-expanded'] === false)
+    const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     const roles = descendants(section).filter(item => hasClass(item, 'role'))
     assert.equal(rows.length, 6)
     for (const [i, row] of rows.entries()) {
@@ -724,7 +762,7 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
 
 test('settings explain every specialist, role-level access, prompts and each fallback without mixing them up', async t => {
   const host = fixture(t)
-  const rows = descendants(host.render()).filter(node => node['aria-expanded'] === false)
+  const rows = descendants(host.render()).filter(node => node['aria-expanded'] === false && hasClass(node, 'role-toggle'))
   assert.equal(rows.length, 6)
   for (const [i, purpose] of [/code/i, /advice/i, /design/i, /implement/i, /review/i, /read-only.*documentation/i].entries()) {
     assert.match(rows[i]['aria-description'], purpose)
@@ -787,7 +825,7 @@ test('settings explain role model priorities and Fixer test ownership in both la
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
     for (const pattern of roles) assert.match(guide, pattern)
-    const rows = descendants(section).filter(item => item['aria-expanded'] === false)
+    const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     assert.match(rows[0]['aria-description'], lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
     assert.match(rows[4]['aria-description'], lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
     host.expand(3)
@@ -2401,6 +2439,14 @@ test('usage shows Auto triggers, actual requests, fallback reasons and separate 
   host.requests[0].reply(data)
   await setImmediate()
   const view = host.usage('A')
+  const order = descendants(view).flatMap(node => Object.hasOwn(node, 'data-auto-slim-dimensions') ? ['Breakdown']
+    : Object.hasOwn(node, 'data-auto-statistics') ? ['AutoStatistics']
+      : Object.hasOwn(node, 'data-auto-auxiliary') ? ['AutoAuxiliary'] : [])
+  assert.deepEqual(order, ['Breakdown', 'AutoStatistics', 'AutoAuxiliary'],
+    'Auto Level statistics render before Auto Token overhead')
+  const orderText = textOf(view)
+  assert.ok(orderText.indexOf('Auto Level statistics') < orderText.indexOf('Auto token overhead'),
+    'Auto Level statistics text precedes Auto token overhead text')
   const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
   const text = textOf(panel)
   assert.match(text, /Auto triggers4Confirmed applications3Unconfirmed1Fallbacks1Observed requests6Judge model calls3/)
@@ -3639,23 +3685,36 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   const rules = parseCssRules(styles[0])
 
   // Wide-screen usage page and note caps; other max-width rules are out of scope.
-  assert.equal(cssRule(rules, '.das.usage')['max-width'], '1200px')
+  const usage = cssRule(rules, '.das.usage')
+  assert.equal(usage['max-width'], '1200px')
+  assert.equal(usage.padding, '22px clamp(14px,3.2%,36px) 40px')
+  assert.equal(usage.gap, '18px')
   assert.equal(cssRule(rules, '.das.usage .usage-note')['max-width'], '100ch')
   for (const [selector, old] of [['.das.usage', '960px'], ['.das.usage .usage-note', '66ch']]) {
     for (const rule of rules.filter(item => item.selector === selector)) {
       assert.notEqual(cssDeclarations(rule.body)['max-width'], old, selector + ' no longer uses ' + old)
     }
   }
+  const panel = cssRule(rules, '.das.usage .panel')
+  assert.equal(panel.padding, '20px 22px')
+  assert.equal(panel.border, '.5px solid var(--dsw-alias-settings-card-stroke,var(--line))')
+  assert.equal(panel['border-radius'], 'var(--dsw-radius-xl,16px)')
+  assert.equal(cssRule(rules, '.das.usage .panel', 'max-width:640px').padding, '16px 14px')
+  assert.equal(cssRule(rules, '.das.usage .panel', 'max-width:375px').padding, '14px 12px')
+  assert.equal(cssRule(rules, '.das.usage .stack').gap, '14px')
+  assert.equal(cssRule(rules, '.das.usage h2')['font-size'], '20px')
+  assert.equal(cssRule(rules, '.das.usage .hero').gap, '18px')
+  assert.equal(cssRule(rules, '.das.usage .meter').height, '8px')
 
   const tableCells = cssRule(rules, '.das.usage .dim-table th,.das.usage .dim-table td')
-  assert.equal(tableCells.padding, '7px 5px')
+  assert.equal(tableCells.padding, '8px 7px')
   assert.equal(tableCells['vertical-align'], 'middle')
   assert.equal(tableCells['text-align'], 'start')
-  assert.equal(cssRule(rules, '.das.usage .dim-table thead th').padding, '7px 5px')
+  assert.equal(cssRule(rules, '.das.usage .dim-table thead th').padding, '8px 7px')
   assert.equal(cssRule(rules, '.das.usage .dim-table .group-col')['min-width'], '200px')
   const rowToggle = cssRule(rules, '.das.usage .row-toggle')
-  assert.equal(rowToggle['min-height'], '24px')
-  assert.equal(rowToggle.padding, '2px 6px')
+  assert.equal(rowToggle['min-height'], '26px')
+  assert.equal(rowToggle.padding, '3px 7px')
   assert.equal(cssRule(rules, '.das.usage .row-heading').display, 'flex')
   assert.equal(cssRule(rules, '.das.usage .row-meta').display, 'inline-flex')
   const cellMark = cssRule(rules, '.das.usage .cell-mark')
@@ -3670,11 +3729,24 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   const stats = cssRule(rules, '.das.usage dl.stats')
   assert.equal(stats.display, 'grid')
   assert.equal(stats['grid-template-columns'], 'repeat(5,minmax(0,1fr))')
+  assert.equal(stats.gap, '10px')
+  const statCell = cssRule(rules, '.das.usage dl.stats>div')
+  assert.equal(statCell.padding, '10px 12px 11px')
+  assert.equal(statCell['border-radius'], '12px')
   assert.equal(rules.some(rule => rule.selector === '.das.usage dl.stats>[data-stat=cacheHitRate]' && rule.context.length === 0), false,
     'no base cacheHitRate column span')
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:760px')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
   assert.equal(cssRule(rules, '.das.usage dl.stats>[data-stat=cacheHitRate]', 'max-width:760px')['grid-column'], 'span 2')
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:640px')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats')['grid-template-columns'], 'repeat(3,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.usage [data-aux-kind] dl.stats')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats', 'max-width:640px')['grid-template-columns'],
+    'repeat(2,minmax(0,1fr))')
+  const metrics = cssRule(rules, '.das.usage dl.metrics')
+  assert.equal(metrics.gap, '10px 16px')
+  assert.equal(metrics.padding, '12px 14px')
+  assert.equal(metrics['border-radius'], '12px')
+  assert.equal(cssRule(rules, '.das.usage .view-head h3')['font-size'], '15px')
 
   const meter = cssRule(rules, '.das.usage .rate-meter')
   assert.equal(meter.display, 'inline-flex')
