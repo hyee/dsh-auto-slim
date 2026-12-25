@@ -123,7 +123,9 @@ DSH profiles may expose tools natively or through a PTC root whose only outer to
 - **Inner binding:** inner calls are correlated by real `subCallId`/`callId` and outer `rootCallId` when the host provides them. Inner `ToolGuard` checks run under the binding's real tool name.
 - **Definition ownership:** a visible name is insufficient. Where possible, the plugin compares the resolved definition (or its `origin` chain) against its own registered definition, and pins per-step declarations when a model step captured a snapshot.
 
-Verified PTC-only roots get prompt guidance naming `tools.orchestrator(...)` or `tools.slim_council(...)` inside `run_code`. Missing bindings, same-name shadowing, opaque wrappers without readable bindings, or stale step snapshots produce explicit unavailability wording rather than recommending an unverified call. An opaque or otherwise unverified entry does not justify an aggressive self-work lock. This does not authorize any tool or substitute a delegation entry.
+Verified PTC-only roots get prompt guidance naming `tools.orchestrator(...)` or `tools.slim_council(...)` inside `run_code`. For rc.4 wrappers that expose the real host program entry but hide `bindings()`, the official program entry's identity lookup proves a matching definition. Observations are tied to the exact captured step; a change in live binding identity invalidates them. Other opaque wrappers, missing/foreign bindings and stale steps do not get call guidance. An opaque or otherwise unverified entry does not justify an aggressive self-work lock. This does not authorize any tool or substitute a delegation entry.
+
+For authorized multi-step fixes, root guidance asks for a visible `todo_write` checklist before file changes or write delegation, updated after each verified step. A goal, task ledger or child-progress card is not a checklist. This is workflow guidance, not a new runtime write gate; explicit council-first and host permissions remain unchanged.
 
 ### Compatibility and conflict policy
 

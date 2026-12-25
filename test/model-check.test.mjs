@@ -77,6 +77,18 @@ test('mean latency excludes failed probes and does not erase a successful check'
   }
 })
 
+test('configured fallback rows exercise the actual fallback route and effort', async () => {
+  const { handle, calls } = fixture()
+  const response = await handle(request({ targets: [{ ...main, effort: 'default' },
+    { id: 'fixer-1', route: { ...route('alternate'), temperature: 0 }, effort: 'high' }], auto: null }))
+  assert.equal(response.status, 200)
+  const { rows } = await response.json()
+  assert.equal(rows[1].id, 'fixer-1')
+  assert.equal(rows[1].modelCheck.status, 'passed')
+  assert.deepEqual(calls.filter(call => call.model === 'alternate').map(call => [call.reasoningEffort, call.temperature]),
+    [['high', 0], ['high', 0]])
+})
+
 test('invalid judge output is a failure even when local rules could choose a tier', async () => {
   const { handle, calls } = fixture({ judgement: 'high plus a secret trace' })
   const response = await handle(request(plan([], 'model')))

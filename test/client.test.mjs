@@ -223,7 +223,11 @@ test('classic module loads without DOM, only saves changed fields with revision 
 })
 
 test('model check follows the Delegation card and tests unsaved settings', async t => {
-  const host = fixture(t)
+  const config = defaultConfig()
+  config.schemes[0].specialists.explorer.fallbacks = [{ provider: 'p', model: 'b', effort: 'low', temperature: 0 }]
+  config.schemes[0].specialists.oracle.enabled = false
+  config.schemes[0].specialists.oracle.fallbacks = [{ provider: 'q', model: 'c', effort: 'default' }]
+  const host = fixture(t, config)
   const view = host.render()
   const parent = findNode(view, node => node.children?.some(child => hasClass(child, 'model-check')))
   const index = parent.children.findIndex(child => hasClass(child, 'model-check'))
@@ -237,6 +241,11 @@ test('model check follows the Delegation card and tests unsaved settings', async
   const input = JSON.parse(init.body)
   assert.deepEqual(input.auto, { judgeModel: 'model', timeoutMs: 5000 })
   assert.deepEqual(input.targets[0], { id: 'main', route: 'inherit', effort: 'dynamic' })
+  assert.deepEqual(input.targets.filter(target => target.id.endsWith('-1')), [
+    { id: 'explorer-1', route: { provider: 'p', model: 'b', temperature: 0 }, effort: 'low' },
+    { id: 'oracle-1', route: { provider: 'q', model: 'c' }, effort: 'default' },
+  ])
+  assert.equal(input.targets.some(target => target.id === 'oracle'), false)
   const rows = input.targets.map(target => ({ id: target.id, provider: 'p', model: 'a',
     modelCheck: { status: 'passed', ...(target.id === 'main' ? { effort: 'high', averageLatencyMs: 1250, latencySamples: 2 } : {}) },
     ...(target.effort === 'dynamic' ? { judge: { status: 'failed', code: 'invalidJudgement', provider: 'p', model: 'judge' } } : {}),
@@ -248,10 +257,11 @@ test('model check follows the Delegation card and tests unsaved settings', async
   assert.deepEqual(findAllNodes(table, node => node.scope === 'col').map(textOf),
     ['Check', 'Model', 'Model response', 'Auto Level judgement', 'Avg. latency'])
   const [firstRow, secondRow] = findNode(table, node => node.tag === 'tbody').children
-  assert.deepEqual(firstRow.children.slice(0, 3).map(textOf), ['Main model (DSH default)', 'p / a', 'Passedhigh'])
-  assert.match(textOf(firstRow.children[3]), /Failed.*p \/ judge.*valid effort/)
+  assert.deepEqual(firstRow.children.slice(0, 3).map(textOf), ['Main model (DSH default)', 'Provider:pModel:a', 'Passedhigh'])
+  assert.match(textOf(firstRow.children[3]), /Failed.*Provider:pModel:judge.*valid effort/)
   assert.equal(textOf(firstRow.children[4]), '1,250 ms2 sample(s)')
   assert.equal(textOf(secondRow.children[4]), '—')
+  assert.ok(findAllNodes(table, node => node.scope === 'row').map(textOf).includes('Explorer · Fallback 1'))
   assert.equal(host.page().modelCheck.report.rows[0].judge.code, 'invalidJudgement')
   assert.equal(host.page().dirty, true)
   assert.deepEqual(host.writes, [])
@@ -374,15 +384,17 @@ test('settings describe delegation choices in both languages without changing co
 test('delegation guide follows the chosen strategy and explains which entry points the switches affect', t => {
   const host = fixture(t)
   const visible = language => readingView(host.render(language))
-  assert.match(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
+  const guide = language => textOf(findNode(host.render(language), node => node.tag === 'details' && textOf(node.children[0]) === (language === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
+  assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
+  assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(visible('zh'), /主会话.*隐藏.*原生.*不强制/)
-  assert.match(visible('zh'), /独立子任务.*并行/)
+  assert.match(guide('zh'), /独立子任务.*并行/)
   assert.match(host.find('button', '专家优先')['aria-description'], /subagent.*workflow/)
   assert.match(visible('en'), /main session.*hide.*native.*does not force/i)
   host.change('Strategy', 'conservative')
-  assert.match(visible('en'), /low-difficulty.*parent context/)
+  assert.match(guide('en'), /low-difficulty.*parent context/)
   host.change('Strategy', 'aggressive')
-  assert.match(visible('en'), /delegate clear tasks in parallel/i)
+  assert.match(guide('en'), /delegate clear tasks in parallel/i)
   host.click('Prefer specialists')
   assert.match(visible('en'), /native.*alongside.*orchestrator/i)
   assert.match(visible('zh'), /原生.*与.*orchestrator.*并存/)
@@ -416,12 +428,15 @@ test('settings show one contextual hint on hover or keyboard focus and release E
   const root = render()
   const help = () => textOf(host.find('aside'))
   const idle = help()
+  assert.equal(host.find('aside').hidden, true, 'the idle hint does not reserve footer space')
+  assert.match(textOf(findNode(root, node => hasClass(node, 'settings-help-access'))), /Hover.*Tab/)
   assert.match(idle, /Hover.*Tab/)
   const control = host.find('button', 'Enable delegation')
   const target = { closest: () => target, getAttribute: key => control[key], matches: selector => selector === ':focus-visible' }
   root.onPointerOver({ target })
   render()
   assert.equal(help(), control['aria-description'])
+  assert.equal(host.find('aside').hidden, false)
   const escape = () => window.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' }))
   escape()
   const cleared = render()
@@ -449,7 +464,8 @@ test('settings explain main effort, judge scope and failure choices; session con
   const help = name => field(name)['aria-description']
   host.render()
   assert.match(help('Main model effort'), /host.*default.*Dynamic Auto.*native auto/i)
-  assert.match(host.find('summary')['aria-description'], /Dynamic Auto/)
+  const summary = () => findNode(host.render(), node => hasClass(node, 'auto-settings')).children[0]
+  assert.match(summary()['aria-description'], /Dynamic Auto/)
   assert.match(help('Decision method'), /local.*once.*task/i)
   assert.match(help('Timeout (ms)'), /local rules/i)
   field('Main model effort').onFocus()
@@ -466,10 +482,10 @@ test('settings explain main effort, judge scope and failure choices; session con
   assert.match(help('Provider'), /judge/i)
   assert.match(help('Model'), /judge/i)
   assert.match(help('If judging fails'), /local.*default/i)
-  host.render('zh')
+  const zhAutoView = host.render('zh')
   assert.match(help('判断方式'), /本地.*最多.*一次/)
   assert.match(help('判断超时（毫秒）'), /不.*任务/)
-  assert.match(host.find('summary')['aria-description'], /只.*强度.*不.*任务模型/)
+  assert.match(findNode(zhAutoView, node => hasClass(node, 'auto-settings')).children[0]['aria-description'], /只.*强度.*不.*任务模型/)
   host.menu('S')
   host.requests[0].reply({ enabled: true, mainEffort: 'dynamic' })
   await setImmediate()
@@ -489,8 +505,7 @@ test('Auto helps users choose local rules or a judge and separates selection cal
     ['zh', /脱敏.*200.*便签/, /5000.*超时.*跳过.*本地.*默认/, /短追问.*跳过.*便签.*选档/],
     ['en', /redacted.*200.*card/i, /5000.*timeout.*skipped.*local.*default/i, /follow-ups.*skip.*card.*effort/i],
   ]) {
-    host.render(lang)
-    const content = textOf(host.find('details'))
+    const content = textOf(findNode(host.render(lang), node => hasClass(node, 'auto-settings')))
     assert.match(content, summary)
     assert.match(content, timeout)
     assert.match(content, skip)
@@ -710,8 +725,10 @@ test('settings explain role model priorities and Fixer test ownership in both la
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
-    assert.match(visible, lead)
-    for (const pattern of roles) assert.match(visible, pattern)
+    const guide = textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === (lang === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
+    assert.doesNotMatch(visible, lead)
+    assert.match(guide, lead)
+    for (const pattern of roles) assert.match(guide, pattern)
     assert.match(visible, lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
     assert.match(visible, lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
     host.expand(3)
@@ -731,7 +748,7 @@ test('council explains the request before opening, then separates seating, outco
       /one.*not.*consensus.*no.*fail/i, /independent synthesizer.*main model/i],
   ]) {
     const root = host.render(lang)
-    const council = host.find('details', null, 1)
+    const council = findNode(root, node => hasClass(node, 'council-settings'))
     assert.match(readingView(root), intro)
     assert.ok(!readingView(root).includes('slim_council'), 'implementation details stay in the disclosure')
     assert.match(council.children[0]['aria-description'], request)
@@ -746,7 +763,7 @@ test('council explains the request before opening, then separates seating, outco
 test('council clarifies independent permissions, startup failures and which settings are fixed per meeting', t => {
   const host = fixture(t)
   host.render()
-  const report = language => { host.render(language); return textOf(host.find('details', null, 1)) }
+  const report = language => textOf(findNode(host.render(language), node => hasClass(node, 'council-settings')))
   const zh = report('zh')
   assert.doesNotMatch(zh, /须同时开启总开关|默认使用全部已启用席位|等待超时、有席位未启动/)
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
@@ -1186,7 +1203,7 @@ test('main synthesis can choose its own effort and keeps hidden independent data
 test('inherited models offer real manual levels for each role, seat and synthesizer; fixed routes narrow the list', async t => {
   const host = fixture(t)
   host.render()
-  host.find('details', null, 1).onToggle({ currentTarget: { open: true } })
+  findNode(host.render(), node => hasClass(node, 'council-settings')).onToggle({ currentTarget: { open: true } })
   await setImmediate()
   assert.equal(host.calls, 1)
   const choices = id => host.find('select', `${id} · Reasoning effort`).children.map(o => o.value)

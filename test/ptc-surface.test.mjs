@@ -4,6 +4,9 @@
 // Names, registration flags, raw registrations behind opaque wrappers and
 // permission/approval state are never treated as ownership proof.
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import {
   classifyToolOwnership,
@@ -383,6 +386,35 @@ test('opaque PTC wrappers stay unknown and never use raw registrations as SDK pr
       get: name => (name === 'tools' ? opaque.tools : undefined),
     },
   }), true)
+})
+
+test('official run_code verifies a Super Code-style wrapper without accepting filtered or stale bindings', { skip: !process.env.DSH_HOST_ROOT }, async () => {
+  const requireHost = createRequire(resolve(process.env.DSH_HOST_ROOT, 'package.json'))
+  const hostImport = name => import(pathToFileURL(requireHost.resolve(name)))
+  const [{ PtcToolRegistry }, { defineTool }] = await Promise.all([
+    hostImport('@deepseek-ai/dsh-tool-registry-ptc'), hostImport('@deepseek-ai/dsh-tools'),
+  ])
+  const program = new PtcToolRegistry({ on() {}, effect() {} }, { name: 'run_code' })
+  const def = () => defineTool({ name: ORCHESTRATOR, description: 'Test delegation', parameters: {},
+    output: { schema: { type: 'json' } }, async execute() { throw new Error('verification must not execute the binding') } })
+  const owned = def(), foreign = def()
+  let selected = owned, raw = owned
+  // As in Super Code, the visible wrapper delegates to the official program
+  // and sees filtered definitions, while raw registrations may still list ours.
+  program.include({ get: name => name === ORCHESTRATOR ? selected : undefined, getAll: () => selected ? [selected] : [] })
+  const root = { get: program.get.bind(program), getAll: program.getAll.bind(program) }
+  const agent = { session: { id: 'wrapped' } }
+  const tools = { ...root, selectBaseRoot: () => root, registrations: { get: () => raw } }
+  const step = stepFor(agent, root.getAll())
+  const proof = (toolStep = step) => classifyToolOwnership({ tools, agent, name: ORCHESTRATOR, owned, registered: true, toolStep })
+  assert.equal(proof().state, 'own')
+  assert.equal(proof().source, 'ptc-wrapper-step')
+  assert.equal(program.bindings(agent, step)[0], owned)
+  selected = undefined
+  assert.equal(proof().stale, true)
+  assert.equal(proof(stepFor(agent, root.getAll())).state, 'missing')
+  selected = raw = foreign
+  assert.equal(proof(stepFor(agent, root.getAll())).state, 'conflict')
 })
 
 test('captured PTC steps use pinned bindings and compare them with the live surface', () => {

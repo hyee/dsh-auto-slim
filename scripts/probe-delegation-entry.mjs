@@ -458,6 +458,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   let offPtcBind
   let ptcScope
   let ptcRegistry
+  let usePtcWrapper = false
   let ptcRootLift
   let ptcKey
   let pluginEntry
@@ -595,8 +596,20 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       inject: ['tools', 'systemPrompt', 'ptcRuntime'],
       apply(scopedBase) {
         ptcScope = createScope(scopedBase, ptcKey)
-        ptcRegistry = new PtcToolRegistry(ptcScope.ctx, { name: 'run_code', host: 'bound' })
-        ptcRootLift = ptcRegistry.mountRoot()
+        const owner = ptcScope.ctx
+        ptcRegistry = new PtcToolRegistry(owner, { name: 'run_code', host: 'bound' })
+        const wrapper = {
+          register: ptcRegistry.register.bind(ptcRegistry), include: ptcRegistry.include.bind(ptcRegistry),
+          get: ptcRegistry.get.bind(ptcRegistry), getAll: ptcRegistry.getAll.bind(ptcRegistry),
+          get bindings() { return usePtcWrapper ? undefined : ptcRegistry.bindings.bind(ptcRegistry) },
+        }
+        ptcRootLift = owner.effect(function* () {
+          yield owner.tools.setRoot(wrapper)
+          yield owner.systemPrompt.section({ name: 'tools:ptc-only', order: owner.systemPrompt.getSectionOrder('PTC_ONLY'),
+            interpolate: false, text: ({ toolStep }) => ptcRegistry.declaredBy(toolStep) ? '`run_code` is the only directly callable tool.' : '' })
+          yield owner.systemPrompt.section({ name: 'tools:sdk', order: owner.systemPrompt.getSectionOrder('TOOLS_SDK'),
+            interpolate: false, text: ({ toolStep }) => ptcRegistry.declaredBy(toolStep) ? ptcRegistry.renderSdk(toolStep) : '' })
+        })
       },
     })
     expect(ptcRegistry !== undefined && ptcScope !== undefined, 'official PTC root scope was not created')
@@ -767,6 +780,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     // ── 2. Official PTC normal explicit spawn ──────────────────────────
     await scenario('ptc-normal', async (details) => {
       const sessionId = 'de-entry-ptc-normal-' + id
+      usePtcWrapper = true // Real run_code behind the same get/getAll-only shape as Super Code.
       plannedPtc.add(sessionId)
       const handle = await createAgent(sessionId, 'ptc-normal')
       const parent = handle.agent
@@ -822,6 +836,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         checkEnteredCall(sessionId, innerId, outerCallId, 'ptc-inner', evIndex, startIndex)
         const records = evidenceFor(sessionId, innerId, evIndex)
         const sessionEvidence = observed.evidence.slice(evIndex).filter(record => record.sessionId === sessionId || record.sessionId === undefined)
+        expect(sessionEvidence.some(record => record.type === 'entry.surface' && record.layer === 'ptc-inner' && record.state === 'own'),
+          'ptc normal: wrapper failed to verify the official run_code binding')
         const observation = evidenceOfType(sessionEvidence, 'entry.observation', { rootCallId: outerCallId })
         expectCount(observation, 1, 'ptc normal entry.observation')
         if (observation[0] !== undefined) {
@@ -849,6 +865,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(unexpectedChildCalls.length === 0, 'ptc normal unexpected child calls: ' + JSON.stringify(unexpectedChildCalls))
         if (h.records.length < 2) failures.push('ptc normal: parent model did not continue after outer result')
       } finally {
+        usePtcWrapper = false
         await disposeHandle(handles.find(entry => entry.handle === handle))
       }
     })
