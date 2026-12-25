@@ -724,10 +724,11 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
     rootCallId: 'root-call-1',
     background: true,
     backgroundWaitMs: DEFAULT_BACKGROUND_WAIT_MS,
+    requireConfirmedStart: true,
   })
   assert.deepEqual(
     Object.keys(h.dispatcherCalls[0].call).sort(),
-    ['background', 'backgroundWaitMs', 'callId', 'rootCallId'],
+    ['background', 'backgroundWaitMs', 'callId', 'requireConfirmedStart', 'rootCallId'],
   )
   assert.deepEqual(returned, result)
 
@@ -896,8 +897,7 @@ test('waitMode background forwards zero-wait confirmed-start metadata only for v
     })
   }
 
-  // Omitting waitMode keeps the legacy default wait and never invents the
-  // explicit-confirmation flag.
+  // Both wait modes gate their receipt on real start evidence.
   const omitted = { role: 'fixer', prompt: 'Spawn default.', intent: 'spawn' }
   await tool.execute(omitted, {
     agent: root.agent,
@@ -910,8 +910,8 @@ test('waitMode background forwards zero-wait confirmed-start metadata only for v
     rootCallId: 'root-wait',
     background: true,
     backgroundWaitMs: DEFAULT_BACKGROUND_WAIT_MS,
+    requireConfirmedStart: true,
   })
-  assert.equal(Object.hasOwn(h.dispatcherCalls.at(-1).call, 'requireConfirmedStart'), false)
   assert.equal(DEFAULT_BACKGROUND_WAIT_MS, 10000)
   assert.equal(h.dispatcherCalls.reduce((count, entry) => count + (Object.hasOwn(entry.call, 'background') ? 1 : 0), 0), 3)
 })
@@ -2195,9 +2195,7 @@ test('child communication contexts and pending listeners dispose on scope teardo
   })
   h.emit('agent/created', { agent: child.agent })
   assert.equal(h.activeContexts(child).length, 1)
-  const childEffect = child.state.effects.find(entry => entry.active)
-  assert.ok(childEffect)
-  childEffect.cleanup()
+  for (const effect of child.state.effects.filter(entry => entry.active)) effect.cleanup()
   assert.equal(h.activeContexts(child).length, 0)
   assert.equal(child.state.contextDisposals, 1)
   assert.equal(h.activeContexts(root).length, 2, 'other scopes keep their own contexts')
@@ -2209,9 +2207,7 @@ test('child communication contexts and pending listeners dispose on scope teardo
   const pending = h.addAgent({ id: 'child-pending-scope', parentId: 'root-1' })
   h.emit('agent/created', { agent: pending.agent })
   assert.equal(h.listenerCount(), listenersBefore + 1)
-  const pendingEffect = pending.state.effects.find(entry => entry.active)
-  assert.ok(pendingEffect)
-  pendingEffect.cleanup()
+  for (const effect of pending.state.effects.filter(entry => entry.active)) effect.cleanup()
   assert.equal(h.listenerCount(), listenersBefore)
   h.setSubagentNames(pending.agent, { self: 'explorer-scope', parent: 'lead' })
   h.emit('subagent/start', { id: 'child-pending-scope', parentSessionId: 'root-1', runId: 'run-after-scope' })
@@ -2225,11 +2221,13 @@ test('child communication contexts and pending listeners dispose on scope teardo
   })
   h.emit('agent/created', { agent: mountedChild.agent })
   assert.equal(h.activeContexts(mountedChild).length, 1)
+  assert.ok(h.activeTools(mountedChild).some(entry => entry.tool.name === 'report_to_parent'))
   lookupTable.set('child-pending-unmount', childRecord('root-1', 'librarian'))
   const pendingUnmount = h.addAgent({ id: 'child-pending-unmount', parentId: 'root-1' })
   h.emit('agent/created', { agent: pendingUnmount.agent })
   h.dispose()
   assert.equal(h.activeContexts(mountedChild).length, 0)
+  assert.equal(h.activeTools(mountedChild).some(entry => entry.tool.name === 'report_to_parent'), false)
   assert.equal(h.activeContexts(root).length, 0)
   assert.equal(h.listenerCount(), 0)
   assert.doesNotThrow(() => h.dispose())
@@ -4081,7 +4079,11 @@ test('PTC council publishes one owned job and survives the outer call ending', a
   outer.abort()
   assert.equal(runSignal.aborted, false)
   const next = { ...exec, signal: new AbortController().signal }
-  assert.deepEqual(await tool.execute({ question: 'do not duplicate' }, next), { status: 'running', jobId: 'council-job' })
+  const duplicate = await tool.execute({ question: 'do not duplicate' }, next)
+  assert.equal(duplicate.status, 'running')
+  assert.equal(duplicate.jobId, 'council-job')
+  assert.equal(duplicate.alreadyRunning, true)
+  assert.match(duplicate.message, /No new question/)
   assert.equal(calls, 1)
   release({ status: 'completed', mode: 'independent', text: 'verified result', seats: [{ text: 'internal-seat-text' }] })
   const result = await hooks.done

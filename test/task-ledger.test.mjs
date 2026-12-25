@@ -2328,14 +2328,14 @@ test('retention coalesces bounded retries with backoff without leaking storage e
     timers.fireOne()
     await new Promise(resolve => setImmediate(resolve))
   }
-  assert.deepEqual(timers.delays(), [])
+  assert.deepEqual(timers.delays(), [60_000])
   assert.deepEqual(storage.control.deleteCalls, Array(4).fill('stalled-old'))
   assert.equal(ledger.failed, false)
   const stats = ledger.getRetentionStats()
   assert.equal(Object.isFrozen(stats), true)
   assert.deepEqual(stats, {
     queuedCompletions: 3, excessCompletions: 2, pendingJudgements: 0, recoveredPendingJudgements: 0,
-    deleteAttempts: 4, deleteFailures: 4, retryScheduled: false, stalledReason: 'retry-exhausted',
+    deleteAttempts: 4, deleteFailures: 4, retryScheduled: true, stalledReason: 'retry-exhausted',
   })
   const stalls = events.filter(event => event.type.startsWith('ledger.retention.'))
   assert.equal(stalls.length, 1)
@@ -2343,6 +2343,11 @@ test('retention coalesces bounded retries with backoff without leaking storage e
   storage.control.failDeleteWith = null
   assert.deepEqual(await ledger.beginAttempt({ taskId: 'stalled-unrelated' }), { ok: true, attemptId: 'a1' })
   assert.deepEqual(storage.control.deleteCalls, Array(4).fill('stalled-old'), 'primary calls must not reset an exhausted budget')
+  assert.deepEqual(timers.delays(), [60_000])
+  timers.fireOne()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(ledger.getRetentionStats().excessCompletions, 0)
+  assert.equal(ledger.getRetentionStats().stalledReason, null)
   assert.deepEqual(timers.delays(), [])
 })
 

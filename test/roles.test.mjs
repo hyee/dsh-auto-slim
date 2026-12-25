@@ -433,6 +433,13 @@ test('routingPrompt contributes nothing when disabled or no role is enabled', ()
   assert.equal(prompt.includes('`explorer`'), false)
 })
 
+test('roleRoutes keeps temperature-distinct fallbacks and deduplicates exact repeats', () => {
+  const model = { provider: 'p', model: 'm', temperature: 0.2 }
+  const fallback = { ...model, temperature: 0.7, effort: 'default' }
+  const routes = roleRoutes(configFor('explorer', { model, fallbacks: [fallback, fallback] }), 'explorer', PARENT)
+  assert.deepEqual(routes.map(route => route.temperature), [0.2, 0.7])
+})
+
 test('roleRoutes resolves inherited and fixed primary routes with raw effort policy', () => {
   assert.deepEqual(
     roleRoutes(configFor('explorer', { model: 'inherit', effort: 'default' }), 'explorer', PARENT),

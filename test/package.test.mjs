@@ -1408,6 +1408,7 @@ test('scripts wire unit tests, regression/perf selections and the gated host che
   assert.match(scripts.check, /(?:npm test|node --test)/)
   assert.match(scripts.check, /(?:run-host-test\.mjs|test:host)/)
   assert.match(scripts.check, /&&/)
+  assert.match(scripts['check:release'], /run-host-test\.mjs --require-host/)
 })
 
 test('host gate skips explicitly when neither --host nor DSH_HOST_ROOT is configured', () => {

@@ -143,6 +143,18 @@ test('creates one lazy same-ctx config store, invalidates it, and disposes it wi
   assert.equal(entry.getConfigStore(host.ctx), undefined)
 })
 
+test('partial listener registration failure rolls back the same context for retry', () => {
+  const host = createHost()
+  const on = host.ctx.on
+  host.ctx.on = (name, listener) => { if (name === 'session/event') throw new Error('registration failure'); return on(name, listener) }
+  assert.throws(() => entry.apply(host.ctx), /registration failure/)
+  assert.equal(host.listenerCount(), 0)
+  assert.equal(entry.getConfigStore(host.ctx), undefined)
+  host.ctx.on = on
+  entry.apply(host.ctx)()
+  assert.equal(host.listenerCount(), 0)
+})
+
 test('model/selection notification cancels an in-flight route despite evidence failure and ABA', async () => {
   const host = createHost({ failEvidence: true })
   const dispose = entry.apply(host.ctx, {})

@@ -204,6 +204,18 @@ test('unpatterned messages with question or failure hints fall back to the model
   assert.equal(localEffort('please handle it'), 'low')
 })
 
+test('summary removes quoted multi-word secrets and named connection strings', () => {
+  const summary = summarizeTask([
+    'Review the retry path.',
+    'Service password="synthetic words here".',
+    'APP_DATABASE_URL=postgres://user:synthetic@local/db',
+    'Use redis://synthetic@local/cache for the probe.',
+    'Authorization: Bearer syntheticheader123',
+  ].join('\n'))
+  assert.match(summary, /Review the retry path/)
+  assert.doesNotMatch(summary, /synthetic|words here|postgres|redis|Authorization/)
+})
+
 test('summarizeTask keeps several clean prose sentences and strips unsafe material', () => {
   const secret = 'sk-summary-multi-secret-1234567890'
   const task = [

@@ -452,7 +452,7 @@ Aggressive gating exists only while the plugin is enabled, `orchestrator` is reg
 
 Only an `orchestrator` result with `status === 'completed'` or `'accepted'` sets `delegationUsed`. That means an `accepted` background receipt unlocks self-work for the rest of the turn even if the child later fails. The gate is a turn-level delegation-before-self-work rule, **not** a persistent proof that every task was delegated or completed.
 
-On a confirmed PTC-only root, outer `run_code` is allowed through so the program can call `tools.orchestrator`, and inner bindings re-enter guards by their real names. Ordinary root self-work is not blocked by the aggressive policy when its delegation entry is missing, shadowed, stale, or unverified. A later verified step enforces delegate-first again; abstention never counts as successful delegation and never substitutes native delegation. Unexpected internal errors in this convenience gate abstain (fail open) rather than breaking tool execution.
+On a confirmed PTC-only root, outer `run_code` is allowed through so the program can call `tools.orchestrator`, and inner bindings re-enter guards by their real names. Capabilities supplied directly by the host program runtime remain governed by that runtime, not by this plugin’s workflow gate. Ordinary root self-work is not blocked by the aggressive policy when its delegation entry is missing, shadowed, stale, or unverified. A later verified step enforces delegate-first again; abstention never counts as successful delegation and never substitutes native delegation. Unexpected internal errors in this convenience gate abstain (fail open) rather than breaking tool execution.
 
 ### Declared scopes, runtime leases, and conflict notices
 
@@ -566,7 +566,7 @@ Council review is for explicit, high-stakes questions where independent perspect
 
 `/council` is **not** a registered slash command; it is a recognized text prefix. Runtime detection also accepts leading Chinese imperatives to start/convene/use/review with a council and leading English imperatives such as `start/convene/run ... council` or `parliament`. Normalized NFKC plain user text with `source.kind === 'user'` and no `source.form` is considered; questions about why council did not start or ordinary mentions do not match.
 
-When council is active and registered, a matching user turn sets `councilPending`. Before that flag clears, global ToolGuard denies every tool except `slim_council` (and, for a confirmed PTC-only root, outer `run_code` transport whose inner calls are still individually guarded). The lock lifts as soon as the real `slim_council` body is entered—regardless of whether the meeting later succeeds or fails. Thus seats can do their own workspace reading instead of waiting for main-model reconnaissance. As with aggressive gating, unexpected gate-internal errors abstain.
+When council is active and registered, a matching user turn sets `councilPending`. Before that flag clears, global ToolGuard denies every tool except `slim_council` (and, for a confirmed PTC-only root, outer `run_code` transport whose inner SDK tool calls are still individually guarded). This orders supported tool calls rather than imposing an execution sandbox. The lock lifts as soon as the real `slim_council` body is entered—regardless of whether the meeting later succeeds or fails. Thus seats can do their own workspace reading instead of waiting for main-model reconnaissance. As with aggressive gating, unexpected gate-internal errors abstain.
 
 ### Seats, models, and tool limits
 

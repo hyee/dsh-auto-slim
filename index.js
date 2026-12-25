@@ -39,11 +39,22 @@ export function apply(ctx, config) {
     if (record.event === 'model/selection') notifyModelSelection(record.sessionId)
     ctx.emit('auto-slim/evidence', record)
   }
-  const stopSubagents = watchSubagents(ctx, emit)
-  const stopRequests = watchRequests(ctx, emit)
-  return () => {
-    stopRequests()
-    stopSubagents()
-    store.dispose()
+  let stopSubagents, stopRequests, disposed = false
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    const errors = []
+    for (const stop of [stopRequests, stopSubagents, () => store.dispose()]) {
+      try { stop?.() } catch (error) { errors.push(error) }
+    }
+    if (errors.length) throw errors[0]
   }
+  try {
+    stopSubagents = watchSubagents(ctx, emit)
+    stopRequests = watchRequests(ctx, emit)
+  } catch (error) {
+    try { dispose() } catch { /* Preserve the registration failure. */ }
+    throw error
+  }
+  return dispose
 }

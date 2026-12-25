@@ -28,7 +28,8 @@
     "test:host:migration": "node scripts/probe-ledger-migration.mjs",
     "test:regression": "node --test test/select-route.test.mjs test/config-snapshot.test.mjs test/config-store.test.mjs test/entry.test.mjs test/subagent-events.test.mjs",
     "test:perf": "node --test test/config-snapshot.test.mjs test/config-store.test.mjs test/normalize-config.test.mjs",
-    "check": "node scripts/build-client.mjs --check && node --test test/*.test.mjs && node scripts/run-host-test.mjs"
+    "check": "node scripts/build-client.mjs --check && node --test test/*.test.mjs && node scripts/run-host-test.mjs",
+    "check:release": "node scripts/build-client.mjs --check && node --test test/*.test.mjs && node scripts/run-host-test.mjs --require-host"
   },
   "dsh": {
     "bundle": {

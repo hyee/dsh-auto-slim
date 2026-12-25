@@ -98,6 +98,16 @@ test('local rules and models without declared efforts do not send judge calls', 
   }
 })
 
+test('a reasoning-only stream at the token cap is inconclusive, not unavailable', async () => {
+  const { ctx, handle } = fixture()
+  ctx.llm.prepareCall = async config => ({ config, async *stream() {
+    assert.ok(config.maxTokens >= 1024)
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  } })
+  const result = await (await handle(request({ ...plan(), auto: null }))).json()
+  assert.deepEqual(result.rows[0].modelCheck, { status: 'skipped', code: 'outputBudget' })
+})
+
 test('reports invalid route, unsupported effort and provider stream failure separately', async () => {
   const { handle } = fixture({ finish: { kind: 'error', failure: { code: 'AUTH', message: 'private adapter error' } } })
   const input = { targets: [main, { id: 'fixer', route: route('missing'), effort: 'high' },

@@ -45,8 +45,8 @@ window.__ModuleLoader__.load({
       helpLocalCard: ['仅判断模型模式可编辑。使用本地规则时不维护便签，保留已保存的选择。', 'Select a judge model to edit this. Local rules keep your choice but do not update the card.'],
       taskCardNote: ['脱敏便签最多 120 字，仅存内存，重启清空。纯确认、闲聊、短追问和独立小问题会跳过便签更新，选档照常。', 'Redacted cards hold up to 120 characters in memory and clear on restart. Confirmations, casual chat, short follow-ups and small standalone questions skip card updates, not effort selection.'],
       cardCost: ['每次更新多一次判断调用，用量单列，不计入会话总量。', 'Each update adds one call, listed under judge calls and excluded from session totals.'],
-      helpJudge: ['跟随任务模型，或另选固定模型来判断强度。两者都不更换执行任务的模型。', 'Use the task model or a fixed judge to pick effort. Neither changes the model doing the task.'],
-      helpJudgeFixed: ['另选判断用的供应商和模型，可以与任务模型不同。', 'Choose a separate judge. Its provider and model can differ from the task’s.'],
+      helpJudge: ['跟随任务模型或选用固定判断模型。会发送尽力脱敏的摘要，仍可能含敏感文本；不替换任务模型。', 'Use the task model or a fixed judge. Best-effort-redacted summaries may still contain sensitive text. This does not replace the task model.'],
+      helpJudgeFixed: ['所选供应商会收到尽力脱敏的摘要；与任务供应商不同也会发送。敏感任务请用本地规则。', 'The selected provider receives best-effort-redacted summaries, even when it differs from the task provider. Use local rules for sensitive work.'],
       helpJudgeProvider: ['选择判断模型的供应商。更换供应商后需要重新选模型。', 'Choose a provider for the judge. After switching providers, select a model again.'],
       helpJudgeModel: ['选择只用于判断强度的模型，不会替换任务模型。', 'Choose the model that judges effort only. It does not replace the task model.'],
       helpTimeout: ['最多等待判断结果的时间（100 至 60000 毫秒），不限制任务执行时长。', 'Wait 100 to 60000 ms for a decision. This does not limit task execution time.'],
@@ -160,6 +160,7 @@ window.__ModuleLoader__.load({
       scope: ['仅当前会话', 'This session only'],
       sessionLoading: ['正在读取会话设置…', 'Loading session settings…'],
       sessionFailed: ['无法读取当前会话设置。', 'Could not load session settings.'],
+      sessionWriteUnconfirmed: ['保存结果未确认，请重新读取设置。', 'Save outcome unconfirmed. Reload session settings.'],
       toggleFailed: ['未能确认更改，请重试。', 'Could not confirm the change. Try again.'],
       effortRejected: ['当前模型不支持新选的强度，已保留原设置。', 'This model doesn’t support the new level. Your previous setting is unchanged.'],
       effortUnavailable: ['暂时无法验证此强度，已保留原设置。请稍后重试。', 'Could not verify this level. Your previous setting is unchanged. Try again later.'],
@@ -238,6 +239,8 @@ window.__ModuleLoader__.load({
       whyContinue: ['无法继续此任务', 'Cannot continue this task'], whyIdentity: ['任务与代理记录不符', 'Agent and task records do not match'],
       whyConfig: ['请检查委派设置', 'Check delegation settings'], whyDisabled: ['相关角色或议会未启用', 'Role or council disabled'],
       whyRequest: ['请求不符合要求', 'Invalid request'], whyScope: ['超出允许范围', 'Outside the allowed scope'],
+      whyAttemptLimit: ['已达到任务尝试上限', 'Task attempt limit reached'],
+      whyCouncilTimeout: ['超过议会最大等待时间', 'Council wait limit exceeded'],
       whyOffline: ['相关服务不可用', 'Service unavailable'], whyLimit: ['输入过长', 'Input too long'],
       whyEmpty: ['没有可用结果', 'No usable result'], whyPreflight: ['启动前检查未通过', 'Preflight check failed'],
       whyFailed: ['任务未能完成', 'Task could not be completed'], whySeat: ['席位未能完成任务', 'Seat could not finish its task'],
@@ -254,7 +257,7 @@ window.__ModuleLoader__.load({
       modelCheckTitle: ['模型可用性测试', 'Model availability check'],
       modelCheckStart: ['测试模型', 'Test models'], modelCheckCancel: ['取消测试', 'Cancel test'],
       modelCheckHelp: ['测试当前设置（包括未保存的改动）中的主模型、当前方案启用的专家与备选，以及启用的议会席位与合成器。不保存设置。', 'Checks the main model, enabled specialists and fallbacks in the active preset, and enabled council routes using the current settings, including unsaved edits. Does not save changes.'],
-      modelCheckCost: ['测试会向供应商发送最多两次简短的模型示例请求，可能产生用量。继承模型使用 DSH 默认模型，不使用任何会话内容或会话覆盖。', 'Sends up to two short model probes per configuration and may incur usage. Inherited routes use the DSH default model, not conversation content or session overrides.'],
+      modelCheckCost: ['每项配置最多两次模型可用性采样，启用模型选档时还可能额外测试判断模型。请求可能产生用量，不使用会话内容或会话覆盖。', 'Up to two availability probes per configuration, plus a judge probe when model-based tier selection is enabled. Requests may incur usage and do not use conversation content or overrides.'],
       modelCheckRunning: ['正在测试模型…', 'Testing models…'], modelCheckCancelled: ['测试已取消。', 'Test cancelled.'],
       modelCheckFailed: ['无法完成模型测试，请检查宿主连接后再试。', 'Could not complete the model test. Check the host connection and try again.'],
       modelCheckBusy: ['宿主正在执行另一项模型测试，请待其结束。', 'The host is already running a model test. Wait for it to finish.'],
@@ -277,6 +280,7 @@ window.__ModuleLoader__.load({
       modelCheck_selectionMismatch: ['宿主未采用指定的模型或档位', 'The host did not honor the requested model or effort'],
       modelCheck_requestFailed: ['请求失败，请检查凭据、额度或供应商连接', 'Request failed. Check credentials, quota, or the provider connection'],
       modelCheck_invalidReply: ['没有收到有效的模型文本响应', 'No usable model text was received'],
+      modelCheck_outputBudget: ['样本用完输出额度，未能判定是否可用', 'The sample exhausted its output budget; availability was not determined'],
       modelCheck_invalidJudgement: ['判断模型未返回有效档位（未使用回退）', 'The judge did not return a valid effort (no fallback used)'],
       modelCheck_incompleteConfiguration: ['供应商或模型未填完整', 'Provider or model selection is incomplete'],
       usage: ['Token 用量', 'Tokens'], usageTitle: ['会话 Token 用量', 'Session token usage'],
@@ -772,7 +776,7 @@ window.__ModuleLoader__.load({
     const checkedRoute = route => route === 'inherit' ? route : route?.provider && route?.model
       ? { provider: route.provider, model: route.model, ...(route.temperature == null ? {} : { temperature: route.temperature }) } : null
     const checkCodes = new Set(['localRules', 'noEffortLevels', 'defaultUnavailable', 'notRun', 'timeout', 'cancelled',
-      'modelUnavailable', 'effortUnsupported', 'selectionMismatch', 'requestFailed', 'invalidReply',
+      'modelUnavailable', 'effortUnsupported', 'selectionMismatch', 'requestFailed', 'invalidReply', 'outputBudget',
       'invalidJudgement', 'incompleteConfiguration'])
     function modelCheckPlan(config) {
       const targets = []
@@ -1417,6 +1421,7 @@ window.__ModuleLoader__.load({
     // Root menu and detail pane are separate mounts. Share only the session's
     // confirmed overrides and in-flight write; never submit a settings draft.
     const effortPane = 'auto-slim-effort'
+    const sessionRequestDeadlineMs = 15_000
     function sessionOptions(id, page) {
       const listeners = new Set()
       let state = {}, active, mounts = 0
@@ -1437,12 +1442,16 @@ window.__ModuleLoader__.load({
           }
         })
         let error = patch ? 'toggleFailed' : 'sessionFailed'
+        let timer, expired = false
         try {
-          const response = await fetch(`api/dsh-auto-slim/session?sessionId=${encodeURIComponent(id)}`, {
+          const incoming = fetch(`api/dsh-auto-slim/session?sessionId=${encodeURIComponent(id)}`, {
             signal: pending.signal, mode: 'same-origin', cache: 'no-store',
             ...patch ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) } : { method: 'GET' },
+          }).then(async response => ({ response, result: await response.json() }))
+          const deadline = new Promise((_, reject) => {
+            timer = setTimeout(() => { expired = true; pending.abort(); reject(new Error()) }, sessionRequestDeadlineMs)
           })
-          const result = await response.json()
+          const { response, result } = await Promise.race([incoming, deadline])
           if (!response.ok) {
             if (patch?.mainEffort && result?.error === 'unsupported_effort') error = 'effortRejected'
             if (patch?.mainEffort && result?.error === 'effort_unavailable') error = 'effortUnavailable'
@@ -1453,10 +1462,16 @@ window.__ModuleLoader__.load({
             (patch?.enabled !== undefined && enabled !== patch.enabled) || (patch?.mainEffort && mainEffort !== patch.mainEffort)) throw new Error()
           if (!pending.signal.aborted) publish({ epoch, value: { enabled, mainEffort, effortStatus } })
         } catch {
-          if (pending.signal.aborted) return
-          publish({ epoch, value: previous, error })
+          if (active !== pending || (pending.signal.aborted && !expired)) return
+          if (expired && patch) {
+            error = 'sessionWriteUnconfirmed'
+            publish({ epoch, error })
+          } else {
+            publish({ epoch, value: previous, error })
+          }
           if (mounts) return error
         } finally {
+          clearTimeout(timer)
           unsubscribe()
           if (active === pending) active = null
         }
@@ -1562,7 +1577,7 @@ window.__ModuleLoader__.load({
     }
     // Closed groups, not a pattern: even an apparently well-formed unknown error can carry private text.
     const reasons = new Map(Object.entries({
-      whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY',
+      whyCapacity: 'capacity-unavailable no-capacity CAPACITY_UNAVAILABLE COUNCIL_CAPACITY_BLOCKED NO_CAPACITY COUNCIL_JOBS_UNAVAILABLE',
       whyTimeout: 'ADMISSION_TIMEOUT COUNCIL_ADMISSION_TIMEOUT COUNCIL_WAIT_TIMEOUT',
       whyJudge: 'EFFORT_JUDGE_TIMEOUT',
       whyAborted: 'aborted cancelled CHILD_ABORTED COUNCIL_ABORTED DISPATCH_ABORTED EFFORT_ABORTED',
@@ -1584,6 +1599,8 @@ window.__ModuleLoader__.load({
       whyDisabled: 'COUNCIL_DISABLED ROLE_CONFIG_DISABLED ROLE_DISABLED',
       whyRequest: 'invalid invalid-activation invalid-selection INVALID_ACTIVATION INVALID_ARGUMENT INVALID_PARENT INVALID_SELECTION TASK_REQUEST_INVALID COUNCIL_INVALID_ARGUMENT COUNCIL_INVALID_PARENT INHERIT_CONTEXT_UNSUPPORTED',
       whyScope: 'SCOPE_CONFLICT SCOPE_ESCALATION TASK_GATED',
+      whyAttemptLimit: 'TASK_ATTEMPT_LIMIT attempt-limit',
+      whyCouncilTimeout: 'COUNCIL_WAIT_TIMEOUT',
       whyOffline: 'COUNCIL_DISPOSED COUNCIL_SERVICES_UNAVAILABLE DISPATCHER_DISPOSED SERVICES_UNAVAILABLE',
       whyLimit: 'INPUT_LIMIT COUNCIL_SYNTHESIS_INPUT_LIMIT',
       whyEmpty: 'COUNCIL_NO_VALID_OPINIONS COUNCIL_SYNTHESIS_EMPTY EMPTY_COMPLETION',

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
-import { AUXILIARY_USAGE_DOMAIN } from '../lib/usage-auxiliary.js'
+import { AUXILIARY_USAGE_DOMAIN, createAuxiliaryUsageStore } from '../lib/usage-auxiliary.js'
 import { createUsageTracker } from '../lib/usage.js'
 
 function context(facility) {
@@ -52,6 +52,7 @@ function mockStorage() {
             store.puts++
             store.data.set(key, structuredClone(schema.parse(value)))
           },
+          async delete(key) { return store.data.delete(key) },
           entries() { store.scans++; return store.data.entries() },
         }
       },
@@ -64,6 +65,26 @@ function mockStorage() {
 const summarize = report => report.auxiliaryCalls.byModel.map(row => [
   row.kind, row.label, row.calls, row.totalTokens, row.unreported, row.pending,
 ])
+
+test('auxiliary usage retries transient open and bounds failures and retained rows', async () => {
+  const storage = mockStorage()
+  const open = storage.open
+  let now = 1000, failures = 0
+  storage.open = spec => { if (++failures === 1) throw new Error('busy'); return open(spec) }
+  const options = { maxRecords: 2, now: () => now }
+  let aux = createAuxiliaryUsageStore(storage, options)
+  const put = (callId, model = callId) => aux.record(call({ callId, model, parsed: { kind: 'none' } }))
+  for (const id of ['f-1', 'f-2', 'f-3']) assert.equal(await put(id), false)
+  assert.equal((await aux.snapshot(['root'])).unreconciled, 2)
+  assert.equal(failures, 1)
+  now += 300
+  for (const id of ['record-1', 'record-2', 'record-3']) assert.equal(await put(id), true)
+  assert.equal(storage.data.size, 2)
+  await aux.close()
+  aux = createAuxiliaryUsageStore(storage, options)
+  assert.deepEqual((await aux.snapshot(['root'])).records.map(row => row.model), ['record-2', 'record-3'])
+  await aux.close()
+})
 
 test('typed calls reconcile by stable ID across reopens, isolated kinds and verified session roots', async () => {
   const storage = mockStorage()

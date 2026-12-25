@@ -416,6 +416,14 @@ test('inherit does not silently fall back on missing-model or capability-unknown
   assert.equal(broken.resolveCalls[0].config.reasoningEffort, 'high')
 })
 
+test('inherit uses the child default when the adapter silently drops the inherited effort', async () => {
+  const { parent } = createParent({ header: parentRoute(), current: { provider: P, model: M } })
+  const { llm, resolveCalls } = createLlm({ resolve(config) { return { provider: config.provider, model: config.model } } })
+  const result = await resolveEffort({ llm, route: routeOf(N, 'inherit'), parent })
+  assert.deepEqual(result.selection, { provider: P, model: N })
+  assert.deepEqual(resolveCalls.map(call => call.config.reasoningEffort), ['high', undefined])
+})
+
 test('inherit propagates a failure of the fallback child default', async () => {
   const { parent } = createParent({ header: parentRoute(), current: { provider: P, model: M } })
   const unsupported = Object.assign(new Error('inherited effort unsupported'), {

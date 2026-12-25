@@ -1491,6 +1491,22 @@ test('continuation refuses when the role route or effort no longer matches the c
   assert.equal(env.registry.calls.finish.length, 0)
 })
 
+test('continuation skips other-model routes before effort resolution and keeps a compatible fallback', async () => {
+  const env = environment({ config: makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'dynamic',
+      fallbacks: [{ provider: 'p', model: 'm1', effort: 'low' }] }),
+  }) })
+  seedEndedChild(env.registry, {
+    childId: 'child-compatible', role: 'explorer',
+    selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
+  })
+  const result = await env.dispatcher.execute(env.parent, { role: 'explorer', childId: 'child-compatible', prompt: 'increment' })
+  assert.equal(result.status, 'accepted')
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(env.host.starts.length, 0)
+  await env.dispatcher.dispose()
+})
+
 test('continuation reports CHILD_CONTINUATION_UNAVAILABLE when the host refuses and does not respawn', async () => {
   const env = environment({
     config: makeConfig({
@@ -2543,7 +2559,12 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
   expectScopeConflict(env.registry, ['src'], 'error continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
+  emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'not-a-terminal-reason' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), failedTaskId)
+  emitRun(env, 'subagent/start', { runId: 'parallel-run', childId })
   emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'error' })
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), failedTaskId)
+  emitRun(env, 'subagent/end', { runId: 'parallel-run', childId, stopReason: 'completed' })
   assert.deepEqual(
     env.registry.calls.finish.find(entry => entry.id === failedTaskId),
     { id: failedTaskId, status: 'failed' },

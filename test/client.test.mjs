@@ -461,6 +461,7 @@ test('settings explain main effort, judge scope and failure choices; session con
   host.change('Decision method', 'model')
   assert.match(help('Timeout (ms)'), /100.*60000.*not.*task/i)
   assert.match(help('Judge model'), /task model.*fixed/i)
+  assert.match(help('Judge model'), /best-effort.*sensitive/i)
   host.change('Judge model', 'fixed')
   assert.match(help('Provider'), /judge/i)
   assert.match(help('Model'), /judge/i)
@@ -1418,6 +1419,27 @@ test('session menu offers exact route levels, retries failed reads and preserves
   assert.equal(host.menu('A', true).value, 'dynamic')
   assert.match(host.failures.at(-1), /Could not confirm/)
   assert.equal(host.writes.length, 0)
+})
+
+test('a timed-out session save offers a read-only retry and ignores its late response', async t => {
+  const clock = fakeClock()
+  const host = fixture(t, defaultConfig(), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  host.menu('A')
+  host.requests[0].reply({ enabled: true, mainEffort: 'dynamic' })
+  await setImmediate()
+  const pending = host.menu('A').onClick()
+  clock.advance(15_000)
+  await pending
+  assert.equal(host.requests[1].init.signal.aborted, true)
+  host.menu('A')
+  const retry = host.click('Auto Slim · Save outcome unconfirmed. Reload session settings. Retry')
+  assert.equal(host.requests[2].init.method, 'GET')
+  host.requests[2].reply({ enabled: true, mainEffort: 'dynamic' })
+  await retry
+  host.requests[1].reply({ enabled: false, mainEffort: 'dynamic' })
+  await setImmediate()
+  assert.equal(host.menu('A')['aria-checked'], true)
+  assert.equal(host.requests.length, 3)
 })
 
 test('menu distinguishes an unavailable catalog from a model that does not support native auto', async t => {

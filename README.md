@@ -92,6 +92,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 ### 策略、范围与调用方式
 
 - `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册 `orchestrator` 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到 `orchestrator` 的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
+- **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。普通只读角色与议席按已启用工具名限制，假定宿主扩展正确提供对应能力；独立合成器另核验工具定义。
 - **新任务**：最少 `role` + 自包含 `prompt`，写任务建议给 `scope`；`description` 只是标签。未用可选参数省略，不传 `childId: ""`、`pipeline: []`，按返回的 `field`/`nextAction` 修正而非原样重发。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
 - **`childId` 继续工作**：
@@ -105,6 +106,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
   续派和 `append` 返回 `accepted` 仅表示已排队/受理。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新进度、不唤醒父模型。
 - **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
 - **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后补**一次** `subagent-settled` 结算通知。`waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样补一次。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**。普通首派容量满/未知分别报 `NO_CAPACITY`/`CAPACITY_UNAVAILABLE`，不排队、不先花判断预算。没有硬超时保证。
+- **热重载**：根会话会重新挂载工具；若宿主保留旧子会话，旧子仍保有原角色限制，插件撤回旧的 `report_to_parent`。新实例不能接管旧的归属，请用新的委派继续。
 - **进度显示**：`running` 需台账运行写入与真实 `subagent/start` 对应；活跃项约 1.8 秒刷新，安静但父会话运行时约 12 秒慢发现，页面隐藏暂停清空，读取失败不留过期“执行中”。进度只供观测，不作接管依据。
 
 ## 议会评审（Council）
@@ -142,11 +144,11 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 ### 判断模型、回退与预算
 
-- **判断模型**：`judgeModel: 'model'`（默认）跟随**当前目标任务候选**（主任务用主模型，专家候选用它自己的模型）；固定 `{ provider, model }` 只把脱敏摘要发到该供应商用于判断，不替换执行模型。
+- **判断模型**：`judgeModel: 'model'`（默认）跟随**当前目标任务候选**（主任务用主模型，专家候选用它自己的模型）；固定 `{ provider, model }` 将尽力脱敏的摘要发送到所选供应商，即使它不同于任务供应商；不替换执行模型。**脱敏不是保密保证**，敏感任务请使用本地规则并关闭模型便签。
 - **输入与调用**：剔除代码、URL、日志、堆栈、常见密钥/令牌后取最多 3 句、**≤200 字**摘要，附非文本计数与重新脱敏上下文；无安全正文则跳过判断，绝不发截断原文。请求无工具、`maxTokens: 256`、不带 `sessionId`，优先 `reasoningEffort: 'off'`（`UNSUPPORTED_REASONING_EFFORT` 时省略重试一次），超时 `auto.timeoutMs`（默认 **5000 ms**，100–60,000）。输出须精确或唯一大小写匹配声明档位且正常结束，否则失败。
 - **回退**：判断跳过/超时/请求或输出失败按 `auto.failure`——`'local'`（默认）走本地兼容回退，`'default'` 直接用模型默认。例外：判断给出目标未声明档位、或宿主最终拒绝所选动态档位时，即使 `'default'` 也先做一次本地兼容备选再回默认。短追问误选 `'off'` 且存在受支持的非 `'off'` 前档时保留前档。
 - **每逻辑任务一次判断预算**：按 `taskId` 去重（`revision` 仅作元数据），并发共享一次调用，结果（含失败）复用并对各候选目标复核支持性。主任务补充/重试、纠错续派共用任务 ID；议会各席和独立合成各有任务 ID；主模型合成复用主任务预算。
-- **持久账本不重发**：调用前先写 `pending`，重启后仍为 `pending` 的返回 `judge-pending` 并走回退，永不自动补判（无 TTL）。默认最多保留 2,048 条无 pending 完成记录，清理最旧项（非无限去重）。只有完全没有 `storageDomain` 才用内存账本；存储存在但故障/损坏/待迁移时拒绝判断和调度（fail closed）。
+- **持久账本不重发**：调用前先写 `pending`，重启后仍为 `pending` 的返回 `judge-pending` 并走回退，永不自动补判（无 TTL）。默认最多保留 2,048 条无 pending 完成记录，清理最旧项（非无限去重）；短时故障重试耗尽后，每分钟恢复探测一次。只有完全没有 `storageDomain` 才用内存账本；存储存在但故障/损坏/待迁移时拒绝判断和调度（fail closed）。
 
 ### 主会话手动优先与任务便签
 
@@ -191,7 +193,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 | 判断模型调用 | `auto-judge` 已记录调用总数（已上报+未上报+待确认），不是任务数 |
 
   “最终档位”只统计实际请求的显式档位或 `model-default`（统一显示模型默认，不猜适配器默认的具体值）/未确认；不一致记 `selection-mismatch`。回退原因按任务数计；最近请求显示最近 12 条（不含提示词与 ID），超容量上限会提示截断。
-- **Auto Token 开销**：`选档判断`（`auto-judge`）与 `任务便签`（`task-card`）两卡，**只记真正开始的流**（预检跳过不计），按稳定 `callId` 在 `dsh_auto_slim_aux_usage` 逐记录去重（键哈希、不存便签文本），状态从 `pending` 单调升级，冲突重放不覆盖并告警。
+- **Auto Token 开销**：`选档判断`（`auto-judge`）与 `任务便签`（`task-card`）两卡，**只记真正开始的流**（预检跳过不计），按稳定 `callId` 在 `dsh_auto_slim_aux_usage` 逐记录去重（键哈希、不存便签文本），状态从 `pending` 单调升级，冲突重放不覆盖并告警。仅保留最近 4,096 条辅助调用记录，所示开销不是终身累计。
   - 卡片 Token 只汇总已上报；`已记录调用` = 已上报 + 未上报（含非法）+ 待确认 `pending`。它们**不进会话总量或任何会话/议会分组**；算总消耗要把会话总量与 Auto 开销一起核对并留意缺口。旧未分型回调只在兼容表单列。
   - 无 `storageDomain` 用有界内存（4,096 条）并注明；持久域打不开、状态不可信或读取校验失败时标为不可用并警告，单次写入失败或冲突重放则计入未对账并告警，绝不拿部分内存冒充全量；启用记账前的历史标为不可追溯（不当零、不猜补）。
 
@@ -234,9 +236,10 @@ npm run test:perf                         # 配置读取/失效语义，不是�
 npm run test:host -- --require-host --host F:/dsh
 npm run test:host:migration -- --host F:/dsh
 npm run check
+DSH_HOST_ROOT=F:/dsh npm run check:release
 ```
 
-- **正式验收/CI 必须加 `--require-host`**：不加时若无宿主，`test:host` 打印 `SKIP` 且退出 0，`npm run check` 也会带 SKIP 通过。`--host` 优先于 `DSH_HOST_ROOT`；`--keep` 保留隔离临时 profile 供排查（勿上传发布）。
+- **正式验收/CI 运行 `npm run check:release`**（自带 `--require-host`）：不加时若无宿主，`test:host` 打印 `SKIP` 且退出 0，`npm run check` 也会带 SKIP 通过。`--host` 优先于 `DSH_HOST_ROOT`；`--keep` 保留隔离临时 profile 供排查（勿上传发布）。
 - 宿主烟测使用临时 profile 和本地内存模型，不调外部模型、不碰运行中的 `4080`；覆盖真实加载、PTC 工具面、原生/PTC 入口诊断、文件冲突拒写、路由和跨重启账本。迁移探针独立验证旧格式拒绝、离线迁移、重启零补判和回滚恢复。浏览器探针仅手动授权运行。
 - **本次实测**（当前工作区基于 `638686c` 加文档与打包清单改动，宿主 `F:/dsh` 为 `0.3.0-rc.4`）：`--check` 通过；`npm test` 未设宿主根为 **999 过 / 1 跳过 / 0 败**，设 `DSH_HOST_ROOT=F:/dsh` 为 **1000/1000 通过、0 跳过**；严格 `test:host` 与 `test:host:migration` 均 **PASS（退出 0）**。这不代表运行中的 `4080` 已加载本工作区版本。
 

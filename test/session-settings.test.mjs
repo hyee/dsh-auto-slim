@@ -441,7 +441,7 @@ test('registers one owner-only GET/POST route and reads and writes one session',
   assert.equal(route.path, SESSION_API_PATH)
   assert.equal(SESSION_API_PATH, '/api/dsh-auto-slim/session')
   assert.deepEqual(route.methods, ['GET', 'POST'])
-  assert.equal(route.requestBody, 'buffered')
+  assert.equal(route.requestBody, 'streaming')
   assert.equal(typeof route.fetch, 'function')
   assert.equal(base.calls.current, 0)
   const handle = route.fetch
@@ -1115,6 +1115,48 @@ test('a manual takeover during table.put discards the stale durable write and ke
   await restarted.disposeSessions()
 })
 
+test('rejected first durable write never becomes the confirmed session view', async () => {
+  for (const failRepair of [false, true]) {
+    const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+    const first = deferred(), releaseFirst = deferred(), repair = deferred(), releaseRepair = deferred()
+    let calls = 0
+    const storage = createStorageFacility({ async beforePut() {
+      if (++calls === 1) { first.resolve(); await releaseFirst.promise; return }
+      if (calls !== 2) return
+      repair.resolve(); await releaseRepair.promise
+      if (failRepair) throw new Error('repair unavailable')
+    } })
+    const settings = createSessionSettings(base, { storageDomain: storage.facility })
+    await settings.ready()
+    const pending = settings.setSessionPersisted('cold', { enabled: false })
+    await first.promise
+    const newer = settings.beginSessionWrite('cold')
+    settings.releaseSessionWrite('cold', newer)
+    releaseFirst.resolve()
+    await repair.promise
+    const during = settings.effectiveConfig('cold').enabled
+    releaseRepair.resolve()
+    const response = await pending
+    const after = settings.effectiveConfig('cold').enabled
+    await settings.disposeSessions()
+    assert.equal(storage.records.get('cold').enabled, failRepair ? false : undefined)
+    assert.deepEqual([during, response.enabled, after], [true, true, true])
+  }
+})
+
+test('first durable setting notifies subscribers exactly once', async () => {
+  const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
+  const storage = createStorageFacility()
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  const changes = []
+  settings.subscribeSession((id, view, patch) => changes.push({ id, view, patch }))
+  await settings.setSessionPersisted('cold', { enabled: false })
+  await settings.setSessionPersisted('cold', { enabled: false })
+  await settings.disposeSessions()
+  assert.deepEqual(changes, [{ id: 'cold', view: { enabled: false, mainEffort: 'dynamic' }, patch: { enabled: false } }])
+})
+
 test('a newer POST during table.put wins over the stale durable write and reports 409', async () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'high' })
   const entered = deferred()
@@ -1199,6 +1241,55 @@ test('missing or failed storage falls back to process-local session settings wit
     enabled: false, mainEffort: 'dynamic',
   })
   await fallback.disposeSessions()
+})
+
+test('session JSON rejects oversized streams without draining remaining chunks', async () => {
+  let pulls = 0
+  const body = new ReadableStream({ pull(controller) {
+    if (++pulls === 3) controller.close()
+    else controller.enqueue(new Uint8Array(SESSION_API_MAX_BODY_BYTES + 1))
+  } }, { highWaterMark: 0 })
+  const settings = createSessionSettings(createBaseStore())
+  const response = await createSessionHandler(settings)(request(`${SESSION_API_PATH}?sessionId=streamed`, {
+    method: 'POST', body, duplex: 'half', headers: { 'content-type': 'application/json' },
+  }))
+  assert.equal(response.status, 413)
+  assert.equal(pulls, 1)
+  await body.cancel()
+})
+
+test('client disconnect ends pending validation without committing a late verdict', async () => {
+  const started = deferred(), verdict = deferred()
+  const settings = createSessionSettings(createBaseStore({ mainEffort: 'dynamic' }))
+  let signal
+  settings.registerEffortValidator((_id, _value, received) => { signal = received; started.resolve(); return verdict.promise })
+  const client = new AbortController()
+  const response = createSessionHandler(settings)(request(`${SESSION_API_PATH}?sessionId=cancelled`, {
+    method: 'POST', signal: client.signal, body: JSON.stringify({ mainEffort: 'high' }),
+    headers: { 'content-type': 'application/json' },
+  }))
+  await started.promise
+  client.abort()
+  assert.equal((await response).status, 408)
+  assert.equal(signal.aborted, true)
+  verdict.resolve('supported')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settings.getSession('cancelled').mainEffort, 'dynamic')
+})
+
+test('settings activate in memory after a hung store open and close a late domain', async () => {
+  const open = deferred(), closed = deferred()
+  const settings = createSessionSettings(createBaseStore({ enabled: true }), {
+    storageOpenTimeoutMs: 1, storageDomain: { open: () => open.promise },
+  })
+  await settings.ready()
+  await settings.setSessionPersisted('late-domain', { enabled: false })
+  let lookedUp = false
+  open.resolve({ table() { lookedUp = true }, close() { closed.resolve() } })
+  await closed.promise
+  assert.equal(lookedUp, false)
+  assert.equal(settings.getSession('late-domain').enabled, false)
+  await settings.disposeSessions()
 })
 
 test('requires a fetch registry, session-capable settings, and a current() store', () => {
