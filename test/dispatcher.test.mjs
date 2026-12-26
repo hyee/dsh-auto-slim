@@ -7,7 +7,7 @@ import { createDispatcher } from '../lib/dispatcher.js'
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
-import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
 import { createProgressTracker } from '../lib/progress.js'
@@ -1663,6 +1663,59 @@ test('pipeline stops at the first failed stage and reports the completed prefix'
   assert.equal(env.host.starts.length, 2)
   assert.equal(env.store.reads, 2)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'failed'])
+})
+
+test('a foreground pipeline keeps its verified error when abort lands while the failed observe is pending', async (t) => {
+  const reached = deferred()
+  const release = deferred()
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.state === 'failed' && input.reason === VERIFIED_CHILD_FAILURE) {
+        reached.resolve()
+        return release.promise.then(() => real.observe(input))
+      }
+      return real.observe(input)
+    },
+  })
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    host: { start: spec => settledActivation(spec.childId, 'partial', 'error') },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const controller = new AbortController()
+  const execution = env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'first stage fails with verified evidence' },
+      { role: 'explorer', prompt: 'second stage must never start' },
+    ],
+  }, controller.signal, EXEC_INFO.spawn('call-pipeline-verified-error-abort'))
+  await withTimeout(reached.promise, 'pipeline failed observe barrier')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.begins.length, 1)
+  controller.abort()
+  release.resolve()
+  const result = await withTimeout(execution, 'foreground pipeline verified failure result')
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_ERROR')
+  assert.equal(result.stopReason, 'error')
+  assert.equal(result.status === 'aborted', false)
+  assert.equal(result.stages.length, 1)
+  assert.equal(result.stages[0].status, 'failed')
+  assert.equal(result.stages[0].code, 'CHILD_ERROR')
+  assert.equal(env.host.starts.length, 1, 'no fallback or second stage was dispatched after the abort')
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(
+    ledger.observes.filter(entry => entry.taskId === result.taskId).at(-1).state,
+    'failed',
+    'the durable verified failure was not rewritten as cancelled',
+  )
 })
 
 test('continuation sends only the increment through sendMessage and reports accepted, not completed', async () => {
@@ -6324,6 +6377,105 @@ test('a background result rejected with unconfirmed disposal stays unreconciled 
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'])
   await settle(20)
   assert.deepEqual(notices, [])
+})
+
+test('a background accepted child whose first result is unreconciled sends one real late terminal notice only after the matched end persists and unlocks', async (t) => {
+  for (const [stopReason, status, state, finishStatus, reason] of [
+    ['completed', 'completed', 'succeeded', 'completed', undefined],
+    ['error', 'failed', 'failed', 'failed', 'child-error'],
+    ['aborted', 'aborted', 'cancelled', 'aborted', RUNTIME_REASONS.VERIFIED_CANCELLATION],
+  ]) {
+    const ledger = createRecordingLedger(t)
+    const resultGate = deferred()
+    const disposeGate = deferred()
+    const notices = []
+    const atNotice = []
+    let childId
+    let toolsCaptured
+    let disposeCalls = 0
+    const parent = createParent({
+      steer(message) {
+        notices.push(message)
+        atNotice.push({
+          lock: env.registry.inner.activeTaskIdOf(childId),
+          states: ledger.observes.filter(entry => entry.childId === childId || entry.attemptId === 'a1').map(entry => entry.state),
+          finishes: env.registry.calls.finish.filter(entry => entry.id !== undefined).map(entry => entry.status),
+        })
+      },
+    })
+    const env = environment({
+      parent,
+      config: makeConfig({
+        explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      }),
+      ledger,
+      dispatcherOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          childId = spec.childId
+          toolsCaptured = tools
+          tools.manual()
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: resultGate.promise,
+            dispose() {
+              disposeCalls += 1
+              return disposeGate.promise
+            },
+          }
+        },
+      },
+    })
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Late terminal notice for ${stopReason}.`,
+      description: 'late notice',
+      scope: ['src'],
+    }, undefined, backgroundExec(`call-bg-late-notice-${stopReason}`, 10))
+    assert.equal(accepted.status, 'accepted', stopReason)
+    assert.equal(accepted.background, true, stopReason)
+    assert.deepEqual(notices, [], `${stopReason}: no notice before a verified terminal`)
+
+    resultGate.reject(new Error('activation result lost'))
+    await waitFor(
+      () => ledger.observes.some(entry => entry.attemptId === accepted.attemptId && entry.state === 'unreconciled'),
+      `${stopReason} background unreconciled result`,
+    )
+    await settle(15)
+    assert.deepEqual(notices, [], `${stopReason}: an unreconciled first result sends no notice`)
+    assert.equal(typeof env.registry.inner.activeTaskIdOf(accepted.childId), 'string', stopReason)
+
+    toolsCaptured.endEvent(stopReason)
+    await waitFor(() => notices.length === 1, `${stopReason} late notice`)
+    assert.equal(atNotice.length, 1, stopReason)
+    assert.equal(atNotice[0].lock, undefined, `${stopReason}: the lock is released before the notice`)
+    assert.equal(atNotice[0].states.at(-1), state, `${stopReason}: the terminal state is durable before the notice`)
+    assert.equal(ledger.observes.at(-1).reason, reason, stopReason)
+    assert.equal(env.registry.calls.finish.filter(entry => entry.status === finishStatus).length, 1, stopReason)
+    assert.equal(notices[0].source.kind, 'subagent-settled', stopReason)
+    assert.equal(notices[0].source.form, 'notice', stopReason)
+    assert.equal(notices[0].source.senderSessionId, accepted.childId, stopReason)
+    const text = noticeText(notices[0])
+    assert.match(text, /late terminal notice/, stopReason)
+    assert.match(text, new RegExp(`Status: ${status}`), stopReason)
+    assert.match(text, new RegExp(`Child: ${accepted.childId}`), stopReason)
+    if (stopReason === 'completed') {
+      assert.match(text, /Final text was not captured by this late terminal notice/)
+      assert.doesNotMatch(text, /Final text:\s*\n/)
+    } else {
+      assert.doesNotMatch(text, /Final text/, stopReason)
+    }
+
+    toolsCaptured.endEvent(stopReason)
+    await settle(15)
+    assert.equal(notices.length, 1, `${stopReason}: a duplicate lifecycle end sends no second notice`)
+    await env.dispatcher.dispose()
+    await settle(10)
+    assert.equal(notices.length, 1, `${stopReason}: teardown sends no notice`)
+    assert.equal(disposeCalls, 1, stopReason)
+  }
 })
 
 test('a background activation that reports completion without matching lifecycle evidence sends no settled notice', async () => {
@@ -11099,8 +11251,8 @@ test('explicit continue resumes a cold established child by exact stored identit
   assert.equal(continued.taskId, first.taskId)
   assert.equal(continued.messageId, 'message-1')
   assert.equal(statReads, 1, 'the cold identity is read once')
-  assert.deepEqual(agents.getCalls, [first.childId, first.childId],
-    'the live registry is checked before cold stat and once more immediately before send')
+  assert.deepEqual(agents.getCalls, [first.childId, first.childId, first.childId],
+    'the live registry is checked before cold stat, before the durable attempt, and once more immediately before send')
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.host.sends.length, 1)
   const begin = ledger.begins.at(-1)
@@ -11240,7 +11392,7 @@ test('explicit continue never treats throwing or abnormal non-undefined agent lo
   }
 })
 
-test('explicit continue rechecks a materialized live Agent before send and does not stat twice', async t => {
+test('explicit continue rechecks a materialized live Agent before admission, returns the real state change, and does not stat twice', async t => {
   const config = makeConfig({
     explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
   })
@@ -11269,13 +11421,233 @@ test('explicit continue rechecks a materialized live Agent before send and does 
     intent: 'continue',
   })
   assert.equal(refused.status, 'failed')
-  assert.equal(refused.code, 'CHILD_CONTINUATION_UNAVAILABLE')
-  assert.equal(refused.causeCode, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(refused.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(refused.reason, 'child-not-idle')
+  assert.equal(refused.field, 'childId')
+  assert.equal(typeof refused.nextAction, 'string')
   assert.equal(statCalls, 1)
   assert.deepEqual(agents.getCalls, [first.childId, first.childId])
   assert.equal(env.host.sends.length, 0)
+  assert.equal(ledger.begins.length, 1, 'the unsent not-idle refusal wrote no continuation attempt')
   assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined)
   assert.ok(env.registry.inner.lookup(first.childId))
+})
+
+test('explicit continue transient not-idle caught before admission returns the real state change with no durable rejection', async (t) => {
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  let live
+  let resumes = 0
+  const env = environment({
+    config,
+    agents,
+    ledger,
+    registry: {
+      onResume() {
+        resumes += 1
+        if (resumes === 1) live.setStatus('running')
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Finish before a transient busy window.',
+  })
+  assert.equal(first.status, 'completed')
+  const before = {
+    begins: ledger.begins.length,
+    observes: ledger.observes.length,
+    sends: env.host.sends.length,
+    lookup: env.registry.inner.lookup(first.childId),
+  }
+  live = createLiveChildAgent(first.childId, { status: 'idle' })
+  agents.add(live.child)
+  const refused = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: first.childId,
+    prompt: 'Continue while the child is briefly busy.',
+    intent: 'continue',
+  }, undefined, EXEC_INFO.spawn('call-transient-busy'))
+  assert.equal(refused.status, 'failed')
+  assert.equal(refused.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(refused.reason, 'child-not-idle')
+  assert.equal(refused.field, 'childId')
+  assert.equal(typeof refused.nextAction, 'string')
+  assert.equal(resumes, 1)
+  assert.equal(env.host.sends.length, before.sends)
+  assert.equal(ledger.begins.length, before.begins, 'the unsent not-idle refusal wrote no durable attempt')
+  assert.equal(ledger.observes.length, before.observes)
+  assert.equal(env.registry.calls.resume.length, 1)
+  assert.equal(env.registry.calls.rollback.length, 1)
+  assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined, 'the continuation lock was released')
+  assert.deepEqual(env.registry.inner.lookup(first.childId), before.lookup, 'the child registration was preserved')
+
+  live.setStatus('idle')
+  const retried = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: first.childId,
+    prompt: 'Continue after the child is idle again.',
+    intent: 'continue',
+  }, undefined, EXEC_INFO.spawn('call-transient-busy-retry'))
+  assert.equal(retried.status, 'accepted')
+  assert.equal(retried.childId, first.childId)
+  assert.equal(retried.taskId, first.taskId)
+  assert.equal(retried.attemptId, 'a2')
+  assert.equal(ledger.begins.length, before.begins + 1)
+  assert.equal(env.host.sends.length, before.sends + 1)
+})
+
+test('explicit and anchored continue treat a post-admission critical not-idle rejection as provably no-send without blocking the predecessor', async (t) => {
+  for (const anchored of [false, true]) {
+    const label = anchored ? 'anchored' : 'explicit'
+    const config = makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    })
+    const agents = createAgentsService()
+    let live
+    const ledger = createRecordingLedger(t, {
+      observe(input, real) {
+        if (input.state === 'admitted' && input.attemptId === 'a2') live.setStatus('running')
+        return real.observe(input)
+      },
+    })
+    const env = environment({ config, agents, ledger })
+    const first = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Finish before the critical recheck.',
+    })
+    assert.equal(first.status, 'completed')
+    const beforeLookup = env.registry.inner.lookup(first.childId)
+    live = createLiveChildAgent(first.childId, { status: 'idle' })
+    agents.add(live.child)
+    const args = {
+      role: 'explorer',
+      childId: first.childId,
+      prompt: 'Continue even though the child turns busy after admission.',
+      intent: 'continue',
+    }
+    const refused = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-critical-no-send'))
+    assert.equal(refused.status, 'failed', label)
+    assert.equal(refused.code, 'CHILD_RUN_STATE_CHANGED', label)
+    assert.equal(refused.reason, 'child-not-idle', label)
+    assert.equal(refused.field, 'childId', label)
+    assert.equal(typeof refused.nextAction, 'string', label)
+    assert.equal(refused.attemptId, 'a2', label)
+    assert.equal(env.host.sends.length, 0, label)
+    const admission = ledger.observes.findIndex(entry => entry.attemptId === 'a2' && entry.state === 'admitted')
+    assert.equal(admission >= 0, true, label)
+    assert.deepEqual(
+      ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+      ['admitted', 'failed'],
+      anchored,
+    )
+    const failedObserve = ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1)
+    assert.equal(failedObserve.reason, 'CHILD_RUN_STATE_CHANGED', label)
+    assert.equal(failedObserve.noSend, true, label)
+    const inspected = await ledger.real.inspectTask(first.taskId)
+    assert.equal(inspected.task.attempts.length, 2, label)
+    assert.equal(inspected.task.attempts[1].state, 'failed', label)
+    assert.equal(inspected.task.attempts[1].noSend, true, label)
+    assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined, label)
+    assert.deepEqual(env.registry.inner.lookup(first.childId), beforeLookup, label)
+
+    live.setStatus('idle')
+    const replay = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-critical-no-send'))
+    assert.equal(replay.status, 'failed', label)
+    assert.equal(replay.code, 'TASK_DUPLICATE', label)
+    assert.equal(replay.reason, 'duplicate', label)
+    assert.equal((await ledger.real.inspectTask(first.taskId)).task.attempts.length, 2, `${label}: dedupe is unchanged`)
+    assert.equal(env.host.sends.length, 0, label)
+
+    const retried = await env.dispatcher.execute(env.parent, {
+      ...args,
+      prompt: 'Retry after the child is idle again.',
+    }, undefined, anchored
+      ? { callId: 'call-critical-no-send-retry', rootCallId: 'root-call-1', resumeFromAttemptId: first.attemptId }
+      : EXEC_INFO.spawn('call-critical-no-send-retry'))
+    assert.equal(retried.status, 'accepted', label)
+    assert.equal(retried.childId, first.childId, label)
+    assert.equal(retried.taskId, first.taskId, label)
+    assert.equal(retried.attemptId, 'a3', label)
+    assert.equal(env.host.sends.length, 1, label)
+    assert.equal((await ledger.real.inspectTask(first.taskId)).task.attempts.length, 3, label)
+    assert.equal(ledger.begins.at(-1).continuation, true, label)
+    assert.equal(ledger.begins.at(-1).resumeFromAttemptId, anchored ? first.attemptId : undefined, label)
+    await env.dispatcher.dispose()
+  }
+})
+
+test('a post-admission not-idle rejection whose effort rollback fails is not marked no-send and still blocks continuation', async (t) => {
+  const low = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  const high = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'high' }),
+  })
+  const agents = createAgentsService()
+  let live
+  let selectCalls = 0
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.state === 'admitted' && input.attemptId === 'a2') live.setStatus('running')
+      return real.observe(input)
+    },
+  })
+  const env = environment({
+    config: low,
+    agents,
+    ledger,
+    host: {
+      selectModel(childId, selection) {
+        selectCalls += 1
+        if (selectCalls >= 2) throw new Error('effort restore failed')
+        return selection
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'Finish with low effort.',
+  })
+  assert.equal(first.status, 'completed')
+  live = createLiveChildAgent(first.childId, { status: 'idle' })
+  agents.add(live.child)
+  env.store.current = () => high
+  const refused = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: first.childId,
+    prompt: 'Continue with the changed effort.',
+    intent: 'continue',
+  }, undefined, EXEC_INFO.spawn('call-critical-effort-rollback'))
+  assert.equal(refused.status, 'failed')
+  assert.equal(refused.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(refused.reason, 'child-not-idle')
+  assert.equal(refused.effortRollbackFailed, true)
+  assert.equal(selectCalls, 2, 'the effort change was attempted and its restore failed')
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined)
+  assert.equal(env.registry.inner.lookup(first.childId), undefined, 'the unverified selection identity was retired')
+  const failedObserve = ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1)
+  assert.equal(failedObserve.state, 'failed')
+  assert.equal(failedObserve.reason, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(Object.hasOwn(failedObserve, 'noSend'), false)
+  const inspected = await ledger.real.inspectTask(first.taskId)
+  assert.equal(Object.hasOwn(inspected.task.attempts[1], 'noSend'), false)
+  assert.deepEqual(await ledger.real.beginAttempt({
+    taskId: first.taskId,
+    requestId: 'call-critical-effort-next',
+    parentId: 'parent-1',
+    role: 'explorer',
+    revision: 0,
+    continuation: true,
+    resumeFromAttemptId: first.attemptId,
+    resumeChildId: first.childId,
+  }), { ok: false, reason: 'continuation-denied' })
 })
 
 test('explicit continue keeps ownership checks and rejects cross-parent, wrong-role and unverified live identities before side effects', async () => {

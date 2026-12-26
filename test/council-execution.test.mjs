@@ -1086,6 +1086,268 @@ test('a real task ledger owns seat and synthesizer attempt ids and emits no dupl
   }
 })
 
+test('verified aborted seat and synthesizer outcomes record verifiedCancellation only for a verified aborted terminal', async () => {
+  const records = { begins: [], observes: [] }
+  let alphaChildId
+  let synthesizerChildId
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: false,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    createLedger: true,
+    collectEvents: true,
+    wrapLedger: real => {
+      records.real = real
+      return captureLedger(real, records)
+    },
+    host: {
+      start(spec) {
+        const text = spec.prompt[0].text
+        if (text.includes('Council seat alpha')) {
+          alphaChildId = spec.childId
+          return settledActivation(spec.childId, 'ALPHA ABORTED RAW', 'aborted')
+        }
+        if (text.includes('Council seat beta')) return settledActivation(spec.childId, 'BETA OK')
+        if (text.includes('independent Council synthesizer')) {
+          synthesizerChildId = spec.childId
+          return settledActivation(spec.childId, 'SYNTH ABORTED RAW', 'aborted')
+        }
+        throw new Error('unexpected start')
+      },
+    },
+  })
+  assert.equal(env.ledger.mode, 'memory')
+
+  try {
+    const result = await env.council.execute(env.parent, { question: 'verified cancellation evidence' })
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.code, 'COUNCIL_ABORTED')
+    assert.equal(result.message, 'council was cancelled')
+
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const beta = result.seats.find(entry => entry.id === 'beta')
+    assert.equal(beta.status, 'completed')
+    assert.equal(beta.verifiedTerminal, true)
+    assert.equal(alpha.status, 'aborted')
+    assert.equal(alpha.started, true)
+    assert.equal(alpha.verifiedTerminal, true)
+    assert.equal(alpha.stopReason, 'aborted')
+    assert.equal(alpha.childId, alphaChildId)
+    assert.equal(alpha.code, 'CHILD_ABORTED')
+    assert.equal(alpha.message, 'child ended with stopReason aborted')
+    assert.deepEqual(alpha.attemptHistory.map(entry => ({
+      status: entry.status,
+      verifiedTerminal: entry.verifiedTerminal,
+      stopReason: entry.stopReason,
+      code: entry.code,
+      message: entry.message,
+    })), [{
+      status: 'aborted',
+      verifiedTerminal: true,
+      stopReason: 'aborted',
+      code: 'CHILD_ABORTED',
+      message: 'child ended with stopReason aborted',
+    }])
+
+    const synthesizer = result.synthesizer
+    assert.equal(synthesizer.status, 'aborted')
+    assert.equal(synthesizer.started, true)
+    assert.equal(synthesizer.verifiedTerminal, true)
+    assert.equal(synthesizer.stopReason, 'aborted')
+    assert.equal(synthesizer.childId, synthesizerChildId)
+    assert.equal(synthesizer.code, 'CHILD_ABORTED')
+    assert.equal(synthesizer.message, 'child ended with stopReason aborted')
+
+    const alphaInspection = await records.real.inspectTask(alpha.taskId)
+    assert.equal(alphaInspection.ok, true)
+    assert.equal(alphaInspection.found, true)
+    assert.deepEqual(alphaInspection.task.attempts.map(attempt => ({
+      attemptId: attempt.attemptId,
+      state: attempt.state,
+      childId: attempt.childId,
+      verifiedCancellation: attempt.verifiedCancellation,
+    })), [{
+      attemptId: 'a1',
+      state: 'cancelled',
+      childId: alphaChildId,
+      verifiedCancellation: true,
+    }])
+    const synthesizerInspection = await records.real.inspectTask(synthesizer.taskId)
+    assert.equal(synthesizerInspection.ok, true)
+    assert.equal(synthesizerInspection.found, true)
+    assert.deepEqual(synthesizerInspection.task.attempts.map(attempt => ({
+      attemptId: attempt.attemptId,
+      state: attempt.state,
+      childId: attempt.childId,
+      verifiedCancellation: attempt.verifiedCancellation,
+    })), [{
+      attemptId: 'a1',
+      state: 'cancelled',
+      childId: synthesizerChildId,
+      verifiedCancellation: true,
+    }])
+
+    const alphaObserves = records.observes.filter(entry => entry.taskId === alpha.taskId)
+    assert.equal(alphaObserves.at(-1).state, 'cancelled')
+    assert.equal(alphaObserves.at(-1).reason, 'aborted-verified')
+    const synthesizerObserves = records.observes.filter(entry => entry.taskId === synthesizer.taskId)
+    assert.equal(synthesizerObserves.at(-1).state, 'cancelled')
+    assert.equal(synthesizerObserves.at(-1).reason, 'aborted-verified')
+  } finally {
+    await env.ledger.close()
+  }
+
+  {
+    const controlRecords = { begins: [], observes: [] }
+    const progress = []
+    const waiting = createEnvironment({
+      config: councilSnapshot({
+        useMain: false,
+        admissionWaitMs: 5000,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      createLedger: true,
+      wrapLedger: real => {
+        controlRecords.real = real
+        return captureLedger(real, controlRecords)
+      },
+      onProgress: event => { progress.push(event) },
+      host: { limit: 1, initialRunning: 1 },
+    })
+    assert.equal(waiting.ledger.mode, 'memory')
+    const controller = new AbortController()
+    try {
+      const execution = waiting.council.execute(
+        waiting.parent,
+        { question: 'configured cancellation without a verified terminal' },
+        controller.signal,
+      )
+      await waitFor(() => progress.some(event => event.stage === 'waiting'), 'admission wait before configured cancellation')
+      controller.abort()
+      const result = await withTimeout(execution, 'configured cancellation control')
+      assert.equal(result.status, 'aborted')
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(alpha.status, 'not_started')
+      assert.equal(alpha.started, false)
+      assert.equal(alpha.verifiedTerminal, false)
+      assert.equal(waiting.host.starts.length, 0)
+      const observed = controlRecords.observes.filter(entry => entry.taskId === alpha.taskId)
+      assert.equal(observed.at(-1).state, 'cancelled')
+      assert.equal(observed.at(-1).reason, 'COUNCIL_ABORTED')
+      const inspection = await controlRecords.real.inspectTask(alpha.taskId)
+      assert.equal(inspection.ok, true)
+      assert.equal(inspection.found, true)
+      assert.deepEqual(inspection.task.attempts.map(attempt => ({
+        attemptId: attempt.attemptId,
+        state: attempt.state,
+        verifiedCancellation: Object.hasOwn(attempt, 'verifiedCancellation'),
+      })), [{
+        attemptId: 'a1',
+        state: 'cancelled',
+        verifiedCancellation: false,
+      }])
+    } finally {
+      await waiting.council.dispose()
+      await waiting.ledger.close()
+    }
+  }
+
+  for (const stopReason of ['completed', 'error']) {
+    const controlRecords = { begins: [], observes: [] }
+    const started = deferred()
+    let control
+    const callerAbort = createEnvironment({
+      config: councilSnapshot({
+        useMain: false,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      createLedger: true,
+      wrapLedger: real => {
+        controlRecords.real = real
+        return captureLedger(real, controlRecords)
+      },
+      councilOptions: { cancelGraceMs: 100 },
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (text.includes('Council seat beta')) return settledActivation(spec.childId, 'BETA OK')
+          if (!text.includes('Council seat alpha')) {
+            throw new Error(`unexpected start for caller abort ${stopReason}`)
+          }
+          tools.manual()
+          tools.startEvent()
+          control = {
+            childId: spec.childId,
+            tools,
+            terminal: deferred(),
+            disposed: deferred(),
+          }
+          started.resolve()
+          return {
+            childId: spec.childId,
+            result: control.terminal.promise,
+            dispose: () => control.disposed.promise,
+          }
+        },
+      },
+    })
+    assert.equal(callerAbort.ledger.mode, 'memory')
+    const controller = new AbortController()
+    try {
+      const execution = callerAbort.council.execute(
+        callerAbort.parent,
+        { question: `caller abort with actual ${stopReason}` },
+        controller.signal,
+      )
+      await withTimeout(started.promise, `caller abort ${stopReason} start`)
+      await waitFor(
+        () => controlRecords.observes.some(entry => entry.childId === control.childId && entry.state === 'running'),
+        `caller abort ${stopReason} running`,
+      )
+      const cancelReason = new Error(`caller cancelled after ${stopReason}`)
+      cancelReason.code = `CALLER-CANCELLED-${stopReason.toUpperCase()}`
+      controller.abort(cancelReason)
+      control.disposed.resolve()
+      control.tools.endEvent(stopReason)
+      control.terminal.resolve({
+        output: [{ type: 'text', text: `ACTUAL ${stopReason}` }],
+        stopReason,
+      })
+      const result = await withTimeout(execution, `caller abort with actual ${stopReason} return`)
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(result.status, 'aborted', stopReason)
+      assert.equal(result.code, cancelReason.code, stopReason)
+      assert.equal(alpha.status, 'aborted', stopReason)
+      assert.equal(alpha.started, true, stopReason)
+      assert.equal(alpha.verifiedTerminal, true, stopReason)
+      assert.equal(alpha.stopReason, stopReason, stopReason)
+      assert.equal(alpha.childId, control.childId, stopReason)
+      assert.equal(alpha.code, cancelReason.code, stopReason)
+      assert.equal(alpha.message, 'council was cancelled', stopReason)
+      const observed = controlRecords.observes.filter(entry => entry.taskId === alpha.taskId)
+      assert.equal(observed.at(-1).state, 'cancelled', stopReason)
+      assert.equal(observed.at(-1).reason, cancelReason.code, stopReason)
+      const inspection = await controlRecords.real.inspectTask(alpha.taskId)
+      assert.equal(inspection.ok, true, stopReason)
+      assert.equal(inspection.found, true, stopReason)
+      assert.equal(Object.hasOwn(inspection.task.attempts[0], 'verifiedCancellation'), false, stopReason)
+      assert.deepEqual(inspection.task.attempts.map(attempt => ({
+        attemptId: attempt.attemptId,
+        state: attempt.state,
+        childId: attempt.childId,
+      })), [{
+        attemptId: 'a1',
+        state: 'cancelled',
+        childId: control.childId,
+      }], stopReason)
+    } finally {
+      await callerAbort.council.dispose()
+      await callerAbort.ledger.close()
+    }
+  }
+})
+
 test('a real ledger permits one retry after a pre-dispatch failure and records both attempts', async () => {
   const env = createEnvironment({
     config: councilSnapshot({

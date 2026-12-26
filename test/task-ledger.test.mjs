@@ -10,6 +10,8 @@ import {
   TASK_LEDGER_DOMAIN,
   VERIFIED_CHILD_FAILURE,
   VERIFIED_CONTINUATION_FAILURE,
+  isNoSendRejectedAttempt,
+  logicalTaskAttempt,
   createTaskLedger,
   getTaskLedger,
   stableTaskId,
@@ -1016,6 +1018,85 @@ test('explicit resume only admits the exact verified failed attempt and a new re
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'first' })).reason, 'duplicate')
   assert.equal((await ledger.beginAttempt(request)).ok, true)
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'concurrent' })).reason, 'attempt-active')
+})
+
+test('a provably no-send rejected continuation is skipped as logical predecessor without weakening dedupe or general failures', async t => {
+  const ledger = createTaskLedger({})
+  t.after(() => ledger.close())
+  const parentId = 'parent-1'
+  const role = 'fixer'
+  const childId = 'no-send-child'
+  const seedSucceeded = async (taskId, requestId) => {
+    assert.deepEqual(await ledger.beginAttempt({ taskId, parentId, role, requestId }), { ok: true, attemptId: 'a1' })
+    for (const state of ['admitted', 'dispatched', 'running', 'succeeded']) {
+      assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state, childId }), true)
+    }
+  }
+
+  const taskId = 'no-send-task'
+  await seedSucceeded(taskId, 'first')
+  assert.deepEqual(await ledger.beginAttempt({ taskId, parentId, role, requestId: 'blocked', continuation: true }), { ok: true, attemptId: 'a2' })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a2', state: 'admitted' }), true)
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a2', state: 'failed', reason: 'CHILD_RUN_STATE_CHANGED', noSend: true }), true)
+  const inspected = await ledger.inspectTask(taskId)
+  assert.deepEqual(inspected.task.attempts[1], {
+    attemptId: 'a2',
+    state: 'failed',
+    parentId,
+    role,
+    noSend: true,
+  })
+  assert.equal(inspected.task.attempts[1].verifiedFailure, undefined)
+  assert.equal(inspected.task.attempts[1].resumableFailure, undefined)
+  assert.equal(isNoSendRejectedAttempt(inspected.task.attempts[1]), true)
+  assert.equal(logicalTaskAttempt(inspected.task.attempts).attemptId, 'a1')
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId, parentId, role, requestId: 'blocked', continuation: true }), {
+    ok: false, reason: 'duplicate',
+  })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId, parentId, role, requestId: 'wrong-anchor', continuation: true,
+    resumeFromAttemptId: 'a2', resumeChildId: childId,
+  }), { ok: false, reason: 'continuation-denied' })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId, parentId, role, requestId: 'wrong-child', continuation: true,
+    resumeFromAttemptId: 'a1', resumeChildId: 'other-child',
+  }), { ok: false, reason: 'continuation-denied' })
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId, parentId, role, requestId: 'anchored-next', continuation: true,
+    resumeFromAttemptId: 'a1', resumeChildId: childId,
+  }), { ok: true, attemptId: 'a3' })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a3', state: 'cancelled', reason: 'aborted' }), true)
+
+  for (const [id, requestId, state, reason, noSend] of [
+    ['general-failed', 'failed', 'failed', 'send-failed', undefined],
+    ['general-cancelled', 'cancelled', 'cancelled', 'cancelled', undefined],
+    ['started-failed', 'started', 'failed', 'CHILD_RUN_STATE_CHANGED', true],
+  ]) {
+    const failedTaskId = `no-send-${id}`
+    await seedSucceeded(failedTaskId, `first-${id}`)
+    assert.deepEqual(await ledger.beginAttempt({ taskId: failedTaskId, parentId, role, requestId: `${requestId}-next`, continuation: true }), { ok: true, attemptId: 'a2' })
+    if (id === 'started-failed') {
+      assert.equal(await ledger.observe({ taskId: failedTaskId, attemptId: 'a2', state: 'admitted' }), true)
+      assert.equal(await ledger.observe({ taskId: failedTaskId, attemptId: 'a2', state: 'dispatched', childId }), true)
+      assert.equal(await ledger.observe({ taskId: failedTaskId, attemptId: 'a2', state: 'running' }), true)
+    } else {
+      assert.equal(await ledger.observe({ taskId: failedTaskId, attemptId: 'a2', state: 'admitted' }), true)
+    }
+    assert.equal(await ledger.observe({
+      taskId: failedTaskId, attemptId: 'a2', state, reason, ...(noSend ? { noSend: true } : {}),
+    }), true)
+    const history = await ledger.inspectTask(failedTaskId)
+    assert.equal(history.task.attempts[1].noSend, undefined, id)
+    assert.equal(logicalTaskAttempt(history.task.attempts).attemptId, 'a2', id)
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: failedTaskId, parentId, role, requestId: `after-${id}`, continuation: true,
+    }), { ok: false, reason: 'continuation-denied' }, id)
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId: failedTaskId, parentId, role, requestId: `anchor-${id}`, continuation: true,
+      resumeFromAttemptId: 'a1', resumeChildId: childId,
+    }), { ok: false, reason: 'continuation-denied' }, id)
+  }
 })
 
 test('inspection marks verified continuation failures as verified but not resumable', async t => {

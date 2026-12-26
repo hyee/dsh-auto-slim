@@ -492,7 +492,10 @@ export async function probeCollaboration(ctx, hostRequire) {
               return
             }
             adapterState.parentSteerIssued = true
-            const args = { role: ROLE, childId: adapterState.childId, prompt: planPrompt, intent: 'append' }
+            const args = {
+              role: ROLE, childId: adapterState.childId, prompt: planPrompt, intent: 'append',
+              pipeline: [], replaceMessageId: '', waitMode: 'background', scope: [], inheritContext: false,
+            }
             adapterState.parentSteerArgs = args
             observe('parent-append-issued', { childId: adapterState.childId })
             const callId = `collab-steer-${randomUUID()}`
@@ -966,6 +969,10 @@ export async function probeCollaboration(ctx, hostRequire) {
       && steerArgs.childId === adapterState.childId && steerArgs.prompt.includes(markers.plan)
       && steerArgs.intent === 'append',
       'collaboration probe running-child orchestrator steer call is missing or has the wrong arguments')
+    expect(steerArgs !== null && Array.isArray(steerArgs.pipeline) && steerArgs.pipeline.length === 0
+      && steerArgs.replaceMessageId === '' && steerArgs.waitMode === 'background'
+      && Array.isArray(steerArgs.scope) && steerArgs.scope.length === 0 && steerArgs.inheritContext === false,
+      `collaboration probe append call did not carry the screenshot placeholder fields: ${JSON.stringify(steerArgs)}`)
     expect(steerResult !== undefined && steerResult.data?.message?.isError !== true,
       `collaboration probe steer orchestrator tool result is missing or failed: ${steerText.slice(0, 500)}`)
     expect(steerReceipt !== null && steerReceipt.accepted && steerReceipt.delivery === 'steer'

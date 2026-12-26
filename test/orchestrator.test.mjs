@@ -1361,7 +1361,6 @@ test('ordinary spawn omits placeholders while invalid requests never reach the d
     [{ intent: 'append' }, 'childId', /keep intent "append"/i],
     [{ intent: 'continue' }, 'childId', /keep intent "continue"/i],
     [{ childId: ' ', replaceMessageId: 'pending' }, 'childId', /verified running childId.*pending steer/i],
-    [{ childId: 'child-1', intent: 'continue', pipeline: [] }, 'pipeline', /omit pipeline.*keep intent "continue"/i],
   ]
   for (const [invalid, field, correction] of cases) {
     const args = Object.freeze({ ...minimum, ...invalid })
@@ -1444,6 +1443,272 @@ test('explicit spawn strips blank placeholders without mutating the caller argum
     })
   }
   assert.equal(h.dispatcherCalls.length, cases.length)
+  h.dispose()
+})
+
+test('explicit append and continue elide only placeholder fields while preserving real targets', async () => {
+  const h = createHarness({ dispatcherResult: { status: 'completed' } })
+  const root = createRoot(h)
+  const tool = orchestratorTool(h, root)
+  const signal = new AbortController().signal
+  const deepFreeze = (value) => {
+    if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+    for (const item of Object.values(value)) deepFreeze(item)
+    return Object.freeze(value)
+  }
+  const childId = 'Child-α_42'
+  const base = {
+    role: 'oracle',
+    prompt: 'Apply this increment to the existing child.',
+    childId,
+    description: 'Explicit continuation placeholder fixture',
+    scope: [],
+    inheritContext: false,
+  }
+  const validCases = [
+    {
+      label: 'append screenshot placeholders',
+      raw: { ...base, intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: '' },
+      expected: { ...base, intent: 'append' },
+    },
+    {
+      label: 'append whitespace replacement',
+      raw: { ...base, intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: ' \t ' },
+      expected: { ...base, intent: 'append' },
+    },
+    {
+      label: 'continue screenshot placeholders',
+      raw: { ...base, intent: 'continue', waitMode: 'background', pipeline: [], replaceMessageId: '' },
+      expected: { ...base, intent: 'continue' },
+    },
+    {
+      label: 'continue whitespace replacement',
+      raw: { ...base, intent: 'continue', waitMode: 'background', pipeline: [], replaceMessageId: ' \t ' },
+      expected: { ...base, intent: 'continue' },
+    },
+    {
+      label: 'append empty pipeline only',
+      raw: { ...base, intent: 'append', pipeline: [] },
+      expected: { ...base, intent: 'append' },
+    },
+    {
+      label: 'append blank replacement only',
+      raw: { ...base, intent: 'append', replaceMessageId: '  ' },
+      expected: { ...base, intent: 'append' },
+    },
+    {
+      label: 'continue empty pipeline only',
+      raw: { ...base, intent: 'continue', pipeline: [] },
+      expected: { ...base, intent: 'continue' },
+    },
+    {
+      label: 'continue blank replacement only',
+      raw: { ...base, intent: 'continue', replaceMessageId: '\t' },
+      expected: { ...base, intent: 'continue' },
+    },
+    {
+      label: 'append real replacement keeps empty pipeline elision',
+      raw: { ...base, intent: 'append', pipeline: [], replaceMessageId: 'message-real-1' },
+      expected: { ...base, intent: 'append', replaceMessageId: 'message-real-1' },
+    },
+    {
+      label: 'continue real replacement is not elided',
+      raw: { ...base, intent: 'continue', pipeline: [], replaceMessageId: 'message-real-1' },
+      expected: { ...base, intent: 'continue', replaceMessageId: 'message-real-1' },
+    },
+    {
+      label: 'append non-empty scope is preserved',
+      raw: {
+        ...base, scope: ['src/real.js'], intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: ' ',
+      },
+      expected: { ...base, scope: ['src/real.js'], intent: 'append' },
+    },
+    {
+      label: 'append childId bytes including surrounding whitespace are preserved',
+      raw: {
+        ...base, childId: '  Child-α_42\t', intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: ' ',
+      },
+      expected: { ...base, childId: '  Child-α_42\t', intent: 'append' },
+    },
+  ]
+  for (let index = 0; index < validCases.length; index += 1) {
+    const { label, raw, expected } = validCases[index]
+    const args = deepFreeze(raw)
+    const before = JSON.stringify(args)
+    const keysBefore = Object.keys(args)
+    const returned = await tool.execute(args, {
+      agent: root.agent,
+      signal,
+      callId: `continuation-placeholder-${index}`,
+      rootCallId: 'root-continuation-placeholder',
+    })
+    assert.equal(returned.status, 'completed', label)
+    assert.equal(JSON.stringify(args), before, `${label}: frozen caller input changed`)
+    assert.deepEqual(Object.keys(args), keysBefore, `${label}: caller keys changed`)
+    const recorded = h.dispatcherCalls.at(-1)
+    assert.deepEqual(recorded.args, expected, label)
+    assert.equal(recorded.args.intent, args.intent, label)
+    assert.equal(recorded.args.childId, expected.childId, label)
+    assert.equal(
+      Buffer.from(recorded.args.childId, 'utf8').equals(Buffer.from(expected.childId, 'utf8')),
+      true,
+      `${label}: childId bytes changed`,
+    )
+    assert.deepEqual(recorded.call, {
+      callId: `continuation-placeholder-${index}`,
+      rootCallId: 'root-continuation-placeholder',
+    }, `${label}: append/continue must not gain spawn background metadata`)
+  }
+  assert.equal(h.dispatcherCalls.length, validCases.length)
+  const dispatchedBeforeInvalid = h.dispatcherCalls.length
+
+  const { childId: omittedChildId, ...withoutChildId } = base
+  assert.equal(omittedChildId, childId)
+  const invalidCases = [
+    {
+      label: 'append missing childId', raw: {
+        ...withoutChildId, intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: '',
+      },
+      field: 'childId', message: /intent "append" requires childId/,
+    },
+    {
+      label: 'append empty childId', raw: {
+        ...base, childId: '', intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: '',
+      },
+      field: 'childId', message: /childId must be a non-empty string/,
+    },
+    {
+      label: 'continue whitespace childId', raw: {
+        ...base, childId: ' \t ', intent: 'continue', waitMode: 'background', pipeline: [], replaceMessageId: '',
+      },
+      field: 'childId', message: /childId must be a non-empty string/,
+    },
+    {
+      label: 'append missing childId without placeholders', raw: {
+        ...withoutChildId, role: 'oracle', prompt: 'No target.', intent: 'append',
+      },
+      field: 'childId', message: /intent "append" requires childId/,
+    },
+    {
+      label: 'continue missing childId without placeholders', raw: {
+        ...withoutChildId, role: 'oracle', prompt: 'No target.', intent: 'continue',
+      },
+      field: 'childId', message: /intent "continue" requires childId/,
+    },
+    {
+      label: 'append null childId', raw: {
+        ...base, childId: null, intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: '',
+      },
+      field: 'childId', message: /intent "append" requires childId/,
+    },
+    {
+      label: 'continue null childId', raw: {
+        ...base, childId: null, intent: 'continue', waitMode: 'background', pipeline: [], replaceMessageId: '',
+      },
+      field: 'childId', message: /intent "continue" requires childId/,
+    },
+    {
+      label: 'append standalone waitMode with empty pipeline', raw: {
+        ...base, intent: 'append', waitMode: 'background', pipeline: [],
+      },
+      field: 'waitMode', message: /not valid for intent "append"/,
+    },
+    {
+      label: 'append standalone waitMode with blank replacement', raw: {
+        ...base, intent: 'append', waitMode: 'background', replaceMessageId: '',
+      },
+      field: 'waitMode', message: /not valid for intent "append"/,
+    },
+    {
+      label: 'continue standalone waitMode with empty pipeline', raw: {
+        ...base, intent: 'continue', waitMode: 'background', pipeline: [],
+      },
+      field: 'waitMode', message: /not valid for intent "continue"/,
+    },
+    {
+      label: 'continue standalone waitMode with blank replacement', raw: {
+        ...base, intent: 'continue', waitMode: 'background', replaceMessageId: ' \t ',
+      },
+      field: 'waitMode', message: /not valid for intent "continue"/,
+    },
+    {
+      label: 'append invalid waitMode on placeholder combination', raw: {
+        ...base, intent: 'append', waitMode: 'full', pipeline: [], replaceMessageId: '',
+      },
+      field: 'waitMode', message: /waitMode must be "background"/,
+    },
+    {
+      label: 'continue invalid waitMode on placeholder combination', raw: {
+        ...base, intent: 'continue', waitMode: null, pipeline: [], replaceMessageId: ' ',
+      },
+      field: 'waitMode', message: /waitMode must be "background"/,
+    },
+    {
+      label: 'append non-empty pipeline with waitMode', raw: {
+        ...base,
+        intent: 'append',
+        waitMode: 'background',
+        pipeline: [{ role: 'explorer', prompt: 'Keep this real stage.' }],
+        replaceMessageId: '',
+      },
+      field: 'waitMode', message: /cannot be combined with pipeline/,
+    },
+    {
+      label: 'continue non-empty pipeline with waitMode', raw: {
+        ...base,
+        intent: 'continue',
+        waitMode: 'background',
+        pipeline: [{ role: 'explorer', prompt: 'Keep this real stage.' }],
+        replaceMessageId: '',
+      },
+      field: 'waitMode', message: /cannot be combined with pipeline/,
+    },
+    {
+      label: 'append real replacement with waitMode', raw: {
+        ...base, intent: 'append', waitMode: 'background', pipeline: [], replaceMessageId: 'message-real-1',
+      },
+      field: 'waitMode', message: /not valid for intent "append"/,
+    },
+    {
+      label: 'continue real replacement with waitMode', raw: {
+        ...base, intent: 'continue', waitMode: 'background', pipeline: [], replaceMessageId: 'message-real-1',
+      },
+      field: 'waitMode', message: /not valid for intent "continue"/,
+    },
+    {
+      label: 'implicit empty childId and pipeline stays refused', raw: {
+        ...base, childId: '', pipeline: [],
+      },
+      field: 'childId', message: /childId must be a non-empty string/,
+      nextAction: /omit both childId and pipeline/i,
+    },
+    {
+      label: 'implicit empty pipeline stays refused', raw: {
+        ...withoutChildId, role: 'explorer', prompt: 'Read.', pipeline: [],
+      },
+      field: 'pipeline', message: /pipeline must be a non-empty array/,
+    },
+  ]
+  for (let index = 0; index < invalidCases.length; index += 1) {
+    const { label, raw, field, message, nextAction } = invalidCases[index]
+    const args = deepFreeze(raw)
+    const before = JSON.stringify(args)
+    const keysBefore = Object.keys(args)
+    const result = await tool.execute(args, {
+      agent: root.agent,
+      signal,
+      callId: `continuation-placeholder-invalid-${index}`,
+      rootCallId: 'root-continuation-placeholder',
+    })
+    assert.equal(result.status, 'failed', label)
+    assert.equal(result.code, 'INVALID_ARGUMENT', label)
+    assert.equal(result.field, field, label)
+    assert.match(result.message, message, label)
+    if (nextAction !== undefined) assert.match(result.nextAction, nextAction, label)
+    assert.equal(JSON.stringify(args), before, `${label}: frozen caller input changed`)
+    assert.deepEqual(Object.keys(args), keysBefore, `${label}: caller keys changed`)
+  }
+  assert.equal(h.dispatcherCalls.length, dispatchedBeforeInvalid, 'invalid continuation placeholders must not dispatch')
   h.dispose()
 })
 
@@ -7045,6 +7310,97 @@ test('narrow resume takes the exact verified failure anchor without replaying th
   assert.equal(h.dispatcherCalls.length, 1)
   assert.equal(h.dispatcherCalls[0].args.intent, 'continue')
   assert.equal(h.dispatcherCalls[0].call.resumeFromAttemptId, attemptId)
+  h.dispose()
+})
+
+test('a real no-send tail is skipped for status and resume while an unproven started failure stays effective', async t => {
+  const claims = new Map()
+  const identities = new Map()
+  const addChild = (childId, taskId) => {
+    claims.set(childId, narrowClaim(childId, 'fixer', 'lock-' + childId))
+    identities.set(childId, { taskId })
+  }
+  const childId = 'nosend-child'
+  const taskId = 'nosend-task'
+  const failedChildId = 'unproven-child'
+  const failedTaskId = 'unproven-task'
+  addChild(childId, taskId)
+  addChild(failedChildId, failedTaskId)
+  const h = createHarness({
+    lookup: id => claims.get(id),
+    dispatcherResult: { status: 'accepted', role: 'fixer', childId, taskId },
+  })
+  h.registry.identityOf = id => identities.get(id)
+  h.registry.activeTaskIdOf = () => undefined
+  const root = createRoot(h)
+  const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'nosend-resume' }
+  const statusTool = taskStatusTool(h, root)
+  const resumeTool = slimResumeTool(h, root)
+
+  const first = await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+  const beforeChild = await statusTool.execute({ id: childId }, exec)
+  const beforeTask = await statusTool.execute({ id: taskId }, exec)
+  assert.deepEqual([beforeChild.status, beforeChild.ledger, beforeChild.availability], ['settled', 'succeeded', 'available'])
+  assert.deepEqual([beforeTask.status, beforeTask.ledger, beforeTask.availability], ['settled', 'succeeded', 'available'])
+
+  const tail = await first.ledger.beginAttempt({
+    taskId,
+    requestId: 'nosend-tail',
+    parentId: 'root-1',
+    role: 'fixer',
+    scopeKeys: [],
+    stage: 'continue',
+    continuation: true,
+  })
+  assert.equal(tail.ok, true)
+  assert.equal(await first.ledger.observe({ taskId, attemptId: tail.attemptId, state: 'failed', noSend: true }), true)
+  const inspected = await first.ledger.inspectTask(taskId)
+  assert.deepEqual(inspected.task.attempts.map(attempt => [attempt.attemptId, attempt.state, attempt.noSend]), [
+    [first.attemptId, 'succeeded', undefined],
+    [tail.attemptId, 'failed', true],
+  ])
+  assert.deepEqual(await statusTool.execute({ id: childId }, exec), beforeChild)
+  assert.deepEqual(await statusTool.execute({ id: taskId }, exec), beforeTask)
+  const resumed = await resumeTool.execute({ childId, prompt: 'Continue after the unsent rejection.' }, exec)
+  assert.equal(resumed.status, 'accepted')
+  assert.equal(h.dispatcherCalls.length, 1)
+  assert.equal(h.dispatcherCalls[0].call.resumeFromAttemptId, first.attemptId)
+  assert.equal((await first.ledger.inspectTask(taskId)).task.attemptSeq, 2)
+
+  const second = await seedTaskThrough(t, h, { taskId: failedTaskId, childId: failedChildId, through: 'succeeded' })
+  const failedAttempt = await second.ledger.beginAttempt({
+    taskId: failedTaskId,
+    requestId: 'started-failure',
+    parentId: 'root-1',
+    role: 'fixer',
+    scopeKeys: [],
+    stage: 'continue',
+    continuation: true,
+  })
+  assert.equal(failedAttempt.ok, true)
+  const observe = async (state, extra = {}) => {
+    assert.equal(await second.ledger.observe({ taskId: failedTaskId, attemptId: failedAttempt.attemptId, state, ...extra }), true)
+  }
+  await observe('admitted')
+  await observe('dispatched', { childId: failedChildId })
+  await observe('running', { childId: failedChildId })
+  await observe('failed', { childId: failedChildId, reason: 'child-error' })
+  const failedTail = (await second.ledger.inspectTask(failedTaskId)).task.attempts.at(-1)
+  assert.equal(failedTail.state, 'failed')
+  assert.equal(Object.hasOwn(failedTail, 'noSend'), false)
+  assert.equal(failedTail.verifiedFailure, undefined)
+  const failedByChild = await statusTool.execute({ id: failedChildId }, exec)
+  const failedByTask = await statusTool.execute({ id: failedTaskId }, exec)
+  assert.equal(failedByChild.status, 'unknown')
+  assert.equal(failedByChild.ledger, 'failed')
+  assert.equal(failedByChild.availability, 'unknown')
+  assert.equal(failedByTask.status, 'unknown')
+  assert.equal(failedByTask.ledger, 'failed')
+  assert.equal(failedByTask.availability, 'unknown')
+  const denied = await resumeTool.execute({ childId: failedChildId, prompt: 'Do not skip the unproven failure.' }, exec)
+  assert.equal(denied.status, 'failed')
+  assert.equal(denied.code, 'TASK_CONTINUATION_DENIED')
+  assert.equal(h.dispatcherCalls.length, 1)
   h.dispose()
 })
 
