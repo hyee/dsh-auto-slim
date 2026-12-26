@@ -1478,6 +1478,7 @@ test('continuation reports CHILD_CONTINUATION_UNAVAILABLE when the host refuses 
     host: {
       send() {
         const error = new Error('child is gone')
+        error.name = 'SubagentError'
         error.code = 'CONTINUATION_UNAVAILABLE'
         throw error
       },
@@ -2108,6 +2109,46 @@ function emitRun(env, kind, { runId, childId, parentId = 'parent-1', stopReason,
   })
 }
 
+function continuationSession(childId, parentId = 'parent-1') {
+  return { id: childId, header: { id: childId, parentSession: parentId, origin: 'subagent' } }
+}
+
+function emitContinuationTurn(env, {
+  childId,
+  messageId,
+  turn = 1,
+  reason = { kind: 'completed' },
+  parentId = 'parent-1',
+  seq = 500,
+}) {
+  const session = continuationSession(childId, parentId)
+  env.events.emit('session/event', session, { type: 'turn/start', seq, time: seq, data: { turn } })
+  if (messageId !== undefined) {
+    env.events.emit('session/event', session, {
+      type: 'user/message',
+      seq: seq + 1,
+      time: seq + 1,
+      data: { id: messageId, role: 'user', content: [], source: { kind: 'agent-message' } },
+    })
+  }
+  env.events.emit('session/event', session, { type: 'turn/end', seq: seq + 2, time: seq + 2, data: { turn, reason } })
+}
+
+function settleContinuationRun(env, {
+  childId,
+  messageId,
+  runId,
+  turn = 1,
+  turnReason = { kind: 'completed' },
+  stopReason = 'completed',
+  parentId = 'parent-1',
+  seq = 500,
+}) {
+  emitRun(env, 'subagent/start', { runId, childId, parentId })
+  emitContinuationTurn(env, { childId, messageId, turn, reason: turnReason, parentId, seq })
+  emitRun(env, 'subagent/end', { runId, childId, parentId, stopReason })
+}
+
 test('B01: continuation re-arms the active scope reservation and conflict exclusion until the real run ends', async () => {
   const firstStarted = deferred()
   const firstTerminal = deferred()
@@ -2196,7 +2237,7 @@ test('B01: continuation re-arms the active scope reservation and conflict exclus
   assert.deepEqual(resumed.scope, [])
   assert.deepEqual(resumed.selection, { provider: 'p', model: 'm1', reasoningEffort: 'low' })
   const resumedTaskId = env.registry.inner.lookup(childId).taskId
-  assert.equal(env.events.total(), 2)
+  assert.equal(env.events.total(), 3)
 
   assert.equal(env.registry.inner.activeTaskIdOf(childId), resumedTaskId)
   expectScopeConflict(env.registry, ['src'], 'live continuation')
@@ -2216,6 +2257,7 @@ test('B01: continuation re-arms the active scope reservation and conflict exclus
   assert.equal(env.host.sends.length, 1)
   assert.equal(env.registry.inner.lookup(childId).taskId, resumedTaskId)
 
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: firstRunId, childId, stopReason: 'completed' })
   emitRun(env, 'subagent/end', { runId: 'continuation-run-1', childId, parentId: 'other-parent', stopReason: 'completed' })
   emitRun(env, 'subagent/end', { runId: 'unknown-run', childId, stopReason: 'completed' })
@@ -2249,6 +2291,7 @@ test('B01: continuation re-arms the active scope reservation and conflict exclus
   expectScopeConflict(env.registry, ['src'], 'third continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
+  emitContinuationTurn(env, { childId, messageId: 'message-2' })
   emitRun(env, 'subagent/end', { runId: 'continuation-run-2', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended third continuation')
@@ -2306,6 +2349,7 @@ test('B01: continuation scope may only narrow the original authorization and inh
   assert.equal(guardWrite(env.registry, childId, 'src/file.js', child), undefined)
   assert.equal(guardShell(env.registry, childId, 'bash', child), undefined)
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: 'scope-run-1', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src/deep'], 'ended narrowed increment')
@@ -2339,6 +2383,7 @@ test('B01: continuation scope may only narrow the original authorization and inh
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/deep/file.js'), undefined)
   assert.equal(guardWrite(env.registry, childId, 'other/file.js', child), undefined)
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
+  emitContinuationTurn(env, { childId, messageId: 'message-2', reason: { kind: 'aborted' } })
   emitRun(env, 'subagent/end', { runId: 'scope-run-2', childId, stopReason: 'aborted' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended aborted increment')
@@ -2360,6 +2405,7 @@ test('B01: continuation scope may only narrow the original authorization and inh
   assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
   expectScopeConflict(env.registry, ['src/file.js'], 'explicit inheritance')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
+  emitContinuationTurn(env, { childId, messageId: 'message-3' })
   emitRun(env, 'subagent/end', { runId: 'scope-run-3', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended explicit inheritance')
@@ -2384,10 +2430,14 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
         sends += 1
         if (sendMode === 'abort-during-send') {
           activeController.abort(new Error('parent cancelled'))
-          throw new Error('cancelled before acceptance')
+          const error = new Error('cancelled before acceptance')
+          error.name = 'SubagentError'
+          error.code = 'CONTINUATION_UNAVAILABLE'
+          throw error
         }
         if (sendMode === 'refuse') {
           const error = new Error('child is gone')
+          error.name = 'SubagentError'
           error.code = 'CONTINUATION_UNAVAILABLE'
           throw error
         }
@@ -2463,6 +2513,7 @@ test('B01: a refused or aborted increment rolls the continuation task back and k
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/start', { runId: 'retry-run', childId })
+  emitContinuationTurn(env, { childId, messageId: 'message-ok' })
   emitRun(env, 'subagent/end', { runId: 'retry-run', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended retry increment')
@@ -2510,14 +2561,15 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
   emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'not-a-terminal-reason' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), failedTaskId)
-  emitRun(env, 'subagent/start', { runId: 'parallel-run', childId })
-  emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'error' })
+  emitContinuationTurn(env, { childId, messageId: 'message-1', reason: { kind: 'error' } })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), failedTaskId)
-  emitRun(env, 'subagent/end', { runId: 'parallel-run', childId, stopReason: 'completed' })
+  emitRun(env, 'subagent/end', { runId: 'terminal-run-1', childId, stopReason: 'error' })
   assert.deepEqual(
     env.registry.calls.finish.find(entry => entry.id === failedTaskId),
     { id: failedTaskId, status: 'failed' },
   )
+  emitRun(env, 'subagent/start', { runId: 'parallel-run', childId })
+  emitRun(env, 'subagent/end', { runId: 'parallel-run', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended failed continuation')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
@@ -2530,6 +2582,7 @@ test('B01: the continuation lock finishes with the run terminal status and ignor
   })
   assert.equal(second.status, 'accepted')
   const abortedTaskId = env.registry.inner.lookup(childId).taskId
+  emitContinuationTurn(env, { childId, messageId: 'message-2', reason: { kind: 'aborted' } })
   emitRun(env, 'subagent/end', { runId: 'terminal-run-2', childId, stopReason: 'aborted' })
   assert.deepEqual(
     env.registry.calls.finish.find(entry => entry.id === abortedTaskId),
@@ -3028,6 +3081,7 @@ test('B05: an effort-only change selects the new strength on the same child befo
   assert.equal(guardShell(env.registry, 'parent-1', 'bash'), undefined)
 
   emitRun(env, 'subagent/start', { runId: 'effort-run', childId })
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: 'effort-run', childId, stopReason: 'completed' })
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   expectScopeAvailable(env.registry, ['src'], 'ended B05 continuation')
@@ -3048,6 +3102,7 @@ test('B05: an effort-only change selects the new strength on the same child befo
   assert.equal(env.host.selects.length, 1)
   assert.equal(env.host.sends.length, 2)
   emitRun(env, 'subagent/start', { runId: 'effort-run-2', childId })
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: 'effort-run-2', childId, stopReason: 'completed' })
   assert.equal(env.events.total(), 0)
 })
@@ -3156,6 +3211,7 @@ test('B05: a failed effort selection rolls the continuation back to the previous
     reasoningEffort: 'high',
   })
   emitRun(env, 'subagent/start', { runId: 'effort-retry-run', childId })
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: 'effort-retry-run', childId, stopReason: 'completed' })
   assert.equal(env.events.total(), 0)
 })
@@ -3174,6 +3230,7 @@ test('B05: a send failure after selecting the new effort restores the child sele
       send() {
         if (failSend) {
           const error = new Error('child is gone')
+          error.name = 'SubagentError'
           error.code = 'CONTINUATION_UNAVAILABLE'
           throw error
         }
@@ -3233,6 +3290,7 @@ test('B05: a send failure after selecting the new effort restores the child sele
     reasoningEffort: 'high',
   })
   emitRun(env, 'subagent/start', { runId: 'effort-restore-run', childId })
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   emitRun(env, 'subagent/end', { runId: 'effort-restore-run', childId, stopReason: 'completed' })
   assert.equal(env.events.total(), 0)
 })
@@ -3327,6 +3385,7 @@ test('B05: a send failure whose host effort restore fails retires the child iden
       },
       send() {
         const error = new Error('child is gone')
+        error.name = 'SubagentError'
         error.code = 'CONTINUATION_UNAVAILABLE'
         throw error
       },
@@ -3983,7 +4042,7 @@ test('ledger: continuation shares the child logical task, increments attempts, a
     ['admitted'],
   )
   assert.equal(env.host.sends.length, 1)
-  assert.equal(env.events.total(), 2)
+  assert.equal(env.events.total(), 3)
 
   emitRun(env, 'subagent/end', { runId: 'late-run', childId, stopReason: 'completed' })
   await settle()
@@ -4004,6 +4063,7 @@ test('ledger: continuation shares the child logical task, increments attempts, a
     ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
     ['admitted', 'dispatched', 'running'],
   )
+  emitContinuationTurn(env, { childId, messageId: second.messageId })
   emitRun(env, 'subagent/end', { runId: 'run-2', childId, stopReason: 'completed' })
   await settle()
   assert.deepEqual(
@@ -4027,6 +4087,7 @@ test('ledger: continuation shares the child logical task, increments attempts, a
   assert.equal(ledger.begins[2].continuation, true)
   assert.equal(ledger.begins[2].taskId, first.taskId)
   emitRun(env, 'subagent/start', { runId: 'run-3', childId })
+  emitContinuationTurn(env, { childId, messageId: third.messageId })
   emitRun(env, 'subagent/end', { runId: 'run-3', childId, stopReason: 'completed' })
   await settle()
   assert.equal(
@@ -4071,6 +4132,7 @@ test('ledger: a failed continuation is terminal and a later correction cannot by
   }, undefined, EXEC_INFO.spawn('call-continue-fail'))
   assert.equal(failed.status, 'accepted')
   emitRun(env, 'subagent/start', { runId: 'run-fail', childId })
+  emitContinuationTurn(env, { childId, messageId: failed.messageId, reason: { kind: 'error' } })
   emitRun(env, 'subagent/end', { runId: 'run-fail', childId, stopReason: 'error' })
   await settle()
   assert.equal(
@@ -4415,7 +4477,7 @@ test('ledger: revisions are passed to beginAttempt and the judge task id is the 
   assert.equal(ledger.begins[1].requestId === ledger.begins[0].requestId, false)
 })
 
-test('ledger: a rejected continuation send after a real start keeps the scope lock until the matching run ends', async (t) => {
+test('ledger: a rejected continuation send without a messageId stays unreconciled even after the same child epoch ends', async (t) => {
   const ledger = createRecordingLedger(t)
   const env = environment({
     config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
@@ -4428,6 +4490,7 @@ test('ledger: a rejected continuation send after a real start keeps the scope lo
           parentId: parent.session.id,
         })
         const error = new Error('send rejected after the run started')
+        error.name = 'SubagentError'
         error.code = 'CONTINUATION_UNAVAILABLE'
         throw error
       },
@@ -4498,22 +4561,32 @@ test('ledger: a rejected continuation send after a real start keeps the scope lo
   expectScopeConflict(env.registry, ['src'], 'late end for rejected send')
   assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
 
+  emitContinuationTurn(env, { childId, messageId: 'unreturned-message' })
   emitRun(env, 'subagent/end', {
     runId: 'started-before-reject',
     childId,
     stopReason: 'completed',
   })
-  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
-  expectScopeAvailable(env.registry, ['src'], 'ended rejected send')
-  assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
-  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
   await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lockId,
+    'without the exact returned messageId the ended epoch cannot settle this attempt')
+  assert.equal(env.registry.calls.finish.length, 1)
+  expectScopeConflict(env.registry, ['src'], 'ended epoch without a returned messageId')
   assert.deepEqual(
     ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
-    ['admitted', 'dispatched', 'running', 'unreconciled', 'succeeded'],
+    ['admitted', 'dispatched', 'running', 'unreconciled'],
   )
-  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
-    && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2').length, 0)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'aborted'])
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'unreconciled'],
+    'teardown preserves the unreconciled attempt',
+  )
   assert.ok(env.registry.inner.lookup(childId))
 })
 
@@ -4784,7 +4857,7 @@ test('ledger: dispatch.requested is not emitted when capacity or a gate blocks b
   assert.equal(healthyEnv.host.starts.length, 1)
 })
 
-test('dispatcher dispose removes retained start-after-reject watchers and releases their scope locks', async (t) => {
+test('dispatcher dispose releases retained start-after-reject locks and removes remaining watchers', async (t) => {
   {
     const ledger = createRecordingLedger(t)
     let childId
@@ -4831,6 +4904,7 @@ test('dispatcher dispose removes retained start-after-reject watchers and releas
             parentId: parent.session.id,
           })
           const error = new Error('send rejected after start')
+          error.name = 'SubagentError'
           error.code = 'CONTINUATION_UNAVAILABLE'
           throw error
         },
@@ -4852,7 +4926,7 @@ test('dispatcher dispose removes retained start-after-reject watchers and releas
     assert.equal(rejected.code, 'TASK_UNRECONCILED')
     assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
     const finishesBefore = env.registry.calls.finish.length
-    assert.ok(env.events.total() > 0)
+    assert.equal(env.events.total(), 0, 'no watcher remains when the send returned no messageId')
     await env.dispatcher.dispose()
     assert.equal(env.events.total(), 0)
     assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
@@ -5707,7 +5781,7 @@ test('dispatcher: wrong lifecycle identities never reconcile an unconfirmed canc
   await env.dispatcher.dispose()
 })
 
-test('a background job with unconfirmed cancellation sends one truthful pending notice and does not wake again', async (t) => {
+test('a background job with unconfirmed cancellation sends no settled notice and does not wake again', async (t) => {
   const ledger = createRecordingLedger(t)
   const resultGate = deferred()
   const disposeGate = deferred()
@@ -5748,21 +5822,7 @@ test('a background job with unconfirmed cancellation sends one truthful pending 
 
   await withTimeout(env.dispatcher.dispose(), 'background pending notice dispose')
   assert.equal(disposeCalls, 1)
-  assert.equal(notices.length, 1)
-  const message = notices[0]
-  const text = noticeText(message)
-  assert.match(text, /^Background delegation cancellation is still pending\./)
-  assert.match(text, /^Status: pending$/m)
-  assert.match(text, /^Code: CANCEL_CONFIRMATION_FAILED$/m)
-  assert.match(text, /not proof that the child failed or exited/)
-  assert.doesNotMatch(text, /^Background delegation failed\./m)
-  assert.doesNotMatch(text, /failed before it finished/)
-  assert.deepEqual(message.source, {
-    kind: 'subagent-settled',
-    form: 'notice',
-    summary: 'Background subagent explorer cancellation is still pending.',
-    senderSessionId: accepted.childId,
-  })
+  assert.deepEqual(notices, [], 'an unconfirmed cancellation must not be sent as a subagent-settled notice')
   assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined)
   assert.ok(env.registry.inner.lookup(accepted.childId))
   assert.deepEqual(
@@ -5776,13 +5836,142 @@ test('a background job with unconfirmed cancellation sends one truthful pending 
   resultGate.resolve({ output: [{ type: 'text', text: 'late completion' }], stopReason: 'completed' })
   disposeGate.resolve()
   await settle(20)
-  assert.equal(notices.length, 1)
+  assert.deepEqual(notices, [], 'a late result must not add a settled notice after the unconfirmed cancellation')
   assert.equal(disposeCalls, 1)
   assert.deepEqual(
     ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
     ['admitted', 'dispatched', 'running', 'unreconciled'],
   )
   assert.equal(env.registry.calls.finish.length, 1)
+})
+
+test('a background result rejected with unconfirmed disposal stays unreconciled and sends no settled notice', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const resultGate = deferred()
+  let disposeCalls = 0
+  const notices = []
+  const env = environment({
+    parent: createParent({ steer: message => { notices.push(message) } }),
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    dispatcherOptions: { cancelGraceMs: 20 },
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: resultGate.promise,
+          dispose() {
+            disposeCalls += 1
+            return new Promise(() => {})
+          },
+        }
+      },
+    },
+  })
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'A background result that rejects without a confirmed stop.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-bg-reject-unreconciled', 10))
+  assert.equal(accepted.status, 'accepted')
+  assert.deepEqual(notices, [])
+
+  resultGate.reject(new Error('activation result lost'))
+  await waitFor(
+    () => ledger.observes.some(entry => entry.attemptId === accepted.attemptId && entry.state === 'unreconciled'),
+    'background unreconciled result',
+  )
+  await settle(30)
+  assert.deepEqual(notices, [], 'an unresolved background result never becomes a subagent-settled notice')
+  assert.equal(disposeCalls, 1)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(accepted.childId), 'string')
+  assert.equal(env.registry.calls.finish.length, 0)
+  assert.equal(ledger.observes.at(-1).reason, 'stop-unconfirmed')
+
+  await withTimeout(env.dispatcher.dispose(), 'background unreconciled dispose')
+  assert.deepEqual(notices, [])
+  assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['aborted'])
+  await settle(20)
+  assert.deepEqual(notices, [])
+})
+
+test('a background activation that reports completion without matching lifecycle evidence sends no settled notice', async () => {
+  const terminal = deferred()
+  const notices = []
+  const env = environment({
+    parent: createParent({ steer: message => { notices.push(message) } }),
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: terminal.promise,
+          async dispose() {},
+        }
+      },
+    },
+  })
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'A background child whose completion cannot be verified.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-bg-completion-unverified', 10))
+  assert.equal(accepted.status, 'accepted')
+  terminal.resolve({ output: [], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'unverified background completion finish')
+  await settle(20)
+  assert.deepEqual(notices, [], 'completion without a real subagent/end never sends a settled notice')
+  assert.equal(env.registry.calls.finish[0].status, 'failed')
+})
+
+test('a background completion whose terminal write is refused sends no settled notice', async (t) => {
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.attemptId === 'a1' && input.state === 'succeeded') return Promise.resolve(false)
+      return real.observe(input)
+    },
+  })
+  const gate = deferred()
+  const notices = []
+  const env = environment({
+    parent: createParent({ steer: message => { notices.push(message) } }),
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'A background completion the ledger cannot record.',
+    scope: ['src'],
+  }, undefined, backgroundExec('call-bg-ledger-refused', 10))
+  assert.equal(accepted.status, 'accepted')
+  gate.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'background refused terminal finish')
+  await settle(20)
+  assert.deepEqual(notices, [], 'a refused terminal write is not a verified durable terminal')
+  assert.equal(env.registry.calls.finish[0].status, 'failed')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  await env.dispatcher.dispose()
+  assert.deepEqual(notices, [])
 })
 
 test('dispatcher: invalid activation after a real start keeps the claim and task lock until the matching end', async () => {
@@ -5959,7 +6148,7 @@ test('B01: a retargeted link is resolved fresh by the next audited observation',
   assert.equal(Object.hasOwn(secondResult, 'scopeAudit'), false)
 })
 
-test('dispatcher dispose aborts an accepted continuation, finishes it once, and records one cancelled ledger terminal', async (t) => {
+test('dispatcher dispose keeps an accepted continuation unreconciled, releases local resources once, and never records cancelled', async (t) => {
   const ledger = createRecordingLedger(t)
   const env = environment({
     config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
@@ -5993,18 +6182,570 @@ test('dispatcher dispose aborts an accepted continuation, finishes it once, and 
   assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
   assert.equal(env.registry.calls.finish.at(-1).status, 'aborted')
   const a2 = ledger.observes.filter(entry => entry.attemptId === 'a2')
-  assert.deepEqual(a2.map(entry => entry.state), ['admitted', 'cancelled'])
-  assert.equal(a2.filter(entry => entry.state === 'cancelled').length, 1)
-  assert.equal(a2.at(-1).reason, 'aborted')
+  assert.deepEqual(a2.map(entry => entry.state), ['admitted', 'unreconciled'])
+  assert.equal(a2.at(-1).reason, 'stop-unconfirmed')
   assert.equal(a2.at(-1).childId, childId)
   assert.equal(
-    ledger.events.filter(event => event.attemptId === 'a2' && event.state === 'cancelled').length,
-    1,
+    ledger.events.filter(event => event.attemptId === 'a2'
+      && (event.state === 'cancelled' || event.state === 'succeeded' || event.state === 'failed')).length,
+    0,
+    'unloading without terminal evidence must not record a terminal attempt state',
   )
+  assert.equal(env.host.sends.length, 1, 'unloading must not resend the increment')
   assert.equal(env.events.total(), 0)
+
+  emitRun(env, 'subagent/start', { runId: 'late-after-dispose', childId })
+  emitRun(env, 'subagent/end', { runId: 'late-after-dispose', childId, stopReason: 'completed' })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+    'late lifecycle events after unload cannot add a terminal',
+  )
+  assert.equal(ledger.observes.at(-1).reason, 'stop-unconfirmed')
 
   await env.dispatcher.dispose()
   assert.equal(env.registry.calls.finish.length, finishesBefore + 1)
+})
+
+test('continuation end persists the terminal state before releasing the task and scope lock', async (t) => {
+  const terminalGate = deferred()
+  const ledger = createRecordingLedger(t, {
+    async observe(input, real) {
+      if (input.attemptId === 'a2' && input.state === 'succeeded') await terminalGate.promise
+      return real.observe(input)
+    },
+  })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-persist-order-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment that ends before releasing.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-persist-order-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId)
+
+  emitRun(env, 'subagent/start', { runId: 'persist-order-run', childId })
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId })
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+  emitRun(env, 'subagent/end', { runId: 'persist-order-run', childId, stopReason: 'completed' })
+  await settle()
+
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'the lock waits for the terminal write')
+  expectScopeConflict(env.registry, ['src'], 'pending continuation terminal write')
+  assert.equal(env.registry.calls.finish.some(entry => entry.id === taskId), false)
+  assert.equal(ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).state, 'succeeded')
+  assert.equal(ledger.events.filter(event => event.attemptId === 'a2' && event.state === 'succeeded').length, 0)
+
+  terminalGate.resolve()
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'terminal write release')
+  assert.deepEqual(env.registry.calls.finish.find(entry => entry.id === taskId), { id: taskId, status: 'completed' })
+  assert.ok(ledger.events.some(event => event.attemptId === 'a2' && event.state === 'succeeded'))
+  await settle()
+  expectScopeAvailable(env.registry, ['src'], 'settled continuation release')
+  assert.equal(env.host.sends.length, 1, 'the settled continuation never resends')
+  assert.equal(env.host.starts.length, 1, 'the settled continuation never respawns')
+})
+
+test('continuation terminal write retries the same attempt fact and releases only after it lands', async (t) => {
+  const terminalWrites = []
+  let refusals = 1
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.attemptId === 'a2' && input.state === 'succeeded') {
+        terminalWrites.push({ ...input })
+        if (refusals > 0) {
+          refusals -= 1
+          return Promise.resolve(false)
+        }
+      }
+      return real.observe(input)
+    },
+  })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-retry-terminal-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment with a transient terminal write refusal.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-retry-terminal-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+  emitRun(env, 'subagent/start', { runId: 'retry-terminal-run', childId })
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId })
+  emitRun(env, 'subagent/end', { runId: 'retry-terminal-run', childId, stopReason: 'completed' })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'retried terminal release')
+
+  assert.equal(terminalWrites.length, 2, 'one bounded retry of the same fact')
+  assert.deepEqual(terminalWrites[1], terminalWrites[0], 'the retry repeats the same attempt, state, child, and no reason')
+  assert.deepEqual(env.registry.calls.finish.find(entry => entry.id === taskId), { id: taskId, status: 'completed' })
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded', 'succeeded'],
+  )
+  assert.equal(ledger.events.filter(event => event.attemptId === 'a2' && event.state === 'succeeded').length, 1)
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(env.host.starts.length, 1)
+  expectScopeAvailable(env.registry, ['src'], 'retried terminal release')
+})
+
+test('continuation terminal write refusal keeps the lock with an unreconciled attempt until teardown', async (t) => {
+  const terminalWrites = []
+  const ledger = createRecordingLedger(t, {
+    observe(input, real) {
+      if (input.attemptId === 'a2' && input.state === 'succeeded') {
+        terminalWrites.push({ ...input })
+        return Promise.resolve(false)
+      }
+      return real.observe(input)
+    },
+  })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-refused-terminal-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment whose terminal write is refused.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-refused-terminal-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+  emitRun(env, 'subagent/start', { runId: 'refused-terminal-run', childId })
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId })
+  emitRun(env, 'subagent/end', { runId: 'refused-terminal-run', childId, stopReason: 'completed' })
+  await settle(30)
+
+  assert.equal(terminalWrites.length, 3, 'terminal retries stay bounded and repeat the same fact')
+  for (const write of terminalWrites) assert.deepEqual(write, terminalWrites[0])
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'the lock is retained after the refused terminal write')
+  expectScopeConflict(env.registry, ['src'], 'refused continuation terminal write')
+  assert.equal(env.registry.calls.finish.some(entry => entry.id === taskId), false)
+  const a2 = ledger.observes.filter(entry => entry.attemptId === 'a2')
+  assert.deepEqual(a2.map(entry => entry.state), [
+    'admitted', 'dispatched', 'running', 'succeeded', 'succeeded', 'succeeded', 'unreconciled',
+  ])
+  assert.equal(a2.at(-1).reason, 'persistence')
+  assert.equal(a2.at(-1).childId, childId)
+  assert.equal(
+    ledger.events.filter(event => event.attemptId === 'a2'
+      && (event.state === 'succeeded' || event.state === 'failed' || event.state === 'cancelled')).length,
+    0,
+    'a refused terminal write never becomes a terminal event',
+  )
+  assert.equal(env.host.sends.length, 1, 'a refused terminal write never resends the increment')
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.registry.calls.finish.filter(entry => entry.id === taskId).length, 1)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded', 'succeeded', 'succeeded', 'unreconciled'],
+    'teardown preserves the durable unreconciled attempt',
+  )
+})
+
+test('a continuation send rejection without not-delivered evidence stays unreconciled even after a full late epoch', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send() {
+        const error = new Error('host timed out while waiting for inbox admission')
+        error.code = 'ETIMEDOUT'
+        throw error
+      },
+    },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-unproven-send-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const rejected = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment whose delivery cannot be proven.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-unproven-send-continue'))
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.code, 'TASK_UNRECONCILED')
+  assert.equal(rejected.reason, 'start-unconfirmed')
+  assert.equal(rejected.causeCode, 'ETIMEDOUT')
+  assert.match(rejected.message, /without host proof/)
+  const taskId = env.registry.inner.lookup(childId).taskId
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId)
+  expectScopeConflict(env.registry, ['src'], 'unproven continuation send')
+  assert.equal(env.host.sends.length, 1)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+  )
+  assert.equal(ledger.observes.at(-1).reason, 'start-unconfirmed')
+  assert.equal(ledger.observes.at(-1).childId, childId)
+
+  emitRun(env, 'subagent/end', { runId: 'run-1', childId, stopReason: 'completed' })
+  emitRun(env, 'subagent/end', { runId: 'late-run', childId, stopReason: 'completed' })
+  emitRun(env, 'subagent/start', { runId: 'late-run', childId, parentId: 'other-parent' })
+  emitRun(env, 'subagent/end', { runId: 'late-run', childId, parentId: 'other-parent', stopReason: 'completed' })
+  emitRun(env, 'subagent/start', { runId: 'late-run', childId: 'another-child' })
+  emitRun(env, 'subagent/end', { runId: 'late-run', childId: 'another-child', stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'wrong-run, wrong-parent, and wrong-child events never reconcile')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+  )
+
+  assert.equal(env.events.total(), 0, 'the rejected send removes the continuation watchers')
+  const writesBeforeLate = ledger.observes.filter(entry => entry.attemptId === 'a2').length
+  emitRun(env, 'subagent/start', { runId: 'late-run', childId })
+  emitContinuationTurn(env, { childId, messageId: 'unreturned-message' })
+  emitRun(env, 'subagent/end', { runId: 'late-run', childId, stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId,
+    'an exact-looking late epoch cannot settle an attempt without a returned messageId')
+  assert.equal(ledger.observes.filter(entry => entry.attemptId === 'a2').length, writesBeforeLate)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+  )
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2').length, 0)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.equal(env.registry.calls.finish.filter(entry => entry.id === taskId).length, 1)
+  assert.equal(env.registry.calls.finish.find(entry => entry.id === taskId).status, 'aborted')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+    'teardown keeps the durable unreconciled attempt without a fabricated terminal',
+  )
+})
+
+test('an aborted continuation send without not-delivered evidence does not fabricate cancellation', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const controller = new AbortController()
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send() {
+        controller.abort(new Error('parent cancelled'))
+        throw new Error('cancelled before acceptance')
+      },
+    },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-abort-unproven-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const rejected = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment aborted without delivery proof.', scope: ['src'],
+  }, controller.signal, EXEC_INFO.spawn('call-abort-unproven-continue'))
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.code, 'TASK_UNRECONCILED')
+  assert.equal(rejected.reason, 'start-unconfirmed')
+  const taskId = env.registry.inner.lookup(childId).taskId
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId)
+  expectScopeConflict(env.registry, ['src'], 'aborted unproven continuation send')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+  )
+  assert.equal(
+    ledger.events.filter(event => event.attemptId === 'a2'
+      && (event.state === 'cancelled' || event.state === 'failed' || event.state === 'succeeded')).length,
+    0,
+    'an unknown send rejection is never recorded as a cancelled terminal',
+  )
+  assert.equal(env.host.sends.length, 1)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+    'teardown keeps the durable unreconciled state without a fabricated terminal',
+  )
+})
+
+test('a continuation does not settle from a bare host activation start/end', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-bare-host-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment with only a host lifecycle pair.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-bare-host-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+
+  emitRun(env, 'subagent/start', { runId: 'bare-host-run', childId })
+  env.events.emit('agent/inbox/claimed', {
+    agent: { id: childId, session: { id: childId } },
+    message: { id: accepted.messageId },
+    turn: 1,
+  })
+  emitRun(env, 'subagent/end', { runId: 'bare-host-run', childId, stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId,
+    'a start/end pair without the exact committed message and turn cannot settle the increment')
+  expectScopeConflict(env.registry, ['src'], 'bare host activation pair')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2').length, 0)
+  assert.equal(env.host.sends.length, 1)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'unreconciled'],
+    'teardown records the unresolved attempt conservatively',
+  )
+})
+
+test('a continuation settles only on the exact returned message committed in its own matching activation turn', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-exact-input-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment with exact input evidence.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-exact-input-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+  const own = continuationSession(childId)
+
+  emitRun(env, 'subagent/start', { runId: 'exact-input-run', childId })
+  await settle()
+  env.events.emit('session/event', own, {
+    type: 'user/message', seq: 1, time: 1, data: { id: accepted.messageId, role: 'user', content: [] },
+  })
+  emitContinuationTurn(env, { childId: 'another-child', messageId: accepted.messageId })
+  const foreign = { id: childId, header: { id: childId, parentSession: 'other-parent', origin: 'subagent' } }
+  env.events.emit('session/event', foreign, { type: 'turn/start', seq: 2, time: 2, data: { turn: 1 } })
+  env.events.emit('session/event', foreign, {
+    type: 'user/message', seq: 3, time: 3, data: { id: accepted.messageId, role: 'user', content: [] },
+  })
+  env.events.emit('session/event', foreign, {
+    type: 'turn/end', seq: 4, time: 4, data: { turn: 1, reason: { kind: 'completed' } },
+  })
+  emitContinuationTurn(env, { childId, messageId: 'some-other-message', turn: 1 })
+  env.events.emit('session/event', own, { type: 'turn/start', seq: 10, time: 10, data: { turn: 3 } })
+  env.events.emit('session/event', own, {
+    type: 'user/message', seq: 11, time: 11, data: { id: 'wrong-turn-message', role: 'user', content: [] },
+  })
+  env.events.emit('session/event', own, {
+    type: 'turn/end', seq: 12, time: 12, data: { turn: 4, reason: { kind: 'completed' } },
+  })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId,
+    'wrong ids, wrong sessions, unmatched turns, and a bare user/message never settle the increment')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running'],
+  )
+
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId, turn: 2 })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'the matching activation end is still required')
+  emitRun(env, 'subagent/end', { runId: 'other-run', childId, stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'an end for another run never settles')
+
+  emitRun(env, 'subagent/end', { runId: 'exact-input-run', childId, stopReason: 'completed' })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'exact input terminal release')
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.ok(ledger.events.some(event => event.type === 'attempt.terminal'
+    && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
+})
+
+test('a continuation accepts evidence completed before the send receipt and settles on it', async (t) => {
+  const ledger = createRecordingLedger(t)
+  let env
+  env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send(parent, childId) {
+        emitRun(env, 'subagent/start', {
+          runId: 'receipt-late-run', childId, parentId: parent.session.id,
+        })
+        emitContinuationTurn(env, { childId, messageId: 'receipt-late-message' })
+        emitRun(env, 'subagent/end', { runId: 'receipt-late-run', childId, stopReason: 'completed' })
+        return 'receipt-late-message'
+      },
+    },
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-receipt-late-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment settled before the receipt resolves.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-receipt-late-continue'))
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.messageId, 'receipt-late-message')
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'receipt-late settlement')
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+  assert.equal(env.events.total(), 0)
+})
+
+test('a continuation ignores an earlier ended residency and requires the newer one that committed its message', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-residency-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment whose message commits in a newer residency.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-residency-continue'))
+  assert.equal(accepted.status, 'accepted')
+  const taskId = env.registry.inner.lookup(childId).taskId
+
+  emitRun(env, 'subagent/start', { runId: 'ended-residency', childId })
+  emitRun(env, 'subagent/end', { runId: 'ended-residency', childId, stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'an ended residency without the message cannot settle')
+
+  emitRun(env, 'subagent/start', { runId: 'bound-residency', childId })
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId, turn: 1 })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'the newer residency end is still required')
+  emitRun(env, 'subagent/end', { runId: 'ended-residency', childId, stopReason: 'error' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId, 'a repeated end for the older residency never settles')
+
+  emitRun(env, 'subagent/end', { runId: 'bound-residency', childId, stopReason: 'completed' })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'newer residency settlement')
+  await settle()
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'dispatched', 'running', 'succeeded'],
+  )
+})
+
+test('a continuation resolves disagreeing turn and activation dispositions without claiming success', async (t) => {
+  const cases = [
+    { label: 'completed-turn-error-end', turnReason: { kind: 'completed' }, stopReason: 'error', state: 'failed', finish: 'failed' },
+    { label: 'error-turn-completed-end', turnReason: { kind: 'error' }, stopReason: 'completed', state: 'failed', finish: 'failed' },
+    { label: 'completed-turn-aborted-end', turnReason: { kind: 'completed' }, stopReason: 'aborted', state: 'cancelled', finish: 'aborted' },
+    { label: 'unrecognized-turn-completed-end', turnReason: { kind: 'unknown-extension' }, stopReason: 'completed' },
+  ]
+  for (const scenario of cases) {
+    const ledger = createRecordingLedger(t)
+    const env = environment({
+      config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+    })
+    const first = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', prompt: 'First task.', scope: ['src'],
+    }, undefined, EXEC_INFO.spawn('call-mismatch-first-' + scenario.label))
+    assert.equal(first.status, 'completed', scenario.label)
+    const childId = first.childId
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', childId, prompt: 'Increment with disagreeing terminal dispositions.', scope: ['src'],
+    }, undefined, EXEC_INFO.spawn('call-mismatch-continue-' + scenario.label))
+    assert.equal(accepted.status, 'accepted', scenario.label)
+    const taskId = env.registry.inner.lookup(childId).taskId
+    emitRun(env, 'subagent/start', { runId: 'mismatch-run', childId })
+    emitContinuationTurn(env, { childId, messageId: accepted.messageId, reason: scenario.turnReason })
+    emitRun(env, 'subagent/end', { runId: 'mismatch-run', childId, stopReason: scenario.stopReason })
+    if (scenario.state === undefined) {
+      await settle()
+      assert.equal(env.registry.inner.activeTaskIdOf(childId), taskId)
+      assert.equal(ledger.events.some(event => event.type === 'attempt.terminal' && event.attemptId === 'a2'), false)
+      await env.dispatcher.dispose()
+      continue
+    }
+    await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'mismatch release ' + scenario.label)
+    await settle()
+    assert.equal(
+      ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).state,
+      scenario.state,
+      scenario.label,
+    )
+    assert.equal(
+      ledger.events.filter(event => event.type === 'attempt.terminal' && event.attemptId === 'a2').at(-1)?.state,
+      scenario.state,
+      scenario.label,
+    )
+    assert.equal(
+      env.registry.calls.finish.find(entry => entry.id === taskId)?.status,
+      scenario.finish,
+      scenario.label,
+    )
+  }
+})
+
+test('a fulfilled continuation without a usable messageId is not reported as accepted', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: { send: () => ' ' },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'First task.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-empty-receipt-first'))
+  const outcome = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId: first.childId, prompt: 'Increment with a malformed receipt.',
+  }, undefined, EXEC_INFO.spawn('call-empty-receipt-continue'))
+  assert.equal(outcome.code, 'TASK_UNRECONCILED')
+  assert.equal(outcome.causeCode, 'CONTINUATION_RECEIPT_UNVERIFIED')
+  assert.equal(ledger.observes.filter(row => row.attemptId === 'a2').at(-1).state, 'unreconciled')
+  expectScopeConflict(env.registry, ['src'], 'malformed continuation receipt')
+  assert.equal(env.host.sends.length, 1)
 })
 
 test('dispatcher: an absent activation retains its reservation until a late exact start and end', async () => {
@@ -10396,6 +11137,7 @@ test('P3: continuation records preflight, requested and returned order and emits
   assert.ok(returned.at <= confirmed.at)
   assert.equal(JSON.stringify(phases).includes('P3 continuation prompt stays out of evidence.'), false)
 
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId })
   emitRun(env, 'subagent/end', { runId: 'p3-continue-run', childId, stopReason: 'completed' })
   await waitFor(
     () => ledger.observes.some(entry => entry.state === 'succeeded'),
@@ -11071,6 +11813,7 @@ test('request identity: continuation includes committed step for synthetic fallb
   assert.equal(firstBegin.stage, 'continue')
   assert.equal(firstBegin.continuation, true)
   assert.equal(firstBegin.requestId, stableTaskId('dispatch-request', 'parent-1', 'call-9', 'call-9', 'continue', 'seq:10'))
+  emitContinuationTurn(env, { childId, messageId: 'message-1' })
   eventBus.emit('subagent/end', {
     runId: 'cont-synth-run-1', provider: 'spawn', parentSessionId: 'parent-1', id: childId, local: true, stopReason: 'completed',
   })
@@ -11086,6 +11829,7 @@ test('request identity: continuation includes committed step for synthetic fallb
   assert.equal(secondBegin.taskId, firstBegin.taskId, 'continuations inherit the logical task id')
   assert.notEqual(secondBegin.requestId, firstBegin.requestId, 'same synthetic fallback id on a new real step is a new request')
   assert.equal(secondBegin.requestId, stableTaskId('dispatch-request', 'parent-1', 'call-9', 'call-9', 'continue', 'seq:20'))
+  emitContinuationTurn(env, { childId, messageId: 'message-2' })
   eventBus.emit('subagent/end', {
     runId: 'cont-synth-run-2', provider: 'spawn', parentSessionId: 'parent-1', id: childId, local: true, stopReason: 'completed',
   })

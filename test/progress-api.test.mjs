@@ -203,6 +203,27 @@ test('projects additive quiet receipt messages and never forwards message text, 
   })
 })
 
+test('keeps unreconciled stages and allowlisted reasons without promoting them to terminal', async () => {
+  const id = 'a'.repeat(64)
+  const tracker = makeTracker(sessionId => ({
+    sessionId,
+    items: [
+      { id, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'start-unconfirmed' },
+      { id: 'b'.repeat(64), role: 'explorer', stage: 'unreconciled', attempt: 1, reasonCode: 'RAW_REASON' },
+    ],
+  }))
+  const handle = createProgressHandler(tracker)
+  const response = await handle(request('/api/dsh-auto-slim/progress?sessionId=session-1'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    sessionId: 'session-1',
+    items: [
+      { id, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'start-unconfirmed' },
+      { id: 'b'.repeat(64), role: 'explorer', stage: 'unreconciled', attempt: 1 },
+    ],
+  })
+})
+
 test('omits empty messages for compatibility and rejects malformed message containers', async () => {
   const empty = createProgressHandler(makeTracker(sessionId => ({ sessionId, items: [], messages: [] })))
   const emptyResponse = await empty(request('/api/dsh-auto-slim/progress?sessionId=session-1'))

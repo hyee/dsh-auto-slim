@@ -448,6 +448,62 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   tracker.dispose()
 })
 
+test('unconfirmed and refused continuation writes never project a terminal stage', () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const taskId = digest('continuation-refused-unreconciled')
+  tracker.onLedgerEvent(begin(taskId, { attemptId: 'a2', attempt: 2, continuation: true }))
+  tracker.onLedgerEvent(state(taskId, { attemptId: 'a2', attempt: 2, state: 'admitted' }))
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId, attemptId: 'a2', attempt: 2,
+    state: 'unreconciled', cause: 'persistence',
+  })
+  assert.deepEqual(itemOf(tracker, 's1', taskId), {
+    id: taskId, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'persistence',
+  })
+
+  const running = digest('continuation-refused-terminal')
+  tracker.onLedgerEvent(begin(running, { attemptId: 'a2', attempt: 2, continuation: true }))
+  tracker.onLedgerEvent(state(running, { attemptId: 'a2', attempt: 2, state: 'admitted' }))
+  tracker.onLedgerEvent(state(running, { attemptId: 'a2', attempt: 2, state: 'dispatched', childId: 'child-c' }))
+  host.emit('subagent/start', { id: 'child-c', parentSessionId: 's1', runId: 'run-c' })
+  tracker.onLedgerEvent(state(running, { attemptId: 'a2', attempt: 2, state: 'running', childId: 'child-c' }))
+  assert.equal(itemOf(tracker, 's1', running).stage, 'running')
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId: running, attemptId: 'a2', attempt: 2,
+    state: 'succeeded', childId: 'child-c', cause: 'persistence',
+  })
+  assert.deepEqual(itemOf(tracker, 's1', running), {
+    id: running, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'persistence',
+  })
+  tracker.onLedgerEvent(state(running, { attemptId: 'a2', attempt: 2, state: 'succeeded', childId: 'child-c' }))
+  assert.equal(itemOf(tracker, 's1', running).stage, 'unreconciled')
+  tracker.dispose()
+})
+
+test('late continuation evidence reconciles the unreconciled attempt in progress with its safe reason', () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+  const taskId = digest('continuation-late-reconcile')
+  tracker.onLedgerEvent(begin(taskId, { attemptId: 'a2', attempt: 2, continuation: true }))
+  tracker.onLedgerEvent(state(taskId, { attemptId: 'a2', attempt: 2, state: 'admitted' }))
+  tracker.onLedgerEvent(state(taskId, {
+    attemptId: 'a2', attempt: 2, state: 'unreconciled', childId: 'child-late', reason: 'start-unconfirmed',
+  }))
+  assert.deepEqual(itemOf(tracker, 's1', taskId), {
+    id: taskId, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'start-unconfirmed',
+  })
+  tracker.onLedgerEvent(state(taskId, {
+    attemptId: 'a2', attempt: 2, state: 'succeeded', childId: 'child-late',
+  }))
+  assert.deepEqual(itemOf(tracker, 's1', taskId), {
+    id: taskId, role: 'fixer', stage: 'completed', attempt: 2,
+  })
+  tracker.dispose()
+})
+
 test('late old-attempt events cannot overwrite the next attempt', () => {
   const tracker = createProgressTracker(createHostContext().ctx)
   const taskId = digest('late-events')

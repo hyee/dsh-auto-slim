@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   awaitActivation,
+  confirmedNotDeliveredCode,
   confirmedNotStartedCode,
   createRetainedChildWatch,
   discardActivation,
@@ -289,6 +290,31 @@ test('only rc.4 structured pre-publication codes prove that Spawn never started'
   const reason = hostError('MODEL_UNAVAILABLE')
   controller.abort(reason)
   assert.equal(confirmedNotStartedCode(reason, controller.signal), undefined)
+})
+
+test('only documented pre-delivery send codes prove that a continuation message was not accepted', () => {
+  function hostError(code) { return Object.assign(new Error('not delivered'), { name: 'SubagentError', code }) }
+  for (const code of [
+    'CONTINUATION_UNAVAILABLE', 'NOT_RESUMABLE', 'NOT_CONTINUABLE', 'UNAUTHORIZED', 'INPUT_CLOSED',
+    'ACTIVATION_CLOSING', 'DRAINING', 'ACTIVATION_LIMIT_REACHED', 'PERSISTENCE_UNAVAILABLE',
+    'MODEL_DOES_NOT_SUPPORT_IMAGES',
+  ]) {
+    assert.equal(confirmedNotDeliveredCode(hostError(code)), code)
+  }
+  for (const error of [
+    new Error('timeout'),
+    Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }),
+    hostError('CANCELLED'),
+    hostError('ACTIVATION_TEARDOWN_FAILED'),
+    hostError('PERSISTENCE_UNCONFIRMED'),
+    hostError('UNKNOWN'),
+    { code: 'CONTINUATION_UNAVAILABLE' },
+    undefined,
+    null,
+    { get code() { throw new Error('unreadable') } },
+  ]) {
+    assert.equal(confirmedNotDeliveredCode(error), undefined)
+  }
 })
 
 test('retained watcher requires an ordered exact native terminal pair and observes arbitrary later ticks', async () => {

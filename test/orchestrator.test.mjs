@@ -6447,14 +6447,20 @@ function narrowClaim(childId, role, taskId) {
   }
 }
 
-async function seedTaskThrough(t, h, { taskId, parentId = 'root-1', role = 'fixer', childId, through = 'succeeded', reason }) {
+async function seedTaskThrough(t, h, {
+  taskId, parentId = 'root-1', role = 'fixer', childId, through = 'succeeded', reason,
+  requestId = 'narrow-' + taskId, retry = false, continuation = false, plannedOnly = false,
+}) {
   const ledger = createTaskLedger(h.ctx)
   t.after(() => ledger.close())
   const begun = await ledger.beginAttempt({
-    taskId, requestId: 'narrow-' + taskId, parentId, role, scopeKeys: [], stage: 'spawn',
+    taskId, requestId, parentId, role, scopeKeys: [], stage: 'spawn',
+    ...(retry ? { retry: true } : {}),
+    ...(continuation ? { continuation: true } : {}),
   })
   assert.equal(begun.ok, true, 'seeding ledger begin')
   const attemptId = begun.attemptId
+  if (plannedOnly) return { ledger, taskId, attemptId }
   const observe = async (state, extra = {}) => {
     assert.equal(await ledger.observe({ taskId, attemptId, state, ...extra }), true, `seeding ledger ${state}`)
   }
@@ -6734,8 +6740,8 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   const settled = await tool.execute({ id: 'status-child-succeeded' }, exec)
   assert.equal(
     h.lookupCalls.filter(id => id === 'status-child-succeeded').length - childLookupsBefore,
-    1,
-    'one exact child lookup per id',
+    2,
+    'one exact child lookup plus one post-await ownership re-verification',
   )
   assert.equal(settled.status, 'settled')
   assert.equal(settled.verified, true)
@@ -7008,7 +7014,7 @@ test('slim_auto_task_status gives a registered child precedence and stops before
   assert.equal(byChild.childId, sharedId)
   assert.equal(byChild.ledger, 'succeeded')
   assert.equal(byChild.role, 'fixer')
-  assert.equal(h.lookupCalls.filter(id => id === sharedId).length - sharedLookupsBefore, 1)
+  assert.equal(h.lookupCalls.filter(id => id === sharedId).length - sharedLookupsBefore, 2)
   assert.deepEqual(inspected, [childTaskId])
 
   inspected.length = 0
@@ -7029,6 +7035,312 @@ test('slim_auto_task_status gives a registered child precedence and stops before
   assert.deepEqual(inspected, [])
   assert.equal(h.lookupCalls.filter(id => id === foreignClaimId).length - foreignLookupsBefore, 1)
   assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('slim_auto_task_status keeps each fallback child on its own attempt and only resumes the latest child', async (t) => {
+  const taskId = 'fallback-task'
+  const firstChild = 'fallback-child-a'
+  const secondChild = 'fallback-child-b'
+  const table = new Map([
+    [firstChild, narrowClaim(firstChild, 'fixer', 'lock-a')],
+    [secondChild, narrowClaim(secondChild, 'fixer', 'lock-b')],
+  ])
+  const identities = new Map([[firstChild, { taskId }], [secondChild, { taskId }]])
+  const activeLocks = new Map()
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => identities.get(id)
+  h.registry.activeTaskIdOf = id => activeLocks.get(id)
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const firstSeed = await seedTaskThrough(t, h, {
+    taskId, childId: firstChild, through: 'failed', reason: 'child-error-verified',
+  })
+  await seedTaskThrough(t, h, { taskId, childId: secondChild, through: 'succeeded', retry: true })
+  const snapshot = await firstSeed.ledger.inspectTask(taskId)
+  assert.deepEqual(snapshot.task.attempts.map(attempt => [attempt.attemptId, attempt.childId, attempt.state]), [
+    ['a1', firstChild, 'failed'],
+    ['a2', secondChild, 'succeeded'],
+  ])
+
+  const first = await tool.execute({ id: firstChild }, exec)
+  assert.equal(first.status, 'settled')
+  assert.equal(first.verified, true)
+  assert.equal(first.ledger, 'failed')
+  assert.equal(first.lock, 'free')
+  assert.equal(first.availability, 'blocked')
+  assert.equal(first.childId, firstChild)
+  assert.equal(first.taskId, taskId)
+  assert.equal(first.role, 'fixer')
+  assert.match(first.nextAction, /previous run ended without success/)
+  assert.equal(JSON.stringify(first).includes(secondChild), false)
+
+  const second = await tool.execute({ id: secondChild }, exec)
+  assert.equal(second.status, 'settled')
+  assert.equal(second.verified, true)
+  assert.equal(second.ledger, 'succeeded')
+  assert.equal(second.lock, 'free')
+  assert.equal(second.availability, 'available')
+  assert.equal(second.childId, secondChild)
+  assert.match(second.nextAction, /Call slim_auto_resume/)
+
+  const byTask = await tool.execute({ id: taskId }, exec)
+  assert.equal(byTask.status, 'settled')
+  assert.equal(byTask.ledger, 'succeeded')
+  assert.equal(byTask.lock, 'free')
+  assert.equal(byTask.availability, 'available')
+  assert.equal(byTask.childId, secondChild)
+  assert.equal(byTask.taskId, taskId)
+  assert.deepEqual(byTask, second)
+
+  activeLocks.set(firstChild, 'lock-a-now-active')
+  const firstActive = await tool.execute({ id: firstChild }, exec)
+  assert.equal(firstActive.status, 'pending')
+  assert.equal(firstActive.verified, false)
+  assert.equal(firstActive.lock, 'held')
+  assert.equal(firstActive.ledger, 'failed')
+  assert.equal(firstActive.availability, 'blocked')
+  assert.match(firstActive.nextAction, /execution lock is held/)
+  activeLocks.delete(firstChild)
+  assert.equal(h.dispatcherCalls.length, 0)
+  h.dispose()
+})
+
+test('slim_auto_task_status does not borrow an older child for a planned attempt without a child binding', async (t) => {
+  const taskId = 'unbound-task'
+  const childId = 'unbound-old-child'
+  const table = new Map([[childId, narrowClaim(childId, 'fixer', 'lock-old')]])
+  const activeLocks = new Map()
+  const activeChecks = []
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => id === childId ? { taskId } : undefined
+  h.registry.activeTaskIdOf = id => {
+    activeChecks.push(id)
+    return activeLocks.get(id)
+  }
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+  await seedTaskThrough(t, h, {
+    taskId, through: 'pending', requestId: 'unbound-next-request', continuation: true, plannedOnly: true,
+  })
+  const ledger = getTaskLedger(h.ctx)
+  const snapshot = await ledger.inspectTask(taskId)
+  assert.deepEqual(snapshot.task.attempts.map(attempt => [attempt.attemptId, attempt.state, attempt.childId]), [
+    ['a1', 'succeeded', childId],
+    ['a2', 'planned', undefined],
+  ])
+
+  activeChecks.length = 0
+  const byTask = await tool.execute({ id: taskId }, exec)
+  assert.equal(byTask.status, 'pending')
+  assert.equal(byTask.verified, false)
+  assert.equal(byTask.ledger, 'pending')
+  assert.equal(byTask.lock, 'unknown')
+  assert.equal(byTask.availability, 'blocked')
+  assert.equal(Object.hasOwn(byTask, 'childId'), false)
+  assert.equal(byTask.taskId, taskId)
+  assert.equal(byTask.role, 'fixer')
+  assert.match(byTask.nextAction, /not terminal/)
+  assert.deepEqual(activeChecks, [], 'the older child lock is not consulted for an unbound latest attempt')
+
+  const byChild = await tool.execute({ id: childId }, exec)
+  assert.equal(byChild.status, 'settled')
+  assert.equal(byChild.verified, true)
+  assert.equal(byChild.ledger, 'succeeded')
+  assert.equal(byChild.lock, 'free')
+  assert.equal(byChild.availability, 'blocked')
+  assert.equal(byChild.childId, childId)
+  assert.equal(byChild.taskId, taskId)
+  assert.match(byChild.nextAction, /slim_auto_resume is not available/)
+
+  activeLocks.set(childId, 'lock-old-active')
+  activeChecks.length = 0
+  const byTaskWhileOldChildActive = await tool.execute({ id: taskId }, exec)
+  assert.equal(byTaskWhileOldChildActive.status, 'pending')
+  assert.equal(byTaskWhileOldChildActive.lock, 'unknown')
+  assert.equal(byTaskWhileOldChildActive.availability, 'blocked')
+  assert.equal(Object.hasOwn(byTaskWhileOldChildActive, 'childId'), false)
+  assert.deepEqual(activeChecks, [])
+  const byChildActive = await tool.execute({ id: childId }, exec)
+  assert.equal(byChildActive.status, 'pending')
+  assert.equal(byChildActive.verified, false)
+  assert.equal(byChildActive.lock, 'held')
+  assert.equal(byChildActive.ledger, 'succeeded')
+  assert.equal(byChildActive.availability, 'blocked')
+  assert.equal(h.dispatcherCalls.length, 0)
+  h.dispose()
+})
+
+test('slim_auto_task_status re-verifies claim and lock after the ledger read instead of trusting a stale free lock', async (t) => {
+  const taskId = 'changing-task'
+  const childId = 'changing-child'
+  const originalClaim = narrowClaim(childId, 'fixer', 'lock-before')
+  const table = new Map([[childId, originalClaim]])
+  const activeLocks = new Map()
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => id === childId ? { taskId } : undefined
+  h.registry.activeTaskIdOf = id => activeLocks.get(id)
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const { ledger } = await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+
+  const originalInspectTask = ledger.inspectTask
+  let inspections = 0
+  let moved = false
+  ledger.inspectTask = async id => {
+    inspections += 1
+    const result = await originalInspectTask(id)
+    if (!moved) {
+      moved = true
+      const begun = await ledger.beginAttempt({
+        taskId, requestId: 'changing-next-request', parentId: 'root-1', role: 'fixer',
+        scopeKeys: [], continuation: true,
+      })
+      assert.equal(begun.ok, true)
+      assert.equal(await ledger.observe({ taskId, attemptId: begun.attemptId, state: 'admitted' }), true)
+      assert.equal(await ledger.observe({ taskId, attemptId: begun.attemptId, state: 'dispatched', childId }), true)
+      assert.equal(await ledger.observe({ taskId, attemptId: begun.attemptId, state: 'running', childId }), true)
+      table.set(childId, { ...originalClaim, taskId: 'lock-after' })
+      activeLocks.set(childId, 'lock-after')
+    }
+    return result
+  }
+
+  const raced = await tool.execute({ id: childId }, exec)
+  assert.equal(inspections, 2, 'one ledger snapshot plus one bounded refresh after the claim and lock moved')
+  assert.equal(raced.status, 'pending')
+  assert.equal(raced.verified, false)
+  assert.equal(raced.lock, 'held')
+  assert.equal(raced.ledger, 'pending')
+  assert.equal(raced.availability, 'blocked')
+  assert.equal(raced.childId, childId)
+  assert.equal(raced.role, 'fixer')
+  assert.match(raced.nextAction, /execution lock is held/)
+
+  const byTask = await tool.execute({ id: taskId }, exec)
+  assert.equal(byTask.status, 'pending')
+  assert.equal(byTask.lock, 'held')
+  assert.equal(byTask.ledger, 'pending')
+  assert.equal(byTask.childId, childId)
+  assert.equal(byTask.availability, 'blocked')
+  assert.equal(h.dispatcherCalls.length, 0)
+  h.dispose()
+})
+
+test('slim_auto_task_status stays unknown when lock ownership changes again during its only refresh', async (t) => {
+  const taskId = 'twice-changing-task'
+  const childId = 'twice-changing-child'
+  const originalClaim = narrowClaim(childId, 'fixer', 'original-lock')
+  let claim = originalClaim
+  let active
+  const h = createHarness({ lookup: id => id === childId ? claim : undefined })
+  h.registry.identityOf = id => id === childId ? { taskId } : undefined
+  h.registry.activeTaskIdOf = () => active
+  const root = createRoot(h)
+  const { ledger } = await seedTaskThrough(t, h, { taskId, childId })
+  const inspect = ledger.inspectTask
+  let reads = 0
+  ledger.inspectTask = async id => {
+    const stale = await inspect(id)
+    if (++reads === 1) {
+      claim = { ...originalClaim, taskId: 'temporary-lock' }
+      active = 'temporary-lock'
+    } else {
+      claim = { ...originalClaim, taskId: 'latest-lock' }
+      active = undefined
+    }
+    return stale
+  }
+  const view = await taskStatusTool(h, root).execute({ id: childId }, { agent: root.agent, signal: new AbortController().signal })
+  assert.deepEqual([reads, view.status, view.verified, view.availability], [2, 'unknown', false, 'unknown'])
+  assert.equal(Object.hasOwn(view, 'childId'), false)
+  h.dispose()
+})
+
+test('slim_auto_task_status returns an unproven unknown when the child claim moves or becomes unreadable during the read', async (t) => {
+  for (const variant of ['foreign-claim', 'removed-claim', 'changed-identity', 'lookup-failure']) {
+    const taskId = 'raced-ownership-task'
+    const childId = 'raced-ownership-child'
+    const claim = narrowClaim(childId, 'fixer', 'lock-own')
+    const table = new Map([[childId, claim]])
+    const identities = new Map([[childId, { taskId }]])
+    let failLookup = false
+    const h = createHarness({
+      lookup: id => {
+        if (failLookup && id === childId) throw new Error('registry lookup failed')
+        return table.get(id)
+      },
+    })
+    h.registry.identityOf = id => identities.get(id)
+    h.registry.activeTaskIdOf = () => undefined
+    const root = createRoot(h)
+    const tool = taskStatusTool(h, root)
+    const exec = { agent: root.agent, signal: new AbortController().signal }
+    await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+    const ledger = getTaskLedger(h.ctx)
+    const originalInspectTask = ledger.inspectTask
+    let changed = false
+    ledger.inspectTask = async id => {
+      const result = await originalInspectTask(id)
+      if (!changed) {
+        changed = true
+        if (variant === 'foreign-claim') table.set(childId, { ...claim, parentId: 'other-root' })
+        else if (variant === 'removed-claim') table.delete(childId)
+        else if (variant === 'changed-identity') identities.set(childId, { taskId: 'other-logical-task' })
+        else failLookup = true
+      }
+      return result
+    }
+    const result = await tool.execute({ id: childId }, exec)
+    assert.deepEqual(Object.keys(result).sort(), [
+      'availability', 'ledger', 'lock', 'nextAction', 'status', 'verified',
+    ], variant)
+    assert.equal(result.status, 'unknown', variant)
+    assert.equal(result.verified, false, variant)
+    assert.equal(result.lock, 'unknown', variant)
+    assert.equal(result.availability, 'unknown', variant)
+    assert.equal(result.ledger, 'unknown', variant)
+    const serialized = JSON.stringify(result)
+    for (const forbidden of [childId, taskId, 'fixer', 'other-root', 'other-logical-task', 'succeeded']) {
+      assert.equal(serialized.includes(forbidden), false, variant + ': ' + forbidden)
+    }
+    assert.equal(h.dispatcherCalls.length, 0, variant)
+    h.dispose()
+  }
+})
+
+test('slim_auto_task_status does not echo a task id when the child claim cannot be read', async (t) => {
+  const taskId = 'unreadable-claim-task'
+  const childId = 'unreadable-claim-child'
+  const h = createHarness()
+  h.registry.identityOf = id => id === childId ? { taskId } : undefined
+  h.registry.activeTaskIdOf = () => 'unexpected-lock'
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  await seedTaskThrough(t, h, { taskId, childId, through: 'succeeded' })
+  h.registry.lookup = id => {
+    if (id === childId) throw new Error('registry read failed')
+    return undefined
+  }
+  const result = await tool.execute({ id: taskId }, exec)
+  assert.deepEqual(Object.keys(result).sort(), [
+    'availability', 'ledger', 'lock', 'nextAction', 'status', 'verified',
+  ])
+  assert.equal(result.status, 'unknown')
+  assert.equal(result.verified, false)
+  assert.equal(result.lock, 'unknown')
+  assert.equal(result.availability, 'unknown')
+  assert.equal(result.ledger, 'unknown')
+  const serialized = JSON.stringify(result)
+  for (const forbidden of [taskId, childId, 'fixer', 'succeeded']) {
+    assert.equal(serialized.includes(forbidden), false, forbidden)
+  }
+  assert.equal(h.dispatcherCalls.length, 0)
+  h.dispose()
 })
 
 test('only a completed or accepted resume answers the aggressive handoff; task status never does', async () => {

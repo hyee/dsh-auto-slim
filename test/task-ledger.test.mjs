@@ -1140,6 +1140,32 @@ test('a non-terminal attempt from a previous process is reported as unreconciled
   await reopened.close()
 })
 
+test('an unreconciled attempt can attach its first real childId once and reconcile the terminal with it', async () => {
+  const ledger = createTaskLedger({})
+  try {
+    assert.deepEqual(await ledger.beginAttempt({ taskId: 'attached-child', requestId: 'req-a' }), { ok: true, attemptId: 'a1' })
+    assert.equal(await ledger.observe({ taskId: 'attached-child', attemptId: 'a1', state: 'admitted' }), true)
+    assert.equal(await ledger.observe({
+      taskId: 'attached-child', attemptId: 'a1', state: 'unreconciled', childId: 'child-1', reason: 'start-unconfirmed',
+    }), true)
+    assert.deepEqual((await ledger.inspectTask('attached-child')).task.attempts, [
+      { attemptId: 'a1', state: 'unreconciled', childId: 'child-1' },
+    ])
+    assert.equal(await ledger.observe({
+      taskId: 'attached-child', attemptId: 'a1', state: 'unreconciled', childId: 'child-2', reason: 'start-unconfirmed',
+    }), false, 'a conflicting childId never attaches to the attempt')
+    assert.equal(await ledger.observe({
+      taskId: 'attached-child', attemptId: 'a1', state: 'unreconciled', reason: 'start-unconfirmed',
+    }), true, 'the same unreconciled state remains idempotent')
+    assert.equal(await ledger.observe({ taskId: 'attached-child', attemptId: 'a1', state: 'succeeded' }), true)
+    assert.deepEqual((await ledger.inspectTask('attached-child')).task.attempts, [
+      { attemptId: 'a1', state: 'succeeded', childId: 'child-1' },
+    ])
+  } finally {
+    await ledger.close()
+  }
+})
+
 test('opt-in replay refusal returns only the recorded state, including after reopen', async () => {
   const medium = createMedium()
   const storage = createStorage(medium)

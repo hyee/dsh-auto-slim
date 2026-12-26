@@ -315,6 +315,7 @@ export async function probeSpawn(ctx, hostRequire) {
   let orchestratorCancellation = null
   let continuation = null
   let resumeScenario = null
+  let reattachSafety = null
   let progress = null
   let parentHandle
   let progressParentHandle
@@ -2080,6 +2081,382 @@ export async function probeSpawn(ctx, hostRequire) {
     }
     ambiguity.pass = failures.length === ambiguityFailures
 
+    {
+      const reattachFailureMark = failures.length
+      const statusView = view => view === null || typeof view !== 'object' ? null : {
+        status: view.status ?? null,
+        verified: view.verified === true,
+        lock: view.lock ?? null,
+        availability: view.availability ?? null,
+        ledger: view.ledger ?? null,
+        taskId: view.taskId ?? null,
+        childId: view.childId ?? null,
+        role: view.role ?? null,
+        nextAction: typeof view.nextAction === 'string' ? view.nextAction : null,
+      }
+      const advertisesResume = view => view !== null && typeof view === 'object'
+        && (view.availability === 'available'
+          || view.nextAction === RESUME_STATUS_NEXT_ACTION
+          || (typeof view.nextAction === 'string'
+            && (view.nextAction.startsWith('Call slim_auto_resume')
+              || view.nextAction.includes('use slim_auto_resume with exactly'))))
+      const terminalStatus = view => view !== null && typeof view === 'object'
+        && (view.verified === true || view.status === 'settled'
+          || view.ledger === 'cancelled' || view.ledger === 'succeeded')
+      const report = {
+        pass: false,
+        childId: resumeScenario?.childId ?? null,
+        taskId: resumeScenario?.taskId ?? null,
+        attemptId: null,
+        runId: null,
+        parkedMessageId: null,
+        interrupt: { requested: false, streamAborted: false },
+        hostBefore: null,
+        hostAfter: null,
+        journalBefore: null,
+        journalAfter: null,
+        evidenceTerminals: [],
+        status: { before: null, byTaskAfter: null, byChildAfter: null },
+        reattach: { disabled: null, enabled: null },
+        calls: null,
+        error: null,
+      }
+      let parkedGate
+      let parkedGateReleased = false
+      let parkedMessage
+      let parkedChild
+      let parkedQueued = false
+      let interruptRequested = false
+      let disabledByProbe = false
+      try {
+        const childId = report.childId
+        const taskId = report.taskId
+        if (typeof childId !== 'string' || childId.length === 0
+          || typeof taskId !== 'string' || taskId.length === 0) {
+          throw new Error('resumed childId/taskId is unavailable for the parked interrupt probe')
+        }
+        if (typeof subagents.interrupt !== 'function') throw new Error('ctx.subagents.interrupt() is unavailable')
+        if (typeof entry.update !== 'function') throw new Error('isolated loader entry.update() is unavailable')
+        if (typeof parentTools?.execute !== 'function') throw new Error('parent tools execute is unavailable')
+        const lookupRootTool = name => {
+          try {
+            return parentTools.get(name, parent) ?? parentTools.get(name)
+          } catch {
+            return undefined
+          }
+        }
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'reattach parent idle before accepted continuation')
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        parkedGate = {
+          skipSessionId: parentSessionId,
+          sessionId: undefined,
+          streamSignal: undefined,
+          entered: entered.promise,
+          awaitRelease: release.promise,
+          markEntered(sessionId, signal) {
+            parkedGate.sessionId = sessionId
+            parkedGate.streamSignal = signal
+            entered.resolve()
+          },
+          release: release.resolve,
+        }
+        gates.push(parkedGate)
+        gateQueue.push(parkedGate)
+        const lifecycleMark = rawLifecycle.length
+        const evidenceMark = evidence.length
+        const adapterMark = calls.length
+        const executePromise = parentTools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: `slim-resume-parked-${randomUUID()}`,
+            name: RESUME_TOOL,
+            arguments: JSON.stringify({
+              childId,
+              prompt: 'Resume probe third increment continuing the bounded fix in src before parked interruption. Reply with ok.',
+            }),
+          }],
+          signal: new AbortController().signal,
+          agent: parent,
+        }).then(value => ({ value }), error => ({ error }))
+        pendingToolExecutions.push(executePromise)
+        try {
+          await withTimeout(entered.promise, TURN_TIMEOUT_MS, 'reattach continuation child request')
+        } catch (error) {
+          const settled = await settleWithin(executePromise, 0)
+          const result = settled.settled ? settled.value?.value?.results?.[0]?.result?.value : undefined
+          throw new Error(`accepted continuation did not reach the mock stream (${errorMessage(error)}; tool=${JSON.stringify(result ?? null)})`)
+        }
+        dropGate(parkedGate)
+        parkedChild = agents.get(childId)
+        expect(parkedGate.sessionId === childId && parkedGate.streamSignal?.aborted === false,
+          `reattach probe: stream gate paused ${JSON.stringify(parkedGate.sessionId ?? null)}, expected the owned child`)
+        const child = parkedChild
+        if (child === undefined || child === null || agents.get(childId) !== child
+          || child.session?.id !== childId || child.session?.header?.parentSession !== parentSessionId
+          || child.session?.header?.origin !== 'subagent') {
+          throw new Error('accepted continuation did not enter the exact same-parent live child')
+        }
+        const executeOutcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, 'reattach continuation receipt')
+        if (executeOutcome.error !== undefined) throw new Error(`slim_auto_resume tool execute failed: ${errorMessage(executeOutcome.error)}`)
+        const toolResult = executeOutcome.value?.results?.[0]?.result
+        if (toolResult === undefined) throw new Error('slim_auto_resume returned no tool result')
+        if (toolResult.isError === true) throw new Error(`slim_auto_resume tool error: ${errorMessage(toolResult.error)}`)
+        const receipt = toolResult.value
+        report.attemptId = typeof receipt?.attemptId === 'string' ? receipt.attemptId : null
+        expect(receipt?.status === 'accepted' && receipt?.role === SCOPED_ROLE && receipt?.childId === childId
+          && receipt?.taskId === taskId && report.attemptId !== null
+          && report.attemptId !== resumeScenario.resumedAttemptId && report.attemptId !== resumeScenario.initialAttemptId
+          && sameRoute(projectRoute(receipt?.selection), { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW }),
+          `reattach probe: unexpected accepted continuation receipt ${JSON.stringify({
+            status: receipt?.status ?? null, role: receipt?.role ?? null, childId: receipt?.childId ?? null,
+            taskId: receipt?.taskId ?? null, attemptId: report.attemptId,
+            selection: projectRoute(receipt?.selection) ?? null,
+          })}`)
+        if (receipt?.status !== 'accepted' || report.attemptId === null) {
+          throw new Error('continuation was not accepted before the parked interrupt')
+        }
+        if (typeof child.send !== 'function') throw new Error('live host child does not support agent.send()')
+        parkedMessage = createUserMessage({
+          content: [{ type: 'text', text: `SPAWN_PROBE_PARKED_INPUT_${randomUUID()}` }],
+          source: { kind: 'user' },
+        })
+        report.parkedMessageId = typeof parkedMessage.id === 'string' ? parkedMessage.id : null
+        child.send(parkedMessage, 'next-turn', false)
+        parkedQueued = true
+        const nextTurn = () => Array.isArray(child.inbox?.nextTurn) ? child.inbox.nextTurn : []
+        expect(report.parkedMessageId !== null && nextTurn().some(item => item?.id === parkedMessage.id)
+          && child.status === 'running' && parkedGate.streamSignal?.aborted === false,
+          `reattach probe: quiet parked input was not resident on the running child (${JSON.stringify({
+            parkedId: report.parkedMessageId, nextTurn: nextTurn().length, status: child.status ?? null,
+            streamAborted: parkedGate.streamSignal?.aborted ?? null,
+          })})`)
+        subagents.interrupt(childId, { kind: 'ancestor', agent: parent })
+        interruptRequested = true
+        report.interrupt.requested = true
+        await waitFor(() => parkedGate.streamSignal?.aborted === true ? true : undefined,
+          TURN_TIMEOUT_MS, 'parked interrupt abort of paused child stream')
+        report.interrupt.streamAborted = true
+        release.resolve()
+        parkedGateReleased = true
+        await withTimeout(child.whenIdle(), TURN_TIMEOUT_MS, 'parked interrupted child idle')
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'parked interrupted parent idle')
+        await new Promise(resolveTimer => setTimeout(resolveTimer, LATE_WAIT_MS))
+        const startEvents = rawLifecycle.slice(lifecycleMark)
+          .filter(item => item.childId === childId && item.event === 'subagent/start')
+        const endEvents = rawLifecycle.slice(lifecycleMark)
+          .filter(item => item.childId === childId && item.event === 'subagent/end')
+        const newCalls = calls.slice(adapterMark)
+        const childCalls = newCalls.filter(call => call.sessionId === childId)
+        report.runId = typeof startEvents[0]?.runId === 'string' ? startEvents[0].runId : null
+        report.calls = {
+          total: newCalls.length,
+          child: childCalls.length,
+          parent: newCalls.filter(call => call.sessionId === parentSessionId).length,
+          other: newCalls.filter(call => call.sessionId !== childId && call.sessionId !== parentSessionId).length,
+        }
+        report.hostBefore = {
+          childLive: agents.get(childId) === child,
+          sameChildSession: child.session?.id === childId,
+          sameParent: agents.get(parentSessionId) === parent,
+          status: typeof child.status === 'string' ? child.status : null,
+          parkedResident: nextTurn().some(item => item?.id === parkedMessage.id),
+          parkedCount: nextTurn().length,
+          rawStarts: startEvents.length,
+          rawEnds: endEvents.length,
+          runId: report.runId,
+        }
+        expect(startEvents.length === 1 && startEvents[0].childId === childId
+          && startEvents[0].parentSessionId === parentSessionId
+          && startEvents[0].provider === 'spawn' && startEvents[0].local === true
+          && typeof startEvents[0].runId === 'string'
+          && report.runId !== resumeScenario.resumedRunId,
+          `reattach probe: parked continuation did not start one new host epoch (${JSON.stringify(report.hostBefore)})`)
+        expect(endEvents.length === 0,
+          `reattach probe: host emitted subagent/end while parked input remained resident (${JSON.stringify(endEvents)})`)
+        expect(report.hostBefore.childLive && report.hostBefore.sameChildSession && report.hostBefore.sameParent
+          && report.hostBefore.status === 'idle' && report.hostBefore.parkedResident,
+          `reattach probe: host child did not stay live and idle with parked input resident (${JSON.stringify(report.hostBefore)})`)
+        expect(newCalls.length === 1 && childCalls.length === 1
+          && sameRoute(projectRoute(childCalls[0]), { provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_LOW }),
+          `reattach probe: unexpected model requests around parked interrupt (${JSON.stringify({
+            calls: newCalls.map(call => ({ sessionId: call.sessionId ?? null, ...(projectRoute(call) ?? {}) })),
+          })})`)
+        const readJournal = async () => {
+          const ledger = entry.moduleNamespace?.getTaskLedger?.(entry.fiber?.ctx)
+          if (ledger === undefined || ledger === null || typeof ledger.inspectTask !== 'function') {
+            throw new Error('mounted task ledger cannot be inspected')
+          }
+          const inspected = await ledger.inspectTask(taskId)
+          if (inspected?.ok !== true || inspected?.found !== true || inspected?.task?.taskId !== taskId) {
+            throw new Error(`task ledger could not inspect task ${JSON.stringify(taskId)} (${JSON.stringify(
+              inspected?.ok === true
+                ? { found: inspected.found === true, taskId: inspected.task?.taskId ?? null }
+                : { ok: inspected?.ok ?? null, reason: inspected?.reason ?? null },
+            )})`)
+          }
+          const attempts = Array.isArray(inspected.task.attempts) ? inspected.task.attempts : []
+          return {
+            ok: true,
+            taskId: inspected.task.taskId,
+            attemptCount: attempts.length,
+            attempts: attempts.map(attempt => ({
+              attemptId: attempt?.attemptId ?? null,
+              state: attempt?.state ?? null,
+              childId: attempt?.childId ?? null,
+              role: attempt?.role ?? null,
+              ...(attempt?.verifiedFailure === true ? { verifiedFailure: true } : {}),
+            })),
+            lastState: attempts.at(-1)?.state ?? null,
+            lastAttemptId: attempts.at(-1)?.attemptId ?? null,
+            lastChildId: attempts.at(-1)?.childId ?? null,
+          }
+        }
+        const callRootStatus = async (label, id) => {
+          const pending = parentTools.execute({
+            calls: [{ type: 'tool-call', id: `${label}-${randomUUID()}`, name: TASK_STATUS_TOOL, arguments: JSON.stringify({ id }) }],
+            signal: new AbortController().signal,
+            agent: parent,
+          }).then(value => ({ value }), error => ({ error }))
+          pendingToolExecutions.push(pending)
+          const outcome = await withTimeout(pending, TURN_TIMEOUT_MS, `reattach probe ${label}`)
+          if (outcome?.error !== undefined) throw new Error(`${label} tool execute failed: ${errorMessage(outcome.error)}`)
+          const result = outcome?.value?.results?.[0]?.result
+          if (result === undefined) throw new Error(`${label} returned no tool result`)
+          if (result.isError === true) throw new Error(`${label} tool error: ${errorMessage(result.error)}`)
+          return result.value
+        }
+        report.journalBefore = await readJournal()
+        expect(report.journalBefore.attemptCount === 3
+          && report.journalBefore.lastAttemptId === report.attemptId
+          && report.journalBefore.lastChildId === childId
+          && report.journalBefore.lastState !== 'cancelled' && report.journalBefore.lastState !== 'succeeded',
+          `reattach probe: journal before reattach did not hold the accepted continuation as nonterminal (${JSON.stringify(report.journalBefore)})`)
+        const before = await callRootStatus('status-before-disable', childId)
+        report.status.before = statusView(before)
+        expect(before?.status === 'pending' && before?.verified === false && before?.lock === 'held'
+          && before?.availability === 'blocked' && before?.ledger === 'pending'
+          && before?.taskId === taskId && before?.childId === childId && before?.role === SCOPED_ROLE
+          && before?.nextAction === ACTIVE_STATUS_NEXT_ACTION,
+          `reattach probe: status before disable was ${JSON.stringify(report.status.before)}`)
+        const oldFiber = entry.fiber
+        const oldCtx = oldFiber?.ctx ?? null
+        const oldUid = oldFiber?.uid ?? null
+        const oldStore = store
+        const oldStatusTool = lookupRootTool(TASK_STATUS_TOOL)
+        await withTimeout(entry.update({ disabled: true }), TURN_TIMEOUT_MS, 'isolated plugin disable')
+        disabledByProbe = true
+        await waitFor(() => entry.fiber !== oldFiber || oldFiber?.state !== 2 ? true : undefined,
+          TURN_TIMEOUT_MS, 'isolated plugin disabled fiber')
+        const disabledTool = lookupRootTool(TASK_STATUS_TOOL)
+        report.reattach.disabled = {
+          option: entry.options?.disabled === true,
+          oldFiberChanged: entry.fiber !== oldFiber,
+          oldFiberState: oldFiber?.state ?? null,
+          taskStatusRemoved: oldStatusTool !== undefined && disabledTool === undefined,
+        }
+        expect(report.reattach.disabled.option && oldFiber !== undefined
+          && (report.reattach.disabled.oldFiberChanged || report.reattach.disabled.oldFiberState !== 2),
+          `reattach probe: isolated plugin did not dispose its old fiber (${JSON.stringify(report.reattach.disabled)})`)
+        await withTimeout(entry.update({ disabled: false }), TURN_TIMEOUT_MS, 'isolated plugin reenable')
+        disabledByProbe = false
+        const newFiber = await waitFor(() => {
+          const current = entry.fiber
+          return current !== undefined && current !== null && current !== oldFiber && current.state === 2 ? current : undefined
+        }, TURN_TIMEOUT_MS, 'isolated plugin reenabled fiber')
+        const newCtx = newFiber.ctx
+        const newStore = entry.moduleNamespace?.getConfigStore?.(newCtx)
+        const newStatusTool = await waitFor(() => {
+          const current = lookupRootTool(TASK_STATUS_TOOL)
+          return current !== undefined && current !== oldStatusTool ? current : undefined
+        }, TURN_TIMEOUT_MS, 'reattached task status tool')
+        const newOrchestratorTool = lookupRootTool('orchestrator')
+        report.reattach.enabled = {
+          option: entry.options?.disabled === false,
+          fiberChanged: newFiber !== oldFiber,
+          uidChanged: oldUid !== null && newFiber.uid !== oldUid,
+          ctxChanged: newCtx !== oldCtx,
+          fiberState: newFiber.state,
+          storeChanged: newStore !== undefined && newStore !== oldStore,
+          taskStatusRemounted: newStatusTool !== undefined && newStatusTool !== oldStatusTool,
+          orchestratorMounted: newOrchestratorTool !== undefined,
+        }
+        expect(report.reattach.enabled.option && report.reattach.enabled.fiberChanged
+          && report.reattach.enabled.uidChanged && report.reattach.enabled.ctxChanged
+          && report.reattach.enabled.fiberState === 2 && report.reattach.enabled.storeChanged
+          && report.reattach.enabled.taskStatusRemounted && report.reattach.enabled.orchestratorMounted,
+          `reattach probe: isolated plugin did not remount with a new ctx and tools (${JSON.stringify(report.reattach)})`)
+        report.journalAfter = await readJournal()
+        const afterTask = await callRootStatus('status-by-task-after-reattach', taskId)
+        const afterChild = await callRootStatus('status-by-child-after-reattach', childId)
+        report.status.byTaskAfter = statusView(afterTask)
+        report.status.byChildAfter = statusView(afterChild)
+        const terminalEvidence = evidence.slice(evidenceMark)
+          .filter(item => item?.type === 'attempt.terminal' && item.taskId === taskId && item.attemptId === report.attemptId)
+        report.evidenceTerminals = terminalEvidence.map(item => ({
+          state: item.state ?? null,
+          reason: item.reason ?? null,
+          childId: item.childId ?? null,
+        }))
+        expect(report.journalAfter.taskId === taskId
+          && report.journalAfter.attemptCount === report.journalBefore.attemptCount
+          && report.journalAfter.lastAttemptId === report.attemptId
+          && report.journalAfter.lastChildId === childId
+          && report.journalAfter.lastState !== 'cancelled' && report.journalAfter.lastState !== 'succeeded',
+          `reattach probe: journal after reattach terminalized the accepted continuation as ${JSON.stringify(report.journalAfter.lastState)} (${JSON.stringify(report.journalAfter.attempts)})`)
+        expect(!terminalStatus(afterTask) && !terminalStatus(afterChild)
+          && !advertisesResume(afterTask) && !advertisesResume(afterChild),
+          `reattach probe: status after reattach was ${JSON.stringify({
+            byTask: report.status.byTaskAfter, byChild: report.status.byChildAfter,
+          })}`)
+        expect(!terminalEvidence.some(item => item.state === 'cancelled' || item.state === 'succeeded'),
+          `reattach probe: plugin evidence synthesized a terminal outcome for the accepted continuation (${JSON.stringify(report.evidenceTerminals)})`)
+        const liveAfter = agents.get(childId)
+        const nextTurnAfter = Array.isArray(liveAfter?.inbox?.nextTurn) ? liveAfter.inbox.nextTurn : []
+        report.hostAfter = {
+          childLive: liveAfter === child,
+          sameChildSession: liveAfter?.session?.id === childId,
+          sameParent: agents.get(parentSessionId) === parent,
+          status: typeof liveAfter?.status === 'string' ? liveAfter.status : null,
+          parkedResident: nextTurnAfter.some(item => item?.id === parkedMessage.id),
+          parkedCount: nextTurnAfter.length,
+          rawStarts: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId && item.event === 'subagent/start').length,
+          rawEnds: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId && item.event === 'subagent/end').length,
+          adapterCallsSinceStart: calls.length - adapterMark,
+        }
+        expect(report.hostAfter.childLive && report.hostAfter.sameChildSession && report.hostAfter.sameParent
+          && report.hostAfter.status === 'idle' && report.hostAfter.parkedResident
+          && report.hostAfter.rawStarts === 1 && report.hostAfter.rawEnds === 0
+          && report.hostAfter.adapterCallsSinceStart === 1,
+          `reattach probe: host child or parked input did not survive plugin reattach (${JSON.stringify(report.hostAfter)})`)
+      } catch (error) {
+        report.error = errorMessage(error)
+        failures.push(`reattach probe: ${report.error}`)
+      } finally {
+        if (parkedGate !== undefined) {
+          dropGate(parkedGate)
+          if (parkedQueued && !interruptRequested && parkedChild !== undefined && parkedChild !== null && parkedMessage !== undefined) {
+            try {
+              if (agents.get(report.childId) === parkedChild && typeof parkedChild.inbox?.remove === 'function') {
+                parkedChild.inbox.remove(parkedMessage.id)
+              }
+            } catch {
+            }
+          }
+          if (!parkedGateReleased) parkedGate.release()
+        }
+        if (disabledByProbe) {
+          try {
+            await withTimeout(entry.update({ disabled: false }), TURN_TIMEOUT_MS, 'reattach restore')
+          } catch (error) {
+            failures.push(`reattach probe: plugin reenable after failure failed: ${errorMessage(error)}`)
+          }
+        }
+      }
+      report.pass = report.error === null && failures.length === reattachFailureMark
+      reattachSafety = report
+    }
+
     let guardCheckBlocked = false
     try {
       for await (const chunk of llm.stream({ provider: GUARD_PROVIDER, model: GUARD_MODEL, messages: [] })) {
@@ -2146,6 +2523,7 @@ export async function probeSpawn(ctx, hostRequire) {
     ambiguity: ambiguity ?? null,
     continuation,
     resume: resumeScenario,
+    reattachSafety,
     progress,
     communication: {
       rootAskUserQuestion: {
@@ -2167,6 +2545,7 @@ export async function probeSpawn(ctx, hostRequire) {
       'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',
       'Communication guidance is asserted from boolean presence flags over the actual adapter options.messages, isolating the runtime subagent:identity section: claimed plugin children at least the real designer and fixer retain their host identity, omit the native finish send_message instruction, and show report_to_parent plus final-response guidance; directly spawned host-native children keep the original host identity and finish send_message line. modelInputFacts does not print prompt text.',
       'A userQuestions service is never treated as proof of a usable ask_user_question tool. When the host exposes no registered/visible ask tool, the probe installs a probe-only local no-op ask_user_question binding globally (executing it throws) and disposes it; the parent root must see the actual tool definition and claimed fixer/designer model tool lists sampled from real adapter requests omit it. No new model call is added and the fixture is never invoked.',
+      'The reattach safety scenario uses only the isolated temporary profile: an accepted fixer continuation is paused in the mock provider gate, quiet input is parked on the exact live child, the host ancestor interrupt leaves the agent idle with parked input resident and no subagent/end, then the isolated loader entry is disabled and re-enabled. The remounted plugin context is checked for a fresh fiber/tool surface, and the exact task must remain nonterminal in the journal and status without advertising slim_auto_resume while the host child and parked input survive.',
     ],
     failures,
   }
