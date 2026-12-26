@@ -398,7 +398,7 @@ test('duplicate refusals keep confirmed state while a reopened unreconciled gate
   tracker.dispose()
 })
 
-test('persistence failures degrade conservatively and late writes are ignored', () => {
+test('persistence failures degrade progression until the same attempt is durably completed', () => {
   const host = createHostContext()
   const tracker = createProgressTracker(host.ctx)
 
@@ -414,7 +414,9 @@ test('persistence failures degrade conservatively and late writes are ignored', 
     id: notStarted, role: 'fixer', stage: 'failed', attempt: 1, reasonCode: 'persistence',
   })
   tracker.onLedgerEvent(state(notStarted, { state: 'succeeded', childId: 'child-n' }))
-  assert.equal(itemOf(tracker, 's1', notStarted).stage, 'failed')
+  assert.deepEqual(itemOf(tracker, 's1', notStarted), {
+    id: notStarted, role: 'fixer', stage: 'completed', attempt: 1,
+  })
 
   const started = digest('persist-after-start')
   tracker.onLedgerEvent(begin(started))
@@ -430,11 +432,32 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   assert.deepEqual(itemOf(tracker, 's1', started), {
     id: started, role: 'fixer', stage: 'unreconciled', attempt: 1, reasonCode: 'persistence',
   })
-  tracker.onLedgerEvent(state(started, { state: 'succeeded', childId: 'child-s' }))
-  assert.equal(itemOf(tracker, 's1', started).stage, 'unreconciled')
   host.emit('subagent/start', { id: 'child-s', parentSessionId: 's1', runId: 'run-s-late' })
-  assert.equal(itemOf(tracker, 's1', started).stage, 'unreconciled',
-    'a persistence-degraded item is never revived by a host start')
+  assert.deepEqual(itemOf(tracker, 's1', started), {
+    id: started, role: 'fixer', stage: 'unreconciled', attempt: 1, reasonCode: 'persistence',
+  }, 'a persistence-degraded item is never revived by a host start')
+  tracker.onLedgerEvent(state(started, { state: 'succeeded', childId: 'child-s' }))
+  assert.deepEqual(itemOf(tracker, 's1', started), {
+    id: started, role: 'fixer', stage: 'completed', attempt: 1,
+  })
+
+  const failedAfterDegrade = digest('persist-terminal-failure')
+  tracker.onLedgerEvent(begin(failedAfterDegrade))
+  tracker.onLedgerEvent(state(failedAfterDegrade, { state: 'admitted' }))
+  tracker.onLedgerEvent(state(failedAfterDegrade, {
+    state: 'dispatched', childId: 'child-f',
+  }))
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId: failedAfterDegrade, attemptId: 'a1', attempt: 1,
+    state: 'succeeded', childId: 'child-f', cause: 'persistence',
+  })
+  tracker.onLedgerEvent(state(failedAfterDegrade, {
+    state: 'failed', childId: 'child-f', reason: 'child-error',
+  }))
+  assert.deepEqual(itemOf(tracker, 's1', failedAfterDegrade), {
+    id: failedAfterDegrade, role: 'fixer', stage: 'failed', attempt: 1, reasonCode: 'child-error',
+  })
 
   const neverCreated = digest('persist-create')
   tracker.onLedgerEvent({
@@ -448,7 +471,7 @@ test('persistence failures degrade conservatively and late writes are ignored', 
   tracker.dispose()
 })
 
-test('unconfirmed and refused continuation writes never project a terminal stage', () => {
+test('unconfirmed continuation writes recover only with a matching durable same-attempt success', () => {
   const host = createHostContext()
   const tracker = createProgressTracker(host.ctx)
   const taskId = digest('continuation-refused-unreconciled')
@@ -479,7 +502,95 @@ test('unconfirmed and refused continuation writes never project a terminal stage
     id: running, role: 'fixer', stage: 'unreconciled', attempt: 2, reasonCode: 'persistence',
   })
   tracker.onLedgerEvent(state(running, { attemptId: 'a2', attempt: 2, state: 'succeeded', childId: 'child-c' }))
-  assert.equal(itemOf(tracker, 's1', running).stage, 'unreconciled')
+  assert.deepEqual(itemOf(tracker, 's1', running), {
+    id: running, role: 'fixer', stage: 'completed', attempt: 2,
+  })
+  tracker.dispose()
+})
+
+test('degraded progress ignores hard failures, host-only events, wrong attempts and old attempts', () => {
+  const host = createHostContext()
+  const tracker = createProgressTracker(host.ctx)
+
+  for (const cause of ['closed', 'storage-unavailable']) {
+    const taskId = digest('degraded-hard-' + cause)
+    tracker.onLedgerEvent(begin(taskId))
+    tracker.onLedgerEvent(state(taskId, { state: 'admitted' }))
+    tracker.onLedgerEvent(state(taskId, { state: 'dispatched', childId: 'child-' + cause }))
+    host.emit('subagent/start', {
+      id: 'child-' + cause, parentSessionId: 's1', runId: 'run-' + cause,
+    })
+    tracker.onLedgerEvent({
+      type: 'attempt.write-failure',
+      parentId: 's1', role: 'fixer', taskId, attemptId: 'a1', attempt: 1,
+      state: 'succeeded', childId: 'child-' + cause, cause,
+    })
+    assert.deepEqual(itemOf(tracker, 's1', taskId), {
+      id: taskId, role: 'fixer', stage: 'unreconciled', attempt: 1, reasonCode: cause,
+    })
+    tracker.onLedgerEvent(state(taskId, {
+      state: 'succeeded', childId: 'child-' + cause,
+    }))
+    assert.equal(itemOf(tracker, 's1', taskId).stage, 'unreconciled', cause)
+  }
+
+  const late = digest('degraded-host-only')
+  tracker.onLedgerEvent(begin(late))
+  tracker.onLedgerEvent(state(late, { state: 'admitted' }))
+  tracker.onLedgerEvent(state(late, { state: 'dispatched', childId: 'child-late' }))
+  host.emit('subagent/start', { id: 'child-late', parentSessionId: 's1', runId: 'run-late' })
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId: late, attemptId: 'a1', attempt: 1,
+    state: 'succeeded', childId: 'child-late', cause: 'persistence',
+  })
+  host.emit('subagent/start', { id: 'child-late', parentSessionId: 's1', runId: 'run-late-2' })
+  assert.deepEqual(itemOf(tracker, 's1', late), {
+    id: late, role: 'fixer', stage: 'unreconciled', attempt: 1, reasonCode: 'persistence',
+  }, 'a host start alone never re-arms a degraded item')
+  tracker.onLedgerEvent(state(late, { state: 'succeeded', attempt: 2, childId: 'child-late' }))
+  assert.equal(itemOf(tracker, 's1', late).stage, 'unreconciled',
+    'an attempt-number mismatch is not evidence')
+  tracker.onLedgerEvent(state(late, {
+    state: 'succeeded', childId: 'another-child',
+  }))
+  assert.equal(itemOf(tracker, 's1', late).stage, 'unreconciled',
+    'success for another child does not re-arm the degraded attempt')
+  tracker.onLedgerEvent(state(late, { state: 'succeeded', childId: 'child-late' }))
+  assert.equal(itemOf(tracker, 's1', late).stage, 'completed')
+
+  const old = digest('degraded-old-attempt')
+  tracker.onLedgerEvent(begin(old))
+  tracker.onLedgerEvent(state(old, { state: 'admitted' }))
+  tracker.onLedgerEvent(state(old, { state: 'dispatched', childId: 'child-old' }))
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId: old, attemptId: 'a1', attempt: 1,
+    state: 'succeeded', childId: 'child-old', cause: 'persistence',
+  })
+  tracker.onLedgerEvent(begin(old, { attemptId: 'a2', attempt: 2, retry: true }))
+  tracker.onLedgerEvent(state(old, {
+    attemptId: 'a2', attempt: 2, state: 'dispatched', childId: 'child-old',
+  }))
+  tracker.onLedgerEvent(state(old, { attemptId: 'a1', attempt: 1, state: 'succeeded', childId: 'child-old' }))
+  assert.deepEqual(itemOf(tracker, 's1', old), {
+    id: old, role: 'fixer', stage: 'fallback', attempt: 2, fallbackIndex: 1,
+  })
+  tracker.onLedgerEvent({
+    type: 'attempt.write-failure',
+    parentId: 's1', role: 'fixer', taskId: old, attemptId: 'a2', attempt: 2,
+    state: 'succeeded', childId: 'child-old', cause: 'persistence',
+  })
+  assert.deepEqual(itemOf(tracker, 's1', old), {
+    id: old, role: 'fixer', stage: 'unreconciled', attempt: 2, fallbackIndex: 1, reasonCode: 'persistence',
+  })
+  tracker.onLedgerEvent(state(old, { attemptId: 'a1', attempt: 1, state: 'succeeded', childId: 'child-old' }))
+  assert.equal(itemOf(tracker, 's1', old).stage, 'unreconciled',
+    'a late old attempt cannot supersede the degraded newer attempt')
+  tracker.onLedgerEvent(state(old, { attemptId: 'a2', attempt: 2, state: 'succeeded', childId: 'child-old' }))
+  assert.deepEqual(itemOf(tracker, 's1', old), {
+    id: old, role: 'fixer', stage: 'completed', attempt: 2, fallbackIndex: 1,
+  })
   tracker.dispose()
 })
 

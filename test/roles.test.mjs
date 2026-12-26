@@ -323,6 +323,22 @@ test('routingPrompt lists only enabled roles and states the orchestrator contrac
   }
 })
 
+test('routing guidance documents explicit prompt titles, legacy precedence, and privacy boundaries', () => {
+  const prompt = routingPrompt(defaultConfig())
+  assert.match(prompt, /任务标题：简短动宾标题/)
+  assert.match(prompt, /Title: Short task action/)
+  assert.match(prompt, /`Task title` is accepted/)
+  assert.match(prompt, /case-insensitive; ASCII or fullwidth colon/)
+  assert.match(prompt, /first nonblank line/i)
+  assert.match(prompt, /never secrets, credentials, file paths, URLs, logs, or the task body/i)
+  assert.match(prompt, /bounded, sanitized, safety-checked child-label fallback/i)
+  assert.match(prompt, /no extra model call/i)
+  assert.match(prompt, /explicit nonblank legacy `description` still wins/i)
+  assert.match(prompt, /unlabelled or unsafe input leaves a role-only label/i)
+  assert.match(prompt, /raw child prompt, identities, scope, matching, and ledger do not change/i)
+  assert.match(prompt, /existing sessions and historical children are not renamed/i)
+})
+
 test('librarian is a normal read-only role with routing, prompt, and route support', () => {
   const config = configFor('librarian', {
     enabled: true,

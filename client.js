@@ -349,6 +349,14 @@ window.__ModuleLoader__.load({
       autoSynthesis: ['合成', 'Synthesis'],
       autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
       autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
+      autoDecisionSummary: ['已保存的 Auto 决策汇总', 'Saved Auto decision summary'],
+      autoDecisionSummaryNote: ['已保存的历史仅含决策聚合：按本地规则或模型判断来源与返回档位统计次数、平均耗时和最后判定时间。不含实时请求、轮次、调用方、提示或任务明细；与实时 Auto 统计和判断调用开销分开显示，不互相计入。', 'Saved history contains decision aggregates only: counts by local or model source and returned level, average latency and last decision time. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
+      autoDecisionSummaryEmpty: ['暂无已保存的 Auto 决策汇总。', 'No saved Auto decision aggregates yet.'],
+      autoDecisionSummaryInvalid: ['格式无效的已保存 Auto 决策汇总记录已被忽略。', 'Invalid saved Auto decision summary entries were ignored.'],
+      autoSummaryLocal: ['本地规则', 'Local rules'], autoSummaryModel: ['模型判断', 'Model judgement'],
+      autoSummaryCount: ['次数', 'Count'], autoSummaryAvg: ['平均耗时', 'Average latency'],
+      autoSummaryLastAt: ['最后判定', 'Last decision'], autoSummaryMs: ['{0} 毫秒', '{0} ms'],
+      autoSummaryGroupEmpty: ['暂无记录', 'No saved decisions'],
       autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
       autoMemory: ['持久化不可用；仅显示当前插件进程中的记录。', 'Persistent storage is unavailable; showing this plugin process’s records only.'],
       autoUnavailable: ['无法确认持久化记录是否完整。', 'The completeness of persisted records could not be confirmed.'],
@@ -1745,12 +1753,14 @@ window.__ModuleLoader__.load({
         try {
           entry = {
             number: new Intl.NumberFormat(tag),
+            duration: new Intl.NumberFormat(tag, { maximumFractionDigits: 1 }),
             percent: new Intl.NumberFormat(tag, { style: 'percent', maximumFractionDigits: 1 }),
             date: new Intl.DateTimeFormat(tag, options),
           }
         } catch {
           entry = {
             number: new Intl.NumberFormat('en-US'),
+            duration: new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }),
             percent: new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 }),
             date: new Intl.DateTimeFormat('en-US', options),
           }
@@ -2172,6 +2182,28 @@ window.__ModuleLoader__.load({
       return !['byEffort', 'byFallback', 'byDecisionEffort', 'bySynthesisEffort', 'recentRequests']
         .some(key => Array.isArray(data[key]) && data[key].length > 0)
     }
+    const autoSummaryTimeLimit = 8640000000000000
+    function projectAutoDecisionSummary(value) {
+      if (!Array.isArray(value)) return null
+      const rows = []
+      let invalid = 0
+      for (const item of value) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) { invalid += 1; continue }
+        const { source, level, count, totalMs, lastAt } = item
+        if ((source !== 'local' && source !== 'model')
+          || !(level === null || (typeof level === 'string' && level.length > 0))
+          || !Number.isSafeInteger(count) || count <= 0
+          || !(totalMs === undefined || (Number.isSafeInteger(totalMs) && totalMs >= 0))
+          || !Number.isSafeInteger(lastAt) || lastAt <= 0 || lastAt > autoSummaryTimeLimit) {
+          invalid += 1
+          continue
+        }
+        rows.push(totalMs === undefined
+          ? { source, level, count, lastAt }
+          : { source, level, count, totalMs, lastAt })
+      }
+      return { rows, invalid }
+    }
     const autoScopeLabels = new Map([['main', 'autoMain'], ['delegation', 'autoDelegation'], ['council', 'autoCouncil']])
     const autoReasonLabels = new Map([
       ['local', 'autoReasonLocal'], ['judge', 'autoReasonJudge'],
@@ -2207,9 +2239,10 @@ window.__ModuleLoader__.load({
       const since = Number.isFinite(sinceValue) ? formatTime(sinceValue, t) : null
       const storageNote = data.storage === 'memory' ? 'autoReportMemory' : data.storage === 'unavailable' ? 'autoReportUnavailable' : null
       const historyNote = data.history === 'live-only' ? 'autoBounded' : data.history === 'retained' ? 'autoRetained' : null
-      const finalEfforts = list(data.byEffort)
-      const fallbackReasons = list(data.byFallback)
-      const recent = list(data.recentRequests).slice(-12).reverse()
+      const finalEfforts = Array.isArray(data.byEffort) ? data.byEffort : null
+      const fallbackReasons = Array.isArray(data.byFallback) ? data.byFallback : null
+      const recent = Array.isArray(data.recentRequests) ? data.recentRequests.slice(-12).reverse() : null
+      const detailCollectionsKnown = finalEfforts !== null && fallbackReasons !== null && recent !== null
       const coverageNotes = [
         since && note(fill(t('autoCoverageSince'), since)),
         data.incomplete === true && note(t('autoIncomplete')),
@@ -2231,12 +2264,12 @@ window.__ModuleLoader__.load({
             `${t('autoMatched')} ${count(requestCounts[0])} · ${t('autoMismatched')} ${count(requestCounts[1])} · ${t('autoUnverified')} ${count(requestCounts[2])}`))))),
         note(t('autoStatsNote')),
         note(t('autoRequestsHint')),
-        !unknown && !finalEfforts.length && !fallbackReasons.length && !recent.length
+        !unknown && detailCollectionsKnown && !finalEfforts.length && !fallbackReasons.length && !recent.length
           && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
-        (finalEfforts.length > 0 || fallbackReasons.length > 0) && h('div', { className: 'split-grid' },
-          finalEfforts.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
-          fallbackReasons.length > 0 && h('div', null, h('h4', null, t('autoFallbackReasons')), termList(fallbackReasons, item => reason(item.reason), item => item.tasks))),
-        recent.length > 0 && h('details', { className: 'dim-more' }, h('summary', null, t('autoRecent')),
+        (finalEfforts?.length > 0 || fallbackReasons?.length > 0) && h('div', { className: 'split-grid' },
+          finalEfforts?.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
+          fallbackReasons?.length > 0 && h('div', null, h('h4', null, t('autoFallbackReasons')), termList(fallbackReasons, item => reason(item.reason), item => item.tasks))),
+        recent?.length > 0 && h('details', { className: 'dim-more' }, h('summary', null, t('autoRecent')),
           h('dl', { className: 'metrics' }, recent.map((item, index) => h('div', { key: index },
             h('dt', null, item.phase === 'synthesis'
               ? [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ',
@@ -2244,6 +2277,35 @@ window.__ModuleLoader__.load({
                 fill(t('autoRound'), count(item.turn), count(item.step))]
               : [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ', fill(t('autoRound'), count(item.turn), count(item.step))]),
             h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
+    }
+    const autoSummarySources = [['local', 'autoSummaryLocal'], ['model', 'autoSummaryModel']]
+    function AutoDecisionSummary({ summary, t }) {
+      const f = formatsFor(t).number
+      const duration = formatsFor(t).duration
+      const ms = value => fill(t('autoSummaryMs'), duration.format(value))
+      const { rows, invalid } = summary
+      const rowView = (item, index) => h('div', { key: index, 'data-decision-level': item.level === null ? '' : item.level,
+        ...(item.level === null ? { 'data-decision-default': '' } : {}) },
+        h('dt', null, item.level === null ? t('autoModelDefault') : item.level),
+        h('dd', null,
+          h('span', { 'data-summary-count': '' }, `${t('autoSummaryCount')} ${f.format(item.count)}`), ' · ',
+          h('span', { 'data-summary-average': '' }, `${t('autoSummaryAvg')} ${item.totalMs === undefined ? '—' : ms(item.totalMs / item.count)}`), ' · ',
+          h('span', { 'data-summary-last': '' }, `${t('autoSummaryLastAt')} ${formatTime(item.lastAt, t)}`)))
+      const group = ([source, key]) => {
+        const items = rows.filter(item => item.source === source)
+        return h('div', { key: source, className: 'stack', 'data-decision-source': source },
+          h('h4', null, t(key)),
+          items.length > 0
+            ? h('dl', { className: 'metrics' }, items.map(rowView))
+            : h('p', { className: 'note' }, t('autoSummaryGroupEmpty')))
+      }
+      return h('section', { className: 'panel stack', 'aria-label': t('autoDecisionSummary'), 'data-auto-decision-summary': '' },
+        h('div', { className: 'view-head' }, h('h3', null, t('autoDecisionSummary'))),
+        note(t('autoDecisionSummaryNote')),
+        invalid > 0 && note(t('autoDecisionSummaryInvalid')),
+        rows.length > 0
+          ? h('div', { className: 'split-grid' }, autoSummarySources.map(group))
+          : invalid === 0 && h('p', { className: 'empty-note' }, t('autoDecisionSummaryEmpty')))
     }
     function AutoAuxiliary({ data, decisions, t }) {
       const entries = list(data.byKind)
@@ -2254,6 +2316,7 @@ window.__ModuleLoader__.load({
         && (item.status === 'model-default' || (item.status === 'explicit' && typeof item.effort === 'string' && item.effort.length > 0))
       const decisionLevels = list(decisions?.byDecisionEffort).filter(eligibleDecision)
       const synthesisLevels = list(decisions?.bySynthesisEffort).filter(eligibleDecision)
+      const hasDecisionLevels = Array.isArray(decisions?.byDecisionEffort)
       const hasSynthesisLevels = Array.isArray(decisions?.bySynthesisEffort)
       const decisionsUnknown = autoStatsUnknown(decisions)
       const decisionsEmpty = decisions == null ? note(t('autoNoStats'))
@@ -2278,7 +2341,7 @@ window.__ModuleLoader__.load({
                 h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
             h(Metrics, { t, bucket: row }))
         })),
-        h('div', { className: 'stack', 'data-auto-decision-levels': '' },
+        (hasDecisionLevels || decisions == null || decisionsUnknown) && h('div', { className: 'stack', 'data-auto-decision-levels': '' },
           h('h4', null, t('autoDecisionLevels')),
           note(t('autoDecisionLevelsNote')),
           decisionLevels.length ? decisionRows(decisionLevels) : decisionsEmpty),
@@ -2291,12 +2354,14 @@ window.__ModuleLoader__.load({
         usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
     }
     function ReportView({ data, t }) {
+      const decisionSummary = data.auto ? projectAutoDecisionSummary(data.auto.decisionSummary) : null
       return h(React.Fragment, null,
         list(data.warnings).length > 0 && h('p', { className: 'info', role: 'status' }, t('usageWarnings')),
         h(Overview, { data, t }),
         h(Breakdown, { data, t }),
         data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
         data.auto === null && note(t('autoNoStats')),
+        decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary }),
         data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto }),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }

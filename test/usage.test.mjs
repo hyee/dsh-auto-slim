@@ -62,13 +62,13 @@ function compactionSummary(seq, { provider = 'acme', model = 'alpha-model', usag
   })
 }
 
-function catalog(seq, childId, name) {
+function catalog(seq, childId, name, label = 'raw-secret-task-label') {
   return event(seq, 'subagent/catalog', {
     version: 3,
     childId,
     childCreatedAt: T0 + seq,
     mode: 'continuable',
-    label: 'raw-secret-task-label',
+    label,
     name,
   })
 }
@@ -926,6 +926,143 @@ test('byAgentType keeps canonical roles separate and merges every unclassifiable
   assert.equal(gapOther.roleSource, 'unknown')
   assert.deepEqual(gapOther.efforts, [])
   assert.equal(gapReport.totals.totalTokens, 2)
+})
+
+test('display titles never change token totals, role grouping, or independent judge/task-card overhead', async () => {
+  const rootId = 'root-title-usage'
+  const registeredFixerId = 'child-fixer-registered'
+  const derivedFixerId = 'child-fixer-derived'
+  const derivedExplorerId = 'child-explorer-derived'
+  const displayTitles = [
+    'fixer',
+    'fixer: 修复结算锁',
+    'explorer: 修复结算锁',
+  ]
+  const buildReport = async title => {
+    const root = liveSession(header(rootId), [
+      requestHeader(0, { provider: 'acme', model: 'title-model', reasoningEffort: 'high' }),
+      assistantMessage(1, {
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 30,
+        cacheWriteTokens: 10,
+        reasoningTokens: 5,
+      }),
+      catalog(2, registeredFixerId, 'fixer-1a2b3c4d', title),
+      catalog(3, derivedFixerId, 'fixer-5e6f7a8b', title),
+      catalog(4, derivedExplorerId, 'explorer-7c8d9e0f', title),
+    ])
+    const coldChild = (id, effort, usage) => coldRecord(
+      header(id, { origin: 'subagent', parentSession: rootId }),
+      [
+        event(0, 'subagent/descriptor', {
+          version: 3,
+          mode: 'continuable',
+          provider: 'spawn',
+          label: title,
+        }),
+        requestHeader(1, { provider: 'acme', model: 'title-model', reasoningEffort: effort }),
+        assistantMessage(2, usage),
+      ],
+    )
+    const host = makeHost({
+      live: [root],
+      cold: [
+        coldChild(registeredFixerId, 'medium', { inputTokens: 40, outputTokens: 10, cacheReadTokens: 20 }),
+        coldChild(derivedFixerId, 'low', { inputTokens: 25, outputTokens: 15, cacheWriteTokens: 5 }),
+        coldChild(derivedExplorerId, 'low', { inputTokens: 8, outputTokens: 2 }),
+      ],
+    })
+    const tracker = createUsageTracker(host.ctx, { now: () => T0 })
+    try {
+      tracker.onRole({ childId: registeredFixerId, role: 'fixer', parentId: rootId })
+      tracker.onJudge({
+        sessionId: rootId,
+        provider: 'judge-co',
+        model: 'judge-model',
+        usage: { inputTokens: 7, outputTokens: 3 },
+      })
+      assert.equal(await tracker.onJudge({
+        kind: 'task-card',
+        callId: 'title-regression-task-card',
+        sessionId: rootId,
+        provider: 'card-co',
+        model: 'card-model',
+        usage: { inputTokens: 11, outputTokens: 4 },
+      }), true)
+      return await tracker.report(rootId)
+    } finally {
+      tracker.dispose()
+    }
+  }
+
+  const reports = []
+  for (const title of displayTitles) reports.push(await buildReport(title))
+  const [legacy, titled, misleading] = reports
+
+  // For registered and catalog-name-attributed children a descriptor/catalog title is presentational:
+  // it is neither a byAgent label nor a role source.
+  assert.deepEqual(titled, legacy)
+  assert.deepEqual(misleading, legacy)
+  assert.deepEqual(
+    reports.map(report => [
+      report.rootTotals.totalTokens, report.subagentTotals.totalTokens, report.totals.totalTokens,
+    ]),
+    [[160, 125, 285], [160, 125, 285], [160, 125, 285]],
+  )
+
+  const report = legacy
+  assert.equal(report.totals.calls, 4)
+  assert.deepEqual(report.warnings, [])
+
+  // byAgent: trusted registration and the canonical catalog name win over the title.
+  assert.deepEqual(report.byAgent.map(row => [row.label, row.calls, row.totalTokens]), [
+    ['explorer-7c8d9e0f', 1, 10],
+    ['fixer', 1, 70],
+    ['fixer-5e6f7a8b', 1, 45],
+    ['main', 1, 160],
+  ])
+  // byAgentType keeps the registered and derived fixers together; explorer stays derived.
+  assert.deepEqual(
+    report.byAgentType.map(row => [row.label, row.roleSource, row.calls, row.totalTokens]),
+    [
+      ['explorer', 'derived', 1, 10],
+      ['fixer', 'registered', 2, 115],
+      ['main', 'registered', 1, 160],
+    ],
+  )
+  const fixerType = report.byAgentType.find(row => row.label === 'fixer')
+  assert.equal(fixerType.unreported, 0)
+  assert.deepEqual(fixerType.efforts.map(row => [row.label, row.totalTokens]), [
+    ['low', 45],
+    ['medium', 70],
+  ])
+
+  for (const key of ADDITIVE_KEYS) {
+    assert.equal(report.rootTotals[key] + report.subagentTotals[key], report.totals[key], `root/subagent ${key}`)
+    assert.equal(sumRows(report.byAgent)[key], report.totals[key], `byAgent ${key}`)
+    assert.equal(sumRows(report.byAgentType)[key], report.totals[key], `byAgentType ${key}`)
+  }
+
+  // Judge and task-card usage stays independent and identical across the title variants.
+  assert.deepEqual(report.judges.map(row => [row.label, row.calls, row.totalTokens]), [
+    ['judge-co/judge-model', 1, 10],
+  ])
+  assert.deepEqual(report.auxiliaryCalls.byKind.map(row => [row.kind, row.calls, row.totalTokens]), [
+    ['task-card', 1, 15],
+  ])
+  assert.equal(report.auxiliaryCalls.byModel[0].label, 'card-co/card-model')
+  const judgeOverhead = report.judges.reduce((sum, row) => sum + row.totalTokens, 0)
+  const cardOverhead = report.auxiliaryCalls.byKind.reduce((sum, row) => sum + row.totalTokens, 0)
+  assert.equal(judgeOverhead, 10)
+  assert.equal(cardOverhead, 15)
+  assert.equal(report.totals.totalTokens + judgeOverhead + cardOverhead, 310)
+  for (const candidate of reports) {
+    const serialized = JSON.stringify(candidate)
+    assert.equal(serialized.includes('修复结算锁'), false)
+    assert.equal(serialized.includes('fixer: '), false)
+    assert.equal(serialized.includes('explorer: '), false)
+  }
 })
 
 test('dataVersion is a stable canonical digest over semantic report fields only', async () => {

@@ -1347,14 +1347,22 @@ test('main synthesis passes Auto telemetry through council execution and restore
     scope: 'main',
     phase: 'synthesis',
   }])
-  assert.deepEqual(auto.calls.noteDecision.slice(mainCalls.noteDecision), [{
+  const synthesisNotes = auto.calls.noteDecision.slice(mainCalls.noteDecision)
+  assert.equal(synthesisNotes.length, 1)
+  const { decisionStats: synthesisStats, ...synthesisNote } = synthesisNotes[0]
+  assert.deepEqual(synthesisNote, {
     sessionId: owner,
     taskId: 'main-task-1',
     scope: 'main',
     phase: 'synthesis',
     reason: 'local',
     selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
-  }])
+  })
+  assert.deepEqual(Object.keys(synthesisStats).sort(), ['at', 'durationMs', 'level', 'source'])
+  assert.equal(synthesisStats.source, 'local')
+  assert.equal(synthesisStats.level, 'max')
+  assert.equal(Number.isSafeInteger(synthesisStats.durationMs) && synthesisStats.durationMs >= 0, true)
+  assert.equal(Number.isSafeInteger(synthesisStats.at) && synthesisStats.at > 0, true)
   assert.deepEqual(auto.calls.bindSession.slice(mainCalls.bindSession), [{
     requestSessionId: owner,
     sessionId: owner,
@@ -1395,6 +1403,78 @@ test('main synthesis passes Auto telemetry through council execution and restore
   stopMain()
   assert.equal(auto.active(owner), undefined)
   assert.equal(env.events.total(), 0)
+})
+
+test('council Auto forwards decisionStats on completed decisions and omits them from bindings and failures', async () => {
+  {
+    const auto = createAutoUsageStub()
+    const env = createEnvironment({
+      config: councilSnapshot({
+        useMain: false,
+        seats: {
+          alpha: seat({ effort: 'dynamic' }),
+          gamma: seat({ enabled: false }),
+        },
+        auto: { mode: 'local' },
+      }),
+      autoUsage: auto.api,
+      host: {
+        start(spec) {
+          return settledActivation(spec.childId, 'ok')
+        },
+      },
+    })
+    try {
+      const result = await env.council.execute(env.parent, { question: 'Fix a typo in README.md' })
+      assert.equal(result.status, 'completed')
+      assert.equal(auto.calls.trigger.length, 1)
+      assert.equal(auto.calls.trigger[0].scope, 'council')
+      assert.equal(auto.calls.noteDecision.length, 1)
+      const note = auto.calls.noteDecision[0]
+      assert.equal(note.scope, 'council')
+      assert.equal(note.reason, 'local')
+      assert.equal(typeof note.decisionStats, 'object')
+      assert.deepEqual(Object.keys(note.decisionStats).sort(), ['at', 'durationMs', 'level', 'source'])
+      assert.equal(note.decisionStats.source, 'local')
+      assert.equal(note.decisionStats.level, note.selection.reasoningEffort ?? null)
+      assert.equal(Number.isSafeInteger(note.decisionStats.durationMs) && note.decisionStats.durationMs >= 0, true)
+      assert.equal(Number.isSafeInteger(note.decisionStats.at) && note.decisionStats.at > 0, true)
+      assert.equal(auto.calls.bindSession.length, 1)
+      assert.equal(Object.hasOwn(auto.calls.bindSession[0], 'decisionStats'), false)
+      assert.equal(auto.calls.bindSession[0].scope, 'council')
+    } finally {
+      await env.council.dispose()
+    }
+  }
+  {
+    const auto = createAutoUsageStub()
+    const env = createEnvironment({
+      config: councilSnapshot({
+        useMain: false,
+        seats: {
+          alpha: seat({ effort: 'dynamic' }),
+          gamma: seat({ enabled: false }),
+        },
+        auto: { mode: 'local' },
+      }),
+      llm: { catalog: () => false },
+      autoUsage: auto.api,
+      host: { start() { throw new Error('must not start') } },
+    })
+    try {
+      const result = await env.council.execute(env.parent, { question: 'Fix a typo in README.md' })
+      assert.equal(result.status, 'failed')
+      assert.equal(auto.calls.trigger.length >= 1, true)
+      assert.equal(auto.calls.noteDecision.length >= 1, true)
+      for (const note of auto.calls.noteDecision) {
+        assert.equal(note.reason, 'decision-failed')
+        assert.equal(Object.hasOwn(note, 'decisionStats'), false)
+      }
+      assert.equal(auto.calls.bindSession.length, 0)
+    } finally {
+      await env.council.dispose()
+    }
+  }
 })
 
 

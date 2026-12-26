@@ -25,7 +25,7 @@ import {
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
+import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
   DELEGATION_FEEDBACK_NOTICE_PREFIX,
@@ -732,6 +732,56 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(text, /does not satisfy the aggressive-delegation handoff/)
   assert.equal(h.activeGuards(root).length, 0)
   assert.equal(h.warnings.length, 0)
+})
+
+test('default-dispatch schemas and guidance advertise explicit prompt titles without adding fields', () => {
+  const h = createHarness()
+  const definition = h.defineToolCalls.find(call => call.name === ORCHESTRATOR_TOOL_NAME)
+  const slim = h.defineToolCalls.find(call => call.name === SLIM_AUTO_DELEGATE_TOOL_NAME)
+  assert.ok(definition)
+  assert.ok(slim)
+  assert.deepEqual(Object.keys(slim.parameters).sort(), ['prompt', 'role', 'scope'])
+
+  assert.match(definition.description, /任务标题：简短动宾标题/)
+  assert.match(definition.description, /Title: Short task action/)
+  assert.match(definition.description, /`Task title` is accepted/)
+  assert.match(definition.description, /never secrets, credentials, file paths, URLs, logs, or the task body/i)
+  assert.match(definition.description, /explicit nonblank legacy `description` still wins/i)
+  assert.match(definition.description, /existing sessions and historical children are not renamed/i)
+  assert.match(definition.parameters.prompt.description, /first nonblank line/i)
+  assert.match(definition.parameters.prompt.description, /任务标题：简短动宾标题/)
+  assert.match(definition.parameters.prompt.description, /raw prompt is preserved verbatim/i)
+  assert.match(definition.parameters.description.description, /nonblank value wins over any embedded title line/i)
+  assert.match(definition.parameters.description.description, /Never the task body, secrets, credentials, file paths, URLs, or logs/i)
+  assert.match(definition.parameters.pipeline.items.properties.prompt.description, /own explicit title line/i)
+  assert.match(definition.parameters.pipeline.items.properties.prompt.description, /raw stage prompt is preserved/i)
+
+  assert.match(slim.description, /first nonblank line of prompt one explicit title metadata line/i)
+  assert.match(slim.description, /任务标题：简短动宾标题/)
+  assert.match(slim.description, /Title: Short task action/)
+  assert.match(slim.description, /never put secrets, credentials, file paths, URLs, logs, or the task body in the title/i)
+  assert.match(slim.description, /unlabelled input falls back to role-only/i)
+  assert.match(slim.parameters.prompt.description, /first nonblank line/i)
+  assert.match(slim.parameters.prompt.description, /preserved verbatim/i)
+  assert.match(slim.parameters.prompt.description, /任务标题：简短动宾标题/)
+  assert.match(slim.parameters.prompt.description, /Title: Short task action/)
+  assert.match(slim.parameters.prompt.description, /never put secrets, credentials, file paths, URLs, logs, or the task body in it/i)
+
+  for (const ptc of [false, true]) {
+    const guidanceHarness = createHarness()
+    const root = createRoot(guidanceHarness, ptc ? 'title-root-ptc' : 'title-root-native', { ptc })
+    const section = guidanceHarness.activeSections(root)
+      .map(entry => entry.definition)
+      .find(entry => entry.name === 'auto-slim:delegation')
+    assert.ok(section, `delegation guidance root ptc=${ptc}`)
+    const text = section.text()
+    assert.match(text, /任务标题：简短动宾标题/)
+    assert.match(text, /Title: Short task action/)
+    assert.match(text, /Never put secrets, credentials, file paths, URLs, logs, or the task body in the title/)
+    assert.match(text, /unlabelled or unsafe input falls back to role-only/)
+    guidanceHarness.dispose()
+  }
+  h.dispose()
 })
 
 test('workspace status mounts on native and PTC roots with verified route-specific guidance and reversible lifecycle', () => {
@@ -6705,6 +6755,38 @@ test('narrow resume takes the exact verified failure anchor without replaying th
   assert.equal(h.dispatcherCalls.length, 1)
   assert.equal(h.dispatcherCalls[0].args.intent, 'continue')
   assert.equal(h.dispatcherCalls[0].call.resumeFromAttemptId, attemptId)
+  h.dispose()
+})
+
+test('a verified continuation failure is settled but is not eligible for slim_auto_resume', async t => {
+  const childId = 'continuation-failed-child'
+  const taskId = 'continuation-failed-task'
+  const h = createHarness({
+    lookup: id => id === childId ? narrowClaim(childId, 'fixer', 'old-lock') : undefined,
+  })
+  h.registry.identityOf = () => ({ taskId })
+  h.registry.activeTaskIdOf = () => undefined
+  const root = createRoot(h)
+  const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'continuation-status' }
+  const { attemptId } = await seedTaskThrough(t, h, {
+    taskId, childId, through: 'failed', reason: VERIFIED_CONTINUATION_FAILURE,
+  })
+  assert.ok(attemptId)
+
+  const status = await taskStatusTool(h, root).execute({ id: childId }, exec)
+  assert.equal(status.status, 'settled')
+  assert.equal(status.verified, true)
+  assert.equal(status.ledger, 'failed')
+  assert.equal(status.availability, 'blocked')
+  assert.match(status.nextAction, /ended without success/)
+  const byTask = await taskStatusTool(h, root).execute({ id: taskId }, exec)
+  assert.equal(byTask.status, 'settled')
+  assert.equal(byTask.availability, 'blocked')
+
+  const resume = await slimResumeTool(h, root).execute({ childId, prompt: 'Try the increment again.' }, exec)
+  assert.equal(resume.status, 'failed')
+  assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
+  assert.equal(h.dispatcherCalls.length, 0)
   h.dispose()
 })
 

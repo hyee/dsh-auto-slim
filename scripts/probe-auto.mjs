@@ -22,6 +22,7 @@ const DISPOSE_TIMEOUT_MS = 5_000
 const MANUAL_SETTLE_MS = 50
 const TOOL_SYNC_TIMEOUT_MS = 3_000
 const PLUGIN_TOOLS = ['orchestrator', 'slim_council']
+const DECISION_SUMMARY_ROW_KEYS = ['count', 'lastAt', 'level', 'source', 'totalMs']
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -36,6 +37,18 @@ function projectRoute(source) {
 function sameRoute(actual, expected) {
   return actual !== undefined && expected !== undefined && actual.provider === expected.provider
     && actual.model === expected.model && actual.reasoningEffort === expected.reasoningEffort
+}
+function decisionSummaryRowKeys(summary) {
+  return Array.isArray(summary) && summary.every(row => row !== null && typeof row === 'object' && !Array.isArray(row)
+    && isDeepStrictEqual(Object.keys(row).sort(), DECISION_SUMMARY_ROW_KEYS))
+}
+function decisionSummaryRowsValid(summary) {
+  return decisionSummaryRowKeys(summary) && summary.every(row =>
+    (row.source === 'local' || row.source === 'model')
+    && (row.level === null || (typeof row.level === 'string' && row.level.length > 0))
+    && Number.isSafeInteger(row.count) && row.count > 0
+    && Number.isSafeInteger(row.totalMs) && row.totalMs >= 0
+    && Number.isSafeInteger(row.lastAt) && row.lastAt > 0)
 }
 async function withTimeout(promise, milliseconds, label) {
   let timer
@@ -325,6 +338,14 @@ export async function probeAuto(ctx, hostRequire) {
         expect(plainRoute?.provider === MOCK_PROVIDER && plainRoute?.model === EXEC_MODEL,
           `P0-05 plain natural-language adapter route ${JSON.stringify(plainRoute)}, expected ${MOCK_PROVIDER}/${EXEC_MODEL}`)
         expect(rejectedPayloads.length === 0, 'P0-05 reject listener ran for the plain agent')
+        const plainReport = await withTimeout(Promise.resolve().then(() => tracker?.report(plainSessionId)),
+          TURN_TIMEOUT_MS, 'P0-05 plain Auto report')
+        const plainSummary = plainReport?.auto?.decisionSummary
+        const plainLocal = Array.isArray(plainSummary) ? plainSummary.filter(row => row?.source === 'local') : []
+        expect(decisionSummaryRowsValid(plainSummary) && plainSummary.length === 1 && plainLocal.length === 1
+          && plainLocal[0].count === 1 && plainLocal[0].level === 'low',
+          `P0-05 plain local Auto must record one low local decision, saw ${JSON.stringify(plainSummary)}`)
+        hostPreStepGate.plain.decisionSummary = plainSummary
 
         const rejectBeforeCalls = calls.length
         const rejectBeforeEvents = reject.session.seq
@@ -493,16 +514,34 @@ export async function probeAuto(ctx, hostRequire) {
       'both same-effort requests must be classified as high')
     expect(judge?.calls === 3 && judge.totalTokens === 6, 'three independent judge calls should account for six tokens')
     expect(report?.rootTotals?.totalTokens === 6, 'the root total must not include judge overhead')
+    const decisionSummary = stats?.decisionSummary
+    expect(decisionSummaryRowKeys(decisionSummary),
+      `dynamic Auto decisionSummary rows must contain only source, level, count, totalMs and lastAt, saw ${JSON.stringify(decisionSummary)}`)
+    expect(decisionSummaryRowsValid(decisionSummary),
+      `dynamic Auto decisionSummary rows need valid count, nonnegative totalMs and positive epoch lastAt, saw ${JSON.stringify(decisionSummary)}`)
+    const decisionRows = Array.isArray(decisionSummary) ? decisionSummary : []
+    const decisionLow = decisionRows.find(row => row?.source === 'model' && row?.level === 'low')
+    const decisionHigh = decisionRows.find(row => row?.source === 'model' && row?.level === 'high')
+    const decisionTotal = decisionRows.reduce((total, row) => total + (Number.isSafeInteger(row?.count) ? row.count : NaN), 0)
+    expect(decisionSummaryRowsValid(decisionSummary) && decisionSummary.length === 2
+      && decisionRows.every(row => row?.source === 'model') && decisionTotal === 3
+      && decisionLow?.count === 1 && decisionHigh?.count === 2,
+      `three true mock judge turns must aggregate as model low 1 and model high 2, saw ${JSON.stringify(decisionSummary)}`)
+    const decisionSummaryBeforeManual = structuredClone(decisionSummary)
     usageEvidence = { logicalTasks: stats?.logicalTasks, requests: stats?.requests, matched: stats?.matchedRequests,
       storage: stats?.storage, high: stats?.byEffort?.find(row => row.effort === 'high')?.requests,
-      judgeCalls: judge?.calls, judgeTokens: judge?.totalTokens, rootTokens: report?.rootTotals?.totalTokens }
+      judgeCalls: judge?.calls, judgeTokens: judge?.totalTokens, rootTokens: report?.rootTotals?.totalTokens,
+      decisionSummary: decisionSummaryBeforeManual }
 
     const beforeManual = calls.length
     parent.model.select({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'max' })
     await new Promise(resolve => setTimeout(resolve, MANUAL_SETTLE_MS))
     expect(calls.length === beforeManual, 'manual takeover selection triggered an LLM call')
     await runTurn('manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
-    expect((await tracker?.report(parentSessionId))?.auto?.requests === 3, 'manual takeover must not add an Auto request')
+    const afterManualReport = await tracker?.report(parentSessionId)
+    expect(afterManualReport?.auto?.requests === 3, 'manual takeover must not add an Auto request')
+    expect(isDeepStrictEqual(afterManualReport?.auto?.decisionSummary, decisionSummaryBeforeManual),
+      `manual takeover must not change the Auto decision summary, saw ${JSON.stringify(afterManualReport?.auto?.decisionSummary)}`)
 
     if (sessionSettingsAvailable) {
       peerSessionId = `auto-probe-peer-${randomUUID()}`

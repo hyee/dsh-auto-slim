@@ -1110,3 +1110,277 @@ test('non-dynamic modes never call the judge ledger or emit auto judge events', 
   assert.equal(events.length, 0)
   assert.equal(fake.prepareCalls.length, 0)
 })
+
+function createClock(start = 1000, wall = 1790000000123) {
+  return {
+    now: start,
+    wall,
+    reads: 0,
+    wallReads: 0,
+    advance(ms) { this.now += ms },
+  }
+}
+
+async function withClock(clock, run) {
+  const originalNow = performance.now
+  const originalDateNow = Date.now
+  performance.now = () => {
+    clock.reads += 1
+    return clock.now
+  }
+  Date.now = () => {
+    clock.wallReads += 1
+    return clock.wall
+  }
+  try {
+    return await run()
+  } finally {
+    performance.now = originalNow
+    Date.now = originalDateNow
+  }
+}
+
+function timedLlm(fake, clock, {
+  catalog = 0, modelInfo = 0, judge = 0, validate = 0, reject,
+} = {}) {
+  return {
+    ...fake.llm,
+    async isModelInCatalog(provider, model) {
+      clock.advance(catalog)
+      return await fake.llm.isModelInCatalog(provider, model)
+    },
+    async resolveModelInfo(provider, model, signal) {
+      clock.advance(modelInfo)
+      return await fake.llm.resolveModelInfo(provider, model, signal)
+    },
+    async resolveCallConfig(config, signal) {
+      clock.advance(validate)
+      if (typeof reject === 'function' && reject(config)) {
+        const error = new Error(`unsupported ${String(config.reasoningEffort)}`)
+        error.code = 'UNSUPPORTED_REASONING_EFFORT'
+        throw error
+      }
+      return await fake.llm.resolveCallConfig(config, signal)
+    },
+    async prepareCall(config, signal) {
+      clock.advance(judge)
+      return await fake.llm.prepareCall(config, signal)
+    },
+  }
+}
+
+test('dynamic decisionStats measures only post-discovery selection with a monotonic clock', async () => {
+  const clock = createClock(1000)
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const llm = timedLlm(fake, clock, { catalog: 100, modelInfo: 200, judge: 300, validate: 400 })
+  const result = await withClock(clock, () => resolveEffort({
+    llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'stats-scope-parent' } },
+    task: 'Fix a typo in README.md',
+    taskId: 'stats-scope-task',
+    config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    includeDecisionCode: true,
+  }))
+
+  assert.equal(result.reasonCode, 'judge')
+  assert.deepEqual(result.selection, { provider: P, model: M, reasoningEffort: 'high' })
+  assert.deepEqual(result.decisionStats, {
+    source: 'model',
+    level: 'high',
+    durationMs: 700,
+    at: 1790000000123,
+  })
+  assert.deepEqual(Object.keys(result.decisionStats).sort(), ['at', 'durationMs', 'level', 'source'])
+  assert.equal(clock.reads, 2)
+  assert.equal(fake.prepareCalls.length, 1)
+})
+
+test('dynamic decisionStats classifies local, default, and reused-judge decisions', async () => {
+  const local = await resolveEffort({
+    llm: createDynamicLlm().llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'Fix a typo in README.md',
+    config: { auto: { mode: 'local' } },
+    includeDecisionCode: true,
+  })
+  assert.equal(local.reasonCode, 'local')
+  assert.equal(local.decisionStats.source, 'local')
+  assert.equal(local.decisionStats.level, 'low')
+  assert.equal(local.decisionStats.level, local.selection.reasoningEffort)
+  assert.equal(Number.isSafeInteger(local.decisionStats.durationMs) && local.decisionStats.durationMs >= 0, true)
+  assert.equal(Number.isSafeInteger(local.decisionStats.at) && local.decisionStats.at > 0, true)
+
+  const untimedClock = createClock(1000)
+  const untimed = await withClock(untimedClock, () => resolveEffort({
+    llm: createDynamicLlm().llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'Fix a typo in README.md',
+  }))
+  assert.equal(untimedClock.reads, 0)
+  assert.equal(Object.hasOwn(untimed, 'decisionStats'), false)
+  assert.equal(Object.hasOwn(untimed, 'reasonCode'), false)
+
+  const manual = await resolveEffort({
+    llm: createDynamicLlm().llm,
+    route: routeOf(M, 'high'),
+    parent: untouchedParent,
+    includeDecisionCode: true,
+  })
+  assert.equal(Object.hasOwn(manual, 'decisionStats'), false)
+
+  const defaulted = await resolveEffort({
+    llm: createDynamicLlm({ efforts: ['low', 'high'] }).llm,
+    route: routeOf(M, 'dynamic'),
+    parent: untouchedParent,
+    task: 'Redesign the system architecture and root cause the failure across modules',
+    config: { auto: { mode: 'local' } },
+    includeDecisionCode: true,
+  })
+  assert.equal(defaulted.reasonCode, 'local-unsupported')
+  assert.deepEqual(defaulted.selection, { provider: P, model: M })
+  assert.equal(defaulted.decisionStats.source, 'local')
+  assert.equal(defaulted.decisionStats.level, null)
+
+  const reused = await resolveEffort({
+    llm: createDynamicLlm({ efforts: ['low', 'high', 'max', 'off'], replies: ['off'] }).llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'reused-stats-parent' } },
+    task: '继续',
+    taskId: 'reused-stats-task',
+    autoContext: { previousEffort: 'max' },
+    config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    includeDecisionCode: true,
+  })
+  assert.equal(reused.reasonCode, 'judge-follow-up-reused')
+  assert.deepEqual(reused.selection, { provider: P, model: M, reasoningEffort: 'max' })
+  assert.equal(reused.decisionStats.source, 'model')
+  assert.equal(reused.decisionStats.level, 'max')
+})
+
+test('dynamic decisionStats marks target-rejected fallbacks local and includes failed validation time', async () => {
+  const clock = createClock(0, 1790000000456)
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const llm = timedLlm(fake, clock, {
+    catalog: 100,
+    modelInfo: 200,
+    judge: 300,
+    validate: 50,
+    reject: config => config.reasoningEffort === 'high',
+  })
+  const localFallback = await withClock(clock, () => resolveEffort({
+    llm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'fallback-stats-parent' } },
+    task: 'Fix a typo in README.md',
+    taskId: 'fallback-stats-task',
+    config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    includeDecisionCode: true,
+  }))
+
+  assert.equal(localFallback.reasonCode, 'target-rejected')
+  assert.deepEqual(localFallback.selection, { provider: P, model: M, reasoningEffort: 'low' })
+  assert.match(localFallback.reason, /local rule selected "low"/)
+  assert.deepEqual(localFallback.decisionStats, {
+    source: 'local',
+    level: 'low',
+    durationMs: 400,
+    at: 1790000000456,
+  })
+  assert.equal(clock.reads, 2)
+
+  const defaultClock = createClock(0, 1790000000789)
+  const defaultFake = createDynamicLlm({ replies: ['high'] })
+  const defaultLlm = timedLlm(defaultFake, defaultClock, {
+    catalog: 10,
+    modelInfo: 20,
+    judge: 30,
+    validate: 5,
+    reject: config => config.reasoningEffort === 'high' || config.reasoningEffort === 'max',
+  })
+  const defaultFallback = await withClock(defaultClock, () => resolveEffort({
+    llm: defaultLlm,
+    route: routeOf(M, 'dynamic'),
+    parent: { session: { id: 'fallback-default-parent' } },
+    task: 'Redesign the architecture and root cause the failure',
+    taskId: 'fallback-default-task',
+    config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'default' } },
+    includeDecisionCode: true,
+  }))
+
+  assert.equal(defaultFallback.reasonCode, 'target-rejected')
+  assert.deepEqual(defaultFallback.selection, { provider: P, model: M })
+  assert.match(defaultFallback.reason, /using model default/)
+  assert.deepEqual(defaultFallback.decisionStats, {
+    source: 'local',
+    level: null,
+    durationMs: 45,
+    at: 1790000000789,
+  })
+  assert.equal(defaultClock.reads, 2)
+})
+
+test('dynamic decision failures that return no decision emit no timing samples', async () => {
+  const catalogClock = createClock()
+  const catalogLlm = timedLlm(createDynamicLlm(), catalogClock, { catalog: 100, modelInfo: 200 })
+  catalogLlm.isModelInCatalog = async () => false
+  await withClock(catalogClock, async () => {
+    await assert.rejects(resolveEffort({
+      llm: catalogLlm,
+      route: routeOf(M, 'dynamic'),
+      parent: untouchedParent,
+      task: 'Fix a typo in README.md',
+      config: { auto: { mode: 'local' } },
+      includeDecisionCode: true,
+    }), error => error?.code === 'UNKNOWN_MODEL')
+  })
+  assert.equal(catalogClock.reads, 0)
+  assert.equal(catalogClock.wallReads, 0)
+
+  const failedClock = createClock(0, 1790000000999)
+  const failedLlm = timedLlm(createDynamicLlm({ replies: ['I think high'] }), failedClock, {
+    catalog: 10,
+    modelInfo: 20,
+    judge: 30,
+    validate: 5,
+    reject: () => true,
+  })
+  await withClock(failedClock, async () => {
+    await assert.rejects(resolveEffort({
+      llm: failedLlm,
+      route: routeOf(M, 'dynamic'),
+      parent: { session: { id: 'failed-stats-parent' } },
+      task: 'Fix a typo in README.md',
+      taskId: 'failed-stats-task',
+      config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } },
+      includeDecisionCode: true,
+    }), error => error?.code === 'UNSUPPORTED_REASONING_EFFORT')
+  })
+  assert.equal(failedClock.reads, 1)
+  assert.equal(failedClock.wallReads, 0)
+
+  const abortedClock = createClock(0, 1790000001000)
+  const abortedFake = createDynamicLlm({ replies: ['high'] })
+  const abortedLlm = timedLlm(abortedFake, abortedClock, { catalog: 10, modelInfo: 20, judge: 30 })
+  const controller = new AbortController()
+  abortedLlm.prepareCall = async (config, signal) => {
+    controller.abort(new Error('cancelled during judge'))
+    return await abortedFake.llm.prepareCall(config, signal)
+  }
+  await withClock(abortedClock, async () => {
+    await assert.rejects(resolveEffort({
+      llm: abortedLlm,
+      route: routeOf(M, 'dynamic'),
+      parent: { session: { id: 'aborted-stats-parent' } },
+      task: 'Fix a typo in README.md',
+      taskId: 'aborted-stats-task',
+      config: { auto: { mode: 'model', judgeModel: 'model', timeoutMs: 5000, failure: 'local' } },
+      signal: controller.signal,
+      includeDecisionCode: true,
+    }), error => error?.message === 'cancelled during judge')
+  })
+  assert.equal(abortedClock.reads, 1)
+  assert.equal(abortedClock.wallReads, 0)
+})

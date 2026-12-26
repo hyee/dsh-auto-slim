@@ -276,6 +276,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       && (type === undefined || event.type === type))
   }
 
+  function descriptorLabelOf(sessionId) {
+    const entry = observed.events.find(event => event.sessionId === sessionId && event.type === 'subagent/descriptor')
+    return entry?.data?.label
+  }
+
   function startsForParent(sessionId, sinceIndex = 0) {
     return observed.starts.slice(sinceIndex).filter(info => info.parentSessionId === sessionId)
   }
@@ -933,6 +938,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const childMarkerLegacy = 'DE_CHILD_NATIVE_SPAWN_ELIDED_' + id
       const childMarkerFinal = 'DE_CHILD_NATIVE_SLIM_FINAL_' + id
       const invalidPrompt = 'DE_NATIVE_SLIM_INVALID_PROMPT_' + id
+      const slimTitle = 'Inspect native slim fixture'
       addChildPrompt(childMarkerSlim, 'DE_CHILD_DONE_NATIVE_SLIM_' + id)
       addChildPrompt(childMarkerLegacy, 'DE_CHILD_DONE_NATIVE_SPAWN_ELIDED_' + id)
       addChildPrompt(childMarkerFinal, 'DE_CHILD_DONE_NATIVE_SLIM_FINAL_' + id)
@@ -940,8 +946,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const steps = [
         {
           name: 'slim-normalized-string-scope', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
-          args: { role: '  FiXeR  ', prompt: childMarkerSlim, scope: 'src/native-slim.js' },
+          args: { role: '  FiXeR  ', prompt: `Title: ${slimTitle}\n${childMarkerSlim}`, scope: 'src/native-slim.js' },
           childReply: 'DE_CHILD_DONE_NATIVE_SLIM_' + id,
+          expectedLabel: 'fixer: ' + slimTitle,
         },
         { name: 'slim-missing-role', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
         { name: 'slim-missing-prompt', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
@@ -970,6 +977,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
           childReply: 'DE_CHILD_DONE_NATIVE_SPAWN_ELIDED_' + id,
+          expectedLabel: 'explorer',
         },
         { name: 'legacy-spawn-nonempty-childId', tool: 'orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
         { name: 'legacy-spawn-nonempty-pipeline', tool: 'orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
@@ -980,6 +988,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           name: 'slim-final-valid-clears-advisory', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
           args: { role: 'explorer', prompt: childMarkerFinal },
           childReply: 'DE_CHILD_DONE_NATIVE_SLIM_FINAL_' + id,
+          expectedLabel: 'explorer',
         },
       ]
       const state = { callIds: [], startIndexes: [], steps }
@@ -1056,6 +1065,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(callStarts.length === 1 && callStarts[0].id === host?.value?.childId,
             label + ': call interval start does not match completed result/confirm childId: '
             + JSON.stringify({ starts: callStarts.map(info => info.id), resultChildId: host?.value?.childId }))
+          expect(descriptorLabelOf(host?.value?.childId) === step.expectedLabel,
+            label + ': host child descriptor label = ' + JSON.stringify(descriptorLabelOf(host?.value?.childId))
+            + ', expected ' + JSON.stringify(step.expectedLabel))
           expectedStarts += 1
         }
         const starts = startsForParent(sessionId, startIndex)
@@ -1220,6 +1232,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const childMarkerLegacy = 'DE_CHILD_PTC_SPAWN_ELIDED_' + id
       const childMarkerFinal = 'DE_CHILD_PTC_SLIM_FINAL_' + id
       const invalidPrompt = 'DE_PTC_SLIM_INVALID_PROMPT_' + id
+      const slimTitle = '检查 PTC 极简入口'
       addChildPrompt(childMarkerSlim, 'DE_CHILD_DONE_PTC_SLIM_' + id)
       addChildPrompt(childMarkerLegacy, 'DE_CHILD_DONE_PTC_SPAWN_ELIDED_' + id)
       addChildPrompt(childMarkerFinal, 'DE_CHILD_DONE_PTC_SLIM_FINAL_' + id)
@@ -1227,8 +1240,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const steps = [
         {
           name: 'slim-normalized-string-scope', tool: 'slim_auto_delegate', outcome: 'spawn', entryName: 'slim_auto_delegate',
-          args: { role: '  FiXeR  ', prompt: childMarkerSlim, scope: 'src/ptc-slim.js' },
+          args: { role: '  FiXeR  ', prompt: `任务标题：${slimTitle}\n${childMarkerSlim}`, scope: 'src/ptc-slim.js' },
           childReply: 'DE_CHILD_DONE_PTC_SLIM_' + id,
+          expectedLabel: 'fixer: ' + slimTitle,
         },
         { name: 'slim-missing-role', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'role', args: { prompt: invalidPrompt } },
         { name: 'slim-missing-prompt', tool: 'slim_auto_delegate', outcome: 'host-invalid', schemaField: 'prompt', args: { role: 'explorer' } },
@@ -1257,6 +1271,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
           childReply: 'DE_CHILD_DONE_PTC_SPAWN_ELIDED_' + id,
+          expectedLabel: 'explorer',
         },
         { name: 'legacy-spawn-nonempty-childId', tool: 'orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
         { name: 'legacy-spawn-nonempty-pipeline', tool: 'orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
@@ -1390,6 +1405,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             startLimit: 1,
             ...(step.entryName === undefined ? {} : { entryName: step.entryName }),
           })
+          expect(descriptorLabelOf(host?.value?.childId) === step.expectedLabel,
+            label + ': host child descriptor label = ' + JSON.stringify(descriptorLabelOf(host?.value?.childId))
+            + ', expected ' + JSON.stringify(step.expectedLabel))
           expectedStarts += 1
         }
         const suiteOuterEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === suiteOuter)
@@ -1434,6 +1452,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(finalHost?.isError === false && finalHost?.value?.status === 'completed'
           && String(finalHost?.contentText ?? '').includes('DE_CHILD_DONE_PTC_SLIM_FINAL_' + id),
         'ptc slim final: completed child result missing')
+        expect(descriptorLabelOf(finalHost?.value?.childId) === 'explorer',
+          'ptc slim final: untitled host child descriptor label = '
+          + JSON.stringify(descriptorLabelOf(finalHost?.value?.childId)) + ', expected "explorer"')
         checkEnteredCall(sessionId, finalInnerId, finalOuter, 'ptc-inner', evIndex, startIndex + expectedStarts, {
           startLimit: 1, entryName: 'slim_auto_delegate',
         })

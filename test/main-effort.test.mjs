@@ -3031,3 +3031,146 @@ test('main Auto ignores a start from a different Agent object with the same sess
   assert.deepEqual(report.recentRequests.map(row => row.attemptId), ['actual', 'actual-again'])
   assert.deepEqual([report.logicalTasks, report.applied, report.requests], [1, 1, 2])
 })
+
+test('main Auto forwards the exact decisionStats object only on completed-decision notes', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const stats = { source: 'model', level: 'high', durationMs: 7, at: 1790000000123 }
+  const notes = []
+  const bindings = []
+  const autoUsage = {
+    trigger() {},
+    noteDecision(info) { notes.push(info) },
+    bindSession(sessionId, info) { bindings.push({ sessionId, info }); return () => {} },
+    markIncomplete() {},
+  }
+  const resolver = createResolver(options => ({
+    ...selectionFromRoute(options, 'high'),
+    reasonCode: 'judge',
+    decisionStats: stats,
+  }))
+  const dispose = mount(host, store, { autoUsage, resolveEffort: resolver })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  fixture.agent.followup(userMessage('Fix the login retry bug and add regression tests.'))
+  await until(() => fixture.delivered.length === 1, 'dynamic decision was not delivered')
+
+  assert.equal(resolver.calls.length, 1)
+  assert.equal(resolver.calls[0].includeDecisionCode, true)
+  assert.equal(notes.length >= 1, true)
+  for (const note of notes) {
+    assert.equal(note.reason, 'judge')
+    assert.equal(note.scope, 'main')
+    assert.equal(note.decisionStats, stats)
+  }
+  assert.equal(notes.at(-1).selection.reasoningEffort, 'high')
+  assert.equal(bindings.length, 1)
+  assert.equal(Object.hasOwn(bindings[0].info, 'decisionStats'), false)
+  assert.equal(bindings[0].info.reason, 'judge')
+  assert.equal(bindings[0].info.selection.reasoningEffort, 'high')
+  dispose()
+})
+
+test('main Auto omits decisionStats on failure callbacks and when resolvers omit stats', async () => {
+  for (const variant of ['throw', 'invalid']) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host)
+    const stats = { source: 'local', level: 'low', durationMs: 1, at: 1790000000124 }
+    const notes = []
+    const autoUsage = {
+      trigger() {},
+      noteDecision(info) { notes.push(info) },
+      bindSession() { return () => {} },
+      markIncomplete() {},
+    }
+    const resolver = createResolver(options => {
+      if (variant === 'throw') throw new Error('no decision')
+      return {
+        selection: { provider: options.route.provider },
+        reasonCode: 'local',
+        decisionStats: stats,
+      }
+    })
+    const dispose = mount(host, store, { autoUsage, resolveEffort: resolver })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    fixture.agent.followup(userMessage('Fix the login retry bug.'))
+    await until(() => fixture.delivered.length === 1, `${variant} message was not delivered`)
+    assert.equal(notes.length >= 1, true)
+    for (const note of notes) {
+      assert.equal(note.reason, 'decision-failed')
+      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
+    }
+    dispose()
+  }
+
+  {
+    const host = createHost()
+    host.ctx.llm = createLlm({
+      resolveConfig: async () => { throw new Error('host validation failed') },
+    })
+    const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host)
+    const stats = { source: 'model', level: 'high', durationMs: 3, at: 1790000000125 }
+    const notes = []
+    const bindings = []
+    const autoUsage = {
+      trigger() {},
+      noteDecision(info) { notes.push(info) },
+      bindSession(sessionId, info) { bindings.push(info); return () => {} },
+      markIncomplete() {},
+    }
+    const resolver = createResolver(options => ({
+      ...selectionFromRoute(options, 'high'),
+      reasonCode: 'judge',
+      decisionStats: stats,
+    }))
+    const dispose = mount(host, store, { autoUsage, resolveEffort: resolver })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    fixture.agent.followup(userMessage('Fix the login retry bug and add regression tests.'))
+    await until(() => fixture.delivered.length === 1, 'failed selection was not delivered')
+    assert.equal(notes[0].reason, 'judge')
+    assert.equal(notes[0].decisionStats, stats)
+    assert.equal(notes.length >= 2, true)
+    for (const note of notes.slice(1)) {
+      assert.equal(note.reason, 'selection-failed')
+      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
+    }
+    for (const binding of bindings) assert.equal(Object.hasOwn(binding, 'decisionStats'), false)
+    dispose()
+  }
+
+  {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host)
+    const notes = []
+    const bindings = []
+    const autoUsage = {
+      trigger() {},
+      noteDecision(info) { notes.push(info) },
+      bindSession(sessionId, info) { bindings.push(info); return () => {} },
+      markIncomplete() {},
+    }
+    const resolver = createResolver(options => ({
+      ...selectionFromRoute(options, 'high'),
+      reasonCode: 'local',
+    }))
+    const dispose = mount(host, store, { autoUsage, resolveEffort: resolver })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    fixture.agent.followup(userMessage('Fix the login retry bug and add regression tests.'))
+    await until(() => fixture.delivered.length === 1, 'decision without stats was not delivered')
+    for (const note of notes) {
+      assert.equal(note.reason, 'local')
+      assert.equal(note.selection.reasoningEffort, 'high')
+      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
+    }
+    assert.equal(bindings.length, 1)
+    assert.equal(Object.hasOwn(bindings[0], 'decisionStats'), false)
+    dispose()
+  }
+})

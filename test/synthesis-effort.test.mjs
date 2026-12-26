@@ -1319,3 +1319,95 @@ test('Auto telemetry failures never change synthesis resolution, selection, or s
   assert.equal(env.fake.deprecatedReads.eventAt, 0)
   assert.equal(env.fake.deprecatedReads.ownEvents, 0)
 })
+
+test('dynamic synthesis forwards the exact decisionStats object only on the completed decision note', async () => {
+  const env = makeEnv({ exposeDeprecatedReads: false })
+  const auto = createAutoUsageStub()
+  const stats = { source: 'model', level: 'high', durationMs: 11, at: 1790000000130 }
+  const calls = []
+  const result = await apply(env, {
+    mainEffort: 'dynamic',
+    snapshot: { auto: { mode: 'model', judgeModel: 'judge-model', timeoutMs: 1000 } },
+    mainTasks: withMainTask(env),
+    autoUsage: auto,
+    resolveEffort: async (options) => {
+      calls.push(options)
+      return {
+        selection: { provider: options.route.provider, model: options.route.model, reasoningEffort: 'high' },
+        reasonCode: 'judge',
+        decisionStats: stats,
+      }
+    },
+  })
+
+  assert.equal(result.applied, true)
+  assert.equal(calls[0].includeDecisionCode, true)
+  assert.equal(auto.calls.noteDecision.length, 1)
+  assert.equal(auto.calls.noteDecision[0].reason, 'judge')
+  assert.equal(auto.calls.noteDecision[0].decisionStats, stats)
+  assert.equal(auto.calls.bindSession.length, 1)
+  assert.equal(Object.hasOwn(auto.calls.bindSession[0], 'decisionStats'), false)
+  assert.equal(Object.hasOwn(auto.active('main-1'), 'decisionStats'), false)
+  env.fake.turnStopping()
+  assert.equal(env.bus.total(), 0)
+})
+
+test('synthesis skips and failure callbacks never carry decisionStats', async () => {
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const auto = createAutoUsageStub()
+    const stats = { source: 'local', level: 'low', durationMs: 2, at: 1790000000131 }
+    const result = await apply(env, {
+      mainEffort: 'dynamic',
+      mainTasks: withMainTask(env),
+      autoUsage: auto,
+      resolveEffort: async (options) => {
+        env.parent.status = 'idle'
+        return {
+          selection: { provider: options.route.provider, model: options.route.model, reasoningEffort: 'high' },
+          reasonCode: 'local',
+          decisionStats: stats,
+        }
+      },
+    })
+
+    assert.equal(result.info.code, 'PARENT_NOT_RUNNING')
+    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['local', 'selection-failed'])
+    assert.equal(auto.calls.noteDecision[0].decisionStats, stats)
+    assert.equal(Object.hasOwn(auto.calls.noteDecision[1], 'decisionStats'), false)
+    assert.equal(auto.calls.bindSession.length, 0)
+  }
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const auto = createAutoUsageStub()
+    const stats = { source: 'local', level: 'low', durationMs: 2, at: 1790000000132 }
+    const result = await apply(env, {
+      mainEffort: 'dynamic',
+      mainTasks: withMainTask(env),
+      autoUsage: auto,
+      resolveEffort: async () => ({ reasonCode: 'local', decisionStats: stats }),
+    })
+
+    assert.equal(result.applied, false)
+    assert.equal(result.info.code, 'EFFORT_RESULT_INVALID')
+    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['local', 'selection-failed'])
+    for (const entry of auto.calls.noteDecision) {
+      assert.equal(Object.hasOwn(entry, 'decisionStats'), false)
+    }
+  }
+  {
+    const env = makeEnv({ exposeDeprecatedReads: false })
+    const auto = createAutoUsageStub()
+    const result = await apply(env, {
+      mainEffort: 'dynamic',
+      mainTasks: withMainTask(env),
+      autoUsage: auto,
+      resolveEffort: async () => { throw new Error('judge unavailable') },
+    })
+
+    assert.equal(result.applied, false)
+    assert.equal(auto.calls.noteDecision.length, 1)
+    assert.equal(auto.calls.noteDecision[0].reason, 'decision-failed')
+    assert.equal(Object.hasOwn(auto.calls.noteDecision[0], 'decisionStats'), false)
+  }
+})

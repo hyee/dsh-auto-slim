@@ -8,6 +8,7 @@ import {
   MAX_RETAINED_TASKS,
   TASK_LEDGER_DOMAIN,
   VERIFIED_CHILD_FAILURE,
+  VERIFIED_CONTINUATION_FAILURE,
   createTaskLedger,
   getTaskLedger,
   stableTaskId,
@@ -1014,6 +1015,65 @@ test('explicit resume only admits the exact verified failed attempt and a new re
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'first' })).reason, 'duplicate')
   assert.equal((await ledger.beginAttempt(request)).ok, true)
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'concurrent' })).reason, 'attempt-active')
+})
+
+test('inspection marks verified continuation failures as verified but not resumable', async t => {
+  const ledger = createTaskLedger({})
+  t.after(() => ledger.close())
+  const taskId = 'continuation-verified'
+  const childId = 'continuation-child'
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId, parentId: 'parent-1', role: 'fixer', requestId: 'first',
+  }), { ok: true, attemptId: 'a1' })
+  for (const state of ['admitted', 'dispatched', 'running', 'failed']) {
+    assert.equal(await ledger.observe({
+      taskId,
+      attemptId: 'a1',
+      state,
+      childId,
+      ...(state === 'failed' ? { reason: VERIFIED_CONTINUATION_FAILURE } : {}),
+    }), true)
+  }
+  assert.deepEqual((await ledger.inspectTask(taskId)).task.attempts, [{
+    attemptId: 'a1',
+    state: 'failed',
+    childId,
+    parentId: 'parent-1',
+    role: 'fixer',
+    verifiedFailure: true,
+  }])
+  assert.deepEqual(await ledger.beginAttempt({
+    taskId,
+    parentId: 'parent-1',
+    role: 'fixer',
+    requestId: 'next',
+    continuation: true,
+    resumeFromAttemptId: 'a1',
+    resumeChildId: childId,
+  }), { ok: false, reason: 'continuation-denied' })
+
+  const childTask = 'child-verified'
+  assert.equal((await ledger.beginAttempt({
+    taskId: childTask, parentId: 'parent-1', role: 'fixer', requestId: 'first',
+  })).ok, true)
+  for (const state of ['admitted', 'dispatched', 'running', 'failed']) {
+    assert.equal(await ledger.observe({
+      taskId: childTask,
+      attemptId: 'a1',
+      state,
+      childId,
+      ...(state === 'failed' ? { reason: VERIFIED_CHILD_FAILURE } : {}),
+    }), true)
+  }
+  assert.deepEqual((await ledger.inspectTask(childTask)).task.attempts[0], {
+    attemptId: 'a1',
+    state: 'failed',
+    childId,
+    parentId: 'parent-1',
+    role: 'fixer',
+    verifiedFailure: true,
+    resumableFailure: true,
+  })
 })
 
 test('retry is authorized only for same-process failed attempts and never after restart or cancellation', async () => {

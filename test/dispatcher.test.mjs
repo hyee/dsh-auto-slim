@@ -5,9 +5,10 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
-import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
+import { createProgressTracker } from '../lib/progress.js'
 import { ROLE_IDS, rolePrompt } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
@@ -560,6 +561,55 @@ function createRecordingLedger(t, { recordEvent, beginAttempt, observe } = {}) {
   }
 }
 
+function createTaskLedgerStorage() {
+  const records = new Map()
+  const control = { failPut: undefined, puts: [] }
+  const table = {
+    get(key) {
+      return records.get(key)
+    },
+    put(key, value) {
+      const last = value?.attempts?.[value.attempts.length - 1]
+      control.puts.push({ attemptId: last?.attemptId, state: last?.state, childId: last?.childId })
+      const failure = typeof control.failPut === 'function' ? control.failPut(key, value) : undefined
+      if (failure !== undefined) return Promise.reject(failure)
+      records.set(key, structuredClone(value))
+      return Promise.resolve()
+    },
+    delete(key) {
+      return Promise.resolve(records.delete(key))
+    },
+    entries() {
+      return records.entries()
+    },
+    keys() {
+      return records.keys()
+    },
+    get size() {
+      return records.size
+    },
+  }
+  const domain = {
+    table(name) {
+      if (name !== 'tasks') throw new Error(`unexpected task ledger table ${name}`)
+      return table
+    },
+    async close() {},
+  }
+  return {
+    control,
+    records,
+    facility: {
+      async open() {
+        return domain
+      },
+      get() {
+        return domain
+      },
+    },
+  }
+}
+
 const EXEC_INFO = Object.freeze({
   spawn: (callId, rootCallId = 'root-call-1') => ({ callId, rootCallId }),
 })
@@ -740,6 +790,273 @@ test('child labels prefix ordinary specialists with role and stay safe without c
   assert.equal(env.host.starts.length, cases.length)
   assert.equal(new Set(env.host.starts.map(spec => spec.childId)).size, cases.length)
   assert.equal(new Set(env.host.starts.map(spec => spec.name)).size, cases.length)
+})
+
+test('explicit prompt title metadata restores role-plus-task labels without changing the raw prompt', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const cases = [
+    {
+      role: 'fixer',
+      prompt: '任务标题：修复结算锁\n\n修复结算锁释放顺序。',
+      scope: ['src'],
+      expected: 'fixer: 修复结算锁',
+    },
+    {
+      role: 'explorer',
+      prompt: '\n \t\r\nTitle: Inspect parser entry\nRead the parser error path.',
+      expected: 'explorer: Inspect parser entry',
+    },
+    {
+      role: 'fixer',
+      prompt: 'TASK TITLE : Fix retry backoff\nTask body.',
+      scope: ['src'],
+      expected: 'fixer: Fix retry backoff',
+    },
+    {
+      role: 'explorer',
+      prompt: '标题：梳理缓存失效路径\n任务正文。',
+      expected: 'explorer: 梳理缓存失效路径',
+    },
+    {
+      role: 'fixer',
+      prompt: '任务标题：fixer: 修复权限校验\n完整任务。',
+      scope: ['src'],
+      expected: 'fixer: 修复权限校验',
+    },
+    {
+      role: 'explorer',
+      prompt: '\u2028Task title：Review cache：dedup check\nBody',
+      expected: 'explorer: Review cache：dedup check',
+    },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const scope = entry.scope ?? []
+    const result = await env.dispatcher.execute(env.parent, {
+      role: entry.role,
+      prompt: entry.prompt,
+      scope,
+    })
+    assert.equal(result.status, 'completed', `case ${index}`)
+    const spec = env.host.starts.at(-1)
+    assert.equal(spec.label, entry.expected, `case ${index}`)
+    assert.deepEqual(
+      spec.prompt,
+      [{ type: 'text', text: rolePrompt(entry.role, entry.prompt, '', scope) }],
+      `case ${index}: child receives the raw prompt verbatim`,
+    )
+    assert.equal(spec.prompt[0].text.includes(entry.prompt), true, `case ${index}`)
+    const reserved = env.registry.calls.reserve.at(-1)
+    assert.equal(reserved.prompt, entry.prompt, `case ${index}`)
+    assert.equal(reserved.role, entry.role, `case ${index}`)
+    assert.deepEqual(reserved.scope, scope, `case ${index}`)
+    assert.equal(reserved.logicalTaskId, result.taskId, `case ${index}`)
+    assert.equal(spec.childId, result.childId, `case ${index}`)
+    assert.match(spec.name, new RegExp(`^${entry.role}-[0-9a-f]{8}$`), `case ${index}`)
+  }
+  assert.equal(env.host.starts.length, cases.length)
+  assert.equal(new Set(env.host.starts.map(spec => spec.childId)).size, cases.length)
+})
+
+test('legacy descriptions keep precedence and sanitization while pipeline stages fall back to own titles', async () => {
+  const config = makeConfig({
+    explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+  })
+  let started = 0
+  const env = environment({
+    config,
+    host: {
+      start(spec) {
+        started += 1
+        return settledActivation(spec.childId, `result-${started}`)
+      },
+    },
+  })
+
+  const direct = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: '任务标题：不应显示\n完整任务',
+    description: '  parse\tinspect\nnow\u0000\u001f\u007f\u0085\u202e ',
+    scope: ['src'],
+  })
+  assert.equal(direct.status, 'completed')
+  assert.equal(env.host.starts.at(-1).label, 'fixer: parse inspect now')
+
+  const prefixed = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Title: Not the label\n完整任务',
+    description: '  Fixer：保留显式标签  ',
+    scope: ['src'],
+  })
+  assert.equal(prefixed.status, 'completed')
+  assert.equal(env.host.starts.at(-1).label, 'Fixer：保留显式标签')
+
+  const blankDescription = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Title: Use title for blank description\nBody',
+    description: ' \t\n ',
+    scope: ['src'],
+  })
+  assert.equal(blankDescription.status, 'completed')
+  assert.equal(env.host.starts.at(-1).label, 'fixer: Use title for blank description')
+
+  const beforeTitledPipeline = env.host.starts.length
+  const titledPipeline = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: '任务标题：读取配置\nSTAGE_ONE_TASK' },
+      { role: 'fixer', prompt: 'Title: Update cache\nSTAGE_TWO_TASK' },
+    ],
+    scope: ['src'],
+  })
+  assert.equal(titledPipeline.status, 'completed')
+  const titledSpecs = env.host.starts.slice(beforeTitledPipeline)
+  assert.deepEqual(titledSpecs.map(spec => spec.label), [
+    'explorer: 读取配置',
+    'fixer: Update cache',
+  ])
+  assert.equal(titledSpecs[0].prompt[0].text.includes('STAGE_ONE_TASK'), true)
+  assert.equal(titledSpecs[1].prompt[0].text.includes('result-4'), true)
+  assert.equal(titledSpecs[1].prompt[0].text.includes('STAGE_TWO_TASK'), true)
+
+  const beforeDescribedPipeline = env.host.starts.length
+  const describedPipeline = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: '任务标题：忽略第一段标题\nSTAGE_ONE_TASK' },
+      { role: 'fixer', prompt: 'Title: Ignore second stage title\nSTAGE_TWO_TASK' },
+    ],
+    description: 'pipeline explicit label',
+    scope: ['src'],
+  })
+  assert.equal(describedPipeline.status, 'completed')
+  assert.deepEqual(env.host.starts.slice(beforeDescribedPipeline).map(spec => spec.label), [
+    'explorer: pipeline explicit label',
+    'fixer: pipeline explicit label',
+  ])
+})
+
+test('unlabelled, unsafe, and non-leading title lookalikes fall back to role-only without leaking prompts', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const cases = [
+    { role: 'fixer', prompt: 'SECRET_TASK_BODY_DO_NOT_LEAK', scope: ['src'], expected: 'fixer' },
+    { role: 'fixer', prompt: 'First prose line\nTitle: Too late', scope: ['src'], expected: 'fixer' },
+    { role: 'explorer', prompt: 'Task: Not the title convention', expected: 'explorer' },
+    { role: 'explorer', prompt: 'Title:\nTask body', expected: 'explorer' },
+    {
+      role: 'fixer',
+      prompt: 'Title: rotate ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\nFix auth.',
+      scope: ['src'],
+      expected: 'fixer',
+    },
+    {
+      role: 'fixer',
+      prompt: '任务标题：查看 https://example.com/private\n任务正文',
+      scope: ['src'],
+      expected: 'fixer',
+    },
+    {
+      role: 'fixer',
+      prompt: 'Title: Fix lib/dispatcher.js lock\nTask',
+      scope: ['src'],
+      expected: 'fixer',
+    },
+    {
+      role: 'fixer',
+      prompt: 'Title: 修复\u202e锁\u0000\nTask',
+      scope: ['src'],
+      expected: 'fixer',
+    },
+    {
+      role: 'fixer',
+      prompt: 'Title: token=supersecretvalue\nTask',
+      scope: ['src'],
+      expected: 'fixer',
+    },
+    {
+      role: 'fixer',
+      prompt: 'Title:\t修复\u200b结算\t锁 \n任务正文',
+      scope: ['src'],
+      expected: 'fixer: 修复 结算 锁',
+    },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const scope = entry.scope ?? []
+    const result = await env.dispatcher.execute(env.parent, {
+      role: entry.role,
+      prompt: entry.prompt,
+      scope,
+    })
+    assert.equal(result.status, 'completed', `case ${index}`)
+    const spec = env.host.starts.at(-1)
+    assert.equal(spec.label, entry.expected, `case ${index}`)
+    if (entry.expected === entry.role) {
+      assert.equal(spec.label.includes('SECRET'), false, `case ${index}`)
+      assert.equal(spec.label.includes('https://'), false, `case ${index}`)
+      assert.equal(spec.label.includes('ghp_'), false, `case ${index}`)
+    }
+    assert.deepEqual(
+      spec.prompt,
+      [{ type: 'text', text: rolePrompt(entry.role, entry.prompt, '', scope) }],
+      `case ${index}: raw prompt preserved`,
+    )
+  }
+})
+
+test('child labels are bounded by code points and truncation never splits surrogate pairs', async () => {
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+    }),
+  })
+  const hasLoneSurrogate = value => {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index)
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        const next = value.charCodeAt(index + 1)
+        if (!(next >= 0xDC00 && next <= 0xDFFF)) return true
+        index += 1
+      } else if (code >= 0xDC00 && code <= 0xDFFF) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const title = `${'a'.repeat(91)}🚀${'b'.repeat(30)}`
+  const titled = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: `Title: ${title}\nComplete body`,
+    scope: ['src'],
+  })
+  assert.equal(titled.status, 'completed')
+  const titledSpec = env.host.starts.at(-1)
+  assert.equal(titledSpec.label, `fixer: ${'a'.repeat(91)}🚀…`)
+  assert.equal(Array.from(titledSpec.label).length, 100)
+  assert.equal(hasLoneSurrogate(titledSpec.label), false)
+  assert.equal(titledSpec.prompt[0].text.includes(`Title: ${title}\nComplete body`), true)
+
+  const description = '🚀'.repeat(120)
+  const described = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Title: Ignored title\nComplete body',
+    description,
+    scope: ['src'],
+  })
+  assert.equal(described.status, 'completed')
+  const describedSpec = env.host.starts.at(-1)
+  assert.equal(Array.from(describedSpec.label).length, 100)
+  assert.equal(describedSpec.label.endsWith('…'), true)
+  assert.equal(hasLoneSurrogate(describedSpec.label), false)
 })
 
 test('onRole announces only a real established child and failures cannot change the dispatch', async () => {
@@ -4139,6 +4456,13 @@ test('ledger: a failed continuation is terminal and a later correction cannot by
     ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).state,
     'failed',
   )
+  assert.equal(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).reason,
+    VERIFIED_CONTINUATION_FAILURE,
+  )
+  const failedInspection = await ledger.real.inspectTask(failed.taskId)
+  assert.equal(failedInspection.task.attempts.at(-1).verifiedFailure, true)
+  assert.equal(failedInspection.task.attempts.at(-1).resumableFailure, undefined)
   assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
   const before = env.registry.inner.lookup(childId)
   const sendsBefore = env.host.sends.length
@@ -5574,7 +5898,7 @@ function pendingCancellationEnvironment(t) {
   return { env, control }
 }
 
-test('dispatcher: unconfirmed cancellation reconciles late result and disposal without a lifecycle end', async (t) => {
+test('dispatcher: retained cancellation accepts both original activation promises and records their actual outcome', async (t) => {
   for (const first of ['result', 'dispose']) {
     const { env, control } = pendingCancellationEnvironment(t)
     const controller = new AbortController()
@@ -5611,24 +5935,75 @@ test('dispatcher: unconfirmed cancellation reconciles late result and disposal w
       assert.deepEqual(observed().map(entry => entry.state), base, first)
       control.terminal.resolve({ output: [{ type: 'text', text: 'late completion' }], stopReason: 'completed' })
     }
+    await settle(10)
+
     await waitFor(
       () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
-      `${first} late proof release`,
+      `${first} paired activation proof release`,
     )
-    assert.deepEqual(observed().map(entry => entry.state), [...base, 'cancelled'], first)
-    assert.equal(observed().at(-1).reason, 'aborted', first)
+    assert.deepEqual(observed().map(entry => entry.state), [...base, 'succeeded'], first)
+    assert.equal(observed().at(-1).reason, undefined, first)
     assert.equal(observed().at(-1).childId, control.childId, first)
     assert.deepEqual(
       env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
-      ['aborted'],
+      ['completed'],
       first,
     )
     assert.deepEqual(env.registry.calls.forget, [], first)
     assert.equal(control.disposeCalls, 1, first)
     assert.equal(env.events.total(), 0, first)
     await settle()
-    assert.equal(observed().filter(entry => entry.state === 'cancelled').length, 1, first)
+    control.captured.endEvent('completed')
+    await settle()
+    assert.equal(observed().filter(entry => entry.state === 'succeeded').length, 1, first)
     assert.equal(env.registry.calls.finish.filter(entry => entry.id === activeTaskId).length, 1, first)
+    await env.dispatcher.dispose()
+  }
+})
+
+test('dispatcher: retained cancellation records a verified failure or cancellation from the paired activation promises', async (t) => {
+  for (const [stopReason, state, status] of [
+    ['error', 'failed', 'failed'],
+    ['aborted', 'cancelled', 'aborted'],
+  ]) {
+    const { env, control } = pendingCancellationEnvironment(t)
+    const controller = new AbortController()
+    const execution = env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `paired ${stopReason}`,
+      description: 'd',
+      scope: ['src'],
+    }, controller.signal, EXEC_INFO.spawn(`call-cancel-paired-${stopReason}`))
+    await withTimeout(control.started.promise, `${stopReason} start`)
+    controller.abort()
+    const result = await withTimeout(execution, `${stopReason} bounded cancellation`)
+    const observed = () => control.ledger.observes.filter(entry => entry.taskId === result.taskId)
+    const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+    assert.equal(result.code, 'CANCEL_CONFIRMATION_FAILED', stopReason)
+    assert.equal(typeof activeTaskId, 'string', stopReason)
+
+    control.terminal.resolve({ output: [], stopReason })
+    control.teardown.resolve()
+    await waitFor(
+      () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
+      `${stopReason} paired proof release`,
+    )
+    assert.deepEqual(
+      observed().map(entry => entry.state),
+      ['admitted', 'dispatched', 'running', 'unreconciled', state],
+      stopReason,
+    )
+    assert.equal(
+      observed().at(-1).reason,
+      state === 'cancelled' ? 'aborted' : 'child-error',
+      stopReason,
+    )
+    assert.deepEqual(
+      env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+      [status],
+      stopReason,
+    )
+    assert.equal(env.events.total(), 0, stopReason)
     await env.dispatcher.dispose()
   }
 })
@@ -5681,7 +6056,7 @@ test('dispatcher: a rejected result or disposal after unconfirmed cancellation i
   }
 })
 
-test('dispatcher: a matching end and late settlement race only once for an unconfirmed cancellation', async (t) => {
+test('dispatcher: a matched end and the paired activation proof settle retained cancellation once', async (t) => {
   for (const winner of ['end', 'proof']) {
     const { env, control } = pendingCancellationEnvironment(t)
     const controller = new AbortController()
@@ -5705,8 +6080,6 @@ test('dispatcher: a matching end and late settlement race only once for an uncon
     } else {
       control.terminal.resolve(terminal)
       control.teardown.resolve()
-      await waitFor(() => observed().some(entry => entry.state === 'cancelled'), 'proof first terminal')
-      control.captured.endEvent('completed')
     }
     await waitFor(
       () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
@@ -5715,19 +6088,72 @@ test('dispatcher: a matching end and late settlement race only once for an uncon
     await settle(10)
     assert.deepEqual(
       observed().map(entry => entry.state),
-      ['admitted', 'dispatched', 'running', 'unreconciled', 'cancelled'],
+      ['admitted', 'dispatched', 'running', 'unreconciled', 'succeeded'],
       winner,
     )
-    assert.equal(observed().filter(entry => entry.state === 'cancelled').length, 1, winner)
+    assert.equal(observed().filter(entry => entry.state === 'succeeded').length, 1, winner)
     assert.deepEqual(
       env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
-      ['aborted'],
+      ['completed'],
       winner,
     )
     assert.equal(control.disposeCalls, 1, winner)
     assert.equal(env.events.total(), 0, winner)
+    if (winner === 'proof') {
+      control.captured.endEvent('completed')
+      await settle(10)
+      assert.deepEqual(
+        observed().map(entry => entry.state),
+        ['admitted', 'dispatched', 'running', 'unreconciled', 'succeeded'],
+        'a late matched end cannot add a second terminal outcome',
+      )
+      assert.equal(
+        env.registry.calls.finish.filter(entry => entry.id === activeTaskId).length,
+        1,
+        'the lock is released only once',
+      )
+    }
     await env.dispatcher.dispose()
   }
+})
+
+test('dispatcher: a conflicting seen end keeps a retained cancellation unverified despite matching promises', async (t) => {
+  const { env, control } = pendingCancellationEnvironment(t)
+  const controller = new AbortController()
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    prompt: 'conflicting lifecycle outcome',
+    description: 'd',
+    scope: ['src'],
+  }, controller.signal, EXEC_INFO.spawn('call-cancel-conflicting-end'))
+  await withTimeout(control.started.promise, 'conflicting end start')
+  controller.abort()
+  const result = await withTimeout(execution, 'conflicting end bounded cancellation')
+  const observed = () => control.ledger.observes.filter(entry => entry.taskId === result.taskId)
+  const activeTaskId = env.registry.inner.activeTaskIdOf(control.childId)
+  const base = ['admitted', 'dispatched', 'running', 'unreconciled']
+  assert.equal(result.code, 'CANCEL_CONFIRMATION_FAILED')
+  assert.equal(typeof activeTaskId, 'string')
+
+  control.captured.endEvent('error', { runId: 'conflicting-run' })
+  control.terminal.resolve({ output: [], stopReason: 'completed' })
+  control.teardown.resolve()
+  await settle(20)
+  assert.equal(env.registry.inner.activeTaskIdOf(control.childId), activeTaskId)
+  assert.deepEqual(observed().map(entry => entry.state), base)
+
+  control.captured.endEvent('completed')
+  await waitFor(
+    () => env.registry.inner.activeTaskIdOf(control.childId) === undefined,
+    'actual matching end release after conflict',
+  )
+  assert.deepEqual(observed().map(entry => entry.state), [...base, 'succeeded'])
+  assert.deepEqual(
+    env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
+    ['completed'],
+  )
+  assert.equal(env.events.total(), 0)
+  await env.dispatcher.dispose()
 })
 
 test('dispatcher: wrong lifecycle identities never reconcile an unconfirmed cancellation', async (t) => {
@@ -11182,6 +11608,76 @@ test('dynamic delegation binds actual child stream requests to the parent logica
   ])
 })
 
+test('dynamic delegation forwards completion decisionStats and omits them from bindings and failures', async t => {
+  {
+    const notes = []
+    const bindings = []
+    const triggers = []
+    const autoUsage = {
+      trigger: info => triggers.push(info),
+      noteDecision: info => notes.push(info),
+      bindSession: (sessionId, info) => {
+        bindings.push({ sessionId, info })
+        return () => {}
+      },
+    }
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ effort: 'dynamic' }) }),
+      dispatcherOptions: { autoUsage },
+      host: {
+        start(spec) {
+          return settledActivation(spec.childId, 'ok')
+        },
+      },
+    })
+    t.after(() => env.dispatcher.dispose())
+    env.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } })
+    const startedAt = Date.now()
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Fix a typo in app.js' })
+    const finishedAt = Date.now()
+
+    assert.equal(result.status, 'completed')
+    assert.equal(triggers.length, 1)
+    assert.equal(notes.length, 1)
+    const stats = notes[0].decisionStats
+    assert.equal(notes[0].reason, 'local')
+    assert.equal(notes[0].selection.reasoningEffort, 'low')
+    assert.deepEqual(Object.keys(stats).sort(), ['at', 'durationMs', 'level', 'source'])
+    assert.equal(stats.source, 'local')
+    assert.equal(stats.level, 'low')
+    assert.equal(Number.isSafeInteger(stats.durationMs) && stats.durationMs >= 0, true)
+    assert.equal(Number.isSafeInteger(stats.at) && stats.at >= startedAt && stats.at <= finishedAt, true)
+    assert.equal(bindings.length, 1)
+    assert.equal(Object.hasOwn(bindings[0].info, 'decisionStats'), false)
+    assert.equal(bindings[0].info.reason, 'local')
+  }
+  {
+    const notes = []
+    const triggers = []
+    const autoUsage = {
+      trigger: info => triggers.push(info),
+      noteDecision: info => notes.push(info),
+      bindSession: () => () => {},
+    }
+    const env = environment({
+      config: makeConfig({ explorer: assignment({ effort: 'dynamic' }) }),
+      llm: { catalog: () => false },
+      dispatcherOptions: { autoUsage },
+      host: { start() { throw new Error('must not start') } },
+    })
+    try {
+      const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Fix a typo in app.js' })
+      assert.equal(result.status, 'failed')
+      assert.equal(triggers.length, 1)
+      assert.equal(notes.length, 1)
+      assert.equal(notes[0].reason, 'decision-failed')
+      assert.equal(Object.hasOwn(notes[0], 'decisionStats'), false)
+    } finally {
+      await env.dispatcher.dispose()
+    }
+  }
+})
+
 test('capacity queue: known-full ordinary launches stay FIFO without locks, report waiting, and need real end plus local permit release', async (t) => {
   let running = 1
   const limit = 1
@@ -12854,4 +13350,315 @@ test('genuine registry reservation exceptions remain REGISTRY_RESERVE_FAILED', a
   assert.match(result.message, /task reservation failed: registry storage offline/)
   assert.equal(env.host.starts.length, 0)
   assert.equal(env.llm.catalogCalls.length, 0)
+})
+
+test('continuation repairs a transient startup write before recording and releasing the verified terminal', async (t) => {
+  for (const failState of ['dispatched', 'running']) {
+    const storage = createTaskLedgerStorage()
+    const tracker = createProgressTracker({ on() { return () => {} } })
+    const ledger = createTaskLedger({ storageDomain: storage.facility }, {
+      onProgress: event => tracker.onLedgerEvent(event),
+    })
+    const env = environment({
+      config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+      onProgress: event => tracker.onProgress(event),
+    })
+    t.after(async () => {
+      await env.dispatcher.dispose()
+      await ledger.close()
+      tracker.dispose()
+    })
+
+    const first = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', prompt: 'Initial task before a transient startup write.', scope: ['src'],
+    }, undefined, EXEC_INFO.spawn(`call-repair-first-${failState}`))
+    assert.equal(first.status, 'completed', failState)
+    const childId = first.childId
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', childId, prompt: 'Increment whose startup write is transiently refused.', scope: ['src'],
+    }, undefined, EXEC_INFO.spawn(`call-repair-continue-${failState}`))
+    assert.equal(accepted.status, 'accepted', failState)
+    assert.equal(accepted.attemptId, 'a2', failState)
+
+    storage.control.failPut = (key, value) => {
+      const last = value?.attempts?.[value.attempts.length - 1]
+      if (last?.attemptId === 'a2' && last?.state === failState) {
+        storage.control.failPut = undefined
+        return Object.assign(new Error('transient ledger I/O'), { code: 'EIO' })
+      }
+      return undefined
+    }
+    const runId = `repair-run-${failState}`
+    emitRun(env, 'subagent/start', { runId, childId })
+    const snapshot = () => tracker.snapshot(env.parent.session.id).items
+      .find(item => item.id === accepted.taskId)
+    await waitFor(() => snapshot()?.stage === 'unreconciled', `${failState} write failure degradation`)
+    assert.deepEqual(snapshot(), {
+      id: accepted.taskId,
+      role: 'fixer',
+      stage: 'unreconciled',
+      attempt: 2,
+      reasonCode: 'persistence',
+    }, failState)
+
+    emitContinuationTurn(env, { childId, messageId: accepted.messageId })
+    emitRun(env, 'subagent/end', { runId, childId, stopReason: 'completed' })
+    await waitFor(
+      () => env.registry.inner.activeTaskIdOf(childId) === undefined,
+      `${failState} verified repair release`,
+    )
+
+    const inspected = await ledger.inspectTask(accepted.taskId)
+    assert.equal(inspected.task.attempts.length, 2, failState)
+    assert.equal(inspected.task.attempts.at(-1).attemptId, 'a2', failState)
+    assert.equal(inspected.task.attempts.at(-1).state, 'succeeded', failState)
+    assert.equal(snapshot().stage, 'completed', failState)
+    assert.equal(env.registry.calls.finish.at(-1)?.status, 'completed', failState)
+    assert.equal(env.host.sends.length, 1, `${failState}: no resend`)
+    assert.equal(env.host.starts.length, 1, `${failState}: no respawn`)
+    assert.equal(
+      storage.control.puts.filter(entry => entry.attemptId === 'a2' && entry.state === failState).length,
+      2,
+      `${failState}: the original refused write plus its single repair`,
+    )
+  }
+})
+
+test('continuation startup repair is bounded and keeps the lock while the ledger still refuses writes', async (t) => {
+  const storage = createTaskLedgerStorage()
+  const tracker = createProgressTracker({ on() { return () => {} } })
+  const ledger = createTaskLedger({ storageDomain: storage.facility }, {
+    onProgress: event => tracker.onLedgerEvent(event),
+  })
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    onProgress: event => tracker.onProgress(event),
+  })
+  t.after(async () => {
+    await env.dispatcher.dispose()
+    await ledger.close()
+    tracker.dispose()
+  })
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'Initial task before persistent write refusal.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-repair-refused-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const accepted = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'Increment whose startup writes keep failing.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-repair-refused-continue'))
+  assert.equal(accepted.status, 'accepted')
+
+  storage.control.failPut = (key, value) => {
+    const last = value?.attempts?.[value.attempts.length - 1]
+    if (last?.attemptId === 'a2' && last?.state !== 'planned' && last?.state !== 'admitted') {
+      return Object.assign(new Error('persistent ledger I/O'), { code: 'EIO' })
+    }
+    return undefined
+  }
+  emitRun(env, 'subagent/start', { runId: 'repair-refused-run', childId })
+  emitContinuationTurn(env, { childId, messageId: accepted.messageId })
+  emitRun(env, 'subagent/end', { runId: 'repair-refused-run', childId, stopReason: 'completed' })
+  await settle(30)
+
+  const active = env.registry.inner.activeTaskIdOf(childId)
+  assert.equal(typeof active, 'string')
+  const inspected = await ledger.inspectTask(accepted.taskId)
+  assert.equal(inspected.task.attempts.at(-1).state, 'admitted')
+  assert.equal(
+    tracker.snapshot(env.parent.session.id).items.find(item => item.id === accepted.taskId)?.stage,
+    'unreconciled',
+  )
+  assert.equal(
+    storage.control.puts.filter(entry => entry.attemptId === 'a2' && entry.state === 'dispatched').length,
+    4,
+    'one start write plus exactly three bounded repair passes',
+  )
+  assert.equal(env.host.sends.length, 1)
+  assert.equal(env.host.starts.length, 1)
+
+  await env.dispatcher.dispose()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+})
+
+test('a linked abort at begin, admission, or dispatch.requested rolls a proven-unsent continuation back', async (t) => {
+  for (const point of ['begin', 'admitted', 'requested']) {
+    const controller = new AbortController()
+    const ledger = createRecordingLedger(t, {
+      async beginAttempt(input, real) {
+        const result = await real.beginAttempt(input)
+        if (point === 'begin' && input.stage === 'continue') {
+          controller.abort(new Error('cancelled after begin'))
+        }
+        return result
+      },
+      async observe(input, real) {
+        const result = await real.observe(input)
+        if (point === 'admitted' && input.state === 'admitted' && input.attemptId === 'a2') {
+          controller.abort(new Error('cancelled after admission'))
+        }
+        return result
+      },
+    })
+    const env = environment({
+      config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      ledger,
+      recordEvent: event => {
+        if (point === 'requested' && event.type === 'dispatch.requested' && event.stage === 'continue') {
+          controller.abort(new Error('cancelled on request diagnostic'))
+        }
+      },
+    })
+    t.after(() => env.dispatcher.dispose())
+    const first = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', prompt: 'Initial task before a pre-send cancellation.', scope: ['src'],
+    }, undefined, EXEC_INFO.spawn(`call-cancel-boundary-first-${point}`))
+    assert.equal(first.status, 'completed', point)
+    const childId = first.childId
+    const result = await env.dispatcher.execute(env.parent, {
+      role: 'fixer', childId, prompt: 'Cancelled before the real send.', scope: ['src'],
+    }, controller.signal, EXEC_INFO.spawn(`call-cancel-boundary-continue-${point}`))
+
+    assert.equal(result.status, 'aborted', point)
+    assert.equal(env.host.sends.length, 0, point)
+    assert.equal(env.registry.calls.rollback.length, 1, point)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, point)
+    assert.equal(env.events.total(), 0, point)
+    assert.deepEqual(
+      ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+      point === 'begin' ? ['cancelled'] : ['admitted', 'cancelled'],
+      point,
+    )
+    assert.equal(ledger.observes.at(-1).reason, 'cancelled', point)
+  }
+})
+
+test('an AbortError from an already-invoked continuation send is not proof of non-delivery', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const controller = new AbortController()
+  const env = environment({
+    config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    host: {
+      send() {
+        controller.abort(new Error('caller cancelled'))
+        const error = new Error('send aborted')
+        error.name = 'AbortError'
+        throw error
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'Initial task before an aborted send.', scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-aborted-send-first'))
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', childId, prompt: 'The invoked send raises AbortError.', scope: ['src'],
+  }, controller.signal, EXEC_INFO.spawn('call-aborted-send-continue'))
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'TASK_UNRECONCILED')
+  assert.equal(result.reason, 'start-unconfirmed')
+  assert.equal(env.host.sends.length, 1)
+  assert.deepEqual(
+    ledger.observes.filter(entry => entry.attemptId === 'a2').map(entry => entry.state),
+    ['admitted', 'unreconciled'],
+  )
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+})
+
+test('a caller abort keeps a verified completed host outcome instead of recording cancelled', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const terminal = deferred()
+  let tools
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    host: {
+      start(spec, captured) {
+        tools = captured
+        tools.manual()
+        tools.startEvent()
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {},
+        }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const controller = new AbortController()
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'Completed just before the caller abort.', description: 'd',
+  }, controller.signal, EXEC_INFO.spawn('call-cancel-after-completed'))
+  await waitFor(() => tools !== undefined, 'completed cancellation race start')
+  tools.endEvent('completed')
+  terminal.resolve({ output: [{ type: 'text', text: 'finished despite cancel' }], stopReason: 'completed' })
+  controller.abort(new Error('parent cancelled after completion'))
+  const result = await withTimeout(execution, 'completed cancellation race')
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'finished despite cancel')
+  assert.equal(env.registry.calls.finish.at(-1).status, 'completed')
+  assert.equal(ledger.observes.at(-1).state, 'succeeded')
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal').at(-1).state, 'succeeded')
+  assert.equal(env.host.starts.length, 1, 'no fallback is started after a cancelled caller')
+})
+
+test('a caller abort preserves a verified host error as failed without cancellation or a fallback', async (t) => {
+  const ledger = createRecordingLedger(t)
+  const terminal = deferred()
+  let tools
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({
+        model: { provider: 'p', model: 'm1' },
+        effort: 'low',
+        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+      }),
+    }),
+    ledger,
+    host: {
+      start(spec, captured) {
+        tools = captured
+        tools.manual()
+        tools.startEvent()
+        return {
+          childId: spec.childId,
+          result: terminal.promise,
+          async dispose() {},
+        }
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const controller = new AbortController()
+  const execution = env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'Errored just before the caller abort.', description: 'd',
+  }, controller.signal, EXEC_INFO.spawn('call-cancel-after-error'))
+  await waitFor(() => tools !== undefined, 'error cancellation race start')
+  tools.endEvent('error')
+  terminal.resolve({ output: [], stopReason: 'error' })
+  controller.abort(new Error('parent cancelled after error'))
+  const result = await withTimeout(execution, 'error cancellation race')
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'CHILD_ERROR')
+  assert.equal(env.registry.calls.finish.at(-1).status, 'failed')
+  assert.equal(ledger.observes.at(-1).state, 'failed')
+  assert.equal(ledger.observes.at(-1).state === 'cancelled', false)
+  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal').at(-1).state, 'failed')
+  const inspected = await ledger.real.inspectTask(result.taskId)
+  assert.equal(inspected.task.attempts.at(-1).verifiedFailure, true)
+  assert.equal(env.host.starts.length, 1, 'no fallback is started after a cancelled caller')
 })

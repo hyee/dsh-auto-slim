@@ -493,3 +493,200 @@ test('holdUnconfirmedChild persists terminal state before unlocking and retains 
     assert.deepEqual(emitter.eventNames(), [])
   }
 })
+
+test('verified retained cancellation waits for the matched end and records its actual outcome once', async () => {
+  for (const [stopReason, state, status, reason] of [
+    ['completed', 'succeeded', 'completed', undefined],
+    ['error', 'failed', 'failed', 'child-error'],
+    ['aborted', 'cancelled', 'aborted', 'aborted'],
+  ]) {
+    const emitter = new EventEmitter()
+    const ctx = { on(name, listener) {
+      emitter.on(name, listener)
+      return () => emitter.off(name, listener)
+    } }
+    const observation = observeChildLifecycle(ctx, 'child-1')
+    const pendingRetentions = new Set()
+    const writes = []
+    const unlocked = []
+    holdUnconfirmedChild({
+      childId: 'child-1',
+      parentId: 'parent-1',
+      observation,
+      pendingRetentions,
+      observe(nextState, extra) {
+        writes.push({ state: nextState, ...extra })
+        return true
+      },
+      onStarted() {},
+      releaseLock(nextStatus, forget) {
+        unlocked.push({ status: nextStatus, forget })
+      },
+      proof: Promise.resolve('completed'),
+      cancelled: true,
+      verifiedOutcome: true,
+      durable: true,
+    })
+    const identity = { id: 'child-1', parentSessionId: 'parent-1', runId: 'run-1' }
+    assert.deepEqual(writes, [], stopReason)
+    assert.deepEqual(unlocked, [], stopReason)
+    emitter.emit('subagent/start', identity)
+    emitter.emit('subagent/end', { ...identity, runId: 'other-run', stopReason: 'completed' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes, [], `${stopReason}: an unmatched end never settles`)
+    emitter.emit('subagent/end', { ...identity, stopReason })
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes, [{
+      state,
+      childId: 'child-1',
+      ...(reason === undefined ? {} : { reason }),
+    }], stopReason)
+    assert.deepEqual(unlocked, [{ status, forget: false }], stopReason)
+    assert.equal(pendingRetentions.size, 0, stopReason)
+    emitter.emit('subagent/end', { ...identity, stopReason })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(writes.length, 1, `${stopReason}: no duplicate terminal write or notice`)
+    assert.equal(unlocked.length, 1, stopReason)
+    assert.deepEqual(emitter.eventNames(), [], stopReason)
+  }
+})
+
+test('verified retained cancellation accepts the paired original activation proof after both promises succeed', async () => {
+  for (const [stopReason, state, status, reason, first] of [
+    ['completed', 'succeeded', 'completed', undefined, 'result'],
+    ['error', 'failed', 'failed', 'child-error', 'dispose'],
+    ['aborted', 'cancelled', 'aborted', 'aborted', 'result'],
+  ]) {
+    const emitter = new EventEmitter()
+    const ctx = { on(name, listener) {
+      emitter.on(name, listener)
+      return () => emitter.off(name, listener)
+    } }
+    const observation = observeChildLifecycle(ctx, 'child-1')
+    emitter.emit('subagent/start', {
+      id: 'child-1', parentSessionId: 'parent-1', runId: 'proof-run-1',
+    })
+    const terminal = deferred()
+    const teardown = deferred()
+    const controller = new AbortController()
+    const waiting = awaitActivation({
+      childId: 'child-1',
+      result: terminal.promise,
+      dispose: () => teardown.promise,
+    }, controller.signal, { graceMs: 1 })
+    controller.abort()
+    const outcome = await waiting
+    assert.equal(outcome.unconfirmed, true, stopReason)
+    assert.equal(typeof outcome.lateProof.then, 'function', stopReason)
+
+    const pendingRetentions = new Set()
+    const writes = []
+    const unlocked = []
+    const writeGate = deferred()
+    holdUnconfirmedChild({
+      childId: 'child-1',
+      parentId: 'parent-1',
+      observation,
+      pendingRetentions,
+      observe(nextState, extra) {
+        writes.push({ state: nextState, ...extra })
+        return writeGate.promise
+      },
+      onStarted() {},
+      releaseLock(nextStatus, forget) {
+        unlocked.push({ status: nextStatus, forget })
+      },
+      proof: outcome.lateProof,
+      cancelled: true,
+      verifiedOutcome: true,
+      durable: true,
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes, [], stopReason)
+    assert.deepEqual(unlocked, [], stopReason)
+
+    if (first === 'result') {
+      terminal.resolve({ output: [], stopReason })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(writes, [], `${stopReason}: result alone is not proof`)
+      teardown.resolve()
+    } else {
+      teardown.resolve()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(writes, [], `${stopReason}: dispose alone is not proof`)
+      terminal.resolve({ output: [], stopReason })
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes, [{
+      state,
+      childId: 'child-1',
+      ...(reason === undefined ? {} : { reason }),
+    }], stopReason)
+    assert.deepEqual(unlocked, [], `${stopReason}: the ledger write is still pending`)
+    writeGate.resolve(true)
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(unlocked, [{ status, forget: false }], stopReason)
+    assert.equal(pendingRetentions.size, 0, stopReason)
+    assert.deepEqual(emitter.eventNames(), [], stopReason)
+  }
+})
+
+test('verified retained cancellation refuses a paired proof contradicted by a seen terminal end', async () => {
+  const emitter = new EventEmitter()
+  const ctx = { on(name, listener) {
+    emitter.on(name, listener)
+    return () => emitter.off(name, listener)
+  } }
+  const observation = observeChildLifecycle(ctx, 'child-1')
+  const terminal = deferred()
+  const teardown = deferred()
+  const controller = new AbortController()
+  const waiting = awaitActivation({
+    childId: 'child-1',
+    result: terminal.promise,
+    dispose: () => teardown.promise,
+  }, controller.signal, { graceMs: 1 })
+  controller.abort()
+  const outcome = await waiting
+  assert.equal(outcome.unconfirmed, true)
+  emitter.emit('subagent/end', {
+    id: 'child-1', parentSessionId: 'parent-1', runId: 'proof-run-1', stopReason: 'error',
+  })
+
+  const pendingRetentions = new Set()
+  const writes = []
+  const unlocked = []
+  holdUnconfirmedChild({
+    childId: 'child-1',
+    parentId: 'parent-1',
+    observation,
+    pendingRetentions,
+    observe(nextState, extra) {
+      writes.push({ state: nextState, ...extra })
+      return true
+    },
+    onStarted() {},
+    releaseLock(nextStatus, forget) {
+      unlocked.push({ status: nextStatus, forget })
+    },
+    proof: outcome.lateProof,
+    cancelled: true,
+    verifiedOutcome: true,
+    durable: true,
+  })
+  terminal.resolve({ output: [], stopReason: 'completed' })
+  teardown.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes, [], 'contradictory terminal evidence must not be replaced by the proof')
+  assert.deepEqual(unlocked, [])
+  assert.equal(pendingRetentions.size, 1)
+
+  const entry = [...pendingRetentions][0]
+  await entry.dispose()
+  assert.deepEqual(unlocked, [{ status: 'aborted', forget: false }])
+  assert.equal(pendingRetentions.size, 0)
+})
