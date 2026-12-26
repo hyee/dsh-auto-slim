@@ -12,6 +12,7 @@ import {
   observeChildLifecycle,
   stopActivation,
 } from '../lib/child-lifecycle.js'
+import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 
 function deferred() {
   let resolve
@@ -538,7 +539,7 @@ test('verified retained cancellation waits for the matched end and records its a
   for (const [stopReason, state, status, reason] of [
     ['completed', 'succeeded', 'completed', undefined],
     ['error', 'failed', 'failed', 'child-error'],
-    ['aborted', 'cancelled', 'aborted', 'aborted'],
+    ['aborted', 'cancelled', 'aborted', RUNTIME_REASONS.VERIFIED_CANCELLATION],
   ]) {
     const emitter = new EventEmitter()
     const ctx = { on(name, listener) {
@@ -596,7 +597,7 @@ test('verified retained cancellation accepts the paired original activation proo
   for (const [stopReason, state, status, reason, first] of [
     ['completed', 'succeeded', 'completed', undefined, 'result'],
     ['error', 'failed', 'failed', 'child-error', 'dispose'],
-    ['aborted', 'cancelled', 'aborted', 'aborted', 'result'],
+    ['aborted', 'cancelled', 'aborted', RUNTIME_REASONS.VERIFIED_CANCELLATION, 'result'],
   ]) {
     const emitter = new EventEmitter()
     const ctx = { on(name, listener) {

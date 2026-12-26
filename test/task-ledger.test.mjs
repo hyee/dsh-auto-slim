@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
+import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
   MAX_ATTEMPTS_PER_TASK,
   MAX_IDENTITY_TASK_IDS,
@@ -1074,6 +1075,40 @@ test('inspection marks verified continuation failures as verified but not resuma
     verifiedFailure: true,
     resumableFailure: true,
   })
+})
+
+test('inspection exposes verifiedCancellation only for the verified cancellation reason', async t => {
+  const ledger = createTaskLedger({})
+  t.after(() => ledger.close())
+  assert.equal(RUNTIME_REASONS.VERIFIED_CANCELLATION, 'aborted-verified')
+  for (const [taskId, reason, verified] of [
+    ['cancel-verified', RUNTIME_REASONS.VERIFIED_CANCELLATION, true],
+    ['cancel-legacy-aborted', 'aborted', false],
+    ['cancel-legacy-cancelled', 'cancelled', false],
+    ['cancel-without-reason', undefined, false],
+  ]) {
+    const childId = taskId + '-child'
+    assert.deepEqual(await ledger.beginAttempt({
+      taskId, parentId: 'parent-1', role: 'fixer', requestId: 'first-' + taskId,
+    }), { ok: true, attemptId: 'a1' })
+    for (const state of ['admitted', 'dispatched', 'running', 'cancelled']) {
+      assert.equal(await ledger.observe({
+        taskId,
+        attemptId: 'a1',
+        state,
+        childId,
+        ...(state === 'cancelled' && reason !== undefined ? { reason } : {}),
+      }), true, taskId + ': ' + state)
+    }
+    assert.deepEqual((await ledger.inspectTask(taskId)).task.attempts, [{
+      attemptId: 'a1',
+      state: 'cancelled',
+      childId,
+      parentId: 'parent-1',
+      role: 'fixer',
+      ...(verified ? { verifiedCancellation: true } : {}),
+    }], taskId)
+  }
 })
 
 test('retry is authorized only for same-process failed attempts and never after restart or cancellation', async () => {

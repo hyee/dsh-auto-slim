@@ -1955,7 +1955,7 @@ export async function probeSpawn(ctx, hostRequire) {
     const dispatches = observed.filter(item => item.type === 'child.started')
     const terminals = observed.filter(item => item.type === 'attempt.terminal')
     const terminalCancelled = dispatches.length === 1 && terminals.length === 1
-      && terminals[0].state === 'cancelled' && terminals[0].reason === 'aborted'
+      && terminals[0].state === 'cancelled' && terminals[0].reason === 'aborted-verified'
       && terminals[0].childId === orchestratorCancellation.childId
       && terminals[0].taskId === dispatches[0].taskId && terminals[0].attemptId === dispatches[0].attemptId
     expect((outcome?.status === 'aborted' && outcome.childId === orchestratorCancellation.childId)

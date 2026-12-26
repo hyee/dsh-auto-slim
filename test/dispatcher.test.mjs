@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
+import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
@@ -4276,6 +4277,7 @@ test('ledger: cancellation after start records a cancelled attempt with the real
     ['admitted', 'dispatched', 'running', 'cancelled'],
   )
   assert.equal(ledger.observes[3].childId, spec.childId)
+  assert.equal(ledger.observes[3].reason, RUNTIME_REASONS.VERIFIED_CANCELLATION)
   const terminalEvent = ledger.events.find(event => event.type === 'attempt.terminal')
   assert.equal(terminalEvent.state, 'cancelled')
   assert.equal(terminalEvent.childId, spec.childId)
@@ -5996,7 +5998,7 @@ test('dispatcher: retained cancellation records a verified failure or cancellati
     )
     assert.equal(
       observed().at(-1).reason,
-      state === 'cancelled' ? 'aborted' : 'child-error',
+      state === 'cancelled' ? RUNTIME_REASONS.VERIFIED_CANCELLATION : 'child-error',
       stopReason,
     )
     assert.deepEqual(
@@ -6045,7 +6047,7 @@ test('dispatcher: a rejected result or disposal after unconfirmed cancellation i
       `${rejection} lifecycle release`,
     )
     assert.deepEqual(observed().map(entry => entry.state), [...base, 'cancelled'], rejection)
-    assert.equal(observed().at(-1).reason, 'aborted', rejection)
+    assert.equal(observed().at(-1).reason, RUNTIME_REASONS.VERIFIED_CANCELLATION, rejection)
     assert.deepEqual(
       env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
       ['aborted'],
@@ -6198,7 +6200,7 @@ test('dispatcher: wrong lifecycle identities never reconcile an unconfirmed canc
     'matching lifecycle release',
   )
   assert.deepEqual(observed().map(entry => entry.state), [...base, 'cancelled'])
-  assert.equal(observed().at(-1).reason, 'aborted')
+  assert.equal(observed().at(-1).reason, RUNTIME_REASONS.VERIFIED_CANCELLATION)
   assert.deepEqual(
     env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status),
     ['aborted'],
@@ -7151,6 +7153,15 @@ test('a continuation resolves disagreeing turn and activation dispositions witho
       scenario.finish,
       scenario.label,
     )
+    if (scenario.state === 'cancelled') {
+      assert.equal(
+        ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1).reason,
+        RUNTIME_REASONS.VERIFIED_CANCELLATION,
+        scenario.label,
+      )
+      const inspected = await ledger.real.inspectTask(first.taskId)
+      assert.equal(inspected.task.attempts.at(-1).verifiedCancellation, true, scenario.label)
+    }
   }
 })
 
@@ -7883,7 +7894,7 @@ test('after accepted the tool signal is detached: aborting it does not cancel th
 test('a background child that ends in error or aborted is finalized with one honest task status', async (t) => {
   for (const scenario of [
     { label: 'error', stopReason: 'error', state: 'failed', finish: 'failed', reason: 'child-error-verified' },
-    { label: 'aborted', stopReason: 'aborted', state: 'cancelled', finish: 'aborted', reason: 'aborted' },
+    { label: 'aborted', stopReason: 'aborted', state: 'cancelled', finish: 'aborted', reason: RUNTIME_REASONS.VERIFIED_CANCELLATION },
   ]) {
     const ledger = createRecordingLedger(t)
     const gate = deferred()
@@ -7964,6 +7975,86 @@ test('a background child that ends in error or aborted is finalized with one hon
   }
 })
 
+test('background aborts distinguish unverified cancellation records from verified terminal evidence', async (t) => {
+  for (const scenario of [
+    { label: 'no matching end', verified: false },
+    { label: 'matching real end', verified: true },
+  ]) {
+    const ledger = createRecordingLedger(t)
+    const gate = deferred()
+    const notices = []
+    let captured
+    const parent = createParent({ steer: message => { notices.push(message) } })
+    const env = environment({
+      parent,
+      config: makeConfig({
+        explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      }),
+      ledger,
+      host: {
+        start(spec, tools) {
+          captured = tools
+          tools.manual()
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: gate.promise,
+            async dispose() {},
+          }
+        },
+      },
+    })
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: `Background abort with ${scenario.label}.`,
+    }, undefined, backgroundExec(`call-bg-abort-evidence-${scenario.verified}`, 10))
+    assert.equal(accepted.status, 'accepted', scenario.label)
+    assert.match(accepted.message, /notice delivery is best effort and not guaranteed/, scenario.label)
+    assert.match(accepted.message, /slim_auto_task_status once with the exact taskId from this receipt/, scenario.label)
+    assert.match(accepted.message, /unreconciled result does not authorize re-dispatching/, scenario.label)
+    assert.deepEqual(notices, [], scenario.label)
+
+    if (scenario.verified) captured.endEvent('aborted')
+    gate.resolve({ output: [], stopReason: 'aborted' })
+    await waitFor(
+      () => env.registry.inner.activeTaskIdOf(accepted.childId) === undefined,
+      `${scenario.label} finish`,
+    )
+    if (scenario.verified) {
+      await waitFor(() => notices.length === 1, `${scenario.label} notice`)
+    } else {
+      await settle(20)
+    }
+
+    const observes = ledger.observes.filter(entry => entry.attemptId === accepted.attemptId)
+    assert.deepEqual(
+      observes.map(entry => entry.state),
+      ['admitted', 'dispatched', 'running', 'cancelled'],
+      scenario.label,
+    )
+    assert.equal(
+      observes.at(-1).reason,
+      scenario.verified ? RUNTIME_REASONS.VERIFIED_CANCELLATION : 'aborted',
+      scenario.label,
+    )
+    const inspected = await ledger.real.inspectTask(accepted.taskId)
+    assert.equal(
+      inspected.task.attempts.at(-1).verifiedCancellation,
+      scenario.verified ? true : undefined,
+      scenario.label,
+    )
+    assert.equal(notices.length, scenario.verified ? 1 : 0, scenario.label)
+    if (scenario.verified) {
+      assert.equal(notices[0].source.kind, 'subagent-settled', scenario.label)
+      assert.equal(notices[0].source.stopReason, 'aborted', scenario.label)
+      assert.equal(notices[0].source.senderSessionId, accepted.childId, scenario.label)
+      assert.match(noticeText(notices[0]), /^Background delegation was aborted\./, scenario.label)
+    }
+    await env.dispatcher.dispose()
+  }
+})
+
 test('dispatcher dispose aborts and awaits a slow accepted background child, releasing its lock exactly once', async (t) => {
   const unhandled = []
   const onUnhandled = reason => { unhandled.push(reason) }
@@ -8019,7 +8110,7 @@ test('dispatcher dispose aborts and awaits a slow accepted background child, rel
     assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined)
     const observes = ledger.observes.filter(entry => entry.attemptId === accepted.attemptId)
     assert.deepEqual(observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'cancelled'])
-    assert.equal(observes.at(-1).reason, 'aborted')
+    assert.equal(observes.at(-1).reason, RUNTIME_REASONS.VERIFIED_CANCELLATION)
     assert.equal(observes.at(-1).childId, accepted.childId)
     assert.equal(env.events.total(), 0)
     assert.equal(notices.length, 1, 'the accepted background job posts one aborted notice')

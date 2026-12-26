@@ -26,6 +26,7 @@ import {
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
+import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
   DELEGATION_FEEDBACK_NOTICE_PREFIX,
@@ -676,7 +677,9 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.description, /Once the child is running, the call waits at most that budget/i)
   assert.match(definition.description, /child still running when the wait budget ends returns accepted with its childId and taskId and keeps running in the background/i)
   assert.match(definition.description, /accepted is not a result and is only returned after a real child is running/i)
-  assert.match(definition.description, /plugin posts one `subagent-settled` completion notice to the parent inbox after the job has finished/i)
+  assert.match(definition.description, /plugin attempts one `subagent-settled` completion notice to the parent inbox after verified settlement and ledger\/lock closeout, but notice delivery is best effort and not guaranteed/i)
+  assert.match(definition.description, /ordinary continuation has no guaranteed plugin settlement notice/i)
+  assert.match(definition.description, /slim_auto_task_status` once with the exact `taskId` from the receipt \(read-only, not polling\).*`unreconciled` does not authorize re-dispatch or resume/i)
   assert.match(definition.description, /do not report accepted as finished/i)
   assert.match(definition.description, /next-step steer update for that running child/i)
   assert.match(definition.description, /delivery 'steer' and a messageId/i)
@@ -1750,6 +1753,9 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(accepted, /has not finished yet/)
   assert.match(accepted, /Increment queued\./)
   assert.match(accepted, /messageId/)
+  assert.match(accepted, /does not promise a settlement notice for an ordinary continuation/)
+  assert.match(accepted, /call slim_auto_task_status once with the exact taskId from this receipt \(read-only, not polling\)/)
+  assert.match(accepted, /unreconciled result does not authorize re-dispatching or resuming/)
   assert.doesNotMatch(accepted, /Delegation completed\./)
   assert.doesNotMatch(accepted, /background/i)
 
@@ -1761,7 +1767,7 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
     taskId: 'task-bg',
     attemptId: 'a1',
     selection: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
-    message: 'the child is still running in the background; its final result arrives later as one subagent-settled notice in the parent inbox, so this accepted receipt is not the child\'s result',
+    message: 'the child is still running in the background; this accepted receipt is not the child\'s result. The plugin attempts one subagent-settled completion notice in the parent inbox, but notice delivery is best effort and not guaranteed. If no notice arrives and you are ready to stop waiting, call slim_auto_task_status once with the exact taskId from this receipt (read-only, not polling); an unreconciled result does not authorize re-dispatching.',
   })
   assert.match(backgroundAccepted, /Delegation accepted; the child is still running in the background\./)
   assert.match(backgroundAccepted, /Role: fixer/)
@@ -1769,8 +1775,10 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(backgroundAccepted, /Task: task-bg/)
   assert.match(backgroundAccepted, /Route: provider-a\/model-a \(effort: high\)/)
   assert.match(backgroundAccepted, /The child is still running in the background\./)
-  assert.match(backgroundAccepted, /use childId and taskId to track it, wait for the subagent-settled completion notice/)
-  assert.match(backgroundAccepted, /do not report it as finished/)
+  assert.match(backgroundAccepted, /use childId and taskId to track it, and do not report it as finished/)
+  assert.match(backgroundAccepted, /plugin attempts one subagent-settled completion notice to the parent inbox, but notice delivery is best effort and not guaranteed/)
+  assert.match(backgroundAccepted, /call slim_auto_task_status once with the exact taskId from this receipt \(read-only, not polling\)/)
+  assert.match(backgroundAccepted, /unreconciled result does not authorize re-dispatching/)
   assert.match(backgroundAccepted, /"background": true/)
   assert.doesNotMatch(backgroundAccepted, /continuation/i)
   assert.doesNotMatch(backgroundAccepted, /completed/i)
@@ -7181,6 +7189,73 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
     'availability', 'childId', 'ledger', 'lock', 'nextAction', 'role', 'status', 'taskId', 'verified',
   ])
   assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('slim_auto_task_status settles only verified cancellation evidence and keeps legacy cancelled records unreconciled', async (t) => {
+  const cases = [
+    { label: 'verified', reason: RUNTIME_REASONS.VERIFIED_CANCELLATION, verified: true },
+    { label: 'legacy-aborted', reason: 'aborted', verified: false },
+    { label: 'legacy-cancelled', reason: 'cancelled', verified: false },
+    { label: 'missing-reason', reason: undefined, verified: false },
+  ]
+  const table = new Map()
+  const identities = new Map()
+  const activeLocks = new Map()
+  const h = createHarness({ lookup: id => table.get(id) })
+  h.registry.identityOf = id => identities.get(id)
+  h.registry.activeTaskIdOf = id => activeLocks.get(id)
+  const root = createRoot(h)
+  const tool = taskStatusTool(h, root)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+
+  for (const scenario of cases) {
+    const taskId = 'cancel-status-task-' + scenario.label
+    const childId = 'cancel-status-child-' + scenario.label
+    table.set(childId, narrowClaim(childId, 'fixer', 'lock-' + scenario.label))
+    identities.set(childId, { taskId })
+    const { ledger } = await seedTaskThrough(t, h, {
+      taskId, childId, through: 'cancelled', reason: scenario.reason,
+    })
+    const inspected = await ledger.inspectTask(taskId)
+    assert.equal(inspected.task.attempts.at(-1).state, 'cancelled', scenario.label)
+    assert.equal(
+      inspected.task.attempts.at(-1).verifiedCancellation,
+      scenario.verified ? true : undefined,
+      scenario.label,
+    )
+    for (const [id, kind] of [[childId, 'child'], [taskId, 'task']]) {
+      const view = await tool.execute({ id }, exec)
+      assert.equal(view.ledger, 'cancelled', scenario.label + ': ' + kind)
+      assert.equal(view.lock, 'free', scenario.label + ': ' + kind)
+      if (scenario.verified) {
+        assert.deepEqual(
+          [view.status, view.verified, view.availability],
+          ['settled', true, 'blocked'],
+          scenario.label + ': ' + kind,
+        )
+        assert.match(view.nextAction, /ended without success/, scenario.label + ': ' + kind)
+      } else {
+        assert.deepEqual(
+          [view.status, view.verified, view.availability],
+          ['unreconciled', false, 'blocked'],
+          scenario.label + ': ' + kind,
+        )
+        assert.match(view.nextAction, /Do not retry, resume, or duplicate/, scenario.label + ': ' + kind)
+      }
+    }
+  }
+
+  const heldChild = 'cancel-status-child-legacy-aborted'
+  activeLocks.set(heldChild, 'retained-cancel-lock')
+  const held = await tool.execute({ id: heldChild }, exec)
+  assert.deepEqual(
+    [held.status, held.verified, held.lock, held.availability, held.ledger],
+    ['unreconciled', false, 'held', 'blocked', 'cancelled'],
+  )
+  assert.match(held.nextAction, /Do not retry, resume, or duplicate/)
+  activeLocks.delete(heldChild)
+  assert.equal(h.dispatcherCalls.length, 0, 'status reads never resume or re-dispatch')
+  h.dispose()
 })
 
 test('slim_auto_task_status reveals nothing for foreign, missing or mixed-owner evidence', async (t) => {
