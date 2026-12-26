@@ -207,6 +207,7 @@ function createHarness(options = {}) {
     detectConflicts,
     ...(options.council === undefined ? {} : { council: options.council }),
     ...(options.entryEvidence === undefined ? {} : { entryEvidence: options.entryEvidence }),
+    ...(options.scopeParentOf === undefined ? {} : { scopeParentOf: options.scopeParentOf }),
   })
 
   let counter = 0
@@ -230,10 +231,15 @@ function createHarness(options = {}) {
       scopeShadows: new Map(Object.entries(agentOptions.shadows ?? {})),
       originCopies: agentOptions.originCopies === true,
       hostOriginCopies: agentOptions.hostOriginCopies === true,
+      parentScope: agentOptions.parentScope,
+      parentRegistrations: new Map(Object.entries(agentOptions.parentRegistrations ?? {})),
+      parentOnlyTools: new Set(agentOptions.parentOnlyTools ?? []),
+      scopedOnlyTools: new Set(agentOptions.scopedOnlyTools ?? []),
     }
     const initialHostNames = new Set(state.allTools)
     const globalRegistrations = new Map()
     for (const name of initialHostNames) {
+      if (state.parentOnlyTools.has(name) || state.scopedOnlyTools.has(name)) continue
       globalRegistrations.set(
         name,
         Object.hasOwn(state.hostDefinitions, name) ? state.hostDefinitions[name] : { name },
@@ -292,6 +298,19 @@ function createHarness(options = {}) {
       if (state.ownTools.includes(name)) return ownDefinitionFor(name)
       if (!visibleInheritedNames().includes(name)) return undefined
       if (state.scopeShadows.has(name)) return state.scopeShadows.get(name)
+      if (state.parentRegistrations.has(name)) {
+        const parent = state.parentRegistrations.get(name)
+        if (parent !== undefined && parent !== null) {
+          return state.hostOriginCopies ? { name, origin: parent } : parent
+        }
+      }
+      if (state.scopedOnlyTools.has(name)) {
+        const definition = Object.hasOwn(state.hostDefinitions, name)
+          ? state.hostDefinitions[name]
+          : undefined
+        if (definition === undefined || definition === null) return undefined
+        return state.hostOriginCopies ? { name, origin: definition } : definition
+      }
       const global = globalDefinitionFor(name)
       if (global === undefined) return undefined
       return state.hostOriginCopies ? { name, origin: global } : global
@@ -333,6 +352,7 @@ function createHarness(options = {}) {
     agentTools.registrations = {
       get(name, scope) {
         if (scope === undefined) return globalDefinitionFor(name)
+        if (scope === state.parentScope) return state.parentRegistrations.get(name)
         return scope === agent ? scopedRegistration(name) : undefined
       },
       getAll(scope) {
@@ -341,6 +361,7 @@ function createHarness(options = {}) {
             .map(name => globalDefinitionFor(name))
             .filter(definition => definition !== undefined)
         }
+        if (scope === state.parentScope) return [...state.parentRegistrations.values()]
         return scope === agent ? resolvedDefinitions() : []
       },
     }
@@ -487,6 +508,7 @@ function createHarness(options = {}) {
       id,
       session: { id, header },
       ctx: agentCtx,
+      ...(state.parentScope === undefined ? {} : { parentScope: state.parentScope }),
     }
     return { agent, state }
   }
@@ -4434,6 +4456,229 @@ test('council registrations anchor to the unscoped host global definition and re
         id + ':' + name,
       )
     }
+  }
+})
+
+test('council anchors to the trusted parent preset scope when the unscoped global layer is empty and revalidates inherited shadows, replacement and withdrawal live', () => {
+  const lookupTable = new Map()
+  const h = createHarness({
+    lookup: id => lookupTable.get(id),
+    scopeParentOf: agent => agent.parentScope,
+  })
+  const hostRead = { name: 'read', execute() { return 'preset read' } }
+  const hostGrep = { name: 'grep', execute() { return 'preset grep' } }
+  const hostGlob = { name: 'glob', execute() { return 'preset glob' } }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const parentOnlyTools = ['read', 'grep', 'glob']
+  const hostTools = [
+    ...parentOnlyTools, 'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
+    'subagent', 'workflow', 'report_to_parent', 'ask_user_question',
+  ]
+  const forbidden = [
+    'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
+    'subagent', 'workflow', 'report_to_parent', 'ask_user_question', 'run_code',
+  ]
+  const surfaces = [
+    ['native', {}],
+    ['ptc', { ptc: true }],
+    ['ptc-wrapper', { ptc: true, ptcWrapper: true }],
+  ]
+
+  for (const [surface, extra] of surfaces) {
+    for (const name of parentOnlyTools) {
+      const id = `child-council-parent-inherited-shadow-${surface}-${name}`
+      lookupTable.set(id, childRecord('root-1', 'council'))
+      const shadowed = h.addAgent({
+        id, parentId: 'root-1', hostTools, hostDefinitions: { ...hostDefinitions },
+        parentScope: {}, parentRegistrations: { ...hostDefinitions }, parentOnlyTools,
+        shadows: { [name]: { name, execute() { return 'inherited shadow' } } },
+        ...extra,
+      })
+      assert.equal(shadowed.agent.ctx.tools.registrations.get(name), undefined, id)
+      assert.throws(
+        () => h.emit('agent/created', { agent: shadowed.agent }),
+        /refusing child role "council".*foreign same-name shadow or collision/,
+        id,
+      )
+    }
+  }
+
+  for (const [surface, extra] of surfaces) {
+    const id = `child-council-parent-anchor-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions: { ...hostDefinitions },
+      parentScope: {}, parentRegistrations: { ...hostDefinitions }, parentOnlyTools, ...extra,
+    })
+    for (const name of parentOnlyTools) {
+      assert.equal(child.agent.ctx.tools.registrations.get(name), undefined, id + ':' + name)
+    }
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'grep', 'glob'] }], id)
+    const root = child.state.liveRoot
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['glob', 'grep', 'read'], id)
+    for (const name of parentOnlyTools) {
+      assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
+    }
+    for (const name of forbidden) {
+      assert.equal(root.get(name, child.agent), undefined, id + ':' + name)
+    }
+    const guard = h.activeGuards(child)[0]
+    for (const name of parentOnlyTools) {
+      assert.match(guard({ agent: child.agent, name }), /no verified definition for the host-provided/, id + ':' + name)
+      assert.equal(guard({ agent: child.agent, name, definition: hostDefinitions[name] }), undefined, id + ':' + name)
+    }
+    for (const name of forbidden) {
+      assert.match(
+        guard({ agent: child.agent, name, definition: { name } }),
+        /council role "council" may only use the host-provided read tool/,
+        id + ':' + name,
+      )
+    }
+
+    child.state.scopeShadows.set('read', { name: 'read', execute() { return 'late inherited shadow' } })
+    assert.equal(root.get('read', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'read', definition: hostRead }),
+      /no longer verified \(collision\)/,
+      id,
+    )
+    child.state.scopeShadows.delete('read')
+    assert.equal(root.get('read', child.agent), hostRead, id)
+    assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+
+    const refreshedGrep = { name: 'grep', origin: hostGrep, execute() { return 'replaced preset grep' } }
+    child.state.parentRegistrations.set('grep', refreshedGrep)
+    assert.equal(root.get('grep', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: hostGrep }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: refreshedGrep }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    child.state.parentRegistrations.set('grep', hostGrep)
+    assert.equal(root.get('grep', child.agent), hostGrep, id)
+    assert.equal(guard({ agent: child.agent, name: 'grep', definition: hostGrep }), undefined, id)
+
+    child.state.parentRegistrations.delete('glob')
+    assert.equal(root.get('glob', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'glob', definition: hostGlob }),
+      /no longer verified \(withdrawn\)/,
+      id,
+    )
+    child.state.parentRegistrations.set('glob', hostGlob)
+    assert.equal(root.get('glob', child.agent), hostGlob, id)
+    assert.equal(guard({ agent: child.agent, name: 'glob', definition: hostGlob }), undefined, id)
+  }
+
+  for (const [surface, extra] of [
+    ['native-origin', { hostOriginCopies: true }],
+    ['ptc-origin', { ptc: true, hostOriginCopies: true }],
+  ]) {
+    const id = `child-council-parent-origin-copy-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions: { ...hostDefinitions },
+      parentScope: {}, parentRegistrations: { ...hostDefinitions }, parentOnlyTools, ...extra,
+    })
+    h.emit('agent/created', { agent: child.agent })
+    const root = child.state.liveRoot
+    const guard = h.activeGuards(child)[0]
+    for (const name of parentOnlyTools) {
+      const anchor = hostDefinitions[name]
+      const captured = root.get(name, child.agent)
+      assert.ok(captured, id + ':' + name)
+      assert.notEqual(captured, anchor, id + ':' + name)
+      assert.equal(captured.origin, anchor, id + ':' + name)
+      assert.equal(guard({ agent: child.agent, name, definition: captured }), undefined, id + ':' + name)
+      assert.equal(guard({ agent: child.agent, name, definition: anchor }), undefined, id + ':' + name)
+      assert.equal(
+        guard({ agent: child.agent, name, definition: { name, origin: captured } }),
+        undefined,
+        id + ':' + name,
+      )
+    }
+  }
+})
+
+test('council falls back to the agent-scoped registration when no global anchor or scope-parent lookup is available', () => {
+  const lookupTable = new Map()
+  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const hostRead = { name: 'read', execute() { return 'agent-scoped read' } }
+  const hostGrep = { name: 'grep', execute() { return 'agent-scoped grep' } }
+  const hostGlob = { name: 'glob', execute() { return 'agent-scoped glob' } }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const councilTools = ['read', 'grep', 'glob']
+  const forbidden = [
+    'bash', 'write', 'edit', 'lsp', 'subagent', 'report_to_parent', 'ask_user_question', 'run_code',
+  ]
+  const hostTools = [...councilTools, ...forbidden.filter(name => name !== 'run_code')]
+
+  for (const [surface, extra] of [['native', {}], ['ptc', { ptc: true }]]) {
+    const id = `child-council-agent-scoped-fallback-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id, parentId: 'root-1', hostTools, hostDefinitions: { ...hostDefinitions },
+      scopedOnlyTools: councilTools, ...extra,
+    })
+    for (const name of councilTools) {
+      assert.equal(child.agent.ctx.tools.registrations.get(name), undefined, id + ':' + name)
+    }
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'grep', 'glob'] }], id)
+    const root = child.state.liveRoot
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['glob', 'grep', 'read'], id)
+    for (const name of councilTools) {
+      assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
+    }
+    for (const name of forbidden) {
+      assert.equal(root.get(name, child.agent), undefined, id + ':' + name)
+    }
+    const guard = h.activeGuards(child)[0]
+    for (const name of councilTools) {
+      assert.match(guard({ agent: child.agent, name }), /no verified definition for the host-provided/, id + ':' + name)
+      assert.equal(guard({ agent: child.agent, name, definition: hostDefinitions[name] }), undefined, id + ':' + name)
+    }
+    for (const name of forbidden) {
+      assert.match(
+        guard({ agent: child.agent, name, definition: { name } }),
+        /council role "council" may only use the host-provided read tool/,
+        id + ':' + name,
+      )
+    }
+
+    const refreshedGrep = { name: 'grep', execute() { return 'replaced agent-scoped grep' } }
+    child.state.hostDefinitions.grep = refreshedGrep
+    assert.equal(root.get('grep', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: hostGrep }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    assert.match(
+      guard({ agent: child.agent, name: 'grep', definition: refreshedGrep }),
+      /resolved to a different definition/,
+      id,
+    )
+    child.state.hostDefinitions.grep = hostGrep
+    assert.equal(root.get('grep', child.agent), hostGrep, id)
+    assert.equal(guard({ agent: child.agent, name: 'grep', definition: hostGrep }), undefined, id)
+
+    delete child.state.hostDefinitions.glob
+    assert.equal(root.get('glob', child.agent), undefined, id)
+    assert.match(
+      guard({ agent: child.agent, name: 'glob', definition: hostGlob }),
+      /no longer verified \(withdrawn\)/,
+      id,
+    )
+    child.state.hostDefinitions.glob = hostGlob
+    assert.equal(root.get('glob', child.agent), hostGlob, id)
+    assert.equal(guard({ agent: child.agent, name: 'glob', definition: hostGlob }), undefined, id)
   }
 })
 

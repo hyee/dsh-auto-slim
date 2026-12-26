@@ -587,6 +587,12 @@ test('package root and client export resolve to their files and host peers stay 
   }
 })
 
+test('declares dsh-scope as an optional host peer', () => {
+  assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-scope'], '*')
+  assert.equal(manifest.peerDependenciesMeta?.['@deepseek-ai/dsh-scope']?.optional, true)
+  assert.equal(manifest.dependencies?.['@deepseek-ai/dsh-scope'], undefined)
+})
+
 test('client half declares its web module dependencies and ships client.js', () => {
   assert.equal(manifest.files.includes('client.js'), true)
   assert.equal(manifest.exports?.['./client'], './client.js')
