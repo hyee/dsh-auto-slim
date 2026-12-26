@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
+import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
@@ -1832,6 +1833,89 @@ test('a start rejection after a real start is unreconciled, never retried and ne
       }
       assert.equal(env.events.total(), 0, label)
     } finally {
+      await env.ledger.close()
+    }
+  }
+})
+
+test('confirmed cwd and attach startup failures release the council seat and record one failed terminal without retry or synthesis', async () => {
+  const attachMessage = 'auto-slim: refusing child role "councillor-alpha": the PTC bindings could not be read after masking (denied)'
+  const variants = [
+    { label: 'cwd invalid', code: 'WORKING_DIRECTORY_INVALID', name: 'WorkingDirectoryError' },
+    { label: 'cwd not found', code: 'WORKING_DIRECTORY_NOT_FOUND', name: 'WorkingDirectoryError' },
+    { label: 'cwd unavailable', code: 'WORKING_DIRECTORY_UNAVAILABLE', name: 'WorkingDirectoryError' },
+    { label: 'missing cwd service', code: 'WORKING_DIRECTORY_UNAVAILABLE', name: 'SubagentError' },
+    { label: 'child attach failure', code: 'CHILD_ATTACH_FAILED', name: undefined },
+  ]
+  for (const variant of variants) {
+    const records = { begins: [], observes: [] }
+    let startupChildId
+    const env = createEnvironment({
+      config: councilSnapshot({
+        useMain: false,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      createLedger: true,
+      collectEvents: true,
+      wrapLedger: real => captureLedger(real, records),
+      host: {
+        start(spec) {
+          if (!spec.prompt[0].text.includes('Council seat alpha')) {
+            return settledActivation(spec.childId, 'BETA OK')
+          }
+          startupChildId = spec.childId
+          if (variant.name === undefined) {
+            throw markChildAttachFailure(new Error(attachMessage), spec.childId)
+          }
+          throw Object.assign(new Error(`startup refused during setup: ${variant.label}`), {
+            name: variant.name,
+            code: variant.code,
+          })
+        },
+      },
+    })
+    assert.equal(env.ledger.mode, 'memory')
+    try {
+      const result = await env.council.execute(
+        env.parent,
+        { question: `confirmed startup refusal: ${variant.label}` },
+        undefined,
+        { callId: `call-confirmed-start-failure-${variant.label}`, rootCallId: 'root-1' },
+      )
+      assert.equal(result.status, 'failed', variant.label)
+      assert.equal(result.code, 'COUNCIL_SEATS_NOT_STARTED', variant.label)
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(alpha.status, 'failed', variant.label)
+      assert.equal(alpha.started, false, variant.label)
+      assert.equal(alpha.verifiedTerminal, false, variant.label)
+      assert.equal(alpha.code, variant.code, variant.label)
+      assert.equal(alpha.attempts, 1, variant.label)
+      assert.equal(alpha.attemptHistory.length, 1, variant.label)
+      assert.equal(alpha.attemptHistory[0].status, 'failed', variant.label)
+      if (variant.name === undefined) assert.equal(alpha.message, attachMessage, variant.label)
+      else assert.match(alpha.message, new RegExp(variant.code), variant.label)
+      assert.equal(
+        env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length,
+        1,
+        `${variant.label}: deterministic startup refusal is not retried`,
+      )
+      assert.equal(result.seats.find(entry => entry.id === 'beta')?.status, 'completed', variant.label)
+      assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false, variant.label)
+      assert.equal(records.begins.filter(entry => entry.taskId === alpha.taskId).length, 1, variant.label)
+      assert.deepEqual(
+        records.observes.filter(entry => entry.taskId === alpha.taskId).map(entry => entry.state),
+        ['admitted', 'failed'],
+        variant.label,
+      )
+      assert.equal(typeof startupChildId, 'string', variant.label)
+      assert.equal(env.registry.inner.lookup(startupChildId), undefined, variant.label)
+      assert.equal(env.registry.inner.activeTaskIdOf(startupChildId), undefined, variant.label)
+      assert.deepEqual(env.registry.calls.forget, [startupChildId], variant.label)
+      assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed'], variant.label)
+      assert.equal(env.host.running, 0, variant.label)
+      assert.equal(env.events.total(), 0, variant.label)
+    } finally {
+      await env.council.dispose()
       await env.ledger.close()
     }
   }

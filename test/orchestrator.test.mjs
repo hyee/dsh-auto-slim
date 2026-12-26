@@ -2421,6 +2421,41 @@ test('pseudo-read-only MCP names are denied; only an explicit read-only policy q
   assert.equal(guard({ agent: child.agent, name: 'mcp__docs__get_page' }), undefined)
 })
 
+test('malformed and ambiguous MCP names are absent from the read-only mask and rejected by the guard', () => {
+  const lookupTable = new Map()
+  const h = createHarness({
+    config: makeConfig({
+      policies: { docs: 'read-only', docs_read: 'read-only' },
+    }),
+    lookup: id => lookupTable.get(id),
+  })
+  const accepted = ['mcp__docs__get_page', 'mcp__docs_read__get_page']
+  const rejected = [
+    'mcp__docs',
+    'mcp__docs__',
+    'mcp____get_page',
+    'mcp__docs__get__page',
+    'mcp__docs___get_page',
+  ]
+  lookupTable.set('child-reader', childRecord('root-1', 'explorer'))
+  const child = h.addAgent({
+    id: 'child-reader', parentId: 'root-1', hostTools: ['read', 'glob', 'grep', ...accepted, ...rejected],
+  })
+  h.emit('agent/created', { agent: child.agent })
+
+  assert.deepEqual(h.activeRestrictions(child), [{
+    allow: ['read', 'glob', 'grep', ...accepted],
+  }])
+  const guard = h.activeGuards(child)[0]
+  for (const name of accepted) {
+    assert.equal(guard({ agent: child.agent, name }), undefined, `${name} must stay allowed`)
+  }
+  for (const name of rejected) {
+    const denial = guard({ agent: child.agent, name })
+    assert.equal(typeof denial, 'string', `${name} must be denied`)
+  }
+})
+
 test('librarian adds only host-provided read/research tools and never widens other roles', () => {
   assert.deepEqual([...LIBRARIAN_READ_TOOLS], [
     'read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
@@ -5479,6 +5514,8 @@ test('report_to_parent caps long messages, validates kind and message, and never
   const shortRendered = report.output.render({}, short)[0].text
   assert.match(shortRendered, /Parent report accepted \(evidence\)\./)
   assert.match(shortRendered, /messageId: /)
+  assert.equal(shortRendered.split(short.messageId).length - 1, 1)
+  assert.equal(/^Message: /m.test(shortRendered), false)
   assert.match(shortRendered, /Inbox method: quiet \(next-step, no wake\)/)
   assert.match(shortRendered, /Acceptance means the report was queued for the verified parent/)
   assert.match(shortRendered, /does not mean the parent read, acknowledged, or acted on it/)

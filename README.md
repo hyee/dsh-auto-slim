@@ -78,7 +78,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 - 子代理**看不到父会话历史**（`inheritContext: true` 拒绝），`prompt` 必须自包含。所有插件子代理都不能再委派（`subagent`/`subagent_fork`/`workflow`/`orchestrator`/`slim_council`）或调用 `ask_user_question` 直接问用户；最终结果以普通答复交付。
 - 中途上报用普通专家专属的 `report_to_parent`（`kind` + `message` ≤4,000 字符）：`blocker`/`decision_needed` 走紧急通道、可唤醒父会话；`evidence` 静默排队、不唤醒（不支持静默发送则报错，不改走唤醒通道）。`accepted` 只表示请求投递，不表示父已读或任务完成。根会话直接给插件子代理发 `send_message` 会被守卫拦截，改走 `orchestrator` + `childId`。
 - 每角色/席位/合成器可填最多 **8,000 字符**附加提示词，附加在内置规则后，**只给建议、不改权限**；留空用默认，勿写密钥。
-- **只读 MCP 需双重许可 + 宿主允许**：角色 `externalTools` 允许服务且全局 `externalToolPolicies` 把该服务标为 `read-only`（它只限制只读角色的 MCP，不管网页检索或写角色）。**服务一旦标为只读，其全部 `mcp__*` 工具都会通过本插件过滤**，不看 `get_`/`delete_` 前缀——只把整套工具确实只读的服务加入全局可信列表（列表为空则只读角色无 MCP）。
+- **只读 MCP 需双重许可 + 宿主允许**：角色 `externalTools` 允许服务且全局 `externalToolPolicies` 把该服务标为 `read-only`（它只限制只读角色的 MCP，不管网页检索或写角色）。**服务一旦标为只读，本插件放行其全部可无歧义归属的 `mcp__<service>__<tool>` 工具：`mcp__` 后的 bare 部分须恰有一个 `__` 分隔符（重叠位置也计入）、左右两侧均非空，且该服务在 `externalToolPolicies` 中为自有 `'read-only'` 键；缺分隔符、多分隔符、重叠分隔符或空服务名/工具名一律拒绝**，不看 `get_`/`delete_` 前缀——只把整套工具确实只读的服务加入全局可信列表（列表为空则只读角色无 MCP）。
 
 ### 模型、强度、备选与方案
 

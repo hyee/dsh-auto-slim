@@ -8,6 +8,7 @@ import {
   createRetainedChildWatch,
   discardActivation,
   holdUnconfirmedChild,
+  markChildAttachFailure,
   observeChildLifecycle,
   stopActivation,
 } from '../lib/child-lifecycle.js'
@@ -280,16 +281,55 @@ test('discardActivation returns the structured stop result and still silences re
 
 test('only rc.4 structured pre-publication codes prove that Spawn never started', () => {
   const controller = new AbortController()
-  function hostError(code) { return Object.assign(new Error('not started'), { name: 'SubagentError', code }) }
-  assert.equal(confirmedNotStartedCode(hostError('MODEL_UNAVAILABLE'), controller.signal), 'MODEL_UNAVAILABLE')
-  assert.equal(confirmedNotStartedCode(hostError('PROVIDER_CHANGED'), controller.signal), 'PROVIDER_CHANGED')
+  function hostError(code, name = 'SubagentError') { return Object.assign(new Error('not started'), { name, code }) }
+  for (const code of ['NO_PROVIDER', 'PROVIDER_CHANGED', 'MODEL_UNAVAILABLE', 'ACTIVATION_LIMIT_REACHED',
+    'WORKING_DIRECTORY_UNAVAILABLE']) {
+    assert.equal(confirmedNotStartedCode(hostError(code), controller.signal), code, code)
+  }
+  for (const code of ['WORKING_DIRECTORY_INVALID', 'WORKING_DIRECTORY_NOT_FOUND', 'WORKING_DIRECTORY_UNAVAILABLE']) {
+    assert.equal(confirmedNotStartedCode(hostError(code, 'WorkingDirectoryError'), controller.signal), code, code)
+  }
   for (const error of [hostError('DRAINING'), hostError('ACTIVATION_CLOSING'), hostError('START_FAILED'),
-    new Error('provider changed before dispatch'), { code: 'MODEL_UNAVAILABLE' }, undefined]) {
+    hostError('WORKING_DIRECTORY_INVALID'), hostError('MODEL_UNAVAILABLE', 'WorkingDirectoryError'),
+    new Error('provider changed before dispatch'), { code: 'MODEL_UNAVAILABLE' },
+    { name: 'SubagentError', code: 'MODEL_UNAVAILABLE' },
+    { name: 'WorkingDirectoryError', code: 'WORKING_DIRECTORY_NOT_FOUND' }, undefined]) {
     assert.equal(confirmedNotStartedCode(error, controller.signal), undefined)
   }
   const reason = hostError('MODEL_UNAVAILABLE')
   controller.abort(reason)
   assert.equal(confirmedNotStartedCode(reason, controller.signal), undefined)
+  const cwdReason = hostError('WORKING_DIRECTORY_NOT_FOUND', 'WorkingDirectoryError')
+  const cwdController = new AbortController()
+  cwdController.abort(cwdReason)
+  assert.equal(confirmedNotStartedCode(cwdReason, cwdController.signal), undefined)
+})
+
+test('private attach failures bind to the reserved child id and never trust lookalike or external errors', () => {
+  const controller = new AbortController()
+  const message = 'auto-slim: refusing child role "fixer": the scoped ToolGuard could not be installed (denied)'
+  const attachError = Object.freeze(new Error(message))
+  assert.equal(markChildAttachFailure(attachError, 'child-1'), attachError)
+  assert.equal(confirmedNotStartedCode(attachError, controller.signal, 'child-1'), 'CHILD_ATTACH_FAILED')
+  assert.equal(confirmedNotStartedCode(attachError, controller.signal), undefined)
+  assert.equal(confirmedNotStartedCode(attachError, controller.signal, 'child-2'), undefined)
+  assert.equal(confirmedNotStartedCode(attachError, controller.signal, ''), undefined)
+
+  const lookalike = Object.assign(new Error(message), {
+    name: 'WorkingDirectoryError',
+    code: 'CHILD_ATTACH_FAILED',
+    childId: 'child-1',
+  })
+  assert.equal(confirmedNotStartedCode(lookalike, controller.signal, 'child-1'), undefined)
+  const external = new Error(message)
+  assert.equal(confirmedNotStartedCode(external, controller.signal, 'child-1'), undefined)
+  assert.equal(markChildAttachFailure(external, ''), external)
+  assert.equal(confirmedNotStartedCode(external, controller.signal, 'child-1'), undefined)
+
+  const rootReason = new Error('caller cancelled attach')
+  markChildAttachFailure(rootReason, 'child-1')
+  controller.abort(rootReason)
+  assert.equal(confirmedNotStartedCode(rootReason, controller.signal, 'child-1'), undefined)
 })
 
 test('only documented pre-delivery send codes prove that a continuation message was not accepted', () => {

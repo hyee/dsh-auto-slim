@@ -192,3 +192,71 @@ test("aggregate persistence reads keyed entries, passes marker state, and never 
   assert.equal(withoutDelete.canEvict(), false)
   assert.equal(await withoutDelete.dispose(), true)
 })
+
+test("a failed aggregate write retries at its first deadline despite unrelated ordinary writes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const key = storageKeyOf("root")
+  const otherKey = storageKeyOf("other")
+  const state = {
+    records: new Map(), global: { schema: 1, dirty: false, overflow: false }, puts: [], fail: true,
+  }
+  const putsOf = id => state.puts.filter(item => item === id).length
+  const persistence = createAutoDecisionPersistence({
+    storageDomain: { async open(spec) {
+      return {
+        global: {
+          get: () => state.global,
+          async set(value) {
+            state.global = spec.global.schema.parse(value)
+          },
+        },
+        table: () => ({
+          get: id => state.records.get(id),
+          entries: () => state.records.entries(),
+          async put(id, value) {
+            state.puts.push(id)
+            if (state.fail) {
+              const error = new Error("EIO")
+              error.code = "EIO"
+              throw error
+            }
+            state.records.set(id, spec.tables.owners.valueSchema.parse(value))
+          },
+        }),
+        close: async () => {},
+      }
+    } },
+    limits: { flushDelayMs: 1000, retryBackoffMs: 0, writeTimeoutMs: 50, disposeTimeoutMs: 500 },
+    hydrate() { return [] },
+    snapshot() { return { schema: 1, buckets: [bucket("local", "low", 1, 2, 100)] } },
+  })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  await persistence.ready()
+  persistence.schedule(key)
+  t.mock.timers.tick(1000)
+  await settle()
+  assert.equal(putsOf(key), AUTO_DECISION_LIMITS.writeAttempts)
+  assert.equal(state.records.size, 0)
+  assert.equal(state.global.dirty, true)
+
+  state.fail = false
+  for (let index = 0; index < 3; index += 1) {
+    persistence.schedule(otherKey)
+    t.mock.timers.tick(1000)
+    await settle()
+    assert.equal(state.records.has(otherKey), true, "ordinary writes keep succeeding while the retry is pending")
+  }
+  assert.equal(putsOf(otherKey), 3)
+  assert.equal(state.records.has(key), false)
+
+  t.mock.timers.tick(26_999)
+  await settle()
+  assert.equal(putsOf(key), AUTO_DECISION_LIMITS.writeAttempts, "ordinary traffic must not reset the failed record's deadline")
+  assert.equal(state.records.has(key), false)
+
+  t.mock.timers.tick(1)
+  await settle()
+  assert.equal(putsOf(key), AUTO_DECISION_LIMITS.writeAttempts + 1)
+  assert.deepEqual(state.records.get(key), { schema: 1, buckets: [bucket("local", "low", 1, 2, 100)] })
+  assert.equal(state.global.dirty, true, "the dirty marker is left for explicit finalization")
+})

@@ -145,7 +145,7 @@ function parseReportReceipt(text) {
   return {
     accepted: headline.startsWith('Parent report accepted'),
     kind,
-    messageId: field('Message'),
+    messageId: field('messageId'),
     delivery: field('Inbox method'),
     notCompletion: /not a completion result/i.test(text),
   }

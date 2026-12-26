@@ -34,7 +34,8 @@ function call(patch = {}) {
 }
 
 function mockStorage() {
-  const store = { data: new Map(), puts: 0, reads: 0, opens: 0, closes: 0, scans: 0, fail: undefined }
+  const store = { data: new Map(), puts: 0, reads: 0, opens: 0, closes: 0, scans: 0, fail: undefined,
+    entriesFailures: 0, deleteFailures: 0, closeFailures: 0, entriesError: undefined }
   store.open = async spec => {
     assert.equal(spec.name, AUXILIARY_USAGE_DOMAIN)
     assert.equal(spec.layout, 'per-record')
@@ -51,11 +52,30 @@ function mockStorage() {
             store.puts++
             store.data.set(key, structuredClone(schema.parse(value)))
           },
-          async delete(key) { return store.data.delete(key) },
-          entries() { store.scans++; return store.data.entries() },
+          async delete(key) {
+            if (store.deleteFailures > 0) {
+              store.deleteFailures--
+              throw new Error('trim failed')
+            }
+            return store.data.delete(key)
+          },
+          entries() {
+            store.scans++
+            if (store.entriesFailures > 0) {
+              store.entriesFailures--
+              throw store.entriesError ?? new Error('scan failed')
+            }
+            return store.data.entries()
+          },
         }
       },
-      async close() { store.closes++ },
+      async close() {
+        store.closes++
+        if (store.closeFailures > 0) {
+          store.closeFailures--
+          throw new Error('close failed')
+        }
+      },
     }
   }
   return store
@@ -220,6 +240,114 @@ test('Auto decision report is metadata-only and participates in semantic dataVer
   assert.doesNotMatch(JSON.stringify(failed), /sensitive/)
   assert.deepEqual(seen, ['root', 'root', 'root', 'root'])
   await tracker.dispose()
+})
+
+async function seedAuxiliaryRows(storage, now) {
+  const seed = createAuxiliaryUsageStore(storage, { maxRecords: 8, now: () => now })
+  for (const callId of ['old-1', 'old-2', 'old-3']) {
+    assert.equal(await seed.record(call({ callId, model: callId, parsed: { kind: 'none' } })), true)
+  }
+  await seed.close()
+}
+
+test('auxiliary usage recovers from a transient initialization scan failure on the next eligible operation', async () => {
+  const storage = mockStorage()
+  let now = 1000
+  await seedAuxiliaryRows(storage, now)
+  const seeded = { opens: storage.opens, closes: storage.closes, scans: storage.scans }
+  storage.entriesFailures = 1
+  const aux = createAuxiliaryUsageStore(storage, { maxRecords: 2, now: () => now })
+  const pending = call({ callId: 'after-scan', model: 'after-scan', parsed: { kind: 'none' } })
+  assert.equal(await aux.record(pending), false)
+  assert.equal(storage.opens, seeded.opens + 1)
+  assert.equal(storage.closes, seeded.closes + 1, 'the failed initialization handle must be closed exactly once')
+  assert.equal(storage.scans, seeded.scans + 1)
+  const failed = await aux.snapshot(['root'])
+  assert.equal(failed.storage, 'unavailable')
+  assert.deepEqual(failed.records, [])
+  assert.equal(failed.unreconciled, 1)
+  assert.equal(storage.opens, seeded.opens + 1, 'the backoff forbids an immediate reopen')
+  now += 250
+  assert.equal(await aux.record(pending), true)
+  assert.equal(storage.opens, seeded.opens + 2)
+  const recovered = await aux.snapshot(['root'])
+  assert.equal(recovered.storage, 'persistent')
+  assert.equal(recovered.unreconciled, 0)
+  assert.deepEqual(recovered.records.map(row => row.model), ['old-3', 'after-scan'])
+  await aux.close()
+  assert.equal(storage.closes, seeded.closes + 2)
+})
+
+test('auxiliary usage recovers from a transient trim failure without replaying the failed record', async () => {
+  const storage = mockStorage()
+  let now = 1000
+  await seedAuxiliaryRows(storage, now)
+  const seeded = { opens: storage.opens, closes: storage.closes, scans: storage.scans }
+  storage.deleteFailures = 1
+  const aux = createAuxiliaryUsageStore(storage, { maxRecords: 1, now: () => now })
+  assert.equal(await aux.record(call({ callId: 'failed-write', model: 'failed-write', parsed: { kind: 'none' } })), false)
+  assert.equal(storage.opens, seeded.opens + 1)
+  assert.equal(storage.closes, seeded.closes + 1)
+  assert.equal(storage.scans, seeded.scans + 1)
+  assert.equal(storage.data.size, 3)
+  const failed = await aux.snapshot(['root'])
+  assert.equal(failed.storage, 'unavailable')
+  assert.deepEqual(failed.records, [])
+  assert.equal(failed.unreconciled, 1)
+  now += 250
+  assert.equal(await aux.record(call({ callId: 'ok-write', model: 'ok-write', parsed: { kind: 'none' } })), true)
+  assert.equal(storage.opens, seeded.opens + 2)
+  const recovered = await aux.snapshot(['root'])
+  assert.equal(recovered.storage, 'persistent')
+  assert.deepEqual(recovered.records.map(row => row.model), ['ok-write'])
+  assert.equal(recovered.unreconciled, 1, 'the failed record stays unreconciled and is not replayed from cache')
+  await aux.close()
+  assert.equal(storage.closes, seeded.closes + 2)
+})
+
+test('a failed cleanup close does not poison the serialized retry or the final close', async () => {
+  const storage = mockStorage()
+  let now = 1000
+  storage.entriesFailures = 1
+  storage.closeFailures = 1
+  const aux = createAuxiliaryUsageStore(storage, { now: () => now })
+  const pending = call({ callId: 'retry-close', model: 'retry-close', parsed: { kind: 'none' } })
+  assert.equal(await aux.record(pending), false)
+  assert.equal(storage.opens, 1)
+  assert.equal(storage.closes, 1)
+  assert.equal((await aux.snapshot(['root'])).unreconciled, 1)
+  now += 250
+  assert.equal(await aux.record(pending), true)
+  assert.equal(storage.opens, 2)
+  const recovered = await aux.snapshot(['root'])
+  assert.equal(recovered.storage, 'persistent')
+  assert.equal(recovered.unreconciled, 0)
+  assert.deepEqual(recovered.records.map(row => row.model), ['retry-close'])
+  await aux.close()
+  assert.equal(storage.closes, 2, 'the released initialization handle is never closed twice')
+})
+
+test('a terminal initialization error stays quarantined and keeps unreconciled markers', async () => {
+  const storage = mockStorage()
+  let now = 1000
+  storage.entriesFailures = 1
+  storage.entriesError = Object.assign(new Error('sensitive quarantine'), { code: 'unknown-state' })
+  const aux = createAuxiliaryUsageStore(storage, { now: () => now })
+  assert.equal(await aux.record(call({ callId: 'terminal', parsed: { kind: 'none' } })), false)
+  assert.equal(storage.opens, 1)
+  assert.equal(storage.closes, 1)
+  assert.equal(storage.scans, 1)
+  now += 1_000_000
+  const quarantined = await aux.snapshot(['root'])
+  assert.equal(quarantined.storage, 'unavailable')
+  assert.deepEqual(quarantined.records, [])
+  assert.equal(quarantined.unreconciled, 1)
+  assert.equal(await aux.record(call({ callId: 'still-terminal', parsed: { kind: 'none' } })), false)
+  assert.equal(storage.opens, 1, 'terminal errors must not be retried')
+  assert.equal(storage.scans, 1)
+  assert.doesNotMatch(JSON.stringify(quarantined), /sensitive/)
+  await aux.close()
+  assert.equal(storage.closes, 1)
 })
 
 const hostRoot = process.env.DSH_HOST_ROOT?.trim()

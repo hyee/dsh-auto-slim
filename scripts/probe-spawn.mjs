@@ -1442,11 +1442,16 @@ export async function probeSpawn(ctx, hostRequire) {
       const childId = first.childId
       expect(first.gateEntered === true && typeof childId === 'string',
         `B05 first dispatch did not reach the child request (${JSON.stringify(first.outcome ?? first.error ?? null)})`)
+      expect(first.endStopReason === 'completed' && first.outcome?.status === 'completed',
+        `B05 first child did not complete naturally (${JSON.stringify({ endStopReason: first.endStopReason, outcome: first.outcome ?? first.error ?? null })})`)
+      await waitFor(() => agents.get(childId) === undefined ? true : undefined,
+        TURN_TIMEOUT_MS, 'B05 first child handle no longer live')
       const second = await runOrchestratorRound('b05-continue-high', {
         role: SCOPED_ROLE,
         prompt: 'Refactor across multiple files in src to update the probe flow. Reply with ok.',
         description: 'spawn-probe-b05-continue',
         childId,
+        intent: 'continue',
         scope: ['src'],
       }, {
         expectedChildId: childId,

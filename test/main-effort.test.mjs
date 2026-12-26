@@ -3174,3 +3174,232 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     dispose()
   }
 })
+
+test('a synchronously throwing delivery is attempted once, reported without prompt or exception text, and later messages continue', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const warnings = []
+  host.ctx.logger = { warn(message) { warnings.push(message) } }
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const recordFollowup = fixture.agent.followup
+  const secretPrompt = 'PRIVATE-PROMPT-sync-throw'
+  const secretError = 'PRIVATE-EXCEPTION-sync-throw'
+  const attempts = []
+  let wrappedFollowup
+  fixture.agent.followup = function followup(message) {
+    attempts.push(message.id)
+    if (message.content?.[0]?.text === secretPrompt) {
+      wrappedFollowup(userMessage('PRIVATE-DUPLICATE-prompt', {
+        id: 'duplicate-during-delivery',
+        source: { kind: 'user', rpcId: 'delivery-sync' },
+      }))
+      throw new Error(secretError)
+    }
+    return recordFollowup.call(this, message)
+  }
+  const events = []
+  const dispose = mount(host, store, {
+    resolveEffort: createResolver(options => selectionFromRoute(options, 'max')),
+    recordEvent: event => { events.push(event) },
+  })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+  wrappedFollowup = fixture.agent.followup
+
+  const poisoned = userMessage(secretPrompt, { id: 'poisoned', source: { kind: 'user', rpcId: 'delivery-sync' } })
+  const next = userMessage('next message after the failed delivery')
+  fixture.agent.followup(poisoned)
+  fixture.agent.followup(next)
+  await until(() => fixture.delivered.length === 1, 'the later message was not delivered')
+  await sleep(20)
+
+  assert.deepEqual(attempts, [poisoned.id, next.id], 'the failed delivery is attempted once and the queue continues')
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [next])
+  assert.equal(events.length, 1, 'one diagnostic per unconfirmed delivery')
+  assert.equal(events[0].type, 'main.delivery.unconfirmed')
+  assert.equal(events[0].state, 'unconfirmed')
+  assert.equal(events[0].sessionId, 'session-main')
+  assert.ok(typeof events[0].taskId === 'string' && events[0].taskId.length > 0)
+  assert.equal(warnings.length, 1, 'one logger warning per unconfirmed delivery')
+  assert.match(warnings[0], /unconfirmed/i)
+  const exposed = `${JSON.stringify(events)}\n${warnings.join('\n')}`
+  for (const secret of [secretPrompt, secretError, 'PRIVATE-DUPLICATE-prompt']) {
+    assert.equal(exposed.includes(secret), false, 'delivery diagnostics must not expose prompts or raw exceptions')
+  }
+  dispose()
+})
+
+test('rejected delivery thenables are consumed and reported once while later messages continue', async () => {
+  for (const variant of ['promise-reject', 'thenable-reject']) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const warnings = []
+    host.ctx.logger = { warn(message) { warnings.push(message) } }
+    const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host)
+    const recordFollowup = fixture.agent.followup
+    const secretPrompt = `PRIVATE-PROMPT-${variant}`
+    const secretError = `PRIVATE-REJECTION-${variant}`
+    const attempts = []
+    let thenReads = 0
+    fixture.agent.followup = function followup(message) {
+      attempts.push(message.id)
+      if (message.content?.[0]?.text === secretPrompt) {
+        const failure = new Error(secretError)
+        if (variant === 'promise-reject') return Promise.reject(failure)
+        return {
+          get then() {
+            thenReads += 1
+            if (thenReads !== 1) return undefined
+            return function then(_onFulfilled, onRejected) { onRejected(failure) }
+          },
+        }
+      }
+      return recordFollowup.call(this, message)
+    }
+    const unhandled = []
+    const onUnhandled = reason => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    const events = []
+    const dispose = mount(host, store, {
+      resolveEffort: createResolver(options => selectionFromRoute(options, 'max')),
+      recordEvent: event => { events.push(event) },
+    })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    try {
+      const rejected = userMessage(secretPrompt)
+      const next = userMessage('next message after the rejected delivery')
+      fixture.agent.followup(rejected)
+      fixture.agent.followup(next)
+      await until(() => fixture.delivered.length === 1 && warnings.length === 1,
+        `${variant}: the later message or the unconfirmed warning did not arrive`)
+      await sleep(20)
+      assert.deepEqual(attempts, [rejected.id, next.id], `${variant}: each message is attempted once`)
+      assert.deepEqual(fixture.delivered.map(entry => entry.message), [next])
+      assert.equal(events.length, 1, `${variant}: one diagnostic per failed delivery`)
+      assert.equal(events[0].type, 'main.delivery.unconfirmed')
+      assert.equal(events[0].state, 'unconfirmed')
+      assert.equal(warnings.length, 1, `${variant}: one warning per failed delivery`)
+      assert.match(warnings[0], /unconfirmed/i)
+      const exposed = `${JSON.stringify(events)}\n${warnings.join('\n')}`
+      assert.equal(exposed.includes(secretPrompt), false)
+      assert.equal(exposed.includes(secretError), false)
+      assert.deepEqual(unhandled, [], `${variant}: the rejection must be consumed`)
+      if (variant === 'thenable-reject') {
+        assert.equal(thenReads, 1, `${variant}: the then getter must be read only once`)
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      dispose()
+    }
+  }
+})
+
+test('a fulfilled delivery thenable is treated as confirmed and never reported', async () => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const warnings = []
+  host.ctx.logger = { warn(message) { warnings.push(message) } }
+  const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+  const fixture = createAgent(host)
+  const recordFollowup = fixture.agent.followup
+  const gate = deferred()
+  let firstAttempted = false
+  fixture.agent.followup = function followup(message) {
+    if (message.content?.[0]?.text === 'thenable success') {
+      firstAttempted = true
+      return gate.promise
+    }
+    return recordFollowup.call(this, message)
+  }
+  const events = []
+  const dispose = mount(host, store, {
+    resolveEffort: createResolver(options => selectionFromRoute(options, 'max')),
+    recordEvent: event => { events.push(event) },
+  })
+  host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+
+  const first = userMessage('thenable success')
+  const second = userMessage('next after a pending thenable')
+  fixture.agent.followup(first)
+  fixture.agent.followup(second)
+  await until(() => firstAttempted && fixture.delivered.length === 1,
+    'the queue must continue while a delivery thenable is pending')
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [second])
+  assert.equal(warnings.length, 0, 'a pending thenable is not a failure')
+  assert.equal(events.length, 0)
+  await sleep(20)
+  assert.equal(warnings.length, 0)
+  gate.resolve()
+  await sleep(20)
+  assert.equal(warnings.length, 0)
+  assert.equal(events.length, 0)
+  assert.deepEqual(fixture.delivered.map(entry => entry.message), [second], 'a pending thenable must not be replayed')
+  dispose()
+})
+
+test('dispose and disable drains never redispatch a delivery already in flight', async () => {
+  for (const [variant, outcome] of [
+    ['dispose-throw', 'throw'],
+    ['disable-throw', 'throw'],
+    ['dispose-reject', 'reject'],
+    ['disable-reject', 'reject'],
+  ]) {
+    const host = createHost()
+    host.ctx.llm = createLlm()
+    const warnings = []
+    host.ctx.logger = { warn(message) { warnings.push(message) } }
+    const store = createStore({ mainEffort: 'max', auto: { timeoutMs: 1000 } })
+    const fixture = createAgent(host)
+    const recordFollowup = fixture.agent.followup
+    const secretPrompt = `PRIVATE-PROMPT-${variant}`
+    const secretError = `PRIVATE-EXCEPTION-${variant}`
+    const attempts = []
+    let dispose
+    let first
+    fixture.agent.followup = function followup(message) {
+      attempts.push(message.id)
+      if (message === first) {
+        if (variant.startsWith('dispose')) dispose()
+        else {
+          store.set({ enabled: false })
+          host.emit('loader/volatile-update', [['enabled']])
+        }
+        if (outcome === 'throw') throw new Error(secretError)
+        return Promise.reject(new Error(secretError))
+      }
+      return recordFollowup.call(this, message)
+    }
+    const events = []
+    dispose = mount(host, store, {
+      resolveEffort: createResolver(options => selectionFromRoute(options, 'max')),
+      recordEvent: event => { events.push(event) },
+    })
+    host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
+    const unhandled = []
+    const onUnhandled = reason => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      first = userMessage(secretPrompt)
+      const second = userMessage('next during drain')
+      fixture.agent.followup(first)
+      fixture.agent.followup(second)
+      await until(() => attempts.length >= 2 && warnings.length === 1,
+        `${variant}: the drain did not attempt both messages or report the failure`)
+      await sleep(20)
+      assert.deepEqual(attempts, [first.id, second.id], `${variant}: each message is attempted exactly once`)
+      assert.deepEqual(fixture.delivered.map(entry => entry.message), [second])
+      assert.equal(events.length, 1, `${variant}: one unconfirmed diagnostic`)
+      assert.equal(events[0].type, 'main.delivery.unconfirmed')
+      assert.equal(warnings.length, 1, `${variant}: one unconfirmed warning`)
+      assert.match(warnings[0], /unconfirmed/i)
+      const exposed = `${JSON.stringify(events)}\n${warnings.join('\n')}`
+      assert.equal(exposed.includes(secretPrompt), false)
+      assert.equal(exposed.includes(secretError), false)
+      assert.deepEqual(unhandled, [], `${variant}: a rejected delivery must be consumed`)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      dispose()
+    }
+  }
+})
