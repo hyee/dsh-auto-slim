@@ -588,7 +588,7 @@ When council is active and registered, a matching user turn sets `councilPending
 ### Seats, models, and tool limits
 
 - Five configured seat ids exist: `alpha`, `beta`, `gamma`, `delta`, `epsilon`. Default enabled seats are `alpha`, `beta`, `gamma`; all five default to `model: 'inherit'`, `effort: 'inherit'`, and empty custom prompt.
-- Omitting `seats` selects all enabled seats in canonical order. Explicit selection must contain 2–5 unique known ids, all enabled, and is executed in canonical `alpha → epsilon` order.
+- Omitting `seats` or passing `[]` selects all enabled seats in canonical order. At least two seats must be enabled. A non-empty explicit selection must contain 2–5 unique known ids, all enabled, and is executed in canonical `alpha → epsilon` order.
 - Each seat becomes a `councillor-<seat>` child whose entire allowed built-in tool set is `read`, `glob`, and `grep`. Seats get no MCP, web tools, LSP, shell, writes, messaging, delegation, or `report_to_parent`.
 - Seat configuration is completely separate from specialist schemes: seats have no `fallbacks` list. Each seat's model and effort policy are fixed from the pinned meeting snapshot for all of its attempts.
 - Because default seats all use `inherit`, a default council gives every seat the parent's current provider/model. **Model diversity is a recommendation, not automatic behavior.** To get distinct viewpoints from different models, configure different providers/models per enabled seat. Selecting multiple seats on one provider/model is allowed but reported with a correlation (`sameModel`) warning.

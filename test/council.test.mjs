@@ -483,6 +483,39 @@ test('selection subsets run in canonical alpha–epsilon order', async () => {
   assert.equal(env.host.starts.length, 2)
 })
 
+test('an empty seats list uses the same configured seats as omission', async () => {
+  const config = councilSnapshot({
+    useMain: true,
+    synthesizer: null,
+    seats: { beta: seat({ enabled: false }), epsilon: seat() },
+  })
+  for (const selection of [{}, { seats: [] }]) {
+    const env = environment({ config })
+    const result = await env.council.execute(env.parent, { question: 'Default seats', ...selection })
+
+    assert.equal(result.status, 'ready_for_main', result.message)
+    assert.deepEqual(result.seats.map(entry => entry.id), ['alpha', 'gamma', 'epsilon'])
+    assert.equal(env.host.starts.length, 3)
+  }
+})
+
+test('an empty seats list still requires at least two enabled seats', async () => {
+  const env = environment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      seats: { beta: seat({ enabled: false }), gamma: seat({ enabled: false }) },
+    }),
+  })
+  const result = await env.council.execute(env.parent, { question: 'Too few enabled seats', seats: [] })
+
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SEATS_INVALID')
+  assert.match(result.message, /enabled.*found 1/)
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.registry.calls.claim.length, 0)
+})
+
 test('council argument and configuration validation fails before any child starts', async () => {
   const invalidArgs = [
     [{}, 'COUNCIL_INVALID_ARGUMENT'],
