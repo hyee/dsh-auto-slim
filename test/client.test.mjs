@@ -2498,10 +2498,14 @@ test('usage renders saved Auto decision aggregates by local or model source with
     .some(key => Object.hasOwn(n, key))).length, 0)
   const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
   const text = textOf(panel)
-  assert.match(text, /Saved Auto decision summary/)
-  assert.match(text, /Saved history contains decision aggregates only/)
+  assert.equal(panel['aria-label'], 'Auto decision summary')
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Auto records are memory-only and not persisted/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.match(text, /This summary contains decision aggregates only/)
   assert.match(text, /no live request, turn, caller, prompt or task detail/)
   assert.match(text, /stays separate from live Auto statistics and judge-call overhead/)
+  assert.doesNotMatch(text, /Saved|No saved decisions/)
   assert.doesNotMatch(text, /Auto triggers|Host config observed|Judge calls \(overhead\)|Total tokens/)
   assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-summary')).length, 1)
   assert.equal(findAllNodes(findNode(view, n => Object.hasOwn(n, 'data-auto-statistics')),
@@ -2529,7 +2533,7 @@ test('usage renders saved Auto decision aggregates by local or model source with
   assert.equal(textOf(model[0].children[1]), `Count 2 · Average latency — · Last decision ${stampOf(olderTime)}`)
   assert.equal(model[1]['data-decision-level'], 'Exact-Custom')
   assert.equal(textOf(model[1].children[1]), `Count 4 · Average latency 250.3 ms · Last decision ${stampOf(modelTime)}`)
-  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|Invalid saved Auto decision summary entries were ignored|No saved decisions/)
+  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|Invalid (?:saved )?Auto decision summary entries were ignored|No saved decisions/)
   const stats = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
   assert.deepEqual(statsOf(stats), {
     autoTriggered: '1', autoApplied: '1', autoUnconfirmed: '0', autoFallback: '0',
@@ -2546,16 +2550,20 @@ test('usage renders saved Auto decision aggregates by local or model source with
 
   const zhPanel = findNode(host.usage('A', 'zh'), n => Object.hasOwn(n, 'data-auto-decision-summary'))
   const zhText = textOf(zhPanel)
-  assert.match(zhText, /已保存的 Auto 决策汇总/)
-  assert.match(zhText, /已保存的历史仅含决策聚合/)
+  assert.equal(zhPanel['aria-label'], 'Auto 决策汇总')
+  assert.match(zhText, /^Auto 决策汇总/)
+  assert.match(zhText, /Auto 记录仅保存在内存中，不写入持久历史/)
+  assert.match(zhText, /仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
+  assert.match(zhText, /本汇总仅含决策聚合/)
   assert.match(zhText, /不含实时请求、轮次、调用方、提示或任务明细/)
   assert.match(zhText, /与实时 Auto 统计和判断调用开销分开显示/)
+  assert.doesNotMatch(zhText, /已保存/)
   assert.deepEqual(findAllNodes(zhPanel, n => n.tag === 'h4').map(textOf), ['本地规则', '模型判断'])
   assert.ok(zhText.includes(`模型默认次数 1 · 平均耗时 0 毫秒 · 最后判定 ${stampOf(modelTime, 'zh-CN')}`))
   assert.ok(zhText.includes(`High-Custom次数 3 · 平均耗时 500 毫秒 · 最后判定 ${stampOf(localTime, 'zh-CN')}`))
   assert.ok(zhText.includes(`low次数 2 · 平均耗时 — · 最后判定 ${stampOf(olderTime, 'zh-CN')}`))
   assert.ok(zhText.includes(`Exact-Custom次数 4 · 平均耗时 250.3 毫秒 · 最后判定 ${stampOf(modelTime, 'zh-CN')}`))
-  assert.doesNotMatch(zhText, /暂无已保存的 Auto 决策汇总|格式无效的已保存 Auto 决策汇总记录已被忽略/)
+  assert.doesNotMatch(zhText, /暂无已保存的 Auto 决策汇总|格式无效的(?:已保存 )?Auto 决策汇总记录已被忽略/)
   assert.equal(host.requests.length, 1)
 })
 
@@ -2681,7 +2689,12 @@ test('usage validates and projects saved Auto summary rows without affecting liv
     .some(key => Object.hasOwn(n, key))).length, 0)
   let panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
   let text = textOf(panel)
-  assert.match(text, /Invalid saved Auto decision summary entries were ignored\./)
+  assert.equal(panel['aria-label'], 'Auto decision summary')
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Auto records are memory-only and not persisted/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.doesNotMatch(text, /Saved/)
+  assert.match(text, /Invalid Auto decision summary entries were ignored\./)
   assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions/)
   let groups = findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source'))
   assert.deepEqual(groups.map(group => group['data-decision-source']), ['local', 'model'])
@@ -2697,7 +2710,10 @@ test('usage validates and projects saved Auto summary rows without affecting liv
   assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /Total tokens99/)
   const zhPanel = findNode(host.usage('A', 'zh'), n => Object.hasOwn(n, 'data-auto-decision-summary'))
   const zhText = textOf(zhPanel)
-  assert.match(zhText, /格式无效的已保存 Auto 决策汇总记录已被忽略。/)
+  assert.equal(zhPanel['aria-label'], 'Auto 决策汇总')
+  assert.match(zhText, /^Auto 决策汇总/)
+  assert.match(zhText, /格式无效的 Auto 决策汇总记录已被忽略。/)
+  assert.doesNotMatch(zhText, /已保存/)
   assert.doesNotMatch(zhText, /暂无已保存的 Auto 决策汇总。|暂无记录/)
   assert.ok(zhText.includes(`high次数 1 · 平均耗时 — · 最后判定 ${stampOf(timestamp, 'zh-CN')}`))
   assert.ok(zhText.includes(`low次数 2 · 平均耗时 0 毫秒 · 最后判定 ${stampOf(timestamp, 'zh-CN')}`))
@@ -2713,13 +2729,231 @@ test('usage validates and projects saved Auto summary rows without affecting liv
   assert.doesNotMatch(JSON.stringify(view), /PRIVATE_/)
   panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
   text = textOf(panel)
-  assert.match(text, /Invalid saved Auto decision summary entries were ignored\./)
+  assert.match(text, /^Auto decision summary/)
+  assert.doesNotMatch(text, /Saved/)
+  assert.match(text, /Invalid Auto decision summary entries were ignored\./)
   assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions|Local rules|Model judgement/)
   assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source')).length, 0)
   assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level')).length, 0)
   assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
   assert.deepEqual(statsOf(findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))), expectedStats)
   assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /Total tokens99/)
+  assert.equal(host.requests.length, 2)
+})
+
+test('usage never labels uncertain Auto decision summaries as saved or empty', async t => {
+  const host = fixture(t)
+  const data = usageReport()
+  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
+  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
+  const base = {
+    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
+    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+  }
+  const rows = [
+    { source: 'local', level: 'high', count: 2, totalMs: 20, lastAt: timestamp },
+    { source: 'model', level: null, count: 1, lastAt: timestamp },
+  ]
+  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
+  const levelsOf = panel => findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level'))
+    .map(n => n['data-decision-level'])
+
+  host.usage('A')
+  host.requests[0].reply({ ...data, auto: {
+    ...base, storage: 'unavailable', incomplete: true, history: 'live-only', decisionSummary: [],
+  }, auxiliaryCalls: auxiliary })
+  await setImmediate()
+  let view = host.usage('A')
+  let panel = panelOf(view)
+  let text = textOf(panel)
+  assert.equal(panel['aria-label'], 'Auto decision summary')
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.match(text, /Auto persisted history is unavailable/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
+  assert.doesNotMatch(text, /Saved|No saved Auto decision aggregates yet|No saved decisions|No valid decisions shown|Invalid Auto decision summary entries/)
+  assert.deepEqual(levelsOf(panel), [])
+  let zhText = textOf(panelOf(host.usage('A', 'zh')))
+  assert.match(zhText, /^Auto 决策汇总/)
+  assert.doesNotMatch(zhText, /已保存|暂无已保存的 Auto 决策汇总|暂无记录/)
+  assert.match(zhText, /部分 Auto 观察不完整或缺失/)
+  assert.match(zhText, /Auto 持久历史不可用/)
+  assert.match(zhText, /仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
+  assert.match(zhText, /未显示决策聚合；受覆盖范围限制，不能据此确认没有记录。/)
+
+  host.usage('A')
+  let refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, auto: {
+    ...base, storage: 'unavailable', history: 'retained', decisionSummary: rows,
+  }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Auto persisted history is unavailable/)
+  assert.doesNotMatch(text, /Saved|Some Auto observations are incomplete|Live-only: shows only Auto observations|The retention limit was reached|No saved decisions|not a confirmed zero|Invalid Auto decision summary entries/)
+  assert.deepEqual(levelsOf(panel), ['high', ''])
+
+  host.usage('A')
+  refresh = host.click('Refresh usage')
+  host.requests[2].reply({ ...data, auto: {
+    ...base, storage: 'memory', history: 'live-only', decisionSummary: rows,
+  }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Auto records are memory-only and not persisted/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.doesNotMatch(text, /Saved|No saved decisions|not a confirmed zero|Auto persisted history is unavailable|Some Auto observations are incomplete|The retention limit was reached/)
+  assert.deepEqual(levelsOf(panel), ['high', ''])
+
+  host.usage('A')
+  refresh = host.click('Refresh usage')
+  host.requests[3].reply({ ...data, auto: {
+    ...base, storage: 'memory', history: 'live-only', decisionSummary: [],
+  }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Auto decision summary/)
+  assert.match(text, /Auto records are memory-only and not persisted/)
+  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
+  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
+  assert.doesNotMatch(text, /Saved|No saved Auto decision aggregates yet|No saved decisions/)
+  assert.deepEqual(levelsOf(panel), [])
+  assert.equal(host.requests.length, 4)
+})
+
+test('usage keeps valid Auto summary rows with partial coverage warnings and a verified empty state', async t => {
+  const host = fixture(t)
+  const data = usageReport()
+  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
+  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
+  const base = {
+    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
+    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+  }
+  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
+  const groupsOf = panel => findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source'))
+  const levelsOf = root => findAllNodes(root, n => Object.hasOwn(n, 'data-decision-level'))
+    .map(n => n['data-decision-level'])
+
+  host.usage('A')
+  host.requests[0].reply({ ...data, auto: {
+    ...base, incomplete: true, truncated: true,
+    decisionSummary: [{ source: 'local', level: 'High-Custom', count: 3, totalMs: 1500, lastAt: timestamp }],
+  }, auxiliaryCalls: auxiliary })
+  await setImmediate()
+  let view = host.usage('A')
+  let panel = panelOf(view)
+  let text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /Saved history contains decision aggregates only/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.match(text, /The retention limit was reached; some records are not counted\./)
+  assert.match(text, /No valid decisions shown for this source\./)
+  assert.doesNotMatch(text, /No saved decisions|No saved Auto decision aggregates yet|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
+  let groups = groupsOf(panel)
+  assert.deepEqual(groups.map(group => group['data-decision-source']), ['local', 'model'])
+  assert.deepEqual(levelsOf(groups[0]), ['High-Custom'])
+  const localRows = findAllNodes(groups[0], n => Object.hasOwn(n, 'data-decision-level'))
+  assert.equal(textOf(localRows[0].children[1]), `Count 3 · Average latency 500 ms · Last decision ${stampOf(timestamp)}`)
+  assert.equal(textOf(groups[1].children[1]), 'No valid decisions shown for this source.')
+  let zhText = textOf(panelOf(host.usage('A', 'zh')))
+  assert.match(zhText, /已保存的 Auto 决策汇总/)
+  assert.match(zhText, /部分 Auto 观察不完整或缺失/)
+  assert.match(zhText, /已达到保留上限；部分记录未计入。/)
+  assert.match(zhText, /此来源未显示有效决策。/)
+  assert.doesNotMatch(zhText, /暂无记录|暂无已保存的 Auto 决策汇总/)
+
+  host.usage('A')
+  let refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, auto: { ...base, incomplete: true, decisionSummary: [] }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
+  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions|The retention limit was reached|No valid decisions shown|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
+  assert.equal(groupsOf(panel).length, 0)
+
+  host.usage('A')
+  refresh = host.click('Refresh usage')
+  host.requests[2].reply({ ...data, auto: { ...base, truncated: true, decisionSummary: [] }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /The retention limit was reached; some records are not counted\./)
+  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
+  assert.doesNotMatch(text, /Some Auto observations are incomplete|No saved Auto decision aggregates yet|No saved decisions|No valid decisions shown|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
+  assert.equal(groupsOf(panel).length, 0)
+
+  host.usage('A')
+  refresh = host.click('Refresh usage')
+  host.requests[3].reply({ ...data, auto: { ...base, decisionSummary: [] }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /Saved history contains decision aggregates only/)
+  assert.match(text, /No saved Auto decision aggregates yet\./)
+  assert.doesNotMatch(text, /Some Auto observations are incomplete|The retention limit was reached|No decision aggregates are shown|No valid decisions shown|No saved decisions|Invalid Auto decision summary entries|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
+  assert.equal(groupsOf(panel).length, 0)
+  zhText = textOf(panelOf(host.usage('A', 'zh')))
+  assert.match(zhText, /^已保存的 Auto 决策汇总/)
+  assert.match(zhText, /暂无已保存的 Auto 决策汇总。/)
+  assert.doesNotMatch(zhText, /未显示决策聚合|此来源未显示有效决策|暂无记录/)
+  assert.equal(host.requests.length, 4)
+})
+
+test('usage preserves legacy Auto summary rendering when coverage fields are absent', async t => {
+  const host = fixture(t)
+  const data = usageReport()
+  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
+  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
+  const legacy = {
+    coverage: ['main'], logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
+    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
+    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+    decisionSummary: [{ source: 'local', level: 'high', count: 1, lastAt: timestamp }],
+  }
+  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
+
+  host.usage('A')
+  host.requests[0].reply({ ...data, auto: legacy, auxiliaryCalls: auxiliary })
+  await setImmediate()
+  let view = host.usage('A')
+  let panel = panelOf(view)
+  let text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /Saved history contains decision aggregates only/)
+  assert.doesNotMatch(text, /Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only|Some Auto observations are incomplete|The retention limit was reached|No decision aggregates are shown|No valid decisions shown|Invalid Auto decision summary entries/)
+  assert.deepEqual(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level')).map(n => n['data-decision-level']), ['high'])
+
+  host.usage('A')
+  const refresh = host.click('Refresh usage')
+  host.requests[1].reply({ ...data, auto: { ...legacy, decisionSummary: [] }, auxiliaryCalls: auxiliary })
+  await refresh
+  view = host.usage('A')
+  panel = panelOf(view)
+  text = textOf(panel)
+  assert.match(text, /^Saved Auto decision summary/)
+  assert.match(text, /No saved Auto decision aggregates yet\./)
+  assert.doesNotMatch(text, /No decision aggregates are shown|No valid decisions shown|No saved decisions|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only|Some Auto observations are incomplete|The retention limit was reached|Invalid Auto decision summary entries/)
   assert.equal(host.requests.length, 2)
 })
 

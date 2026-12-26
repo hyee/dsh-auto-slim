@@ -350,13 +350,18 @@ window.__ModuleLoader__.load({
       autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
       autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
       autoDecisionSummary: ['已保存的 Auto 决策汇总', 'Saved Auto decision summary'],
+      autoDecisionSummaryCurrent: ['Auto 决策汇总', 'Auto decision summary'],
       autoDecisionSummaryNote: ['已保存的历史仅含决策聚合：按本地规则或模型判断来源与返回档位统计次数、平均耗时和最后判定时间。不含实时请求、轮次、调用方、提示或任务明细；与实时 Auto 统计和判断调用开销分开显示，不互相计入。', 'Saved history contains decision aggregates only: counts by local or model source and returned level, average latency and last decision time. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
+      autoDecisionSummaryNoteCurrent: ['本汇总仅含决策聚合：按本地规则或模型判断来源与返回档位统计次数、平均耗时和最后判定时间。不含实时请求、轮次、调用方、提示或任务明细；与实时 Auto 统计和判断调用开销分开显示，不互相计入。', 'This summary contains decision aggregates only: counts by local or model source and returned level, average latency and last decision time. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
       autoDecisionSummaryEmpty: ['暂无已保存的 Auto 决策汇总。', 'No saved Auto decision aggregates yet.'],
       autoDecisionSummaryInvalid: ['格式无效的已保存 Auto 决策汇总记录已被忽略。', 'Invalid saved Auto decision summary entries were ignored.'],
+      autoDecisionSummaryInvalidCurrent: ['格式无效的 Auto 决策汇总记录已被忽略。', 'Invalid Auto decision summary entries were ignored.'],
+      autoDecisionSummaryLimited: ['未显示决策聚合；受覆盖范围限制，不能据此确认没有记录。', 'No decision aggregates are shown; coverage limitations mean this is not a confirmed zero.'],
       autoSummaryLocal: ['本地规则', 'Local rules'], autoSummaryModel: ['模型判断', 'Model judgement'],
       autoSummaryCount: ['次数', 'Count'], autoSummaryAvg: ['平均耗时', 'Average latency'],
       autoSummaryLastAt: ['最后判定', 'Last decision'], autoSummaryMs: ['{0} 毫秒', '{0} ms'],
       autoSummaryGroupEmpty: ['暂无记录', 'No saved decisions'],
+      autoSummaryGroupUnknown: ['此来源未显示有效决策。', 'No valid decisions shown for this source.'],
       autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
       autoMemory: ['持久化不可用；仅显示当前插件进程中的记录。', 'Persistent storage is unavailable; showing this plugin process’s records only.'],
       autoUnavailable: ['无法确认持久化记录是否完整。', 'The completeness of persisted records could not be confirmed.'],
@@ -2279,11 +2284,22 @@ window.__ModuleLoader__.load({
             h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
     }
     const autoSummarySources = [['local', 'autoSummaryLocal'], ['model', 'autoSummaryModel']]
-    function AutoDecisionSummary({ summary, t }) {
+    function AutoDecisionSummary({ summary, t, storage, history, incomplete, truncated }) {
       const f = formatsFor(t).number
       const duration = formatsFor(t).duration
       const ms = value => fill(t('autoSummaryMs'), duration.format(value))
       const { rows, invalid } = summary
+      incomplete = incomplete === true
+      truncated = truncated === true
+      const saved = storage !== 'memory' && storage !== 'unavailable' && history !== 'live-only'
+      const limited = !saved || incomplete || truncated
+      const verifiedEmpty = invalid === 0 && !limited
+      const warnings = [
+        incomplete && note(t('autoIncomplete')),
+        storage === 'memory' ? note(t('autoReportMemory')) : storage === 'unavailable' ? note(t('autoReportUnavailable')) : null,
+        history === 'live-only' && note(t('autoBounded')),
+        truncated && note(t('autoTruncated')),
+      ].filter(Boolean)
       const rowView = (item, index) => h('div', { key: index, 'data-decision-level': item.level === null ? '' : item.level,
         ...(item.level === null ? { 'data-decision-default': '' } : {}) },
         h('dt', null, item.level === null ? t('autoModelDefault') : item.level),
@@ -2297,15 +2313,18 @@ window.__ModuleLoader__.load({
           h('h4', null, t(key)),
           items.length > 0
             ? h('dl', { className: 'metrics' }, items.map(rowView))
-            : h('p', { className: 'note' }, t('autoSummaryGroupEmpty')))
+            : h('p', { className: 'note' }, t(verifiedEmpty ? 'autoSummaryGroupEmpty' : 'autoSummaryGroupUnknown')))
       }
-      return h('section', { className: 'panel stack', 'aria-label': t('autoDecisionSummary'), 'data-auto-decision-summary': '' },
-        h('div', { className: 'view-head' }, h('h3', null, t('autoDecisionSummary'))),
-        note(t('autoDecisionSummaryNote')),
-        invalid > 0 && note(t('autoDecisionSummaryInvalid')),
+      return h('section', { className: 'panel stack', 'aria-label': t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent'), 'data-auto-decision-summary': '' },
+        h('div', { className: 'view-head' }, h('h3', null, t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent'))),
+        ...warnings,
+        note(t(saved ? 'autoDecisionSummaryNote' : 'autoDecisionSummaryNoteCurrent')),
+        invalid > 0 && note(t(saved ? 'autoDecisionSummaryInvalid' : 'autoDecisionSummaryInvalidCurrent')),
         rows.length > 0
           ? h('div', { className: 'split-grid' }, autoSummarySources.map(group))
-          : invalid === 0 && h('p', { className: 'empty-note' }, t('autoDecisionSummaryEmpty')))
+          : invalid === 0 && (verifiedEmpty
+              ? h('p', { className: 'empty-note' }, t('autoDecisionSummaryEmpty'))
+              : note(t('autoDecisionSummaryLimited'))))
     }
     function AutoAuxiliary({ data, decisions, t }) {
       const entries = list(data.byKind)
@@ -2361,7 +2380,8 @@ window.__ModuleLoader__.load({
         h(Breakdown, { data, t }),
         data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
         data.auto === null && note(t('autoNoStats')),
-        decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary }),
+        decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary, storage: data.auto.storage,
+          history: data.auto.history, incomplete: data.auto.incomplete, truncated: data.auto.truncated }),
         data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto }),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
