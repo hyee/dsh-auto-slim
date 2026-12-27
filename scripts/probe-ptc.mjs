@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
-const READ_TOOLS = ['glob', 'grep', 'read']
+const READ_TOOLS = ['glob', 'grep', 'read', 'slim_auto_read']
 const FEEDBACK_TOOL = 'slim_auto_feedback'
 const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL].sort()
 const CHILD_TEXT = 'PTC_PROBE_CHILD_COMPLETED'

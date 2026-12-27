@@ -29,7 +29,7 @@ const PROGRESS_STAGES = new Set([
   'completed', 'failed', 'cancelled', 'unreconciled',
 ])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
-const READONLY_TOOLS = ['read', 'glob', 'grep']
+const READONLY_TOOLS = ['read', 'glob', 'grep', 'slim_auto_read']
 const FEEDBACK_TOOL = 'slim_auto_feedback'
 const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
 const ASK_USER_TOOL = 'ask_user_question'
@@ -42,7 +42,7 @@ const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
 const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council']
-const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
+const LIBRARIAN_TOOLS = [...ORDINARY_READONLY_TOOLS, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search']
 const ROLE_PROMPT_KEYS = {
   oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },
   designer: { own: ['designerGuide', 'designerTask'], foreign: ['oracleGuide', 'oracleTask'] },
@@ -498,8 +498,7 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(!leaked, `${label}: child carries the parent private message`)
       if (readOnly) expect(tools.length > 0 && forbiddenTools.length === 0, `${label}: read-only tools ${JSON.stringify(tools)}`)
       if (forbidDelegation) {
-        expect(tools.length > 0 && tools.some(name => name !== FEEDBACK_TOOL && !READONLY_TOOLS.includes(name)),
-          `${label}: writable role tools ${JSON.stringify(tools)}`)
+        expect(forbiddenTools.length > 0, `${label}: writable role tools ${JSON.stringify(tools)}`)
         expect(recursiveDelegationTools.length === 0, `${label}: recursive delegation tools ${JSON.stringify(recursiveDelegationTools)}`)
       }
       if (readOnly || forbidDelegation || allowedTools !== undefined) {
@@ -2544,7 +2543,7 @@ export async function probeSpawn(ctx, hostRequire) {
     },
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
-      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible slim_auto_feedback feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch and feedback (no write, command or delegation tools). The root does not expose slim_auto_feedback.',
+      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible slim_auto_feedback feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets those same read and feedback tools plus host-present web_search/web_fetch/exa_search/exa_fetch/platform_search (no write, command or delegation tools). The root does not expose slim_auto_feedback.',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
       'The orchestrator assertion executes the mounted `slim_auto_orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
       'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',

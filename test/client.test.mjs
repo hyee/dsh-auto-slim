@@ -398,7 +398,7 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   const name = 'Enable slim_auto_read'
   const numericLabels = [
     ['Max requests per call', '每次调用最多请求数'],
-    ['Max read lines per call', '单次最多读取行数'],
+    ['Max lines per read request', '每项读取请求最多行数'],
     ['Max output bytes per call', '单次输出上限（字节）'],
   ]
   const checkLabels = [
@@ -435,7 +435,7 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.equal(requests.value, 4)
   assert.deepEqual([requests.type, requests.min, requests.max, requests.step], ['number', 1, 8, 1])
   assert.match(requests['aria-description'], /1–8.*default 4/i)
-  const lines = host.find('input', 'Max read lines per call')
+  const lines = host.find('input', 'Max lines per read request')
   assert.equal(lines.value, 80)
   assert.deepEqual([lines.type, lines.min, lines.max, lines.step], ['number', 1, 500, 1])
   assert.match(lines['aria-description'], /1–500.*default 80/i)
@@ -553,7 +553,7 @@ test('slim_auto_read budgets, alignment and spill update the draft and save expe
   assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxRequests'], value: 6 }], revision: 0 })
   host.render('en')
 
-  host.change('Max read lines per call', '120')
+  host.change('Max lines per read request', '120')
   assert.equal(page().config.slimAutoReadMaxReadLines, 120)
   await host.click('Save changes')
   assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxReadLines'], value: 120 }], revision: 1 })
@@ -583,7 +583,7 @@ test('slim_auto_read budgets, alignment and spill update the draft and save expe
   assert.equal(host.snapshot.value.slimAutoReadAlignReadLimit, false)
   assert.equal(host.snapshot.value.slimAutoReadSpill, true)
   assert.equal(host.find('input', 'Max requests per call').value, 6)
-  assert.equal(host.find('input', 'Max read lines per call').value, 120)
+  assert.equal(host.find('input', 'Max lines per read request').value, 120)
   assert.equal(host.find('input', 'Max output bytes per call').value, 16384)
   assert.equal(host.find('input', 'Align host readLimit').checked, false)
   assert.equal(host.find('input', 'Save complete result to spill').checked, true)
@@ -595,7 +595,7 @@ test('slim_auto_read numeric controls reject empty and out-of-range values until
   const save = () => host.find('button', 'Save changes')
   for (const [label, valid, stored, invalidValues, reason] of [
     ['Max requests per call', ['1', '8'], '4', ['', '0', '9', '2.5', 'abc'], 'slimAutoReadRequestsError'],
-    ['Max read lines per call', ['1', '500'], '80', ['', '0', '501', '3.5'], 'slimAutoReadReadLinesError'],
+    ['Max lines per read request', ['1', '500'], '80', ['', '0', '501', '3.5'], 'slimAutoReadReadLinesError'],
     ['Max output bytes per call', ['1024', '65536'], '8192', ['', '0', '1023', '65537', '1024.5'], 'slimAutoReadOutputBytesError'],
   ]) {
     for (const value of invalidValues) {
@@ -614,6 +614,29 @@ test('slim_auto_read numeric controls reject empty and out-of-range values until
     assert.equal(save().disabled, true, `${label} restored to stored default`)
   }
   assert.equal(host.writes.length, 0)
+})
+
+test('switching slim_auto_read or the master off restores invalid budget drafts without losing valid edits', async t => {
+  for (const [label, field] of [['Enable slim_auto_read', 'slimAutoRead'], ['Enable delegation', 'enabled']]) {
+    const host = fixture(t, configWithSlimRead({ slimAutoReadMaxRequests: 6 }))
+    host.render('en')
+    host.change('Max requests per call', '9')
+    host.change('Max lines per read request', '120')
+    assert.equal(host.find('button', 'Save changes').disabled, true)
+
+    host.click(label)
+    host.render('en')
+    const requests = host.find('input', 'Max requests per call')
+    assert.equal(requests.disabled, true)
+    assert.equal(requests.value, 6)
+    assert.equal(host.find('input', 'Max lines per read request').value, 120)
+    await host.click('Save changes')
+    assert.deepEqual(host.writes, [{ ops: [
+      { op: 'set', path: [field], value: false },
+      { op: 'set', path: ['slimAutoReadMaxReadLines'], value: 120 },
+    ], revision: 0 }])
+    assert.equal(host.snapshot.value.slimAutoReadMaxRequests, 6)
+  }
 })
 
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {

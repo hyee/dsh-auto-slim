@@ -559,6 +559,57 @@ test('reserved per-request budgets keep every request present and preserve trunc
   assert.deepEqual(result.summary, { requestCount: 4, errorCount: 1, unverifiedCount: 0, partial: true, complete: false })
 })
 
+test('a tight request budget keeps every section and error code before diagnostic detail, including with spill', async () => {
+  const limit = 1024
+  const locator = 'spill://s/many-diagnostics.txt'
+  const longText = '很长🙂'.repeat(300)
+  for (const requestCount of [4, 8]) {
+    const spill = requestCount === 8
+    const errors = Array.from({ length: requestCount }, (_, index) => index === requestCount - 1
+      ? fail('FS_NOT_FOUND', 'FsError', 'Missing file')
+      : fail(`FS_READ_FAILED_${index + 1}`, 'FsError', longText))
+    const fixture = createFixture(input => resultMap(input, errors), {
+      getOptions: () => ({ maxRequests: requestCount, maxOutputBytes: limit, spill }),
+      getSpillStore: () => ({ saveText: () => ({ locator, retrievalHint: `Read ${locator} ${longText}` }) }),
+    })
+    fixture.agent.session = { header: { id: 'session-batch' } }
+    const requests = errors.map((_, index) => ({ mode: 'read', path: spill ? `file-${index + 1}-${'汉'.repeat(70)}.txt` : `${index + 1}.txt` }))
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result, limit)
+    const sections = output.split('\n\n')
+    assert.match(sections[0], /^slim_auto_read partial results/)
+    for (const [index, error] of errors.entries()) {
+      assert.ok(sections[index + 1]?.startsWith(`[${index + 1}/${requestCount}] read`))
+      assert.ok(sections[index + 1].includes(error.error.info.code))
+    }
+    assert.equal(output.includes(locator), spill)
+  }
+})
+
+test('compact output keeps a short verified section that still fits, with or without spill', async () => {
+  const rows = [{ number: 1, text: 'short result 八🙂' }]
+  const short = readEnvelope('C:/work/short.txt', rows, { totalLines: 1 })
+  const longRows = Array.from({ length: 40 }, (_, i) => ({ number: i + 1, text: '长行🙂'.repeat(12) }))
+  const locator = 'spill://s/mixed-reads.txt'
+  for (const spill of [true, false]) {
+    const siblings = spill ? [ok(readEnvelope('C:/work/long.txt', longRows), readValue('C:/work/long.txt', longRows))]
+      : Array.from({ length: 3 }, () => fail('FS_READ_FAILED', 'FsError', '错误'.repeat(300)))
+    const fixture = createFixture(input => resultMap(input, [
+      ok(short, readValue('C:/work/short.txt', rows, { totalLines: 1 })), ...siblings,
+    ]), {
+      getOptions: () => ({ maxOutputBytes: 1024, spill }),
+      getSpillStore: () => ({ saveText: () => ({ locator, retrievalHint: `Read ${locator} ${'提示'.repeat(100)}` }) }),
+    })
+    fixture.agent.session = { header: { id: 'session-batch' } }
+    const output = fixture.output(await fixture.tool.execute({ requests: [
+      { mode: 'read', path: 'short.txt' }, ...siblings.map((_, i) => ({ mode: 'read', path: `long-${i}.txt` })),
+    ] }, fixture.exec()), 1024)
+    assert.ok(output.includes(short), `spill=${spill}`)
+    assert.ok(output.includes(`[2/${1 + siblings.length}] read`))
+    assert.equal(output.includes(locator), spill)
+  }
+})
+
 test('a single overlong line is omitted rather than clipped and the first omitted offset is not skipped', async () => {
   const longLine = `XLONG_START${'x'.repeat(10000)}XLONG_END`
   const singleRows = [{ number: 1, text: longLine }]
@@ -990,6 +1041,47 @@ test('verified short read and search results stay complete with the exact struct
   assert.equal(summarySchema.required, true)
   assert.deepEqual(Object.keys(summarySchema.properties), ['requestCount', 'errorCount', 'unverifiedCount', 'partial', 'complete'])
   assert.ok(Object.values(summarySchema.properties).every(property => property.required === true))
+})
+
+test('verified native byte caps are partial without triggering spill; a requested range stays complete', async () => {
+  const path = 'C:/work/a.txt'
+  const firstLine = { number: 1, text: 'alpha line' }
+  const cases = [
+    { limit: 2, rows: [firstLine], capped: true },
+    { limit: 2, rows: [], capped: true },
+    { limit: 1, rows: [firstLine], capped: false },
+  ]
+  let saves = 0
+  const fixture = createFixture((input, index) => {
+    const { rows, capped } = cases[index]
+    const options = { totalLines: 2, capped }
+    return resultMap(input, [ok(readEnvelope(path, rows, options), readValue(path, rows, options))])
+  }, {
+    getOptions: () => ({ spill: true }),
+    getSpillStore: () => ({ saveText() { saves += 1 } }),
+  })
+  fixture.agent.session = { header: { id: 'session-read-cap' } }
+
+  for (const { limit, rows, capped } of cases) {
+    const result = await fixture.tool.execute({ requests: [{ mode: 'read', path, limit }] }, fixture.exec())
+    const output = fixture.output(result)
+    assert.ok(output.includes(readEnvelope(path, rows, { totalLines: 2, capped })))
+    assert.match(output, capped ? /^slim_auto_read partial results/ : /^slim_auto_read results/)
+    assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: capped, complete: !capped })
+  }
+  assert.equal(saves, 0)
+})
+
+test('a verified zero-row native cap stays verified when the inline envelope cannot fit', async () => {
+  const path = `C:/work/${'路径/'.repeat(180)}file.txt`
+  const options = { totalLines: 2, capped: true }
+  const fixture = createFixture(input => resultMap(input, [ok(readEnvelope(path, [], options), readValue(path, [], options))]), {
+    getOptions: () => ({ maxOutputBytes: 1024 }),
+  })
+  const result = await fixture.tool.execute({ requests: [{ mode: 'read', path: 'file.txt' }] }, fixture.exec())
+  const output = fixture.output(result, 1024)
+  assert.match(output, /native read output was omitted to fit the output budget/)
+  assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
 })
 
 test('short unverified read stays partial with one explicit bounded warning and no canonical reconstruction', async () => {

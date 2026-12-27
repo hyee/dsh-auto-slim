@@ -178,16 +178,16 @@ window.__ModuleLoader__.load({
       helpSlimAutoReadOff: ['请先启用 slim_auto_read，再调整预算、对齐和 spill。', 'Enable slim_auto_read first to adjust budgets, alignment and spill.'],
       slimAutoReadMaxRequests: ['每次调用最多请求数', 'Max requests per call'],
       helpSlimAutoReadMaxRequests: ['每次 slim_auto_read 调用最多合并的读取或检索请求数，整数 1–8，默认 4。', 'Maximum read or search requests combined into one slim_auto_read call. Whole number 1–8, default 4.'],
-      slimAutoReadMaxReadLines: ['单次最多读取行数', 'Max read lines per call'],
-      helpSlimAutoReadMaxReadLines: ['单次 slim_auto_read 最多读取的行数，整数 1–500，默认 80。', 'Maximum lines read in one slim_auto_read call. Whole number 1–500, default 80.'],
+      slimAutoReadMaxReadLines: ['每项读取请求最多行数', 'Max lines per read request'],
+      helpSlimAutoReadMaxReadLines: ['slim_auto_read 中每项 read 请求的行数上限，整数 1–500，默认 80。', 'Line limit for each read request within slim_auto_read. Whole number 1–500, default 80.'],
       slimAutoReadMaxOutputBytes: ['单次输出上限（字节）', 'Max output bytes per call'],
       helpSlimAutoReadMaxOutputBytes: ['单次 slim_auto_read 返回内容的字节上限，整数 1024–65536，默认 8192；超出时按截断与 spill 设置处理。', 'Byte limit for one slim_auto_read result. Whole number 1024–65536, default 8192; excess output follows truncation and spill settings.'],
       slimAutoReadAlignReadLimit: ['对齐宿主 readLimit', 'Align host readLimit'],
-      helpSlimAutoReadAlignReadLimit: ['默认开启。把批量读取上限收紧到宿主 read 工具的 readLimit 以内，避免单次读取超过宿主限制。', 'On by default. Clamps batch read limits to the host read tool’s readLimit so one call cannot exceed host limits.'],
+      helpSlimAutoReadAlignReadLimit: ['默认开启。能识别宿主 read 工具的 readLimit 时，逐项收紧读取请求和补读窗口的行数；否则由宿主校验请求行数。', 'On by default. When the host read tool’s readLimit is discoverable, clamps each read request and supplemental context window to that limit. Otherwise the host validates the requested limit.'],
       slimAutoReadSpill: ['保存完整结果到 spill', 'Save complete result to spill'],
       helpSlimAutoReadSpill: ['默认关闭。仅当结果被截断且宿主提供 spillStore 时，把完整结果另存并返回引用；保存失败时退回内联的部分结果。', 'Off by default. Only when output is truncated and the host provides spillStore, saves the complete result and returns a reference; failures degrade to the inline partial result.'],
       slimAutoReadRequestsError: ['每次调用请求数须为 1 至 8 之间的整数。', 'Requests per call must be a whole number from 1 to 8.'],
-      slimAutoReadReadLinesError: ['单次读取行数须为 1 至 500 之间的整数。', 'Read lines per call must be a whole number from 1 to 500.'],
+      slimAutoReadReadLinesError: ['每项读取请求的行数须为 1 至 500 之间的整数。', 'Lines per read request must be a whole number from 1 to 500.'],
       slimAutoReadOutputBytesError: ['单次输出上限须为 1024 至 65536 之间的整数。', 'Max output bytes per call must be a whole number from 1024 to 65536.'],
       automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
       taskCard: ['跨轮任务便签', 'Cross-turn task card'],
@@ -815,6 +815,13 @@ window.__ModuleLoader__.load({
       if (!effortModes.includes(effort) && !levels(model).some(e => e.id === effort)) return 'unsupported'
       return null
     }
+    const slimReadBudgets = [
+      ['slimAutoReadMaxRequests', 1, 8, 'slimAutoReadRequestsError'],
+      ['slimAutoReadMaxReadLines', 1, 500, 'slimAutoReadReadLinesError'],
+      ['slimAutoReadMaxOutputBytes', 1024, 65536, 'slimAutoReadOutputBytesError'],
+    ]
+    const invalidSlimReadBudgets = config => slimReadBudgets.filter(([field, min, max]) =>
+      !Number.isInteger(config[field]) || config[field] < min || config[field] > max)
     function errors(config, catalog) {
       const issues = []
       const { auto, mainEffort, council } = config
@@ -824,14 +831,8 @@ window.__ModuleLoader__.load({
       if (!Number.isInteger(auto.timeoutMs) || auto.timeoutMs < 100 || auto.timeoutMs > 60000) {
         issues.push({ role: 'automation', reason: 'timeoutError' })
       }
-      if (!Number.isInteger(config.slimAutoReadMaxRequests) || config.slimAutoReadMaxRequests < 1 || config.slimAutoReadMaxRequests > 8) {
-        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadRequestsError' })
-      }
-      if (!Number.isInteger(config.slimAutoReadMaxReadLines) || config.slimAutoReadMaxReadLines < 1 || config.slimAutoReadMaxReadLines > 500) {
-        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadReadLinesError' })
-      }
-      if (!Number.isInteger(config.slimAutoReadMaxOutputBytes) || config.slimAutoReadMaxOutputBytes < 1024 || config.slimAutoReadMaxOutputBytes > 65536) {
-        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadOutputBytesError' })
+      for (const [, , , reason] of invalidSlimReadBudgets(config)) {
+        issues.push({ role: 'slimAutoRead', reason })
       }
       if (!Number.isInteger(council.admissionWaitMs) || council.admissionWaitMs < 1 || council.admissionWaitMs > maxAdmissionWaitMs) {
         issues.push({ role: 'council', reason: 'admissionWaitError' })
@@ -1006,7 +1007,12 @@ window.__ModuleLoader__.load({
         if (view.epoch !== epoch || saving || !snapshot.writable || snapshot.conflict || disposed) return
         const original = base ?? view.config
         const current = draft ?? original
-        const next = updateDraft(original, current, dirtyFields, changesFor(current))
+        let next = updateDraft(original, current, dirtyFields, changesFor(current))
+        if (current.enabled && current.slimAutoRead && (!next.value.enabled || !next.value.slimAutoRead)) {
+          const restore = invalidSlimReadBudgets(next.value)
+            .filter(([field]) => next.dirty.has(field)).map(([field]) => [[field], original[field]])
+          if (restore.length) next = updateDraft(original, next.value, next.dirty, restore)
+        }
         notice = undefined
         if (next.dirty.size) {
           base = original

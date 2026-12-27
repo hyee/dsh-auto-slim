@@ -222,10 +222,10 @@ function createRegistrySpy() {
   }
 }
 
-function settledActivation(childId, text, stopReason = 'completed') {
+function settledActivation(childId, text, stopReason = 'completed', diagnostic) {
   return {
     childId,
-    result: Promise.resolve({ output: [{ type: 'text', text }], stopReason }),
+    result: Promise.resolve({ output: [{ type: 'text', text }], stopReason, diagnostic }),
     async dispose() {},
   }
 }
@@ -763,7 +763,7 @@ test('a seat failure retries once and a later success completes the seat', async
         const key = spec.prompt[0].text.includes('Council seat alpha') ? 'alpha' : 'beta'
         attempts.set(key, (attempts.get(key) ?? 0) + 1)
         if (key === 'alpha' && attempts.get(key) === 1) {
-          return settledActivation(spec.childId, 'failed first try', 'error')
+          return settledActivation(spec.childId, 'failed first try', 'error', 'Subagent failure (code: RATE_LIMIT; HTTP status: 429)')
         }
         return settledActivation(spec.childId, key === 'alpha' ? 'ALPHA RETRY' : 'BETA DONE')
       },
@@ -779,6 +779,14 @@ test('a seat failure retries once and a later success completes the seat', async
   assert.equal(result.seats[0].attempts, 2)
   assert.equal(result.seats[1].attempts, 1)
   assert.equal(env.host.starts.length, 3)
+  const alphaStarts = env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha'))
+  assert.deepEqual(alphaStarts.map(spec => spec.label), ['council-alpha', 'council-alpha (retry)'])
+  const [first, second] = result.seats[0].attemptHistory
+  assert.deepEqual([first.status, first.started, first.verifiedTerminal, first.code], ['failed', true, true, 'CHILD_ERROR'])
+  assert.equal(first.message, 'child ended with stopReason "error"; Subagent failure (code: RATE_LIMIT; HTTP status: 429)')
+  assert.deepEqual([second.status, second.started, second.verifiedTerminal], ['completed', true, true])
+  assert.deepEqual([first.childId, second.childId], alphaStarts.map(spec => spec.childId))
+  assert.notEqual(first.childId, second.childId)
   assert.equal(env.registry.calls.claim.length, 3)
   assert.equal(env.registry.calls.finish.filter(entry => entry.status === 'failed').length, 1)
   assert.equal(env.registry.calls.finish.filter(entry => entry.status === 'completed').length, 2)
@@ -798,7 +806,7 @@ test('a seat is retried at most once and its failure state is carried into ready
       start(spec) {
         if (spec.prompt[0].text.includes('Council seat alpha')) {
           alphaStarts.push(spec.childId)
-          return settledActivation(spec.childId, 'still failing', 'error')
+          return settledActivation(spec.childId, 'still failing', 'error', 'Subagent failure (code: RATE_LIMIT; HTTP status: 429)\nraw provider response')
         }
         return settledActivation(spec.childId, 'BETA OK')
       },
@@ -815,6 +823,7 @@ test('a seat is retried at most once and its failure state is carried into ready
   assert.equal(alpha.stopReason, 'error')
   assert.equal(alpha.childId, alphaStarts[1])
   assert.equal(alpha.code, 'CHILD_ERROR')
+  assert.equal(alpha.message, 'child ended with stopReason "error"')
   assert.equal(alpha.verifiedTerminal, true)
   assert.equal(result.seats.find(entry => entry.id === 'beta').verifiedTerminal, true)
   assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length, 2)
@@ -893,6 +902,7 @@ test('a blank seat completion is an explicit failure that retries once', async (
       host: {
         start(spec) {
           if (spec.prompt[0].text.includes('Council seat alpha')) {
+            assert.match(spec.prompt[0].text, /non-empty visible final answer/)
             alphaCalls += 1
             return settledActivation(spec.childId, retryRecovers && alphaCalls === 2 ? 'ALPHA REAL' : '   ')
           }

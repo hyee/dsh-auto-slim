@@ -16,7 +16,8 @@ const GUARD_MODEL = 'council-guard-check-model'
 const CREATE_TIMEOUT_MS = 15_000
 const RUN_TIMEOUT_MS = 20_000
 const DISPOSE_TIMEOUT_MS = 5_000
-const READ_ONLY_TOOLS = new Set(['read', 'glob', 'grep'])
+const READ_WRAPPER = 'slim_auto_read'
+const READ_ONLY_TOOLS = Object.freeze(['glob', 'grep', 'read', READ_WRAPPER])
 const COUNCIL_LABEL_PATTERN = /(?:^|[\s:/_-])(?:council|councillor|synthesizer)(?:$|[\s:/_-])/i
 const SYNTH_LABEL_PATTERN = /synthesi[sz]er|synthesis/i
 const QUESTION = 'What is 2 + 2? Return the answer and a one-line reason.'
@@ -29,7 +30,6 @@ const INDEPENDENT_SEATS = [
   'INDEPENDENT_ALPHA_OPINION',
   'INDEPENDENT_BETA_OPINION',
 ]
-const SYNTH_TOOLS = Object.freeze(['glob', 'grep', 'read'])
 const SYNTH_FIXTURE_FILENAME = 'council-synthesis-read-fixture-i6.txt'
 const SYNTH_FIXTURE_TOKEN = 'COUNCIL_SYNTH_READ_FIXTURE_TOKEN_I6'
 const SYNTH_FIXTURE_FACT = '2 + 2 = 4'
@@ -289,9 +289,13 @@ export async function probeCouncil(ctx, hostRequire) {
     const tracker = typeof getUsageTracker === 'function' ? getUsageTracker(entry.fiber?.ctx) : undefined
     expect(tracker !== undefined && typeof tracker.report === 'function', 'usage tracker is unavailable')
     if (entry === undefined || store === undefined || tracker === undefined) throw new Error('plugin config store or usage tracker is unavailable')
-    initialConfig = store.current()
+    initialConfig = structuredClone(entry.options.config)
     const pluginFiber = entry.fiber
     const pluginUid = pluginFiber.uid
+    if (store.current().slimAutoRead !== true) {
+      configChanged = true
+      await entry.update({ config: { ...entry.options.config, slimAutoRead: true } })
+    }
 
     parentSessionId = `council-probe-parent-${randomUUID()}`
     parentHandle = await withTimeout(agents.create({
@@ -311,23 +315,37 @@ export async function probeCouncil(ctx, hostRequire) {
     toolAvailable = councilTool !== undefined && typeof parentTools?.execute === 'function'
     expect(toolAvailable, `${TOOL_NAME} tool is not mounted on the parent tools root`)
 
-    const hostSynthSchemas = new Map()
-    for (const name of SYNTH_TOOLS) {
+    const readOnlySchemas = new Map()
+    for (const name of READ_ONLY_TOOLS) {
+      const source = name === READ_WRAPPER ? 'plugin' : 'host'
       let definition
       try {
-        definition = parentTools?.get(name, parent) ?? parentTools?.get(name)
+        definition = name === READ_WRAPPER
+          ? pluginFiber.ctx.tools.get(name)
+          : parentTools?.get(name, parent) ?? parentTools?.get(name)
       } catch (error) {
-        failures.push(`host ${name} tool lookup: ${errorMessage(error)}`)
+        failures.push(`${source} ${name} tool lookup: ${errorMessage(error)}`)
       }
       if (definition === undefined) {
-        failures.push(`host tool ${name} is not registered on the parent tools root`)
+        failures.push(`${source} tool ${name} is not registered on the native tools root`)
         continue
       }
-      hostSynthSchemas.set(name, {
+      readOnlySchemas.set(name, {
         name: definition.name,
         description: definition.description,
         parameters: definition.parameters,
       })
+    }
+    const checkReadOnlySurface = (label, call) => {
+      const actor = `${label}: ${call.kind} ${call.sessionId}`
+      expect(isDeepStrictEqual([...call.tools].sort(), READ_ONLY_TOOLS),
+        `${actor} tools ${JSON.stringify(call.tools)} are not exactly ${JSON.stringify(READ_ONLY_TOOLS)}`)
+      for (const name of READ_ONLY_TOOLS) {
+        const offered = call.toolSchemas.find(schema => schema.name === name)
+        const registered = readOnlySchemas.get(name)
+        expect(registered !== undefined && isDeepStrictEqual(offered, registered),
+          `${actor} ${name} schema does not match the actual ${name === READ_WRAPPER ? 'plugin' : 'host'} tool definition`)
+      }
     }
 
     const bucketFields = ['calls', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'totalTokens', 'reasoningTokens']
@@ -462,6 +480,7 @@ export async function probeCouncil(ctx, hostRequire) {
       const before = calls.length
       const current = store.current()
       const seats = current.council?.seats ?? {}
+      configChanged = true
       await entry.update({
         config: {
           ...current,
@@ -495,7 +514,6 @@ export async function probeCouncil(ctx, hostRequire) {
       expect(snapshot.council?.seats?.alpha?.enabled === true && snapshot.council?.seats?.beta?.enabled === true
         && snapshot.council?.seats?.gamma?.enabled === false && snapshot.council?.seats?.delta?.enabled === false
         && snapshot.council?.seats?.epsilon?.enabled === false, 'store council seats are not alpha/beta only')
-      configChanged = true
     }
     const runCouncil = async (label, expectedStatus, useMain) => {
       adapterState.mode = useMain ? 'main' : 'independent'
@@ -543,21 +561,9 @@ export async function probeCouncil(ctx, hostRequire) {
       const status = value?.status ?? value?.report?.status ?? value?.result?.status
       expect(status === expectedStatus, `${label}: status ${JSON.stringify(status)}, expected ${expectedStatus}`)
       if (Array.isArray(value?.failures)) expect(value.failures.length === 0, `${label}: council reported ${value.failures.length} failure(s)`)
+      for (const call of [...seatCalls, ...synthCalls]) checkReadOnlySurface(label, call)
       for (const call of seatCalls) {
-        expect(call.tools.length > 0, `${label}: seat ${call.sessionId} has no tools`)
-        expect(call.tools.every(tool => READ_ONLY_TOOLS.has(tool)), `${label}: seat ${call.sessionId} tools ${JSON.stringify(call.tools)} are not read/glob/grep`)
         expect(call.seesPeerOpinion === false, `${label}: seat ${call.sessionId} request observed a peer seat's original opinion`)
-      }
-      for (const call of synthCalls) {
-        const sortedTools = [...call.tools].sort()
-        expect(sortedTools.length === SYNTH_TOOLS.length && sortedTools.every((tool, index) => tool === SYNTH_TOOLS[index]),
-          `${label}: synth ${call.sessionId} tools ${JSON.stringify(call.tools)} are not exactly the sorted set ${JSON.stringify(SYNTH_TOOLS)}`)
-        for (const name of SYNTH_TOOLS) {
-          const offered = Array.isArray(call.toolSchemas) ? call.toolSchemas.find(schema => schema?.name === name) : undefined
-          const actualHost = hostSynthSchemas.get(name)
-          expect(offered !== undefined && actualHost !== undefined && isDeepStrictEqual(offered, actualHost),
-            `${label}: synth ${call.sessionId} ${name} schema does not match the actual host tool definition`)
-        }
       }
       let instructions
       if (useMain) {
@@ -796,8 +802,8 @@ export async function probeCouncil(ctx, hostRequire) {
       expectRoutes(streams, 'main-effort turn stream routes')
       expect(seatCalls.length === 2 && synthCalls.length === 0 && childCalls.length === 2,
         `main-effort turn: child calls seats=${seatCalls.length}, synth=${synthCalls.length}, total=${childCalls.length}`)
-      expect(seatCalls.every(call => call.tools.every(tool => READ_ONLY_TOOLS.has(tool)) && call.seesPeerOpinion === false),
-        'main-effort turn: a seat observed a peer opinion or gained a tool outside read/glob/grep')
+      for (const call of seatCalls) checkReadOnlySurface('main-effort turn', call)
+      expect(seatCalls.every(call => call.seesPeerOpinion === false), 'main-effort turn: a seat observed a peer opinion')
       const parentEvents = turnParent.session.snapshotEvents()
       const sessionHeaderRoutes = parentEvents.filter(event => event.type === 'request/header')
         .map(event => projectRoute(event.data?.header?.config))
@@ -878,7 +884,10 @@ export async function probeCouncil(ctx, hostRequire) {
   } finally {
     allowMainTurnParent = false
     if (configChanged && entry !== undefined) {
-      try { await entry.update({ config: structuredClone(initialConfig) }) } catch (error) { failures.push(`probe-council config restore: ${errorMessage(error)}`) }
+      try {
+        await entry.update({ config: structuredClone(initialConfig) })
+        expect(isDeepStrictEqual(entry.options.config, initialConfig), 'probe-council did not restore the original raw config')
+      } catch (error) { failures.push(`probe-council config restore: ${errorMessage(error)}`) }
     }
     if (parentHandle !== undefined) {
       try { await withTimeout(parentHandle.dispose(), DISPOSE_TIMEOUT_MS, 'parent dispose') } catch (error) { failures.push(`probe-council parent dispose: ${errorMessage(error)}`) }
@@ -906,7 +915,7 @@ export async function probeCouncil(ctx, hostRequire) {
       token: SYNTH_FIXTURE_TOKEN,
       fact: SYNTH_FIXTURE_FACT,
       finding: SYNTH_FIXTURE_FINDING,
-      expectedSynthTools: [...SYNTH_TOOLS],
+      expectedSynthTools: [...READ_ONLY_TOOLS],
     },
     guard: {
       blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0),
@@ -918,7 +927,7 @@ export async function probeCouncil(ctx, hostRequire) {
     },
     notes: [
       'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_auto_council tool call.',
-      'The independent synthesis actor exposes exactly the host glob, grep and read tools on every request (checked as a sorted set against host definitions, including their actual schemas): it uses glob to locate one real fixture, grep to find its cited line, then read to load its content; each subsequent request must observe the earlier real result, and only a final request that has seen the path, grep line, token and finding may return the synthesis; the finding refutes the seats\' 2 + 2 = 5 claim.',
+      'Seats and the independent synthesis actor expose exactly the host glob, grep and read tools and the plugin slim_auto_read wrapper, checked against the registered schemas. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats\' 2 + 2 = 5 claim.',
       'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
       'The main-effort turn uses a separate parent session and asserts request/header, llm/stream and adapter routes: original low, council mainEffort high for the next main request, then the restored original low; it also requires no independent synthesis call.',
       'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort turn uses a separate parent and does not alter those reports.',

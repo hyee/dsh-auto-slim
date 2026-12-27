@@ -4917,6 +4917,32 @@ test('PTC librarian and zero-tool roles resolve bindings including slim_auto_rea
   )
 })
 
+test('a synthetic Native child root hides slim_auto_read after withdrawal without hiding read', () => {
+  const name = SLIM_AUTO_READ_TOOL_NAME
+  const owned = { name }
+  const projected = { name, origin: owned }
+  const read = { name: 'read' }
+  let currentOwned = owned
+  const h = createHarness({
+    lookup: () => childRecord('root-1', 'explorer'),
+    getSlimAutoReadTool: () => currentOwned,
+  })
+  const { agent, state } = h.addAgent({
+    parentId: 'root-1', ptc: true, hostTools: ['read', name],
+    hostDefinitions: { read, [name]: projected },
+  })
+  h.emit('agent/created', { agent })
+  const root = state.liveRoot
+  assert.equal(root.get(name, agent), projected)
+  assert.ok(root.getAll(agent).includes(projected))
+
+  currentOwned = undefined
+  assert.equal(root.get(name, agent), undefined)
+  assert.equal(root.get('read', agent), read)
+  assert.deepEqual(root.getAll(agent).map(tool => tool.name), ['read', REPORT_TO_PARENT_TOOL_NAME])
+  h.dispose()
+})
+
 test('PTC council children expose only exact host-resolved read/grep/glob bindings across official and wrapper roots; missing names omit and collisions fail closed', () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })

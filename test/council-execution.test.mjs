@@ -208,10 +208,10 @@ function createRegistrySpy() {
   }
 }
 
-function settledActivation(childId, text, stopReason = 'completed') {
+function settledActivation(childId, text, stopReason = 'completed', diagnostic) {
   return {
     childId,
-    result: Promise.resolve({ output: [{ type: 'text', text }], stopReason }),
+    result: Promise.resolve({ output: [{ type: 'text', text }], stopReason, diagnostic }),
     async dispose() {},
   }
 }
@@ -559,6 +559,7 @@ test('admission wait is bounded: an occupied tree yields explicit start failures
 
   assert.equal(result.status, 'failed')
   assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
+  assert.match(result.message, /seat attempts \(initial or retry\).*council\.admissionWaitMs.*启动失败：容量等待超时/)
   assert.ok(elapsed >= 15, `admission wait returned before the configured bound: ${elapsed}ms`)
   assert.ok(elapsed < 2000, `admission wait was not bounded: ${elapsed}ms`)
   assert.deepEqual(result.seats.map(entry => entry.status), ['failed', 'failed'])
@@ -709,6 +710,8 @@ test('a seat whose retry is never admitted keeps its failed attempt and blocks s
   const beta = result.seats.find(entry => entry.id === 'beta')
   assert.equal(result.status, 'failed')
   assert.equal(result.code, 'COUNCIL_ADMISSION_TIMEOUT')
+  assert.match(result.message, /seat attempts \(initial or retry\) were not admitted/)
+  assert.match(result.message, /no synthesis or ready_for_main was attempted/)
   assert.equal(alpha.status, 'failed')
   assert.equal(alpha.code, 'ADMISSION_TIMEOUT')
   assert.equal(alpha.attempts, 1)
@@ -721,6 +724,7 @@ test('a seat whose retry is never admitted keeps its failed attempt and blocks s
   assert.match(alpha.message, /retry was not dispatched/i)
   assert.match(alpha.message, /容量等待超时/)
   assert.equal(beta.status, 'completed')
+  assert.equal(beta.started, true)
   assert.equal(beta.text, 'BETA OK')
   assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat alpha')).length, 1)
   assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes('Council seat beta')).length, 1)
@@ -1106,7 +1110,7 @@ test('verified aborted seat and synthesizer outcomes record verifiedCancellation
         const text = spec.prompt[0].text
         if (text.includes('Council seat alpha')) {
           alphaChildId = spec.childId
-          return settledActivation(spec.childId, 'ALPHA ABORTED RAW', 'aborted')
+          return settledActivation(spec.childId, 'ALPHA ABORTED RAW', 'aborted', 'The user stopped this subagent.')
         }
         if (text.includes('Council seat beta')) return settledActivation(spec.childId, 'BETA OK')
         if (text.includes('independent Council synthesizer')) {
@@ -1135,7 +1139,7 @@ test('verified aborted seat and synthesizer outcomes record verifiedCancellation
     assert.equal(alpha.stopReason, 'aborted')
     assert.equal(alpha.childId, alphaChildId)
     assert.equal(alpha.code, 'CHILD_ABORTED')
-    assert.equal(alpha.message, 'child ended with stopReason aborted')
+    assert.equal(alpha.message, 'child ended with stopReason aborted; The user stopped this subagent.')
     assert.deepEqual(alpha.attemptHistory.map(entry => ({
       status: entry.status,
       verifiedTerminal: entry.verifiedTerminal,
@@ -1147,7 +1151,7 @@ test('verified aborted seat and synthesizer outcomes record verifiedCancellation
       verifiedTerminal: true,
       stopReason: 'aborted',
       code: 'CHILD_ABORTED',
-      message: 'child ended with stopReason aborted',
+      message: 'child ended with stopReason aborted; The user stopped this subagent.',
     }])
 
     const synthesizer = result.synthesizer
@@ -2786,6 +2790,7 @@ test('onProgress reports early unavailable capacity as failure without inventing
   env.ctx.subagents.capacityOf = () => { throw new Error('capacity probe unavailable') }
   const result = await env.council.execute(env.parent, { question: 'capacity unavailable' })
   assert.equal(result.code, 'COUNCIL_CAPACITY_BLOCKED')
+  assert.match(result.message, /seat attempts \(initial or retry\).*capacity could not be determined/)
   assert.equal(progress.some(event => event.stage === 'waiting'), false)
   const failed = progress.filter(event => event.stage === 'failed')
   assert.deepEqual(failed.map(event => event.role), ['councillor-alpha', 'councillor-beta'])
