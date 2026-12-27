@@ -178,7 +178,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   })
   assert.equal(slot.id, 'auto-slim')
   assert.equal(slot.name, 'settings.section')
-  assert.equal(slot.label(), '专家委派')
+  assert.equal(slot.label(), 'Slim委派')
   assert.equal(menu.options.name, 'conversation.input.model.options')
   assert.equal(menu.options.label, 'Auto Slim')
   assert.equal(pane.options.key, 'auto-slim-effort')
@@ -341,7 +341,7 @@ test('settings put core controls first and keep diagnostics, policies and role d
   const host = fixture(t)
   const root = host.render('en')
   const visible = readingView(root)
-  const order = ['Delegation', 'Active preset', 'Council', 'Advanced tools'].map(text => visible.indexOf(text))
+  const order = ['Slim Delegation', 'Active preset', 'Council', 'Advanced tools'].map(text => visible.indexOf(text))
   assert.ok(order.every(index => index >= 0))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   assert.match(visible, /Balanced · Dynamic Auto · Auto: Local rules/)
@@ -457,9 +457,9 @@ test('reverting one field preserves other pending edits and fully reverting clea
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
-    ['zh', '专家委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守.*均衡.*积极/,
+    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守.*均衡.*积极/,
       [/高推理.*上下文.*低难度/, /高推理.*独立.*并行/, /高推理.*并行/]],
-    ['en', 'Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
+    ['en', 'Slim Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
       /Conservative.*Balanced.*Aggressive/, [/higher-reasoning.*low-difficulty/i, /higher-reasoning.*independent.*parallel/i, /higher-reasoning.*parallel/i]],
   ]) {
     const section = host.render(lang)

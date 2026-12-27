@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **Design document: [DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0-alpha.6` is a **DeepSeek Harness (DSH) `0.3.0-rc.3` to `<0.5.0`** plugin for specialist delegation (**Slim**), explicit council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under MIT license.
+`dsh-auto-slim 0.1.0-alpha.6` is a **DeepSeek Harness (DSH) `0.3.0` to `<0.7.0`** plugin for specialist delegation (**Slim**), explicit council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under MIT license.
 
 ## Purpose and lineage
 
@@ -17,7 +17,7 @@ See [NOTICE](NOTICE) for upstream/derivative attribution (upstream authors do no
 
 ### Install in an isolated profile
 
-- Declared compatible with **DSH `^0.3.0-rc.3 || ^0.4.0-alpha.1`** (`0.3.0-rc.3` through `<0.5.0`). Use a dedicated profile and back up configuration. Do not enable alongside `dsh-opencode-slim`, `oh-my-dsh-slim`, `dsh-auto-effort`, or `dsh-token-usage`, or plugins exposing colliding `orchestrator`, `pipeline`, or `council`/`councillor` tool names; conflicts cause affected entry points to be refused rather than mixed.
+- Declared compatible with **DSH `>=0.3.0 <0.7.0-0`** (`0.3.0` through `<0.7.0`, excluding 0.7 prereleases). Use a dedicated profile and back up configuration. Do not enable alongside `dsh-opencode-slim`, `oh-my-dsh-slim`, `dsh-auto-effort`, or `dsh-token-usage`, or plugins exposing colliding `orchestrator`, `pipeline`, or `council`/`councillor` tool names; conflicts cause affected entry points to be refused rather than mixed.
 - Web/custom profiles use `dsh plugin` (which forwards to pnpm). Desktop-managed `desktop` profiles reject npm CLI plugin commands—use the desktop UI or bundled desktop command. Set `DSH_HOME` to the target environment; if `dsh` is not on `PATH`, use `node <DSH-install>/node_modules/@deepseek-ai/dsh/lib/bin.js`.
 
 ```sh
@@ -33,7 +33,7 @@ The installer recognizes `dsh.bundle` and adds the bundle layer. After install/u
 
 ### Test configured models
 
-In **Settings → Delegation → Advanced tools → Model availability check**, click **Test models**. It tests the configuration shown on the page, including unsaved edits, and reports results for the main model, enabled specialists and configured fallbacks in the active preset, and enabled council routes. Inherited routes use the DSH default model, not the current conversation.
+In **Settings → Slim Delegation → Advanced tools → Model availability check**, click **Test models**. It tests the configuration shown on the page, including unsaved edits, and reports results for the main model, enabled specialists and configured fallbacks in the active preset, and enabled council routes. Inherited routes use the DSH default model, not the current conversation.
 
 The results table has four columns: Check, Model, Response, and Avg. latency. The test verifies model responses and latency only; it no longer displays or probes Auto Level tier selection, and it does not call a judge model. Average latency uses up to two successful model responses for the same configuration and averages successful samples only; with a single successful sample it shows that value and the sample count. Tests may incur provider usage, but send no conversation content, save no settings, and do not count toward session usage. You can cancel the test.
 
@@ -43,10 +43,12 @@ Fixed models can set **temperature (0–2)** or leave it blank for the provider 
 
 | Location | What it does |
 | --- | --- |
-| **Settings → Delegation (专家委派)** | Global defaults: master switch, specialists-first, strategy, main effort & Auto, role schemes and council; trusted read-only MCP, model checks and the legacy preview live in **Advanced tools**. Click **Save changes** to apply to the next relevant operation; sent requests and active meetings are untouched, and revision conflicts refuse to overwrite. Sticky footer offers bilingual hover/focus help. |
+| **Settings → Slim Delegation** | Global defaults: master switch, specialists-first, strategy, main effort & Auto, role schemes and council; trusted read-only MCP, model checks and the legacy preview live in **Advanced tools**. Click **Save changes** to apply to the next relevant operation; sent requests and active meetings are untouched, and revision conflicts refuse to overwrite. Sticky footer offers bilingual hover/focus help. |
 | **Model menu → Auto Slim** | Current session's `enabled` switch and `mainEffort` only; never writes global settings. Enabling sets Dynamic Auto. Persists through `storageDomain` when available, otherwise in process memory. |
 | **Conversation history** | View agent-to-agent messages, delegation tool results, and background settlement notices in the host conversation history. |
 | **Conversation `Tokens` / `Token 用量` tab** | Token overview/groups, council drill-down, Auto Level stats, Auto Token overhead. Loads on open/session change, then manual **Refresh usage** only. |
+
+![Slim Delegation settings](docs/slim_auto_delegation_en.png)
 
 ## Slim: specialist delegation guide
 
@@ -56,7 +58,7 @@ Fresh defaults: master switch on, `specialistsFirst` on, strategy `balanced`; al
 
 **So a fresh install makes zero Auto judge or task-card calls:** main uses local effort rules, ordinary specialists use model-default effort, and council never starts uninvited.
 
-1. Adjust role models or effort modes in Settings → Delegation and save.
+1. Adjust role models or effort modes in Settings → Slim Delegation and save.
 2. Ask naturally, e.g.: “Use `explorer` read-only to trace the session-refresh call chain,” “Have `fixer` handle null tokens in `src/auth/` and add regression tests with exact commands and exit codes,” “Let `designer` fix overlapping mobile buttons,” or “Use `librarian` to find which release added this API and cite official docs.”
 3. Follow agent messages and delegation results in conversation history. To inspect consumption, open the Tokens tab and click **Refresh usage**.
 
@@ -263,4 +265,4 @@ DSH_HOST_ROOT=F:/dsh npm run check:release
 - **Observer's tools are narrower than its label:** no `read_image` or attachment forwarding; visual inputs must be reachable through allowed read-only/MCP tools.
 - **No hard task timeout**, **cross-turn Auto context only in main sessions**, in-memory locks/progress/receipts/cards. Live Auto detail is memory-only; persisted history keeps only per-source/level decision aggregates for at most 1,024 sessions (count, integer latency sum, last decision time), evicting the oldest last actual decision and never converting the old detailed domain; an abrupt exit may lose the unflushed tail, and missing or unknown coverage markers are not complete history or zero. Scope/lease coordination is not an OS sandbox.
 - **P2 pending, not current features:** explicit cross-instance HMR ownership handoff, and distinguishing a terminal whole-review result from a closing reply. After reload, check by exact ID; the plugin does not take over old tasks automatically.
-- **Usage reflects reported data only**, and headline totals exclude Auto overhead. Exact **DSH `0.3.0-rc.4`** target with **single-process** coordination; host permissions and sandboxes are the final boundary.
+- **Usage reflects reported data only**, and headline totals exclude Auto overhead. Declared compatible with **DSH `0.3.0` through `<0.7.0`** with **single-process** coordination; host permissions and sandboxes are the final boundary.

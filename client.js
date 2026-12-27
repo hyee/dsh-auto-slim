@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const maxAdmissionWaitMs = 2147483647
     const councilWaitMinutes = 99999
     const labels = {
-      nav: ['专家委派', 'Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
+      nav: ['Slim委派', 'Slim Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
       conservative: ['保守', 'Conservative'], balanced: ['均衡', 'Balanced'], aggressive: ['积极', 'Aggressive'],
       helpEnabled: ['关闭后不再发起插件委派、议会或主模型自动调档，不中断已开始的任务。当前会话可单独覆盖。', 'Off stops new delegations, councils and Auto adjustments, not ongoing work. Override per session.'],
@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
       temperatureHelp: ['留空使用供应商默认值。模型是否接受温度取决于供应商，可用下方模型测试确认。', 'Leave blank for the provider default. Use the model test to check whether the provider accepts this temperature.'],
       temperatureError: ['温度须介于 0 和 2 之间。', 'Temperature must be between 0 and 2.'],
       requestProxy: ['代理', 'Proxy'], proxyHost: ['跟随宿主', 'Managed by the host'],
-      proxyHostHelp: ['DSH 0.3.0-rc.4 仅支持宿主级 HTTP/HTTPS 代理，不支持按模型设置代理或 SOCKS5。', 'DSH 0.3.0-rc.4 supports HTTP/HTTPS proxies at host level only, not per model or via SOCKS5.'],
+      proxyHostHelp: ['DSH 仅支持宿主级 HTTP/HTTPS 代理，不支持按模型设置代理或 SOCKS5。', 'DSH supports HTTP/HTTPS proxies at host level only, not per model or via SOCKS5.'],
       modelCheckTitle: ['模型可用性测试', 'Model availability check'],
       modelCheckStart: ['测试模型', 'Test models'], modelCheckCancel: ['取消测试', 'Cancel test'],
       modelCheckHelp: ['测试主模型、当前方案启用的专家、已配置的备选模型，以及启用的议会席位与合成器。包含未保存改动，不写入设置。', 'Checks the main model, enabled specialists, configured fallbacks in the active preset, and enabled council routes. Includes unsaved edits without saving them.'],
