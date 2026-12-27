@@ -173,8 +173,22 @@ window.__ModuleLoader__.load({
       dynamic: ['动态 Auto', 'Dynamic Auto'], mainEffort: ['主模型推理强度', 'Main model effort'],
       unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
       manualHint: ['手动档按实际模型复核。在会话中手动改档会接管自动选择；重新选择 Auto 可恢复。', 'Manual levels are checked against the actual model. A manual change in a session takes over until you select Auto again.'],
-      slimAutoRead: ['紧凑批量读取', 'Compact batch reads'],
-      helpSlimAutoRead: ['仅适用于本地 Native。把多项搜索与定点读取合并为一次调用，不替换原生 read / grep；总开关关闭时不可用，重新开启后恢复原选择。', 'Local Native only. Combines searches and targeted reads into one call without replacing native read / grep. Unavailable while the main switch is off; your choice returns when it is on again.'],
+      slimAutoRead: ['启用 slim_auto_read', 'Enable slim_auto_read'],
+      helpSlimAutoRead: ['仅适用于本地 Native。把多项搜索与定点读取合并为一次调用，不替换原生 read / grep；总开关关闭时不可用，重新开启后恢复原选择。可调整每次调用预算、对齐宿主限制与 spill。', 'Local Native only. Combines searches and targeted reads into one call without replacing native read / grep. Unavailable while the main switch is off; your choice returns when it is on again. Budgets, host-limit alignment and spill are adjustable below.'],
+      helpSlimAutoReadOff: ['请先启用 slim_auto_read，再调整预算、对齐和 spill。', 'Enable slim_auto_read first to adjust budgets, alignment and spill.'],
+      slimAutoReadMaxRequests: ['每次调用最多请求数', 'Max requests per call'],
+      helpSlimAutoReadMaxRequests: ['每次 slim_auto_read 调用最多合并的读取或检索请求数，整数 1–8，默认 4。', 'Maximum read or search requests combined into one slim_auto_read call. Whole number 1–8, default 4.'],
+      slimAutoReadMaxReadLines: ['单次最多读取行数', 'Max read lines per call'],
+      helpSlimAutoReadMaxReadLines: ['单次 slim_auto_read 最多读取的行数，整数 1–500，默认 80。', 'Maximum lines read in one slim_auto_read call. Whole number 1–500, default 80.'],
+      slimAutoReadMaxOutputBytes: ['单次输出上限（字节）', 'Max output bytes per call'],
+      helpSlimAutoReadMaxOutputBytes: ['单次 slim_auto_read 返回内容的字节上限，整数 1024–65536，默认 8192；超出时按截断与 spill 设置处理。', 'Byte limit for one slim_auto_read result. Whole number 1024–65536, default 8192; excess output follows truncation and spill settings.'],
+      slimAutoReadAlignReadLimit: ['对齐宿主 readLimit', 'Align host readLimit'],
+      helpSlimAutoReadAlignReadLimit: ['默认开启。把批量读取上限收紧到宿主 read 工具的 readLimit 以内，避免单次读取超过宿主限制。', 'On by default. Clamps batch read limits to the host read tool’s readLimit so one call cannot exceed host limits.'],
+      slimAutoReadSpill: ['保存完整结果到 spill', 'Save complete result to spill'],
+      helpSlimAutoReadSpill: ['默认关闭。仅当结果被截断且宿主提供 spillStore 时，把完整结果另存并返回引用；保存失败时退回内联的部分结果。', 'Off by default. Only when output is truncated and the host provides spillStore, saves the complete result and returns a reference; failures degrade to the inline partial result.'],
+      slimAutoReadRequestsError: ['每次调用请求数须为 1 至 8 之间的整数。', 'Requests per call must be a whole number from 1 to 8.'],
+      slimAutoReadReadLinesError: ['单次读取行数须为 1 至 500 之间的整数。', 'Read lines per call must be a whole number from 1 to 500.'],
+      slimAutoReadOutputBytesError: ['单次输出上限须为 1024 至 65536 之间的整数。', 'Max output bytes per call must be a whole number from 1024 to 65536.'],
       automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
       taskCard: ['跨轮任务便签', 'Cross-turn task card'],
       source: ['判断方式', 'Decision method'], taskModel: ['跟随任务模型', 'Follow task model'],
@@ -632,6 +646,11 @@ window.__ModuleLoader__.load({
         return {
           enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
           slimAutoRead: raw.slimAutoRead !== false,
+          slimAutoReadMaxRequests: raw.slimAutoReadMaxRequests ?? 4,
+          slimAutoReadMaxReadLines: raw.slimAutoReadMaxReadLines ?? 80,
+          slimAutoReadMaxOutputBytes: raw.slimAutoReadMaxOutputBytes ?? 8192,
+          slimAutoReadAlignReadLimit: raw.slimAutoReadAlignReadLimit !== false,
+          slimAutoReadSpill: raw.slimAutoReadSpill === true,
           delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
           activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
           externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
@@ -804,6 +823,15 @@ window.__ModuleLoader__.load({
       }
       if (!Number.isInteger(auto.timeoutMs) || auto.timeoutMs < 100 || auto.timeoutMs > 60000) {
         issues.push({ role: 'automation', reason: 'timeoutError' })
+      }
+      if (!Number.isInteger(config.slimAutoReadMaxRequests) || config.slimAutoReadMaxRequests < 1 || config.slimAutoReadMaxRequests > 8) {
+        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadRequestsError' })
+      }
+      if (!Number.isInteger(config.slimAutoReadMaxReadLines) || config.slimAutoReadMaxReadLines < 1 || config.slimAutoReadMaxReadLines > 500) {
+        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadReadLinesError' })
+      }
+      if (!Number.isInteger(config.slimAutoReadMaxOutputBytes) || config.slimAutoReadMaxOutputBytes < 1024 || config.slimAutoReadMaxOutputBytes > 65536) {
+        issues.push({ role: 'slimAutoRead', reason: 'slimAutoReadOutputBytesError' })
       }
       if (!Number.isInteger(council.admissionWaitMs) || council.admissionWaitMs < 1 || council.admissionWaitMs > maxAdmissionWaitMs) {
         issues.push({ role: 'council', reason: 'admissionWaitError' })
@@ -1520,6 +1548,8 @@ window.__ModuleLoader__.load({
         ? `${t(config.delegationStrategy)} · ${mainLabel}${mainEffort === 'dynamic' ? ` · Auto: ${t(auto.mode === 'local' ? 'local' : 'judge')}` : ''}`
         : t('off')
       const locked = !writable || saving || conflict
+      const slimReadDisabled = locked || !config.enabled || !config.slimAutoRead
+      const slimReadHint = key => !config.enabled ? t('helpSlimAutoRead') : !config.slimAutoRead ? t('helpSlimAutoReadOff') : t(key)
       return h(React.Fragment, null,
         h('fieldset', { className: 'stack', disabled: locked },
           h('div', { className: 'panel stack lead overview-panel' },
@@ -1537,10 +1567,49 @@ window.__ModuleLoader__.load({
                 ...describe(t('helpAdvanced')),
               }),
               note(t('modelCheckCostShort'))),
-            h('div', { className: 'row' },
-              toggle(t('slimAutoRead'), config.enabled && config.slimAutoRead !== false,
-                () => edit(['slimAutoRead'], slimAutoRead => !slimAutoRead),
-                true, t('helpSlimAutoRead'), locked || !config.enabled)),
+            h('div', { className: 'stack slim-auto-read' },
+              h('div', { className: 'row' },
+                toggle(t('slimAutoRead'), config.enabled && config.slimAutoRead !== false,
+                  () => edit(['slimAutoRead'], slimAutoRead => !slimAutoRead),
+                  true, t('helpSlimAutoRead'), locked || !config.enabled)),
+              note(t('helpSlimAutoRead')),
+              h('div', { className: 'grid' },
+                h('label', null, t('slimAutoReadMaxRequests'), h('input', {
+                  type: 'number', min: 1, max: 8, step: 1, 'aria-label': t('slimAutoReadMaxRequests'),
+                  ...describe(slimReadHint('helpSlimAutoReadMaxRequests')),
+                  value: config.slimAutoReadMaxRequests,
+                  disabled: slimReadDisabled,
+                  onChange: slimReadDisabled ? undefined : e => edit(['slimAutoReadMaxRequests'], inputNumber(e.target.value)),
+                })),
+                h('label', null, t('slimAutoReadMaxReadLines'), h('input', {
+                  type: 'number', min: 1, max: 500, step: 1, 'aria-label': t('slimAutoReadMaxReadLines'),
+                  ...describe(slimReadHint('helpSlimAutoReadMaxReadLines')),
+                  value: config.slimAutoReadMaxReadLines,
+                  disabled: slimReadDisabled,
+                  onChange: slimReadDisabled ? undefined : e => edit(['slimAutoReadMaxReadLines'], inputNumber(e.target.value)),
+                })),
+                h('label', null, t('slimAutoReadMaxOutputBytes'), h('input', {
+                  type: 'number', min: 1024, max: 65536, step: 1, 'aria-label': t('slimAutoReadMaxOutputBytes'),
+                  ...describe(slimReadHint('helpSlimAutoReadMaxOutputBytes')),
+                  value: config.slimAutoReadMaxOutputBytes,
+                  disabled: slimReadDisabled,
+                  onChange: slimReadDisabled ? undefined : e => edit(['slimAutoReadMaxOutputBytes'], inputNumber(e.target.value)),
+                }))),
+              h('div', { className: 'row' },
+                h('label', { className: 'check' }, h('input', {
+                  type: 'checkbox', 'aria-label': t('slimAutoReadAlignReadLimit'),
+                  ...describe(slimReadHint('helpSlimAutoReadAlignReadLimit')),
+                  checked: config.slimAutoReadAlignReadLimit !== false,
+                  disabled: slimReadDisabled,
+                  onChange: slimReadDisabled ? undefined : e => edit(['slimAutoReadAlignReadLimit'], e.target.checked),
+                }), t('slimAutoReadAlignReadLimit')),
+                h('label', { className: 'check' }, h('input', {
+                  type: 'checkbox', 'aria-label': t('slimAutoReadSpill'),
+                  ...describe(slimReadHint('helpSlimAutoReadSpill')),
+                  checked: config.slimAutoReadSpill === true,
+                  disabled: slimReadDisabled,
+                  onChange: slimReadDisabled ? undefined : e => edit(['slimAutoReadSpill'], e.target.checked),
+                }), t('slimAutoReadSpill')))),
             h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
             h('details', { className: 'guide-details' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
               h('div', { className: 'guide' }, h('small', { className: 'meta' }, `AUTO SLIM / r${page.revision}`), note(t('timing')),

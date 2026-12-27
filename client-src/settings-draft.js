@@ -21,6 +21,11 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     return {
       enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
       slimAutoRead: raw.slimAutoRead !== false,
+      slimAutoReadMaxRequests: raw.slimAutoReadMaxRequests ?? 4,
+      slimAutoReadMaxReadLines: raw.slimAutoReadMaxReadLines ?? 80,
+      slimAutoReadMaxOutputBytes: raw.slimAutoReadMaxOutputBytes ?? 8192,
+      slimAutoReadAlignReadLimit: raw.slimAutoReadAlignReadLimit !== false,
+      slimAutoReadSpill: raw.slimAutoReadSpill === true,
       delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
       activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
       externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),

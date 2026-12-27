@@ -16,6 +16,14 @@ const catalog = { ok: true, value: {
     { id: 'c', name: 'C' },
   ] }], failures: [], routableProviders: ['p', 'q'],
 } }
+const slimAutoReadDefaults = {
+  slimAutoReadMaxRequests: 4,
+  slimAutoReadMaxReadLines: 80,
+  slimAutoReadMaxOutputBytes: 8192,
+  slimAutoReadAlignReadLimit: true,
+  slimAutoReadSpill: false,
+}
+const configWithSlimRead = (overrides = {}) => ({ ...defaultConfig(), ...slimAutoReadDefaults, ...overrides })
 
 function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.models', ...globals } = {}) {
   let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
@@ -383,13 +391,22 @@ test('settings put core controls first and keep diagnostics, policies and role d
   assert.equal(host.writes.length, 0)
 })
 
-test('compact batch reads default on beside Auto settings and keep their preference when unavailable', async t => {
-  const config = defaultConfig()
+test('slim_auto_read has a visible dedicated block, bilingual controls and preserves its preference when unavailable', async t => {
+  const config = configWithSlimRead()
   delete config.slimAutoRead
   const host = fixture(t, config)
-  const name = 'Compact batch reads'
+  const name = 'Enable slim_auto_read'
+  const numericLabels = [
+    ['Max requests per call', '每次调用最多请求数'],
+    ['Max read lines per call', '单次最多读取行数'],
+    ['Max output bytes per call', '单次输出上限（字节）'],
+  ]
+  const checkLabels = [
+    ['Align host readLimit', '对齐宿主 readLimit'],
+    ['Save complete result to spill', '保存完整结果到 spill'],
+  ]
   for (const [lang, label, hint] of [
-    ['zh', '紧凑批量读取', /本地 Native.*总开关关闭时不可用.*恢复原选择/],
+    ['zh', '启用 slim_auto_read', /本地 Native.*总开关关闭时不可用.*恢复原选择/],
     ['en', name, /local Native.*main switch is off.*returns/i],
   ]) {
     host.render(lang)
@@ -398,14 +415,57 @@ test('compact batch reads default on beside Auto settings and keep their prefere
     assert.equal(button['aria-checked'], true)
     assert.equal(button.disabled, false)
     assert.match(button['aria-description'], hint)
+    for (const [enLabel, zhLabel] of numericLabels) {
+      const text = lang === 'zh' ? zhLabel : enLabel
+      const labelNode = host.find('label', text)
+      assert.equal(labelNode.children[0], text)
+      assert.equal(labelNode.children[1], host.find('input', text))
+    }
+    for (const [enLabel, zhLabel] of checkLabels) {
+      assert.equal(host.find('input', lang === 'zh' ? zhLabel : enLabel).type, 'checkbox')
+    }
   }
-  let root = host.render('en')
+
+  let root = host.render('zh')
+  assert.match(host.find('input', '对齐宿主 readLimit')['aria-description'], /宿主.*readLimit/)
+  assert.match(host.find('input', '保存完整结果到 spill')['aria-description'], /截断.*spillStore.*部分/)
+
+  root = host.render('en')
+  const requests = host.find('input', 'Max requests per call')
+  assert.equal(requests.value, 4)
+  assert.deepEqual([requests.type, requests.min, requests.max, requests.step], ['number', 1, 8, 1])
+  assert.match(requests['aria-description'], /1–8.*default 4/i)
+  const lines = host.find('input', 'Max read lines per call')
+  assert.equal(lines.value, 80)
+  assert.deepEqual([lines.type, lines.min, lines.max, lines.step], ['number', 1, 500, 1])
+  assert.match(lines['aria-description'], /1–500.*default 80/i)
+  const bytes = host.find('input', 'Max output bytes per call')
+  assert.equal(bytes.value, 8192)
+  assert.deepEqual([bytes.type, bytes.min, bytes.max, bytes.step], ['number', 1024, 65536, 1])
+  assert.match(bytes['aria-description'], /1024–65536.*default 8192/i)
+  const align = host.find('input', 'Align host readLimit')
+  assert.equal(align.checked, true)
+  assert.match(align['aria-description'], /host read.*readLimit/i)
+  const spill = host.find('input', 'Save complete result to spill')
+  assert.equal(spill.checked, false)
+  assert.match(spill['aria-description'], /truncated.*spillStore.*inline partial/i)
+
   const overview = findNode(root, node => hasClass(node, 'overview-panel'))
   const control = host.find('button', name)
-  const row = findNode(overview, node => hasClass(node, 'row') && node.children.includes(control))
+  const block = findNode(overview, node => hasClass(node, 'slim-auto-read'))
+  assert.ok(overview.children.includes(block), 'block sits directly in the visible overview, not in a collapsed details')
+  assert.ok(descendants(block).includes(control))
+  for (const [enLabel] of [...numericLabels, ...checkLabels]) {
+    assert.ok(descendants(block).includes(host.find('input', enLabel)))
+  }
   const effort = findNode(overview, node => hasClass(node, 'effort-settings'))
-  assert.equal(overview.children.indexOf(row) + 1, overview.children.indexOf(effort))
+  assert.equal(overview.children.indexOf(block) + 1, overview.children.indexOf(effort))
   assert.ok(descendants(overview).indexOf(control) < descendants(overview).indexOf(findNode(overview, node => hasClass(node, 'auto-settings'))))
+
+  const subcontrols = () => [
+    ...numericLabels.map(([enLabel]) => host.find('input', enLabel)),
+    ...checkLabels.map(([enLabel]) => host.find('input', enLabel)),
+  ]
 
   host.push({ writable: false })
   root = host.render('en')
@@ -413,6 +473,11 @@ test('compact batch reads default on beside Auto settings and keep their prefere
   assert.equal(locked.disabled, true)
   assert.equal(locked.onClick, undefined)
   assert.equal(locked['aria-checked'], true)
+  for (const input of subcontrols()) {
+    assert.equal(input.disabled, true)
+    assert.equal(input.onChange, undefined)
+  }
+  assert.match(host.find('input', 'Max requests per call')['aria-description'], /1–8.*default 4/i)
   host.push({ writable: true })
   root = host.render('en')
 
@@ -423,6 +488,12 @@ test('compact batch reads default on beside Auto settings and keep their prefere
   assert.equal(suspended.onClick, undefined)
   assert.equal(suspended['aria-checked'], false, 'main switch off shows the effective off state')
   assert.equal(host.page().config.slimAutoRead, true, 'the preferred value stays in the draft')
+  for (const input of subcontrols()) {
+    assert.equal(input.disabled, true)
+    assert.equal(input.onChange, undefined)
+  }
+  assert.deepEqual(subcontrols().map(input => input.type === 'checkbox' ? input.checked : input.value),
+    [4, 80, 8192, true, false], 'stored budgets and flags remain visible while master is off')
   await host.click('Save changes')
   assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['enabled'], value: false }], revision: 0 }])
   root = host.render('en')
@@ -432,12 +503,22 @@ test('compact batch reads default on beside Auto settings and keep their prefere
   root = host.render('en')
   assert.equal(host.find('button', name)['aria-checked'], true)
   assert.equal(host.find('button', name).disabled, false)
+  assert.ok(subcontrols().every(input => !input.disabled && typeof input.onChange === 'function'))
   await host.click('Save changes')
   root = host.render('en')
 
   host.click(name)
   root = host.render('en')
   assert.equal(host.find('button', name)['aria-checked'], false)
+  assert.equal(host.find('button', name).disabled, false)
+  assert.equal(typeof host.find('button', name).onClick, 'function', 'slim_auto_read toggle remains available')
+  for (const input of subcontrols()) {
+    assert.equal(input.disabled, true)
+    assert.equal(input.onChange, undefined)
+  }
+  assert.match(host.find('input', 'Max requests per call')['aria-description'], /Enable slim_auto_read/)
+  assert.deepEqual(subcontrols().map(input => input.type === 'checkbox' ? input.checked : input.value),
+    [4, 80, 8192, true, false], 'stored budgets and flags remain visible while slim_auto_read is off')
   await host.click('Save changes')
   assert.deepEqual(host.writes[2], { ops: [{ op: 'set', path: ['slimAutoRead'], value: false }], revision: 2 })
   root = host.render('en')
@@ -449,6 +530,90 @@ test('compact batch reads default on beside Auto settings and keep their prefere
   root = host.render('en')
   assert.equal(host.find('button', name)['aria-checked'], false)
   assert.equal(host.find('button', name).disabled, false)
+  assert.ok(subcontrols().every(input => input.disabled), 'stored slimAutoRead=false still disables subcontrols')
+})
+
+test('slim_auto_read budgets, alignment and spill update the draft and save expected top-level ops', async t => {
+  const host = fixture(t, configWithSlimRead())
+  host.render('en')
+  const page = () => host.page()
+  assert.deepEqual({
+    maxRequests: page().config.slimAutoReadMaxRequests,
+    maxReadLines: page().config.slimAutoReadMaxReadLines,
+    maxOutputBytes: page().config.slimAutoReadMaxOutputBytes,
+    align: page().config.slimAutoReadAlignReadLimit,
+    spill: page().config.slimAutoReadSpill,
+  }, { maxRequests: 4, maxReadLines: 80, maxOutputBytes: 8192, align: true, spill: false })
+  assert.equal(page().dirty, false)
+
+  host.change('Max requests per call', '6')
+  assert.equal(page().config.slimAutoReadMaxRequests, 6)
+  assert.equal(page().dirty, true)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxRequests'], value: 6 }], revision: 0 })
+  host.render('en')
+
+  host.change('Max read lines per call', '120')
+  assert.equal(page().config.slimAutoReadMaxReadLines, 120)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxReadLines'], value: 120 }], revision: 1 })
+  host.render('en')
+
+  host.change('Max output bytes per call', '16384')
+  assert.equal(page().config.slimAutoReadMaxOutputBytes, 16384)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxOutputBytes'], value: 16384 }], revision: 2 })
+  host.render('en')
+
+  host.find('input', 'Align host readLimit').onChange({ target: { checked: false } })
+  host.render('en')
+  assert.equal(page().config.slimAutoReadAlignReadLimit, false)
+  host.find('input', 'Save complete result to spill').onChange({ target: { checked: true } })
+  host.render('en')
+  assert.equal(page().config.slimAutoReadSpill, true)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes.at(-1), { ops: [
+    { op: 'set', path: ['slimAutoReadAlignReadLimit'], value: false },
+    { op: 'set', path: ['slimAutoReadSpill'], value: true },
+  ], revision: 3 })
+  host.render('en')
+  assert.equal(host.snapshot.value.slimAutoReadMaxRequests, 6)
+  assert.equal(host.snapshot.value.slimAutoReadMaxReadLines, 120)
+  assert.equal(host.snapshot.value.slimAutoReadMaxOutputBytes, 16384)
+  assert.equal(host.snapshot.value.slimAutoReadAlignReadLimit, false)
+  assert.equal(host.snapshot.value.slimAutoReadSpill, true)
+  assert.equal(host.find('input', 'Max requests per call').value, 6)
+  assert.equal(host.find('input', 'Max read lines per call').value, 120)
+  assert.equal(host.find('input', 'Max output bytes per call').value, 16384)
+  assert.equal(host.find('input', 'Align host readLimit').checked, false)
+  assert.equal(host.find('input', 'Save complete result to spill').checked, true)
+})
+
+test('slim_auto_read numeric controls reject empty and out-of-range values until fixed', async t => {
+  const host = fixture(t, configWithSlimRead())
+  host.render('en')
+  const save = () => host.find('button', 'Save changes')
+  for (const [label, valid, stored, invalidValues, reason] of [
+    ['Max requests per call', ['1', '8'], '4', ['', '0', '9', '2.5', 'abc'], 'slimAutoReadRequestsError'],
+    ['Max read lines per call', ['1', '500'], '80', ['', '0', '501', '3.5'], 'slimAutoReadReadLinesError'],
+    ['Max output bytes per call', ['1024', '65536'], '8192', ['', '0', '1023', '65537', '1024.5'], 'slimAutoReadOutputBytesError'],
+  ]) {
+    for (const value of invalidValues) {
+      host.change(label, value)
+      assert.equal(host.page().issues.some(issue => issue.reason === reason), true, `${label}=${JSON.stringify(value)}`)
+      assert.equal(save().disabled, true, `${label}=${JSON.stringify(value)}`)
+    }
+    for (const value of valid) {
+      host.change(label, value)
+      assert.equal(host.page().issues.length, 0, `${label}=${value}`)
+      assert.equal(save().disabled, false, `${label}=${value}`)
+      assert.equal(host.page().dirty, true, `${label}=${value}`)
+    }
+    host.change(label, stored)
+    assert.equal(host.page().dirty, false, `${label} restored to stored default`)
+    assert.equal(save().disabled, true, `${label} restored to stored default`)
+  }
+  assert.equal(host.writes.length, 0)
 })
 
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {

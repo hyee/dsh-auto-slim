@@ -51,6 +51,21 @@ function readValue(path, rows, { offset = 1, totalLines = undefined } = {}) {
   }
 }
 
+function hostReadDefinition(defaultLines) {
+  return {
+    name: 'read',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          description: `Maximum number of lines to return. Defaults to ${defaultLines}.`,
+        },
+      },
+    },
+  }
+}
+
 function grepEnvelope(matches, displayLine = match => match.line) {
   if (matches.length === 0) return 'No matches found'
   const groups = new Map()
@@ -66,15 +81,21 @@ function grepEnvelope(matches, displayLine = match => match.line) {
   return `Found ${matches.length} ${matches.length === 1 ? 'match' : 'matches'}\n\n${body}`
 }
 
-function createFixture(handler) {
+function createFixture(handler, { getOptions, getSpillStore, hostTools } = {}) {
   const calls = []
   const tools = {
     async execute(input) {
       calls.push(input)
       return handler(input, calls.length - 1)
     },
+    ...hostTools,
   }
-  const tool = createSlimAutoReadTool({ defineTool: fakeDefineTool, tools })
+  const tool = createSlimAutoReadTool({
+    defineTool: fakeDefineTool,
+    tools,
+    ...getOptions === undefined ? {} : { getOptions },
+    ...getSpillStore === undefined ? {} : { getSpillStore },
+  })
   const agent = { id: 'agent-1' }
   const step = { agent, declarations: [tool], declares(definition) { return definition === tool } }
   const controller = new AbortController()
@@ -93,11 +114,11 @@ function createFixture(handler) {
     tool, tools, calls, agent, step, controller, deferred, concluded,
     exec: () => exec,
     replaceExec(patch) { exec = { ...exec, ...patch } },
-    output(result) {
+    output(result, maxBytes = 8192) {
       const blocks = tool.output.render({}, result)
       assert.equal(blocks.length, 1)
       assert.equal(blocks[0].type, 'text')
-      assert.ok(utf8(blocks[0].text) <= 8192, `result is ${utf8(blocks[0].text)} UTF-8 bytes`)
+      assert.ok(utf8(blocks[0].text) <= maxBytes, `result is ${utf8(blocks[0].text)} UTF-8 bytes`)
       return blocks[0].text
     },
   }
@@ -1101,5 +1122,478 @@ test('budget truncation after preview proof renders visible preview rows and nev
   assert.equal(output.includes('_HIDDEN_CANONICAL_TAIL_'), false)
   assert.equal(output.includes('h'.repeat(32)), false)
   assert.ok(output.includes('of 120 returned match rows'))
+  assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
+})
+
+test('budget options are read live per execute, defaulted when invalid, and clamped to hard bounds', async () => {
+  const rows = Array.from({ length: 6 }, (_, index) => ({ number: index + 1, text: `line ${index + 1}` }))
+  let options = { maxRequests: 1, maxReadLines: 2, alignReadLimit: false }
+  let throwOptions = false
+  const fixture = createFixture(input => ({
+    results: input.calls.map(call => {
+      assert.equal(call.name, 'read')
+      const args = decodeArgs(call)
+      const shown = rows.slice(0, args.limit)
+      return {
+        callId: call.id,
+        result: ok(
+          readEnvelope('C:/work/a.txt', shown, { offset: 1, totalLines: rows.length }),
+          readValue('C:/work/a.txt', shown, { offset: 1, totalLines: rows.length }),
+        ),
+      }
+    }),
+    additionalContexts: [],
+    concluded: false,
+  }), {
+    getOptions: () => {
+      if (throwOptions) throw new Error('settings unavailable')
+      return options
+    },
+  })
+  const read = { mode: 'read', path: 'a.txt' }
+  const invalid = async (args, pattern) => {
+    const before = fixture.calls.length
+    await assert.rejects(fixture.tool.execute(args, fixture.exec()), error => {
+      assert.equal(error.name, 'ToolArgsError')
+      assert.equal(error.code, 'INVALID_ARGS')
+      assert.match(error.message, pattern)
+      return true
+    })
+    assert.equal(fixture.calls.length, before, 'invalid arguments must not launch child calls')
+  }
+
+  await invalid({ requests: [read, read] }, /requests must contain 1 to 1 items/)
+  await invalid({ requests: [{ ...read, limit: 3 }] }, /requests\[0\]\.limit must be between 1 and 2/)
+  let result = await fixture.tool.execute({ requests: [read] }, fixture.exec())
+  let output = fixture.output(result)
+  assert.deepEqual(decodeArgs(fixture.calls[0].calls[0]), { file_path: 'a.txt', offset: 1, limit: 2 })
+  assert.ok(output.includes('offset=1 limit=2'))
+  assert.match(output, /^slim_auto_read results/)
+  assert.equal(result.summary.complete, true)
+
+  options = { maxRequests: 2, maxReadLines: 5, alignReadLimit: false }
+  result = await fixture.tool.execute({ requests: [read, { ...read, offset: 1, limit: 3 }] }, fixture.exec())
+  output = fixture.output(result)
+  assert.deepEqual(fixture.calls[1].calls.map(decodeArgs), [
+    { file_path: 'a.txt', offset: 1, limit: 5 },
+    { file_path: 'a.txt', offset: 1, limit: 3 },
+  ])
+  assert.ok(output.includes('offset=1 limit=5'))
+  assert.ok(output.includes('offset=1 limit=3'))
+  await invalid({ requests: [read, read, read] }, /requests must contain 1 to 2 items/)
+  await invalid({ requests: [{ ...read, limit: 6 }] }, /requests\[0\]\.limit must be between 1 and 5/)
+
+  throwOptions = true
+  result = await fixture.tool.execute({ requests: [read, read, read, read] }, fixture.exec())
+  output = fixture.output(result)
+  assert.deepEqual(fixture.calls.at(-1).calls.map(decodeArgs), Array.from({ length: 4 }, () => ({
+    file_path: 'a.txt', offset: 1, limit: 40,
+  })))
+  await invalid({ requests: [read, read, read, read, read] }, /requests must contain 1 to 4 items/)
+
+  throwOptions = false
+  options = { maxRequests: 99, maxReadLines: 0, maxOutputBytes: 1, alignReadLimit: 'yes', spill: 'yes' }
+  await invalid({ requests: Array.from({ length: 9 }, () => read) }, /requests must contain 1 to 8 items/)
+  await invalid({ requests: [{ ...read, limit: 2 }] }, /requests\[0\]\.limit must be between 1 and 1/)
+  result = await fixture.tool.execute({ requests: [read] }, fixture.exec())
+  assert.deepEqual(decodeArgs(fixture.calls.at(-1).calls[0]), { file_path: 'a.txt', offset: 1, limit: 1 })
+
+  options = { maxRequests: '2', maxReadLines: 12, alignReadLimit: 0, spill: 1 }
+  await invalid({ requests: Array.from({ length: 5 }, () => read) }, /requests must contain 1 to 4 items/)
+  result = await fixture.tool.execute({ requests: [read] }, fixture.exec())
+  assert.deepEqual(decodeArgs(fixture.calls.at(-1).calls[0]), { file_path: 'a.txt', offset: 1, limit: 12 })
+})
+
+test('configured output budget drives headers, truncation and clamping without exceeding the cap', async () => {
+  const longRows = Array.from({ length: 300 }, (_, index) => ({
+    number: index + 1,
+    text: `ROW_${index + 1}_${'文'.repeat(90)}`,
+  }))
+  let options = { maxOutputBytes: 1500, maxReadLines: 500 }
+  const fixture = createFixture(input => {
+    assert.equal(input.calls.length, 1)
+    return resultMap(input, [ok(
+      readEnvelope('C:/work/long.txt', longRows, { offset: 1, totalLines: longRows.length }),
+      readValue('C:/work/long.txt', longRows, { offset: 1, totalLines: longRows.length }),
+    )])
+  }, { getOptions: () => options })
+  const args = { requests: [{ mode: 'read', path: 'long.txt', limit: 300 }] }
+
+  let result = await fixture.tool.execute(args, fixture.exec())
+  let output = fixture.output(result, 1500)
+  assert.match(output, /^slim_auto_read partial results \(1500-byte UTF-8 cap\)/)
+  assert.equal(result.summary.partial, true)
+  assert.equal(result.summary.complete, false)
+  assert.equal(output.includes('\uFFFD'), false)
+
+  options = { maxOutputBytes: 4096, maxReadLines: 500 }
+  result = await fixture.tool.execute(args, fixture.exec())
+  output = fixture.output(result, 4096)
+  assert.match(output, /^slim_auto_read partial results \(4 KiB UTF-8 cap\)/)
+
+  options = { maxOutputBytes: 1, maxReadLines: 500 }
+  result = await fixture.tool.execute(args, fixture.exec())
+  output = fixture.output(result, 1024)
+  assert.match(output, /^slim_auto_read partial results \(1 KiB UTF-8 cap\)/)
+
+  options = { maxOutputBytes: 1000000, maxReadLines: 500 }
+  result = await fixture.tool.execute(args, fixture.exec())
+  output = fixture.output(result, 65536)
+  assert.ok(utf8(readEnvelope('C:/work/long.txt', longRows, { offset: 1, totalLines: longRows.length })) > 65536)
+  assert.match(output, /^slim_auto_read partial results \(64 KiB UTF-8 cap\)/)
+})
+
+test('host read limit alignment clamps native read requests and headers using the visible read definition', async () => {
+  const rows = Array.from({ length: 60 }, (_, index) => ({ number: index + 1, text: `line ${index + 1}` }))
+  const lookups = []
+  const fixture = createFixture(input => ({
+    results: input.calls.map(call => {
+      if (call.name === 'grep') return { callId: call.id, result: ok('No matches found', { matches: [] }) }
+      const args = decodeArgs(call)
+      const shown = rows.slice(args.offset - 1, args.offset - 1 + args.limit)
+      return {
+        callId: call.id,
+        result: ok(
+          readEnvelope('C:/work/a.txt', shown, { offset: args.offset, totalLines: rows.length }),
+          readValue('C:/work/a.txt', shown, { offset: args.offset, totalLines: rows.length }),
+        ),
+      }
+    }),
+    additionalContexts: [],
+    concluded: false,
+  }), {
+    getOptions: () => ({ alignReadLimit: true }),
+    hostTools: {
+      get(name, scope) {
+        lookups.push({ name, scope })
+        return name === 'read' ? hostReadDefinition(12) : undefined
+      },
+    },
+  })
+  const result = await fixture.tool.execute({
+    requests: [
+      { mode: 'read', path: 'a.txt' },
+      { mode: 'read', path: 'a.txt', limit: 30 },
+      { mode: 'read', path: 'a.txt', limit: 5 },
+      { mode: 'search', pattern: 'x' },
+    ],
+  }, fixture.exec())
+  assert.deepEqual(fixture.calls[0].calls.map(call => call.name), ['read', 'read', 'read', 'grep'])
+  assert.deepEqual(decodeArgs(fixture.calls[0].calls[0]), { file_path: 'a.txt', offset: 1, limit: 12 })
+  assert.deepEqual(decodeArgs(fixture.calls[0].calls[1]), { file_path: 'a.txt', offset: 1, limit: 12 })
+  assert.deepEqual(decodeArgs(fixture.calls[0].calls[2]), { file_path: 'a.txt', offset: 1, limit: 5 })
+  assert.deepEqual(decodeArgs(fixture.calls[0].calls[3]), { pattern: 'x' })
+  const output = fixture.output(result)
+  assert.ok(output.includes('read "a.txt" offset=1 limit=12'))
+  assert.ok(output.includes('read "a.txt" offset=1 limit=5'))
+  assert.equal(output.includes('limit=30'), false)
+  assert.equal(output.includes('limit=40'), false)
+  assert.equal(output.split(UNVERIFIED_WARNING).length - 1, 0)
+  assert.deepEqual(lookups, [{ name: 'read', scope: fixture.agent }])
+  assert.match(output, /^slim_auto_read results/)
+  assert.equal(result.summary.complete, true)
+})
+
+test('host read limit alignment is disabled explicitly and never changes limits when discovery is unavailable or unparsable', async () => {
+  async function runDefaultRead({ options, hostTools }) {
+    const rows = Array.from({ length: 60 }, (_, index) => ({ number: index + 1, text: `line ${index + 1}` }))
+    const fixture = createFixture(input => {
+      assert.equal(input.calls.length, 1)
+      const args = decodeArgs(input.calls[0])
+      const shown = rows.slice(args.offset - 1, args.offset - 1 + args.limit)
+      return resultMap(input, [ok(
+        readEnvelope('C:/work/a.txt', shown, { offset: args.offset, totalLines: rows.length }),
+        readValue('C:/work/a.txt', shown, { offset: args.offset, totalLines: rows.length }),
+      )])
+    }, { getOptions: () => options, ...hostTools === undefined ? {} : { hostTools } })
+    const result = await fixture.tool.execute({ requests: [{ mode: 'read', path: 'a.txt' }] }, fixture.exec())
+    return { args: decodeArgs(fixture.calls[0].calls[0]), output: fixture.output(result), result }
+  }
+
+  let lookups = 0
+  let run = await runDefaultRead({
+    options: { alignReadLimit: false },
+    hostTools: { get() { lookups += 1; return hostReadDefinition(12) } },
+  })
+  assert.equal(run.args.limit, 40)
+  assert.equal(lookups, 0, 'disabled alignment does not inspect the host read definition')
+
+  run = await runDefaultRead({
+    options: { alignReadLimit: true },
+    hostTools: { get() { throw new Error('tools service unavailable') } },
+  })
+  assert.equal(run.args.limit, 40)
+  assert.equal(run.result.summary.complete, true)
+
+  run = await runDefaultRead({
+    options: { alignReadLimit: true },
+    hostTools: {
+      get() { return undefined },
+      getAll(scope) {
+        assert.equal(scope !== undefined, true)
+        return [{ name: 'grep', parameters: {} }, hostReadDefinition(16)]
+      },
+    },
+  })
+  assert.equal(run.args.limit, 16)
+  assert.ok(run.output.includes('offset=1 limit=16'))
+
+  run = await runDefaultRead({
+    options: { alignReadLimit: true },
+    hostTools: {
+      get() {
+        return { name: 'read', parameters: { properties: { limit: { description: 'Maximum number of lines to return.' } } } }
+      },
+    },
+  })
+  assert.equal(run.args.limit, 40)
+
+  run = await runDefaultRead({
+    options: { alignReadLimit: true },
+    hostTools: { get() { return hostReadDefinition(0) } },
+  })
+  assert.equal(run.args.limit, 40)
+
+  run = await runDefaultRead({
+    options: { alignReadLimit: true },
+    hostTools: { get() { return hostReadDefinition(100) } },
+  })
+  assert.equal(run.args.limit, 40, 'a larger host limit does not raise the requested limit')
+})
+
+test('optional spill saves the full visible report before budget truncation and appends a bounded locator hint', async () => {
+  const matches = Array.from({ length: 80 }, (_, index) => ({
+    path: 'big.txt',
+    lineNumber: index + 1,
+    line: `VISIBLE_ROW_${index + 1}_${'v'.repeat(60)}`,
+  }))
+  const visible = grepEnvelope(matches)
+  const hidden = matches.map((match, index) => index === 40
+    ? { ...match, line: 'HIDDEN_CANONICAL_SECRET_LINE' }
+    : match)
+  const locator = 'spill://session/slim_auto_read.txt'
+  const retrievalHint = 'Read spill://session/slim_auto_read.txt to recover the complete report.'
+  const saved = []
+  const store = {
+    async saveText(request) {
+      saved.push(request)
+      return { locator, retrievalHint }
+    },
+  }
+  const fixture = createFixture(input => {
+    assert.equal(input.calls.length, 1)
+    return resultMap(input, [ok(visible, { matches: hidden })])
+  }, {
+    getOptions: () => ({ maxOutputBytes: 2048, spill: true }),
+    getSpillStore: () => store,
+  })
+  fixture.agent.session = { header: { id: 'session-42' } }
+  const result = await fixture.tool.execute({
+    requests: [{ mode: 'search', pattern: 'VISIBLE_ROW_', context_lines: 0 }],
+  }, fixture.exec())
+  const output = fixture.output(result, 2048)
+  assert.equal(saved.length, 1)
+  const request = saved[0]
+  assert.deepEqual(request.owner, { sessionId: 'session-42' })
+  assert.deepEqual(request.source, {
+    kind: 'tool',
+    toolName: 'slim_auto_read',
+    callId: 'outer-call-1',
+    label: 'result',
+  })
+  assert.equal(request.suggestedName, 'slim_auto_read.txt')
+  assert.ok(utf8(request.content) > 2048)
+  assert.ok(request.content.includes('Line 1: VISIBLE_ROW_1_'))
+  assert.ok(request.content.includes('Line 80: VISIBLE_ROW_80_'))
+  assert.ok(request.content.includes(UNVERIFIED_WARNING))
+  assert.equal(request.content.includes('HIDDEN_CANONICAL_SECRET_LINE'), false)
+  assert.match(output, /^slim_auto_read partial results \(2 KiB UTF-8 cap\)/)
+  assert.ok(output.includes(locator))
+  assert.ok(output.includes(retrievalHint))
+  assert.equal(output.includes('Line 80: VISIBLE_ROW_80_'), false)
+  assert.equal(output.includes('HIDDEN_CANONICAL_SECRET_LINE'), false)
+  assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 1, partial: true, complete: false })
+})
+
+test('spill does not save when disabled, when output fits, or when only intrinsic host partial output exists', async () => {
+  const saved = []
+  const store = {
+    async saveText(request) {
+      saved.push(request)
+      return { locator: 'spill://unexpected', retrievalHint: 'Read spill://unexpected.' }
+    },
+  }
+  const rows = Array.from({ length: 40 }, (_, index) => ({
+    number: index + 1,
+    text: `ROW_${index + 1}_${'x'.repeat(50)}`,
+  }))
+  function readFixture(options) {
+    const fixture = createFixture(input => {
+      assert.equal(input.calls.length, 1)
+      const args = decodeArgs(input.calls[0])
+      const shown = rows.slice(0, args.limit)
+      return resultMap(input, [ok(
+        readEnvelope('C:/work/long.txt', shown, { offset: 1, totalLines: rows.length }),
+        readValue('C:/work/long.txt', shown, { offset: 1, totalLines: rows.length }),
+      )])
+    }, { getOptions: () => options, getSpillStore: () => store })
+    fixture.agent.session = { header: { id: 'session-1' } }
+    return fixture
+  }
+
+  let fixture = readFixture({ maxOutputBytes: 2048, spill: false })
+  let result = await fixture.tool.execute({ requests: [{ mode: 'read', path: 'long.txt' }] }, fixture.exec())
+  let output = fixture.output(result, 2048)
+  assert.match(output, /^slim_auto_read partial results/)
+  assert.equal(output.includes('spill://unexpected'), false)
+  assert.equal(saved.length, 0, 'disabled spill must not save')
+  assert.equal(result.summary.partial, true)
+
+  fixture = readFixture({ maxOutputBytes: 65536, spill: true })
+  result = await fixture.tool.execute({ requests: [{ mode: 'read', path: 'long.txt' }] }, fixture.exec())
+  output = fixture.output(result, 65536)
+  assert.match(output, /^slim_auto_read results/)
+  assert.equal(output.includes('spill://unexpected'), false)
+  assert.equal(saved.length, 0, 'untruncated output must not be saved')
+  assert.equal(result.summary.complete, true)
+
+  const matches = [
+    { path: 'real.txt', lineNumber: 1, line: 'actual match' },
+    { path: 'real.txt', lineNumber: 2, line: 'second actual' },
+    { path: 'real.txt', lineNumber: 3, line: 'third actual' },
+  ]
+  const hostSpilled = 'Found 1 of 3 matches\n\nreal.txt\nLine 1: actual match\n\n(Full grep result stored at: C:/spill/grep.txt. Read spill://host/grep.txt for all matches.)'
+  const searchFixture = createFixture(input => resultMap(input, [ok(hostSpilled, { matches })]), {
+    getOptions: () => ({ maxOutputBytes: 8192, spill: true }),
+    getSpillStore: () => store,
+  })
+  searchFixture.agent.session = { header: { id: 'session-1' } }
+  result = await searchFixture.tool.execute({
+    requests: [{ mode: 'search', pattern: 'actual', context_lines: 0 }],
+  }, searchFixture.exec())
+  output = searchFixture.output(result, 8192)
+  assert.match(output, /^slim_auto_read partial results/)
+  assert.ok(output.includes('Full grep result stored at: C:/spill/grep.txt'))
+  assert.equal(output.includes('spill://unexpected'), false)
+  assert.equal(saved.length, 0, 'intrinsic host partial output that fits must not be saved')
+  assert.equal(result.summary.partial, true)
+  assert.equal(result.summary.complete, false)
+})
+
+test('spill save failures, invalid refs, and missing prerequisites degrade to the normal partial result', async () => {
+  const rows = Array.from({ length: 40 }, (_, index) => ({
+    number: index + 1,
+    text: `ROW_${index + 1}_${'x'.repeat(50)}`,
+  }))
+  const attempts = []
+  let shouldReject = false
+  let response = { locator: 'spill://ok', retrievalHint: 'Read spill://ok.' }
+  const store = {
+    async saveText(request) {
+      attempts.push(request)
+      if (shouldReject) throw new Error('disk full')
+      return response
+    },
+  }
+  function build({ getSpillStore = () => store, includeSession = true, sessionId = 'session-1', includeCallId = true } = {}) {
+    const fixture = createFixture(input => {
+      assert.equal(input.calls.length, 1)
+      const args = decodeArgs(input.calls[0])
+      const shown = rows.slice(0, args.limit)
+      return resultMap(input, [ok(
+        readEnvelope('C:/work/long.txt', shown, { offset: 1, totalLines: rows.length }),
+        readValue('C:/work/long.txt', shown, { offset: 1, totalLines: rows.length }),
+      )])
+    }, {
+      getOptions: () => ({ maxOutputBytes: 2048, spill: true }),
+      ...getSpillStore === undefined || getSpillStore === null ? {} : { getSpillStore },
+    })
+    if (includeSession) fixture.agent.session = { header: sessionId === null ? {} : { id: sessionId } }
+    if (!includeCallId) fixture.replaceExec({ callId: undefined })
+    return fixture
+  }
+  async function run(fixture) {
+    const result = await fixture.tool.execute({ requests: [{ mode: 'read', path: 'long.txt' }] }, fixture.exec())
+    const output = fixture.output(result, 2048)
+    assert.match(output, /^slim_auto_read partial results \(2 KiB UTF-8 cap\)/)
+    assert.equal(result.summary.partial, true)
+    assert.equal(result.summary.complete, false)
+    return output
+  }
+
+  shouldReject = true
+  let output = await run(build())
+  assert.equal(attempts.length, 1)
+  assert.equal(output.includes('spill://ok'), false)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+
+  shouldReject = false
+  for (const invalid of [null, {}, { locator: 'spill://ok', retrievalHint: '' }, { locator: '', retrievalHint: 'Read spill://ok.' }, { locator: '   ', retrievalHint: 'Read spill://ok.' }, { locator: 'spill://ok' }]) {
+    attempts.length = 0
+    response = invalid
+    output = await run(build())
+    assert.equal(attempts.length, 1)
+    assert.equal(output.includes('slim_auto_read full result saved'), false)
+  }
+  response = { locator: 'spill://ok', retrievalHint: 'Read spill://ok.' }
+
+  attempts.length = 0
+  output = await run(build({ getSpillStore: () => { throw new Error('spill service unavailable') } }))
+  assert.equal(attempts.length, 0)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+
+  attempts.length = 0
+  output = await run(build({ getSpillStore: null }))
+  assert.equal(attempts.length, 0)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+
+  attempts.length = 0
+  output = await run(build({ includeSession: false }))
+  assert.equal(attempts.length, 0)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+
+  attempts.length = 0
+  output = await run(build({ sessionId: null }))
+  assert.equal(attempts.length, 0)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+
+  attempts.length = 0
+  output = await run(build({ includeCallId: false }))
+  assert.equal(attempts.length, 0)
+  assert.equal(output.includes('slim_auto_read full result saved'), false)
+})
+
+test('spill locator notice stays intact and output remains within non-KiB budgets at Unicode boundaries', async () => {
+  const rows = Array.from({ length: 40 }, (_, index) => ({
+    number: index + 1,
+    text: `第${index + 1}行🙂${'汉'.repeat(80)}`,
+  }))
+  const locator = 'spill://s/结果🙂.txt'
+  const retrievalHint = `请读取 ${locator} 获取完整结果 ${'说明'.repeat(300)}`
+  const saved = []
+  const fixture = createFixture(input => resultMap(input, [ok(
+    readEnvelope('长文件🙂.txt', rows, { offset: 1, totalLines: 40 }),
+    readValue('长文件🙂.txt', rows, { offset: 1, totalLines: 40 }),
+  )]), {
+    getOptions: () => ({ maxOutputBytes: 1500, maxReadLines: 40, spill: true }),
+    getSpillStore: () => ({
+      async saveText(request) {
+        saved.push(request)
+        return { locator, retrievalHint }
+      },
+    }),
+  })
+  fixture.agent.session = { header: { id: 'session-🙂' } }
+  const result = await fixture.tool.execute({
+    requests: [{ mode: 'read', path: '长文件🙂.txt' }],
+  }, fixture.exec())
+  const output = fixture.output(result, 1500)
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].owner.sessionId, 'session-🙂')
+  assert.ok(saved[0].content.includes('第40行🙂'))
+  assert.match(output, /^slim_auto_read partial results \(1500-byte UTF-8 cap\)/)
+  assert.ok(output.includes(locator), 'locator notice stays intact inside the bounded hint')
+  assert.ok(output.includes('说明'), 'retrieval hint is included as far as the notice budget allows')
+  assert.equal(output.includes('\uFFFD'), false)
   assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
 })

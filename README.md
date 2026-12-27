@@ -43,7 +43,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
 
 | 位置 | 作用 |
 | --- | --- |
-| **设置 → Slim委派 / Slim Delegation** | 全局默认：总开关、专家优先、策略、主强度与 Auto、角色方案、议会；可信只读 MCP、模型检测与旧配置预览收在“高级与工具”。点“保存更改”后下次相关操作生效，不改已发请求或进行中会议；并发修订冲突拒绝覆盖。底部固定栏提供中英双语悬停/聚焦帮助。 |
+| **设置 → Slim委派 / Slim Delegation** | 全局默认：总开关、专家优先、策略、主强度与 Auto、角色方案、议会；常显的独立 `slim_auto_read` 区块以“启用 slim_auto_read”开关、三项数值输入（每次调用最多请求数、单次最多读取行数、单次输出上限字节）和两个复选框（对齐宿主 `readLimit`、保存完整结果到 spill）配置工具。可信只读 MCP、模型检测与旧配置预览收在“高级与工具”。点“保存更改”后下次相关操作生效，不改已发请求或进行中会议；并发修订冲突拒绝覆盖。底部固定栏提供中英双语悬停/聚焦帮助。 |
 | **模型菜单 → Auto Slim** | 仅当前会话的开关 `enabled` 与思考等级 `mainEffort`，不写全局配置。开启开关即设为动态 Auto；有 `storageDomain` 时持久化，否则仅进程内存。 |
 | **会话历史** | 在宿主会话历史中查看代理间消息、委派工具结果和后台任务结算通知。 |
 | **会话 `Token 用量` / `Tokens` 标签页** | Token 总览与分组、议会下钻、Auto Level 统计、Auto Token 开销。打开/切会话读一次，之后仅手动刷新。 |
@@ -65,11 +65,13 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 | `slim_auto_resume` | 向同一父会话下已核实的空闲子代理发送增量。 | 保留原角色和原范围；运行中的子代理经 `slim_auto_orchestrator` 配合 `childId` 转向（steer）。 |
 | `slim_auto_task_status` | 只读查询单个任务或子代理。 | 使用回执中的精确 `id`；不启动、不重试、不轮询。 |
 | `slim_auto_workspace_status` | 只读预检已核实的本地工作区路径、状态与任务占用。 | 可选 `paths`；不接受命令或 `cwd`；不解除 `aggressive` 门控。 |
-| `slim_auto_read` | 本地 Native 有界批量搜索与定点读取（1–4 项）：`read` 默认 40、最多 80 行；`search` 可附带 `context_lines` 0–8（最多 4 个补读窗口，每个最多 40 行）。 | 默认开启，可设 `slimAutoRead: false` 或用设置页开关关闭；角色授权与 `read` 相同：根会话、写角色、`explorer`/`oracle`/`observer`、`librarian`、议席与独立合成器在 Native 与 PTC 策略面上均获授权，未知角色拒绝。只读专家、`librarian` 与议席仅接受插件自有定义（含 origin 派生副本），议会独立合成器仅固定 `owned` 锚点，外来同名全局工具被拒绝/不作锚点。实际调用仅支持本地 Native 直调与过滤后的合成 Native 子根；DSH 0.3.0-rc.4 无同层 PTC 派发 API，真实 PTC 绑定中的 `tools.slim_auto_read` 以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝，非本地 `exec.host` 拒绝。外层结果上限 8 KiB UTF-8，内层原生 `read` 仍受宿主 `readLimit` 校验；保留原生 `read`/`grep` 回查，不替代它们。 |
+| `slim_auto_read` | 本地 Native 有界批量搜索与定点读取：请求数、单次读取行数与输出预算可配置；`read` 默认读取 `min(40, slimAutoReadMaxReadLines)` 行，显式 `limit` 上限为 `slimAutoReadMaxReadLines`；`search` 可附带 `context_lines` 0–8（最多 4 个补读窗口，每个最多 40 行）。 | 默认开启，可设 `slimAutoRead: false` 或用设置页开关关闭；角色授权与 `read` 相同：根会话、写角色、`explorer`/`oracle`/`observer`、`librarian`、议席与独立合成器在 Native 与 PTC 策略面上均获授权，未知角色拒绝。只读专家、`librarian` 与议席仅接受插件自有定义（含 origin 派生副本），议会独立合成器仅固定 `owned` 锚点，外来同名全局工具被拒绝/不作锚点。实际调用仅支持本地 Native 直调与过滤后的合成 Native 子根；DSH 0.3.0-rc.4 无同层 PTC 派发 API，真实 PTC 绑定中的 `tools.slim_auto_read` 以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝，非本地 `exec.host` 拒绝。外层结果为 UTF-8 字节受限文本（默认 8 KiB，见下文），内层原生 `read` 仍受宿主 `readLimit` 校验；保留原生 `read`/`grep` 回查，不替代它们。 |
 | `slim_auto_council` | 召开议会评审。 | 仅在用户明确要求时召开；PTC 将其作为后台任务启动。 |
 | `slim_auto_feedback` | 普通插件专家在运行中向其父会话反馈。 | `kind` 为 `blocker`、`decision_needed` 或 `evidence`；根会话不暴露此工具，议席不可用。 |
 
-`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），设 `slimAutoRead: false` 或用设置页开关可撤下；结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
+`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），设 `slimAutoRead: false` 或用设置页开关可撤下；设置页专属区块始终可见，总开关关闭时工具偏好显示为关闭/禁用但保留已存偏好，`slimAutoRead` 关闭时三项预算输入、对齐与 spill 复选框禁用且偏好同样保留；结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
+
+`slim_auto_read` 的顶层 volatile 配置默认与范围：`slimAutoReadMaxRequests` 默认 `4`（整数 1–8，每次调用最多请求数）；`slimAutoReadMaxReadLines` 默认 `80`（整数 1–500，单次 `read` 的 `limit` 上限，省略 `limit` 时默认 `min(40, 该值)`）；`slimAutoReadMaxOutputBytes` 默认 `8192`（整数 1024–65536，外层结果的 UTF-8 字节上限，默认预算下部分结果标题仍写 8 KiB）。`slimAutoReadAlignReadLimit` 默认 `true`：尽力从宿主 `read` 工具可见的 `limit` 参数说明解析 `Defaults to <N>`，找到时把主读取与补读上下文收紧到 `min(请求值, 宿主 readLimit)`（只收紧不放宽）；发现失败或缺少该描述时不改写请求、交由宿主校验；关闭时按配置值原样发送；不依据运行时错误文本重试。`slimAutoReadSpill` 默认 `false`：仅当开启、宿主 `spillStore` 可用、会话/调用 ID 有效且内联输出确因输出预算被截断时，经宿主 `spillStore.saveText` 以工具来源 `slim_auto_read` 保存完整可见报告（仅可见原始结果与补读上下文，绝不含隐藏 canonical 尾部），随后在内联文本追加有界定位/取回提示，总字节数仍不超过 `slimAutoReadMaxOutputBytes`；未开启、输出未超预算或服务不可用时不会保存，存储、会话 ID 或调用 ID 缺失或保存失败静默退回普通内联部分结果，绝不使工具失败。不新增 spill 后端。
 
 ## Slim：专家委派指南
 

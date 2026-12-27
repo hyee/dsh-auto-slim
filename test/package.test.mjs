@@ -29,6 +29,11 @@ function normalizeEntryPath(value) {
 const HOST_CONFIG_FIELDS = [
   'enabled',
   'slimAutoRead',
+  'slimAutoReadMaxRequests',
+  'slimAutoReadMaxReadLines',
+  'slimAutoReadMaxOutputBytes',
+  'slimAutoReadAlignReadLimit',
+  'slimAutoReadSpill',
   'specialistsFirst',
   'delegationStrategy',
   'activeScheme',
@@ -374,9 +379,18 @@ export function createEntryEvidence(ctx, options) {
 }
 `
 
+const SLIM_AUTO_READ_STUB = `
+const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
+export function createSlimAutoReadTool(options) {
+  state.calls.createSlimAutoReadTool = options
+  return { name: 'stub-tool', args: [{ name: 'slim_auto_read', ...options }] }
+}
+`
+
 const STUB_URLS = new Map(Object.entries({
   '@deepseek-ai/schemastery': SCHEMA_STUB,
   '@deepseek-ai/dsh-tools': TOOLS_STUB,
+  './slim-auto-read.js': SLIM_AUTO_READ_STUB,
   './task-registry.js': TASK_REGISTRY_STUB,
   './task-ledger.js': TASK_LEDGER_STUB,
   './dispatcher.js': DISPATCHER_STUB,
@@ -655,6 +669,28 @@ test('host entry exports Config, required inject services and the index runtime 
   }
   assert.equal(fields.enabled.defaultValue, true)
   assert.equal(fields.slimAutoRead.defaultValue, true)
+  const slimRequestsCalls = Object.fromEntries(fields.slimAutoReadMaxRequests.calls)
+  assert.equal(fields.slimAutoReadMaxRequests.kind, 'number')
+  assert.equal(slimRequestsCalls.step, 1)
+  assert.equal(slimRequestsCalls.min, 1)
+  assert.equal(slimRequestsCalls.max, 8)
+  assert.equal(fields.slimAutoReadMaxRequests.defaultValue, 4)
+  const slimLinesCalls = Object.fromEntries(fields.slimAutoReadMaxReadLines.calls)
+  assert.equal(fields.slimAutoReadMaxReadLines.kind, 'number')
+  assert.equal(slimLinesCalls.step, 1)
+  assert.equal(slimLinesCalls.min, 1)
+  assert.equal(slimLinesCalls.max, 500)
+  assert.equal(fields.slimAutoReadMaxReadLines.defaultValue, 80)
+  const slimOutputCalls = Object.fromEntries(fields.slimAutoReadMaxOutputBytes.calls)
+  assert.equal(fields.slimAutoReadMaxOutputBytes.kind, 'number')
+  assert.equal(slimOutputCalls.step, 1)
+  assert.equal(slimOutputCalls.min, 1024)
+  assert.equal(slimOutputCalls.max, 65536)
+  assert.equal(fields.slimAutoReadMaxOutputBytes.defaultValue, 8192)
+  assert.equal(fields.slimAutoReadAlignReadLimit.kind, 'boolean')
+  assert.equal(fields.slimAutoReadAlignReadLimit.defaultValue, true)
+  assert.equal(fields.slimAutoReadSpill.kind, 'boolean')
+  assert.equal(fields.slimAutoReadSpill.defaultValue, false)
   assert.equal(fields.specialistsFirst.defaultValue, true)
   assert.equal(fields.delegationStrategy.defaultValue, 'balanced')
   assert.deepEqual(fields.delegationStrategy.payload.map(node => node.payload), ['conservative', 'balanced', 'aggressive'])
@@ -820,6 +856,29 @@ test('settings schema adds role prompts without losing stored routing or validat
   assert.equal(defaults.mainEffort.get(), 'dynamic')
   assert.equal(defaults.slimAutoRead.get(), true)
   assert.equal(Config({ slimAutoRead: false }).slimAutoRead.get(), false)
+  assert.equal(defaults.slimAutoReadMaxRequests.get(), 4)
+  assert.equal(defaults.slimAutoReadMaxReadLines.get(), 80)
+  assert.equal(defaults.slimAutoReadMaxOutputBytes.get(), 8192)
+  assert.equal(defaults.slimAutoReadAlignReadLimit.get(), true)
+  assert.equal(defaults.slimAutoReadSpill.get(), false)
+  const customSlim = Config({
+    slimAutoReadMaxRequests: 8,
+    slimAutoReadMaxReadLines: 500,
+    slimAutoReadMaxOutputBytes: 65536,
+    slimAutoReadAlignReadLimit: false,
+    slimAutoReadSpill: true,
+  })
+  assert.equal(customSlim.slimAutoReadMaxRequests.get(), 8)
+  assert.equal(customSlim.slimAutoReadMaxReadLines.get(), 500)
+  assert.equal(customSlim.slimAutoReadMaxOutputBytes.get(), 65536)
+  assert.equal(customSlim.slimAutoReadAlignReadLimit.get(), false)
+  assert.equal(customSlim.slimAutoReadSpill.get(), true)
+  assert.throws(() => Config({ slimAutoReadMaxRequests: 0 }), /slimAutoReadMaxRequests/)
+  assert.throws(() => Config({ slimAutoReadMaxRequests: 9 }), /slimAutoReadMaxRequests/)
+  assert.throws(() => Config({ slimAutoReadMaxReadLines: 0 }), /slimAutoReadMaxReadLines/)
+  assert.throws(() => Config({ slimAutoReadMaxReadLines: 501 }), /slimAutoReadMaxReadLines/)
+  assert.throws(() => Config({ slimAutoReadMaxOutputBytes: 1023 }), /slimAutoReadMaxOutputBytes/)
+  assert.throws(() => Config({ slimAutoReadMaxOutputBytes: 65537 }), /slimAutoReadMaxOutputBytes/)
   assert.equal(Config({ mainEffort: 'follow' }).mainEffort.get(), 'follow')
   assert.equal(defaults.council.get().mainEffort, 'inherit')
   assert.equal(Config({ council: { useMain: false, mainEffort: 'high' } }).council.get().mainEffort, 'high')
@@ -1162,6 +1221,76 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   assert.equal(getSlimAutoReadTool(), undefined)
   assert.equal(store.revision(), 0)
   assert.deepEqual([enabledReads, slimReads], readsAtDispose)
+})
+
+test('slim_auto_read reads volatile budget settings live through getOptions and resolves the optional spillStore', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  let maxRequests = 2
+  let maxReadLines = 12
+  let maxOutputBytes = 2048
+  let alignReadLimit = false
+  let spill = true
+  const dispose = await hostEntry.apply(host.ctx, {
+    slimAutoReadMaxRequests: { get() { return maxRequests } },
+    slimAutoReadMaxReadLines: { get() { return maxReadLines } },
+    slimAutoReadMaxOutputBytes: { get() { return maxOutputBytes } },
+    slimAutoReadAlignReadLimit: { get() { return alignReadLimit } },
+    slimAutoReadSpill: { get() { return spill } },
+  })
+  assert.equal(host.toolRegistrations.length, 1)
+  assert.equal(host.toolRegistrations[0].args[0].name, 'slim_auto_read')
+  const options = stubState.calls.createSlimAutoReadTool
+  assert.equal(typeof options.getOptions, 'function')
+  assert.equal(typeof options.getSpillStore, 'function')
+  assert.deepEqual(options.getOptions(), {
+    maxRequests: 2,
+    maxReadLines: 12,
+    maxOutputBytes: 2048,
+    alignReadLimit: false,
+    spill: true,
+  })
+
+  maxRequests = 8
+  maxReadLines = 500
+  maxOutputBytes = 65536
+  alignReadLimit = true
+  spill = false
+  host.fire('loader/volatile-update', [['slimAutoReadMaxRequests'], ['slimAutoReadSpill']])
+  assert.equal(host.toolRegistrations.length, 1, 'budget-only volatile updates must not re-register the tool')
+  assert.equal(host.activeTools().length, 1)
+  assert.deepEqual(options.getOptions(), {
+    maxRequests: 8,
+    maxReadLines: 500,
+    maxOutputBytes: 65536,
+    alignReadLimit: true,
+    spill: false,
+  })
+
+  const spillStore = { saveText() { return Promise.reject(new Error('unused in lifecycle test')) } }
+  host.ctx.get = name => name === 'spillStore' ? spillStore : undefined
+  assert.equal(options.getSpillStore(), spillStore)
+  host.ctx.get = name => {
+    if (name === 'spillStore') throw new Error('spill unavailable')
+    return undefined
+  }
+  assert.equal(options.getSpillStore(), undefined)
+  delete host.ctx.get
+  assert.equal(options.getSpillStore(), undefined)
+  await dispose()
+
+  const defaultsHost = createEntryContext()
+  const disposeDefaults = await hostEntry.apply(defaultsHost.ctx, { enabled: true, slimAutoRead: true })
+  assert.equal(defaultsHost.toolRegistrations.length, 1)
+  assert.deepEqual(stubState.calls.createSlimAutoReadTool.getOptions(), {
+    maxRequests: 4,
+    maxReadLines: 80,
+    maxOutputBytes: 8192,
+    alignReadLimit: true,
+    spill: false,
+  })
+  await disposeDefaults()
 })
 
 test('slim_auto_read registration failure is contained without retaining a handle or retrying unrelated volatile updates', async () => {
