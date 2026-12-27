@@ -118,12 +118,11 @@ window.__ModuleLoader__.load({
       helpCouncilEnable: ['允许主会话按请求召开下一场议会。仅勾选不会开会，关闭也不会中断已开始的会议。', 'Allow the next meeting on request. This switch neither starts a meeting nor stops one in progress.'],
       helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs} 即 30 秒）。仅影响下一场；超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} or 30 s). Next meeting only; a timeout never stops active seats.`],
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
-      helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
+      helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。主模型沿用合成时的推理强度。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. The main model uses its current effort at synthesis.'],
       helpIndependentSynthesis: ['默认方式。由独立合成器汇总全部席位意见，不调用主模型；切换到主模型合成时会保留此处的设置。', 'Default. The independent synthesizer combines the seat replies without calling the main model; main-model synthesis keeps these settings.'],
-      helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
       helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob，以及插件提供的只读批量包装器 slim_auto_read（仅可用于读取和检索已引用来源，不扩大调查范围）查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read—limited to reading and grepping already-cited sources and adding no new investigation scope—to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
-      councilWaitHelp: ['整场议会的等待上限（1–99999 分钟），从下一场起生效。到期会停止进行中的议会。', 'Overall council wait limit (1–99999 minutes), applied from the next review. Expiry cancels the running council.'],
+      councilWaitHelp: ['整场议会的等待上限（1–99999 分钟，默认 99999），从下一场起生效。到期只停止议会，不中止主会话。', 'Overall council wait limit (1–99999 minutes, default 99999), applied from the next review. Expiry stops only the council, not the main session.'],
       councilWaitError: ['最大等待时间须为 1 至 99999 之间的整数分钟。', 'Enter a whole number from 1 to 99999 minutes.'],
       helpCouncilOff: ['请先启用议会，再设置席位和合成方式。', 'Enable council first to edit seats and synthesis.'],
       timing: ['总开关控制专家委派、议会和主模型 Auto。可在模型菜单单独调整当前会话的开关与强度。保存后从下次相关操作生效。', 'This switch controls delegation, council and main-model Auto. The model menu can override the switch and effort per session. Changes apply on the next operation.'],
@@ -208,17 +207,15 @@ window.__ModuleLoader__.load({
       councilWhen: ['仅在明确请求时召开，例如“请用议会评审这个方案”。', 'Ask explicitly, e.g. “Please run a council review of this plan.”'],
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
+      meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，或等待完成通知。必要时用 job_output 查结果，用 job_kill 取消。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or wait for the completion notice. Use job_output if needed and job_kill to cancel.'],
       meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件，不使用 MCP。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and no MCP.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
       meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob，以及插件提供的只读批量包装器 slim_auto_read（仅可用于读取和检索已引用来源，不扩大调查范围）查找并核对引用来源。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read—limited to reading and grepping already-cited sources and adding no new investigation scope—to find and check cited sources. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
       synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。合成器不能运行 Shell 命令或测试、写入文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. The synthesizer cannot run shell commands or tests, write files, use MCP or LSP, or call agent tools (including messaging and delegation). A citation check does not show that a command or test ran.'],
-      synthesisReset: ['此强度只用于主模型合成，合成后恢复原档位。', 'The previous level is restored after synthesis.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
-      mainUsed: ['使用主模型合成，不调用独立合成器。', 'Uses the main model without calling an independent synthesizer.'],
-      synthesisEffort: ['主模型合成强度', 'Main synthesis effort'],
-      useCurrent: ['沿用主模型当前强度', 'Use current main effort'],
-      verify: ['先派发全部选定席位，等待每席结束或明确失败。角色可用且权限允许时，可委派 fixer、oracle 或 designer 辅助验证或审查；fixer 也可承担测试复现与验证。主模型仍须审查证据，逐项核验分歧与共识并裁决。', 'Dispatch all selected seats and wait for each to finish or explicitly fail. If the role is available and permissions allow, fixer, oracle or designer may help verify or review the findings; fixer can also reproduce and verify with tests. The main model must review the evidence, check both disagreements and consensus, and decide.'],
+      mainUsed: ['主模型沿用合成时的推理强度，不调用独立合成器。以前保存的议会专用强度会保留，但不影响后台议会。', 'The main model uses its current effort at synthesis, without calling the independent synthesizer. A previously saved main synthesis effort is retained but has no effect on background reviews.'],
+      verify: ['所有选定席位结束或明确失败后，角色可用且权限允许时，可委派 fixer、oracle 或 designer 辅助验证或审查；fixer 也可承担测试复现与验证。主模型仍须审查证据，逐项核验分歧与共识并裁决。', 'After all selected seats finish or explicitly fail, fixer, oracle or designer may help verify or review the findings if the role is available and permissions allow; fixer can also reproduce and verify with tests. The main model must review the evidence, check both disagreements and consensus, and decide.'],
       invalidId: ['请检查服务 ID。', 'Check the service IDs.'],
       loading: ['正在读取委派设置…', 'Loading delegation settings…'],
       unavailable: ['此主机未提供委派设置。请检查插件是否启用。', 'Settings unavailable. Check that this plugin is enabled.'],
@@ -255,7 +252,7 @@ window.__ModuleLoader__.load({
       modelCheckBusy: ['宿主正在执行另一项模型测试，请待其结束。', 'The host is already running a model test. Wait for it to finish.'],
       modelCheckDeadline: ['已达到测试时间上限，以下仅为部分结果。', 'The test reached its time limit. These results are partial.'],
       modelCheckSummary: ['通过 {0} · 失败 {1} · 未测试 {2}', 'Passed {0} · Failed {1} · Not tested {2}'],
-      modelCheckMain: ['主模型（DSH 默认）', 'Main model (DSH default)'], modelCheckMainSynthesis: ['主模型合成', 'Main-model synthesis'],
+      modelCheckMain: ['主模型（DSH 默认）', 'Main model (DSH default)'],
       modelCheckModel: ['响应', 'Response'],
       modelCheckTarget: ['测试项', 'Check'], modelCheckLatency: ['平均延迟', 'Avg. latency'],
       modelCheckProvider: ['服务商', 'Provider'],
@@ -853,10 +850,7 @@ window.__ModuleLoader__.load({
           const reason = routeError(catalog, seat.model, seat.effort)
           if (reason) issues.push({ role: 'council', seat: id, reason })
         }
-        if (council.useMain) {
-          const reason = routeError(catalog, 'inherit', council.mainEffort)
-          if (reason) issues.push({ role: 'synthesisEffort', reason })
-        } else {
+        if (!council.useMain) {
           const { model, effort } = council.synthesizer
           if (council.synthesizer.prompt?.length > maxPrompt) issues.push({ role: 'synthesizer', reason: 'promptLimit' })
           const reason = routeError(catalog, model, effort)
@@ -909,8 +903,7 @@ window.__ModuleLoader__.load({
           const a = council.seats[seat]
           add(`seat-${seat}`, a.model, a.effort)
         }
-        if (council.useMain) add('main-synthesis', 'inherit', council.mainEffort)
-        else add('synthesis', council.synthesizer.model, council.synthesizer.effort)
+        if (!council.useMain) add('synthesis', council.synthesizer.model, council.synthesizer.effort)
       }
       return { targets, auto: null }
     }
@@ -1363,6 +1356,7 @@ window.__ModuleLoader__.load({
         h('summary', describe(help('helpCouncil', 'meeting')), t('council'), ` · ${enabled ? `${active.length}/${seats.length} · ${t(useMain ? 'useMain' : 'synthesizer')}` : t('off')}`,
           caption(t('councilWhen'))),
         h('div', { className: 'stack' },
+          note(t('meetingBackground')),
           h('div', { className: 'row council-admission-controls' },
             toggle(t('councilEnable'), enabled, () => edit(['council', 'enabled'], !enabled), true, help('helpCouncilEnable', 'meetingGate')),
             h('label', { className: 'council-wait council-admission-wait' }, h('span', null, t('admissionWait')), h('input', {
@@ -1404,13 +1398,9 @@ window.__ModuleLoader__.load({
                   type: 'number', min: 1, max: councilWaitMinutes, step: 1,
                   'aria-label': t('councilWait'), ...describe(disabledHint || t('councilWaitHelp')),
                   value: council.maxWaitMinutes, onChange: e => edit(['council', 'maxWaitMinutes'], inputNumber(e.target.value)),
-                })))),
-            useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')),
-              select(t('synthesisEffort'), council.mainEffort, [
-                ['inherit', t('useCurrent'), t('helpInherit')], ['default', t('default'), t('helpDefault')],
-                ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
-              ], value => edit(['council', 'mainEffort'], value), !enabled, { onFocus: load, ...describe(disabledHint || t('helpSynthesis')) }),
-              note(t('synthesisReset')), note(t('verify'))),
+                }))),
+              note(t('councilWaitHelp'))),
+            useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')), note(t('verify'))),
             !useMain && h('fieldset', { disabled: !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
               h('h3', { tabIndex: 0, ...describe(disabledHint || help('helpSynthesizer', 'meetingResult')) }, t('synthesizer')),
               note(t('synthesizerLimits')),
@@ -1431,7 +1421,6 @@ window.__ModuleLoader__.load({
       const report = check?.report
       const checkLabel = id => {
         if (id === 'main') return t('modelCheckMain')
-        if (id === 'main-synthesis') return t('modelCheckMainSynthesis')
         if (id === 'synthesis') return t('synthesizer')
         if (id.startsWith('seat-')) return `${t('seat')} ${id.slice(5)}`
         const [role, fallback] = id.split('-')
@@ -1537,7 +1526,7 @@ window.__ModuleLoader__.load({
       const { auto, mainEffort, council } = config
       const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && auto.judgeModel !== 'model') ||
         (council.enabled && (enabledSeats(council).some(id => needsLevels(council.seats[id])) ||
-          (council.useMain ? !effortModes.includes(council.mainEffort) : needsLevels(council.synthesizer)))) || roles.some(role => {
+          (!council.useMain && needsLevels(council.synthesizer)))) || roles.some(role => {
         const a = scheme.specialists[role]
         return a.enabled && (needsLevels(a) || a.fallbacks.length)
       })

@@ -8,6 +8,7 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'council-probe'
 const EXEC_MODEL = 'council-exec'
 const TOOL_NAME = 'slim_auto_council'
+const JOB_OUTPUT = 'job_output'
 const MODELS = {
   [EXEC_MODEL]: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
 }
@@ -53,6 +54,12 @@ function projectRoute(source) {
 function sameRoute(actual, expected) {
   return actual !== undefined && expected !== undefined && actual.provider === expected.provider
     && actual.model === expected.model && actual.reasoningEffort === expected.reasoningEffort
+}
+function textBlocks(content) {
+  return (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
+}
+function runningCouncilJobId(text) {
+  return /^Council review is running as job (\S+)\. /.exec(text)?.[1]
 }
 async function withTimeout(promise, milliseconds, label) {
   let timer
@@ -124,19 +131,29 @@ function createMockAdapter(LlmAdapter, calls, state) {
         state.parentCalls = (state.parentCalls ?? 0) + 1
         call.parentCall = state.parentCalls
         call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
-        if (state.parentCalls === 1) {
-          const id = `council-probe-call-${randomUUID()}`
-          const args = JSON.stringify({ question: QUESTION, evidence: EVIDENCE, seats: ['alpha', 'beta'] })
+        if (state.parentCalls === 1 || state.parentCalls === 3) {
+          const start = state.parentCalls === 1
+          const name = start ? TOOL_NAME : JOB_OUTPUT
+          const id = `council-probe-${name}-${randomUUID()}`
+          const args = JSON.stringify(start
+            ? { question: QUESTION, evidence: EVIDENCE, seats: ['alpha', 'beta'] }
+            : { job_id: state.parentJobId })
+          state.parentToolCallId = id
           call.toolCall = true
+          call.toolCallName = name
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-          yield { type: 'tool-call-delta', index: 0, id, name: TOOL_NAME, argumentsDelta: args }
-          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: TOOL_NAME, arguments: args } }
+          yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } }
           yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           call.finished = true
           return
         }
-        call.text = state.parentCalls === 2 ? 'MAIN_MODEL_SYNTHESIS_OK' : 'MAIN_MODEL_RESTORED_OK'
+        if (state.parentCalls !== 2 && state.parentCalls !== 4) throw new Error('council probe saw an unexpected parent request')
+        const result = options.messages?.find(message => message.role === 'tool' && message.toolCallId === state.parentToolCallId)
+        call.seenToolResult = textBlocks(result?.content)
+        if (state.parentCalls === 2) state.parentJobId = runningCouncilJobId(call.seenToolResult)
+        call.text = state.parentCalls === 2 ? 'MAIN_COUNCIL_RUNNING_ACK' : 'MAIN_COUNCIL_HANDOFF_ACK'
       }
       let text
       if (kind === 'synth') {
@@ -199,8 +216,11 @@ function createMockAdapter(LlmAdapter, calls, state) {
         text = texts[ownIndex]
         if (text === undefined) throw new Error(`council probe saw unexpected seat call ${state.seatIndex + 1}`)
         call.seesPeerOpinion = texts.some((peerText, index) => index !== ownIndex && messagesText.includes(peerText))
+        call.text = text
         state.seatIndex += 1
         state.seatCalls.push(call)
+        state.seatStarted?.()
+        await state.seatGate
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
@@ -252,9 +272,10 @@ export async function probeCouncil(ctx, hostRequire) {
     const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
     const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
+    const jobs = (typeof ctx.get === 'function' ? ctx.get('jobs') : undefined) ?? ctx.jobs
     expect(llm && typeof llm.registerAdapter === 'function' && typeof llm.stream === 'function', 'ctx.llm is unavailable')
     expect(agents && typeof agents.create === 'function' && typeof agents.get === 'function', 'ctx.agents is unavailable')
-    if (!llm || !agents || typeof LlmAdapter !== 'function') throw new Error('required host services are unavailable')
+    if (!llm || !agents || !jobs || typeof LlmAdapter !== 'function') throw new Error('required host services are unavailable')
 
     writeFileSync(fixturePath, SYNTH_FIXTURE_CONTENT, 'utf8')
 
@@ -515,6 +536,25 @@ export async function probeCouncil(ctx, hostRequire) {
         && snapshot.council?.seats?.gamma?.enabled === false && snapshot.council?.seats?.delta?.enabled === false
         && snapshot.council?.seats?.epsilon?.enabled === false, 'store council seats are not alpha/beta only')
     }
+    const waitForCouncil = async (label, jobId, owner, releaseSeats) => {
+      if (typeof jobId !== 'string' || jobId.length === 0) throw new Error(`${label}: missing running Council job ID`)
+      const job = jobs.get(jobId, owner)
+      expect(job.id === jobId && job.kind === 'council' && job.owner === owner && job.status === 'running',
+        `${label}: receipt did not point to a live Council owned by the parent: ${JSON.stringify(job)}`)
+      expect(jobs.list(owner).some(candidate => candidate.id === jobId), `${label}: job is missing from its owner's list`)
+      let denied = false
+      try { jobs.get(jobId) } catch (error) { denied = error?.code === 'JOB_FOREIGN_SESSION' }
+      expect(denied, `${label}: the job is not protected from unscoped access`)
+      // Register the real scoped waiter before any mock seat can finish: rc.4 skips the completion wake for awaited settlements.
+      const waiting = jobs.wait(jobId, RUN_TIMEOUT_MS, owner)
+      releaseSeats()
+      const terminal = await waiting
+      if (terminal.status !== 'completed') {
+        const detail = terminal.status === 'failed' || terminal.status === 'killed' ? jobs.read(jobId, owner).result : terminal.detail
+        throw new Error(`${label}: Council job stayed or ended ${terminal.status}${detail ? `: ${detail}` : ''}`)
+      }
+      return terminal
+    }
     const runCouncil = async (label, expectedStatus, useMain) => {
       adapterState.mode = useMain ? 'main' : 'independent'
       adapterState.seatIndex = 0
@@ -523,24 +563,36 @@ export async function probeCouncil(ctx, hostRequire) {
       adapterState.synthSessionId = undefined
       const before = calls.length
       const controller = new AbortController()
-      const batch = await withTimeout(parentTools.execute({
-        calls: [{
-          type: 'tool-call',
-          id: `council-${randomUUID()}`,
-          name: TOOL_NAME,
-          arguments: JSON.stringify({ question: QUESTION, evidence: EVIDENCE, seats: ['alpha', 'beta'] }),
-        }],
-        signal: controller.signal,
-        agent: parent,
-      }), RUN_TIMEOUT_MS, `${label} council tool`)
-      const toolResult = batch?.results?.[0]?.result
-      if (toolResult === undefined) {
-        failures.push(`${label}: council tool returned no result`)
-        return null
-      }
-      if (toolResult.isError) {
-        failures.push(`${label}: council tool error: ${errorMessage(toolResult.error ?? new Error('unknown tool error'))}`)
-        return null
+      const seatGate = Promise.withResolvers()
+      adapterState.seatGate = seatGate.promise
+      let job
+      let contentText
+      try {
+        const batch = await withTimeout(parentTools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: `council-${randomUUID()}`,
+            name: TOOL_NAME,
+            arguments: JSON.stringify({ question: QUESTION, evidence: EVIDENCE, seats: ['alpha', 'beta'] }),
+          }],
+          signal: controller.signal,
+          agent: parent,
+        }), RUN_TIMEOUT_MS, `${label} council receipt`)
+        const toolResult = batch?.results?.[0]?.result
+        if (toolResult === undefined || toolResult.isError) {
+          throw new Error(`${label}: Council receipt missing or failed: ${errorMessage(toolResult?.error ?? 'no successful result')}`)
+        }
+        const receipt = toolResult.value
+        const receiptText = textBlocks(toolResult.content)
+        expect(receipt?.status === 'running' && runningCouncilJobId(receiptText) === receipt?.jobId
+          && /job_output/.test(receiptText) && !receiptText.includes('ready_for_main'),
+        `${label}: expected a nonterminal Council receipt with job_output guidance, got ${JSON.stringify(receipt)}`)
+        job = await waitForCouncil(label, receipt?.jobId, parentSessionId, seatGate.resolve)
+        contentText = jobs.read(job.id, parentSessionId).result
+        if (typeof contentText !== 'string') throw new Error(`${label}: completed job did not return terminal text`)
+      } finally {
+        controller.abort()
+        seatGate.resolve()
       }
       const modeCalls = calls.slice(before)
       const seatCalls = modeCalls.filter(call => call.kind === 'seat')
@@ -553,13 +605,11 @@ export async function probeCouncil(ctx, hostRequire) {
         { name: 'read', args: JSON.stringify({ file_path: fixturePath }) },
       ]
       const childIds = new Set(modeCalls.filter(call => call.sessionId !== null && call.sessionId !== parentSessionId).map(call => call.sessionId))
-      const value = toolResult.value
-      const serialized = JSON.stringify(value) + JSON.stringify(toolResult.content)
-      const contentText = Array.isArray(toolResult.content)
-        ? toolResult.content.map(block => (typeof block?.text === 'string' ? block.text : '')).join('\n')
-        : typeof toolResult.content === 'string' ? toolResult.content : (JSON.stringify(toolResult.content) ?? '')
-      const status = value?.status ?? value?.report?.status ?? value?.result?.status
+      const status = /^Council review status: (\w+)[ .(]/.exec(contentText)?.[1]
+      const extraText = /\n\nAdditional result data:\n([\s\S]+?)\n\n/.exec(contentText)?.[1]
+      const value = extraText === undefined ? undefined : JSON.parse(extraText)
       expect(status === expectedStatus, `${label}: status ${JSON.stringify(status)}, expected ${expectedStatus}`)
+      expect(value?.validSeats === 2 && value?.singleOpinion === false, `${label}: terminal text does not report two valid opinions`)
       if (Array.isArray(value?.failures)) expect(value.failures.length === 0, `${label}: council reported ${value.failures.length} failure(s)`)
       for (const call of [...seatCalls, ...synthCalls]) checkReadOnlySurface(label, call)
       for (const call of seatCalls) {
@@ -571,47 +621,30 @@ export async function probeCouncil(ctx, hostRequire) {
         expect(synthCalls.length === 0, `${label}: main mode made ${synthCalls.length} independent synthesis call(s)`)
         expect(childIds.size === 2, `${label}: child sessions ${childIds.size}, expected 2`)
         expect(modeCalls.length === 2, `${label}: mode calls ${modeCalls.length}, expected 2`)
-        expect(value?.mode === 'main', `${label}: mode ${JSON.stringify(value?.mode)}, expected main`)
-        expect(value?.validSeats === 2, `${label}: validSeats ${JSON.stringify(value?.validSeats)}, expected 2`)
-        expect(value?.singleOpinion === false, `${label}: singleOpinion ${JSON.stringify(value?.singleOpinion)}, expected false`)
-        for (const text of MAIN_SEATS) expect(serialized.includes(text), `${label}: result is missing seat original ${JSON.stringify(text)}`)
-        const resultSeats = Array.isArray(value?.seats) ? value.seats : []
-        expect(resultSeats.length === 2, `${label}: result seats ${resultSeats.length}, expected 2`)
-        const resultSeatIds = new Set(resultSeats.map(seat => seat?.id ?? seat?.role).filter(id => typeof id === 'string'))
-        expect(resultSeatIds.size === 2 && resultSeatIds.has('alpha') && resultSeatIds.has('beta'),
-          `${label}: result seat ids ${JSON.stringify([...resultSeatIds])}, expected alpha and beta`)
-        const resultSeatChildIds = new Set(resultSeats.map(seat => seat?.childId).filter(id => typeof id === 'string'))
-        expect(resultSeatChildIds.size === 2 && [...resultSeatChildIds].every(id => childIds.has(id)),
-          `${label}: result seat childIds ${JSON.stringify([...resultSeatChildIds])} do not match ${JSON.stringify([...childIds])}`)
-        for (const seat of resultSeats) {
-          expect(seat?.status === 'completed', `${label}: seat ${seat?.id ?? seat?.role} status ${JSON.stringify(seat?.status)}, expected completed`)
-          expect(typeof seat?.text === 'string' && MAIN_SEATS.includes(seat.text),
-            `${label}: seat ${seat?.id ?? seat?.role} text is not an expected original`)
+        expect(contentText.split('\n')[1] === 'Mode: main', `${label}: terminal text did not identify main mode`)
+        const resultSeats = [...contentText.matchAll(/^- Seat (\w+) \[(\w+)\] \(childId ([^)\n]+)\)\n([^\n]+)$/gm)]
+        expect(isDeepStrictEqual(resultSeats.map(seat => seat[1]).sort(), ['alpha', 'beta']),
+          `${label}: terminal text did not return both alpha and beta`)
+        expect(new Set(resultSeats.map(seat => seat[3])).size === 2, `${label}: terminal text did not return two distinct seat childIds`)
+        for (const [, id, seatStatus, childId, original] of resultSeats) {
+          expect(seatStatus === 'completed' && seatCalls.some(call => call.sessionId === childId && call.text === original),
+            `${label}: seat ${id} did not report completion and the original text of its child ${childId}`)
         }
-        for (const text of MAIN_SEATS) expect(contentText.includes(text), `${label}: model-facing content is missing seat original ${JSON.stringify(text)}`)
-        const rawInstructions = value?.instructions ?? value?.report?.instructions ?? value?.result?.instructions ?? value?.guidance
-        instructions = typeof rawInstructions === 'string' ? rawInstructions
-          : Array.isArray(rawInstructions) ? rawInstructions.filter(item => typeof item === 'string').join('\n') : undefined
-        expect(typeof instructions === 'string' && instructions.length > 0, `${label}: result has no instructions`)
+        instructions = /\n\nInstructions:\n([\s\S]+?)\n\nSeat originals/.exec(contentText)?.[1]
+        expect(typeof instructions === 'string' && instructions.length > 0, `${label}: terminal text has no instructions`)
         if (typeof instructions === 'string') {
           expect(/verif|核验|核实|验证|check|confirm|复核/i.test(instructions), `${label}: instructions do not require verification`)
           expect(/majority|多数|vote|consensus|agreement|一致|共识/i.test(instructions), `${label}: instructions do not reject majority-only conclusions`)
-          expect(contentText.includes(instructions), `${label}: model-facing content is missing the instructions`)
         }
       } else {
         expect(seatCalls.length === 2, `${label}: seat calls ${seatCalls.length}, expected 2`)
         expect(synthCalls.length === 4, `${label}: synth model calls ${synthCalls.length}, expected 4 for glob, grep, read and one final answer`)
         expect(childIds.size === 3, `${label}: child sessions ${childIds.size}, expected 3`)
         expect(modeCalls.length === 6, `${label}: mode calls ${modeCalls.length}, expected 6`)
-        expect(value?.mode === 'independent', `${label}: mode ${JSON.stringify(value?.mode)}, expected independent`)
-        expect(value?.validSeats === 2, `${label}: validSeats ${JSON.stringify(value?.validSeats)}, expected 2`)
-        expect(value?.singleOpinion === false, `${label}: singleOpinion ${JSON.stringify(value?.singleOpinion)}, expected false`)
-        expect(serialized.includes(SYNTH_TEXT), `${label}: result is missing the synthesis text`)
-        expect(value?.text === SYNTH_TEXT, `${label}: completed text ${JSON.stringify(value?.text)}, expected the synthesis text`)
-        expect(contentText.includes(SYNTH_TEXT), `${label}: model-facing content is missing the synthesis text`)
-        expect(typeof value?.text === 'string' && value.text.includes(SYNTH_FIXTURE_TOKEN)
-          && value.text.includes(SYNTH_FIXTURE_FACT) && /refut/i.test(value.text),
-          `${label}: synthesis does not report the observed fixture token, observed fact, and refuted seat claim`)
+        expect(contentText.startsWith('Council review status: completed (mode: independent).\n'),
+          `${label}: terminal text did not identify completed independent mode`)
+        expect(contentText.split('\n\n')[1] === SYNTH_TEXT,
+          `${label}: terminal text did not present exactly the synthesis with the verified fixture token, fact and refutation`)
         expect(!contentText.includes(INDEPENDENT_SEATS[0]) && !contentText.includes(INDEPENDENT_SEATS[1]),
           `${label}: completed content replayed raw seat originals`)
         expect(synthToolCalls.length === 3,
@@ -662,6 +695,8 @@ export async function probeCouncil(ctx, hostRequire) {
       const usage = await checkUsage(label, useMain)
       return {
         status,
+        jobId: job.id,
+        terminalText: contentText,
         instructions: instructions ?? null,
         originals: useMain ? MAIN_SEATS : null,
         synthText: useMain ? null : SYNTH_TEXT,
@@ -749,24 +784,38 @@ export async function probeCouncil(ctx, hostRequire) {
       const callsBefore = calls.length
       const evidenceBefore = evidence.length
       const blockedBefore = { nonLocal: guard.blockedNonLocal, other: guard.blockedOther }
-      let afterSynthesis
-      let afterRestore
+      const seatGate = Promise.withResolvers()
+      const seatStarted = Promise.withResolvers()
+      adapterState.seatGate = seatGate.promise
+      adapterState.seatStarted = seatStarted.resolve
+      let job
+      let receiptText
+      let afterReceipt
+      let afterSettlement
       allowMainTurnParent = true
       try {
         turnParent.followup(createUserMessage({
-          content: [{ type: 'text', text: 'Council probe: run the council for 2 + 2, then write the main synthesis. Reply with ok.' }],
+          content: [{ type: 'text', text: 'Run a council review for 2 + 2. Acknowledge the start without synthesizing.' }],
           source: { kind: 'user' },
         }))
-        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort synthesis turn')
-        afterSynthesis = projectRoute(turnParent.model.current())
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort running receipt turn')
+        const receipt = turnParent.session.snapshotEvents().find(event => event.type === 'tool/result')?.data?.message
+        receiptText = textBlocks(receipt?.content)
+        const jobId = runningCouncilJobId(receiptText)
+        if (receipt?.isError === true || jobId === undefined) throw new Error(`main-effort turn: missing running receipt: ${receiptText}`)
+        await withTimeout(seatStarted.promise, RUN_TIMEOUT_MS, 'main-effort gated seat request')
+        expect(adapterState.seatCalls.every(call => call.finished === false), 'main-effort turn: a seat finished before the receipt turn ended')
+        afterReceipt = projectRoute(turnParent.model.current())
+        job = await waitForCouncil('main-effort turn', jobId, mainTurnParentSessionId, seatGate.resolve)
+        afterSettlement = projectRoute(turnParent.model.current())
         turnParent.followup(createUserMessage({
-          content: [{ type: 'text', text: 'Council probe: confirm the restored main effort. Reply with ok.' }],
+          content: [{ type: 'text', text: 'Collect the finished Council with job_output and confirm the main synthesis handoff.' }],
           source: { kind: 'user' },
         }))
-        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort restored turn')
-        afterRestore = projectRoute(turnParent.model.current())
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort terminal handoff turn')
       } finally {
         allowMainTurnParent = false
+        seatGate.resolve()
       }
       const scenarioCalls = calls.slice(callsBefore)
       const parentCalls = scenarioCalls.filter(call => call.sessionId === mainTurnParentSessionId)
@@ -776,30 +825,23 @@ export async function probeCouncil(ctx, hostRequire) {
       const parentEvidence = evidence.slice(evidenceBefore).filter(record => record.sessionId === mainTurnParentSessionId)
       const headers = parentEvidence.filter(record => record.event === 'request/header')
       const streams = parentEvidence.filter(record => record.event === 'llm/stream')
-      const expectedRoutes = [
-        originalRoute,
-        { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'high' },
-        originalRoute,
-      ]
-      const expectRoutes = (records, label) => {
-        expect(records.length === expectedRoutes.length, `${label}: got ${records.length} route(s), expected ${expectedRoutes.length}`)
-        for (let index = 0; index < expectedRoutes.length; index += 1) {
-          expect(sameRoute(projectRoute(records[index]), expectedRoutes[index]),
-            `${label} ${index + 1}: ${JSON.stringify(projectRoute(records[index]))} != ${JSON.stringify(expectedRoutes[index])}`)
-        }
+      const afterHandoff = projectRoute(turnParent.model.current())
+      for (const [label, routes] of [
+        ['adapter', parentCalls], ['header evidence', headers], ['stream evidence', streams],
+        ['current selection', [afterReceipt, afterSettlement, afterHandoff]],
+      ]) {
+        expect(routes.length > 0 && routes.every(route => sameRoute(projectRoute(route), originalRoute)),
+          `main-effort turn: ${label} did not stay on the original route: ${JSON.stringify(routes.map(projectRoute))}`)
       }
-      expect(parentCalls.length === 3, `main-effort turn: parent calls ${parentCalls.length}, expected 3`)
+      expect(parentCalls.length === 4 && streams.length === 4, `main-effort turn: parent calls ${parentCalls.length}, streams ${streams.length}, expected 4 each`)
       expect(parentCalls.every(call => call.kind === 'parent'), 'main-effort turn: unexpected parent call kind')
-      expect(parentCalls[0]?.tools?.includes(TOOL_NAME) === true, 'main-effort turn: slim_auto_council is not visible to the parent model')
-      expect(parentCalls[0]?.toolCall === true, 'main-effort turn: first parent response is not a slim_auto_council tool call')
-      expect(parentCalls[1]?.seatsFinishedBeforeStart === true, 'main-effort turn: the high-effort request started before both seats finished')
-      expect(sameRoute(afterSynthesis, originalRoute),
-        `main-effort turn: route after synthesis ${JSON.stringify(afterSynthesis)} != ${JSON.stringify(originalRoute)}`)
-      expect(sameRoute(afterRestore, originalRoute),
-        `main-effort turn: route after restore ${JSON.stringify(afterRestore)} != ${JSON.stringify(originalRoute)}`)
-      expectRoutes(parentCalls, 'main-effort turn adapter routes')
-      expectRoutes(headers, 'main-effort turn header routes')
-      expectRoutes(streams, 'main-effort turn stream routes')
+      expect(parentCalls[0]?.tools.includes(TOOL_NAME) && parentCalls[2]?.tools.includes(JOB_OUTPUT),
+        'main-effort turn: Native council or job_output was not visible to the parent model')
+      expect(parentCalls[1]?.seatsFinishedBeforeStart === false && parentCalls[1]?.seenToolResult === receiptText
+        && /job_output/.test(receiptText) && !receiptText.includes('ready_for_main'),
+      'main-effort turn: the parent did not receive a nonterminal receipt before the seats finished')
+      expect(parentCalls[2]?.seatsFinishedBeforeStart === true && parentCalls[3]?.seatsFinishedBeforeStart === true,
+        'main-effort turn: terminal collection or synthesis began before both seats finished')
       expect(seatCalls.length === 2 && synthCalls.length === 0 && childCalls.length === 2,
         `main-effort turn: child calls seats=${seatCalls.length}, synth=${synthCalls.length}, total=${childCalls.length}`)
       for (const call of seatCalls) checkReadOnlySurface('main-effort turn', call)
@@ -807,29 +849,44 @@ export async function probeCouncil(ctx, hostRequire) {
       const parentEvents = turnParent.session.snapshotEvents()
       const sessionHeaderRoutes = parentEvents.filter(event => event.type === 'request/header')
         .map(event => projectRoute(event.data?.header?.config))
-      expectRoutes(sessionHeaderRoutes, 'main-effort turn Session header routes')
+      expect(isDeepStrictEqual(sessionHeaderRoutes, headers.map(projectRoute))
+        && parentEvents.filter(event => event.type === 'model/selection').every(event => sameRoute(projectRoute(event.data), originalRoute)),
+      'main-effort turn: Session recorded a header or selection other than the original route')
       const toolCallEvents = parentEvents.filter(event => event.type === 'tool/call')
       const toolResultEvents = parentEvents.filter(event => event.type === 'tool/result')
-      expect(toolCallEvents.length === 1 && toolCallEvents[0].data?.name === TOOL_NAME,
-        `main-effort turn: parent tool/call events ${JSON.stringify(toolCallEvents.map(event => event.data?.name ?? null))}`)
-      expect(toolResultEvents.length === 1 && toolResultEvents[0].data?.message?.isError !== true
-        && toolResultEvents[0].data?.message?.toolCallId === toolCallEvents[0]?.data?.callId,
-      'main-effort turn: parent tool/result is missing or does not match the tool call')
-      expect(JSON.stringify(toolResultEvents[0]?.data?.message?.content ?? '').includes('ready_for_main'),
-        'main-effort turn: tool result is not a ready_for_main council result')
+      expect(isDeepStrictEqual(toolCallEvents.map(event => event.data?.name), [TOOL_NAME, JOB_OUTPUT])
+        && JSON.parse(toolCallEvents[1].data.arguments).job_id === job.id,
+         `main-effort turn: parent tool/call events ${JSON.stringify(toolCallEvents.map(event => event.data?.name ?? null))}`)
+      expect(toolResultEvents.length === 2 && toolResultEvents.every((event, index) => event.data?.message?.isError !== true
+        && event.data?.message?.toolCallId === toolCallEvents[index]?.data?.callId),
+      'main-effort turn: successful Native tool results are missing or do not match their tool calls')
+      const turns = parentEvents.filter(event => event.type === 'turn/end')
+      const registered = parentEvents.find(event => event.type === 'job/registered' && event.data?.jobId === job.id)
+      const settled = parentEvents.find(event => event.type === 'job/settled' && event.data?.jobId === job.id)
+      expect(turns.length === 2 && turns.every(event => event.data?.reason?.kind === 'completed')
+        && registered?.data?.toolCall?.callId === toolCallEvents[0]?.data?.callId
+        && registered?.seq < toolResultEvents[0]?.seq && toolResultEvents[0]?.seq < turns[0]?.seq
+        && turns[0]?.seq < settled?.seq && settled?.seq < toolCallEvents[1]?.seq,
+      'main-effort turn: expected owned job registration, receipt, first turn end, settlement, then collection')
+      const terminalText = textBlocks(toolResultEvents[1]?.data?.message?.content)
+      expect(parentCalls[3]?.seenToolResult === terminalText
+        && terminalText.startsWith('Council review status: ready_for_main.') && terminalText.endsWith('[status: completed]')
+        && terminalText.includes('Main synthesis uses the current effort; a background council cannot temporarily change a later turn.')
+        && MAIN_SEATS.every(original => terminalText.includes(original)),
+      'main-effort turn: the later model request did not receive the verified handoff and truthful current-effort warning from job_output')
       expect(guard.blockedNonLocal === blockedBefore.nonLocal && guard.blockedOther === blockedBefore.other,
         'main-effort turn: guard blocked a request during the scenario')
       return {
         config: { mainEffort: 'follow', councilUseMain: true, councilMainEffort: 'high' },
         parentSessionId: mainTurnParentSessionId,
         originalRoute,
-        selectionAfterSynthesis: afterSynthesis ?? null,
-        selectionAfterRestore: afterRestore ?? null,
+        selectionAfterReceipt: afterReceipt ?? null,
+        selectionAfterSettlement: afterSettlement ?? null,
+        selectionAfterHandoff: afterHandoff ?? null,
         parentCalls: parentCalls.map(call => ({
           parentCall: call.parentCall ?? null,
           route: projectRoute(call) ?? null,
-          toolCall: call.toolCall === true,
-          hasCouncilTool: call.tools.includes(TOOL_NAME),
+          toolCall: call.toolCallName ?? null,
           seatsFinishedBeforeStart: call.seatsFinishedBeforeStart ?? null,
         })),
         headers: headers.map(record => projectRoute(record) ?? null),
@@ -837,12 +894,9 @@ export async function probeCouncil(ctx, hostRequire) {
         sessionHeaders: sessionHeaderRoutes.map(route => route ?? null),
         seatCalls: seatCalls.length,
         synthCalls: synthCalls.length,
-        tool: {
-          callName: toolCallEvents[0]?.data?.name ?? null,
-          resultIsError: toolResultEvents[0]?.data?.message?.isError === true,
-          resultCallIdMatches: toolResultEvents[0]?.data?.message?.toolCallId === toolCallEvents[0]?.data?.callId,
-          readyForMain: JSON.stringify(toolResultEvents[0]?.data?.message?.content ?? '').includes('ready_for_main'),
-        },
+        jobId: job.id,
+        receiptText,
+        terminalText,
         guardBlockedDuringTurn: {
           nonLocal: guard.blockedNonLocal - blockedBefore.nonLocal,
           other: guard.blockedOther - blockedBefore.other,
@@ -926,10 +980,10 @@ export async function probeCouncil(ctx, hostRequire) {
       mainTurnParentBlocked: guard.mainTurnParentBlocked,
     },
     notes: [
-      'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_auto_council tool call.',
+      'The direct Native tool receipts identify real owned Council jobs. A scoped wait suppresses completion wakes before collecting the exact terminal text.',
       'Seats and the independent synthesis actor expose exactly the host glob, grep and read tools and the plugin slim_auto_read wrapper, checked against the registered schemas. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats\' 2 + 2 = 5 claim.',
       'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
-      'The main-effort turn uses a separate parent session and asserts request/header, llm/stream and adapter routes: original low, council mainEffort high for the next main request, then the restored original low; it also requires no independent synthesis call.',
+      'The separate Native parent finishes the receipt turn with mock seats still gated, then receives ready_for_main via real job_output in a later turn. Its routes stay low despite the configured high council effort; no independent synthesis runs.',
       'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort turn uses a separate parent and does not alter those reports.',
       'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort turn scenario.',
     ],

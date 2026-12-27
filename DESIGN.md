@@ -177,8 +177,9 @@ The effective defaults supplied by `Config` on normal host load are:
 | `auto.taskCard` | `false` | Only literal `true` enables optional main-session task cards. |
 | `council.enabled` | `true` | Allows future meetings; does not start one. |
 | `council.admissionWaitMs` | `30000` | Positive integer `1`–`2147483647` ms on one meeting-wide admission deadline. |
+| `council.maxWaitMinutes` | `99999` | Whole minutes `1`–`99999` for the council itself, not a caller's wait. Existing values are unchanged. |
 | `council.useMain` | `false` | `false` uses independent synthesizer; `true` hands synthesis to the main model. |
-| `council.mainEffort` | `'inherit'` | Main-mode temporary synthesis effort: `inherit`, `default`, `dynamic`, native `auto`, or supported manual tier. |
+| `council.mainEffort` | `'inherit'` | Legacy setting retained on save. Only direct, synchronous coordinator calls can use it; background reviews ignore it. |
 | `council.seats` | `alpha`, `beta`, `gamma` enabled | `delta` and `epsilon` disabled. Every seat defaults `{ model: 'inherit', effort: 'inherit', prompt: '' }`. |
 | `council.synthesizer` | `{ model: 'inherit', effort: 'inherit', prompt: '' }` | Stored value is preserved while `useMain` is true. |
 
@@ -595,6 +596,12 @@ Council review is for explicit, high-stakes questions where independent perspect
 
 When council is active and registered, a matching user turn sets `councilPending`. Before that flag clears, global ToolGuard denies every tool except `slim_auto_council` (and, for a confirmed PTC-only root, outer `run_code` transport whose inner SDK tool calls are still individually guarded). This orders supported tool calls rather than imposing an execution sandbox. The lock lifts as soon as the real `slim_auto_council` body is entered—regardless of whether the meeting later succeeds or fails. Thus seats can do their own workspace reading instead of waiting for main-model reconnaissance. As with aggressive gating, unexpected gate-internal errors abstain.
 
+### Background job lifecycle
+
+Both Native and PTC use the existing host `jobs` wrapper scoped to the owning session. The immediate `{ status: 'running', jobId }` is a receipt, not a result. A second call while that session's council is running returns the existing job ID without starting new seats. If the host cannot register an owned job, the tool refuses before starting seats rather than falling back to a foreground council.
+
+Once accepted, the caller may continue authorized independent work or yield for the host completion notice. The notice may include the report; use `job_output` to collect it if needed, not to poll. `job_output` wait expiry or interruption by a steer does not cancel the job. An explicit `job_kill` or owner/host teardown cancels it. The council's own `council.maxWaitMinutes` deadline spans admission, seats, and independent synthesis; expiry cancels only the council. This deadline is separate from the waiter, the PTC program deadline, and the seat-admission limit.
+
 ### Seats, models, and tool limits
 
 - Five configured seat ids exist: `alpha`, `beta`, `gamma`, `delta`, `epsilon`. Default enabled seats are `alpha`, `beta`, `gamma`; all five default to `model: 'inherit'`, `effort: 'inherit'`, and empty custom prompt.
@@ -615,7 +622,7 @@ Every attempt's status, error/result facts, and original output history are reta
 
 Before synthesis or `ready_for_main`, the coordinator applies a strict gate:
 
-1. Caller abort returns `status: 'aborted'` immediately.
+1. Council cancellation or expiry of its own overall deadline returns `status: 'aborted'` rather than synthesizing.
 2. Any seat with `unverified` state, ledger refusal, or `started: true` without verified terminal evidence fails the whole meeting (`COUNCIL_SEAT_UNVERIFIED`).
 3. Any admission timeout, capacity-unavailable failure, non-started seat, or failure to reach verified terminal on every selected seat fails the whole meeting (`COUNCIL_ADMISSION_TIMEOUT`, `COUNCIL_CAPACITY_BLOCKED`, `COUNCIL_LEDGER_REFUSED`, or `COUNCIL_SEATS_NOT_STARTED`). Partial synthesis from a subset of seats is intentionally refused.
 4. A valid seat opinion has `status: 'completed'`, `started: true`, `verifiedTerminal: true`, and non-whitespace text. Seats that actually started and reached verified terminal `failed` or `aborted` states are disclosed with their failure records and do not individually block synthesis if every selected seat was admitted and verified terminal. Zero valid opinions fails (`COUNCIL_NO_VALID_OPINIONS`); exactly one valid opinion is allowed but flagged `singleOpinion: true` and never described as consensus.
@@ -634,7 +641,7 @@ When `council.useMain` is `false`, all selected seats must first satisfy the str
 
 ### Main-model synthesis mode
 
-When `council.useMain` is `true`, the independent synthesizer is not called and its saved settings are retained (and exempt from independent-synthesizer schema shape validation). Once the strict seat gate passes, the tool returns `status: 'ready_for_main'`. Its rendered result includes every seat's original output/history and failure state, warnings (including `singleOpinion` and `sameModel`), and explicit verification instructions. `ready_for_main` is a handoff, **not** a final council answer.
+When `council.useMain` is `true`, the independent synthesizer is not called and its saved settings are retained (and exempt from independent-synthesizer schema shape validation). Once the strict seat gate passes, the job's council report is `ready_for_main`. It includes every seat's original output/history and failure state, warnings (including `singleOpinion` and `sameModel`), and explicit verification instructions. `ready_for_main` is a handoff, **not** a final council answer. The main model uses its current effort when it later synthesizes; the job does not alter selection across turns.
 
 The root main model is instructed to:
 
@@ -644,9 +651,9 @@ The root main model is instructed to:
 
 Token usage from main-model synthesis belongs to `main`; seats keep their own council-role usage. Follow-up specialists are accounted under their own specialist types.
 
-### Temporary main synthesis effort
+### Direct coordinator compatibility
 
-`council.mainEffort` (default `'inherit'`) affects main-model synthesis only:
+For direct, synchronous coordinator calls, `council.mainEffort` (default `'inherit'`) still supports a temporary main synthesis selection. The background tool paths do not use it. Settings preserve the stored value without exposing an editor, validating it against the catalog, or adding a separate model check for it.
 
 - `'inherit'` performs no temporary override and leaves current main selection untouched.
 - Other values (`default`, `dynamic`, native `'auto'`, or a supported manual tier) are resolved for the **existing main provider/model** and applied with `agent.model.select()` *before* the next step captures model selection. Provider/model never change. `default` omits `reasoningEffort` for that synthesis step.
@@ -774,7 +781,7 @@ In normal host wiring every Dynamic Auto consumer receives the durable task ledg
 - Concurrent candidates for one logical task share one in-flight verdict; changing candidate models revalidates the cached effort against each candidate's declared tiers and `resolveCallConfig` instead of paying for a new judge.
 - Later continuation steps or parameter changes with the same logical task id do not get a fresh judge merely because configuration changed. Budget occupancy is one slot per retained `taskId`.
 - Changing a task id creates a new logical budget. Main task ids are reserved synchronously from session plus browser `source.rpcId`, falling back to message id and then a UUID: queued/running supplements, busy steers, and empty retries of the current task share that id, while a new top-level task after idle gets a new id. A distinct second message reusing a held message's `rpcId` is not delivered twice.
-- Delegation correction continuations inherit the original logical task id. Council seats each have their own logical seat task id, and independent synthesis has its own synthesis task id. Main-model council synthesis reuses the main task id as described above.
+- Delegation correction continuations inherit the original logical task id. Council seats each have their own logical seat task id, and independent synthesis has its own synthesis task id. Only the direct coordinator's temporary main synthesis effort path reuses the main task id for a synthesis-specific decision.
 
 When a direct caller uses `resolveDynamicEffort` without a ledger (tests or external embedding), an in-process per-`llm` cache deduplicates concurrent calls and stores at most 64 completed outcomes keyed by `(parent/session scope, taskId)`. A separate consumed-key set capped at 256 keys remembers tasks whose judge was already started, so cache eviction alone cannot cause a second judge call. Once that consumed set is full, new uncached tasks use failure fallback rather than risking duplicate spend. Explicit non-empty `sessionId` wins over parent-object identity for cache scope. Cached verdicts are still revalidated against the current target's support.
 
@@ -899,7 +906,7 @@ Report `range` provides reconciliation context without pretending coverage is co
 
 ### Auto Level statistics (`auto`)
 
-`auto` is a **metadata-only** live observation of Dynamic Auto decisions. It is built from host-observed decisions, stream starts, request headers, and tracker-owned coverage metadata; it is never reconstructed from usage logs, prompt text, or missing history, and missing history is not zero. It covers three scopes: `main` (main dynamic selection, including main-model synthesis effort), `delegation` (ordinary candidates with `effort: 'dynamic'`), and `council` (seats and independent synthesizer with `effort: 'dynamic'`). Main-model council synthesis reuses the main task id and judge budget rather than opening a separate logical task; its decision and request rows carry `phase: 'synthesis'` so they can be reported separately. Persisted Auto history is exposed additively as `auto.decisionSummary` next to these transient details; it is limited to the decision aggregates described below.
+`auto` is a **metadata-only** live observation of Dynamic Auto decisions. It is built from host-observed decisions, stream starts, request headers, and tracker-owned coverage metadata; it is never reconstructed from usage logs, prompt text, or missing history, and missing history is not zero. It covers three scopes: `main` (main dynamic selection), `delegation` (ordinary candidates with `effort: 'dynamic'`), and `council` (seats and independent synthesizer with `effort: 'dynamic'`). Legacy/direct temporary main-synthesis decisions and request rows carry `phase: 'synthesis'` for separate reporting; background council handoffs do not produce these decisions. Persisted Auto history is exposed additively as `auto.decisionSummary` next to these transient details; it is limited to the decision aggregates described below.
 
 Observation has no model side effects: it adds **no model calls**, does not alter prepared requests, streamed chunks, token usage, or billing, and records only bounded metadata (scope, phase, statuses, reasons, route/effort, counters, timestamps). Persisting or reading this metadata never re-runs a task or a judge.
 
@@ -1050,7 +1057,7 @@ The architecture uses fail-closed behavior where uncertainty could duplicate pai
 | Limit | Practical consequence |
 | --- | --- |
 | **No deterministic natural-language delegation ownership gate (P0-05 / S-01).** Chat intent attribution is not reliable enough to gate `agent/pre-step` on which tasks were delegated. | Even under aggressive mode, a model can answer a task directly in plain text without invoking a gated tool. Aggressive mode unlocks after the first `completed`/`accepted` `slim_auto_orchestrator` result in the turn, so later self-work in that turn is not blocked. Skills and prompts do not fix this. Explicit commands, trusted ownership registration, and pre-entry attribution remain future directions, not current features. |
-| **No hard child execution timeout.** Judge timeout bounds judge wait; `admissionWaitMs` bounds council admission wait; 10 s / `background` bounds post-start tool waiting. | A started specialist or council seat can run indefinitely until it settles or the user/host cancels it; plugin disposal does not prove that it stopped. Unconfirmed cancellation retains locks rather than pretending the child stopped. |
+| **Wait bounds do not guarantee child teardown.** Ordinary specialists have no hard execution deadline. The council requests cancellation when `maxWaitMinutes` expires; `admissionWaitMs` only bounds waiting to admit seats. | A timeout or disposal is not proof a child stopped. Unconfirmed cancellation retains locks rather than pretending the child stopped. |
 | **Observer and read-only tool-surface gaps.** `read_image`, `lsp`, and built-in web tools are excluded from strict read-only allowlists. | Observer's visual/OCR duty cannot be fulfilled for an image file that needs `read_image` unless an approved MCP tool exposes it. Explorer/Oracle cannot run LSP queries or shell text extraction; they must use `read`/`glob`/`grep`, the `slim_auto_read` batching wrapper, or approved MCP. |
 | **Genuine nested PTC dispatch for `slim_auto_read` is unavailable on DSH 0.3.0-rc.4.** The host has no sibling PTC dispatch API, although role policy includes the tool on both Native and PTC surfaces. | Direct local Native calls work, and auto-slim converts non-write PTC child surfaces into filtered synthetic Native roots that can call `slim_auto_read`. Genuine PTC binding calls (`tools.slim_auto_read` inside `run_code` for a true PTC root or write child) are refused by the tool with `TOOL_CONTEXT_UNAVAILABLE`; non-local `exec.host` stays rejected. `run_code`-internal calls do not work on this host and must not be claimed to work. |
 | **Cross-turn Auto context is main-only.** Subagent and council Auto calls receive no shared previous-turn effort context. | In local mode, a terse continuation prompt delegated to a `dynamic` child has no `previousEffort` and uses model default. Self-contained task prompts should state the task rather than merely saying `continue` (or a Chinese equivalent). The settings hint mentioning follow-up reuse should be read with this scope in mind. |

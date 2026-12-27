@@ -87,6 +87,18 @@ function councilSettings(overrides = {}) {
   return { enabled: true, useMain: false, ...overrides }
 }
 
+function captureCouncilJobs(ctx) {
+  const jobs = []
+  ctx.jobs = {
+    start(spec) {
+      const id = `council-job-${jobs.length + 1}`
+      jobs.push({ id, spec, ...spec.run() })
+      return id
+    },
+  }
+  return jobs
+}
+
 function createHarness(options = {}) {
   const warnings = []
   const listeners = new Map()
@@ -945,6 +957,7 @@ test('council-first still blocks workspace status and calling status cannot sati
   }
   const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
   const root = createRoot(h, 'council-status-root')
+  const jobs = captureCouncilJobs(root.agent.ctx)
   const guard = h.globalActiveGuards()[0].fn
   h.emit('session/event', root.agent.session, policyUserEvent('/council review this workspace'))
   const denied = guard({ agent: root.agent, name: WORKSPACE_STATUS_TOOL_NAME })
@@ -960,7 +973,9 @@ test('council-first still blocks workspace status and calling status cannot sati
   )
   assert.equal(councilCalls.length, 0)
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
-  await councilTool.execute({ question: 'review the workspace' }, { agent: root.agent, signal: new AbortController().signal })
+  const receipt = await councilTool.execute({ question: 'review the workspace' }, { agent: root.agent, signal: new AbortController().signal })
+  assert.equal(receipt.status, 'running')
+  assert.equal((await jobs[0].done).status, 'completed')
   assert.equal(councilCalls.length, 1)
   assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
 })
@@ -2523,18 +2538,20 @@ test('an in-flight council call is not cancelled by its session switch', async (
     council,
   })
   const root = createRoot(h, 'session-A')
+  const jobs = captureCouncilJobs(root.agent.ctx)
   const tool = h.activeTools(root)
     .find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
-  const pending = tool.execute(
+  const receipt = await tool.execute(
     { question: 'question' },
     { agent: root.agent, signal: new AbortController().signal },
   )
+  assert.equal(receipt.status, 'running')
   h.setSessionConfig('session-A', { enabled: false })
   assert.equal(h.activeTools(root).length, 0)
   release()
-  const result = await pending
+  const result = await jobs[0].done
   assert.equal(result.status, 'completed')
-  assert.equal(result.text, 'late synthesis')
+  assert.match(result.result, /late synthesis/)
 })
 
 test('superseded bare host tool names neither block the prefixed root tools nor become plugin aliases', () => {
@@ -4253,6 +4270,10 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.match(independentPrompt, /slim_auto_council/)
   assert.match(independentPrompt, /every selected seat/i)
   assert.match(independentPrompt, /never synthesize while seats are still running/i)
+  assert.match(independentPrompt, /Native and PTC both return a background job ID immediately/)
+  assert.match(independentPrompt, /default 99999 minutes.*only the council/)
+  assert.match(independentPrompt, /independent, already-authorized work or yield.*completion notice/)
+  assert.match(independentPrompt, /do not check immediately or poll/)
   assert.match(independentPrompt, /Independent-synthesizer mode is active/)
   assert.match(independentPrompt, /status `completed`/)
   assert.match(independentPrompt, /present only the synthesized/i)
@@ -4378,7 +4399,7 @@ test('legacy package conflicts block both root tools and show both notices', () 
   ].sort())
 })
 
-test('slim_auto_council is callable only from a root session and forwards its result unchanged', async () => {
+test('slim_auto_council is callable only from a root session and preserves the main synthesis handoff', async () => {
   const calls = []
   const expected = {
     status: 'ready_for_main',
@@ -4394,10 +4415,11 @@ test('slim_auto_council is callable only from a root session and forwards its re
     },
   }
   const h = createHarness({
-    config: makeConfig({ council: councilSettings() }),
+    config: makeConfig({ council: councilSettings({ useMain: true }) }),
     council,
     lookup: id => (id === 'claimed-session' ? childRecord('root-1', 'explorer') : undefined),
   })
+  const jobs = captureCouncilJobs(h.ctx)
   const root = createRoot(h)
   const registration = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME)
   const tool = registration.tool
@@ -4425,13 +4447,17 @@ test('slim_auto_council is callable only from a root session and forwards its re
     arguments: { secret: 'not-for-the-council' },
     text: 'not-for-the-council',
   })
-  assert.equal(returned, expected)
+  assert.deepEqual(returned, { status: 'running', jobId: jobs[0].id })
+  const outcome = await jobs[0].done
+  assert.equal(outcome.status, 'completed')
+  assert.match(outcome.result, /Council review status: ready_for_main/)
+  assert.match(outcome.result, /MAIN_HANDOFF_INSTRUCTIONS_RETAINED/)
+  assert.match(outcome.result, /raw alpha retained for main/)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].parent, root.agent)
   assert.equal(calls[0].args, args)
-  assert.equal(calls[0].signal, signal)
-  assert.deepEqual(calls[0].call, { callId: 'council-call-1', rootCallId: 'root-call-1' })
-  assert.deepEqual(Object.keys(calls[0].call).sort(), ['callId', 'rootCallId'])
+  assert.notEqual(calls[0].signal, signal)
+  assert.deepEqual(calls[0].call, { callId: 'council-call-1', rootCallId: 'root-call-1', background: true })
 
   const child = h.addAgent({ id: 'ordinary-child', parentId: 'root-1' })
   await assert.rejects(
@@ -4450,9 +4476,10 @@ test('slim_auto_council is callable only from a root session and forwards its re
     /council review is unavailable/i,
   )
   assert.equal(calls.length, 1)
+  assert.equal(jobs.length, 1)
 })
 
-test('slim_auto_council real execute strips completed independent seats and originals from the structured return while retaining main and failed results', async () => {
+test('slim_auto_council job returns sanitized independent synthesis and retains terminal failure diagnostics', async () => {
   const results = []
   let current
   const council = {
@@ -4463,6 +4490,7 @@ test('slim_auto_council real execute strips completed independent seats and orig
   }
   const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
   const root = createRoot(h)
+  const jobs = captureCouncilJobs(root.agent.ctx)
   const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
   const args = { question: 'Should the synthesis ship?', seats: ['alpha', 'beta'] }
   const exec = {
@@ -4488,63 +4516,32 @@ test('slim_auto_council real execute strips completed independent seats and orig
     synthesizer,
     summary: { validSeats: 2, note: 'safe summary metadata' },
   }
-  const completed = await tool.execute(args, exec)
+  assert.deepEqual(await tool.execute(args, exec), { status: 'running', jobId: 'council-job-1' })
+  const completed = await jobs[0].done
+  assert.equal(completed.status, 'completed')
   assert.equal(results.length, 1)
   assert.equal(results[0], current, 'the internal council service still owns the full meeting result')
-  assert.notEqual(completed, current, 'structured tool consumers receive a sanitized result object')
-  assert.deepEqual(completed, {
-    status: 'completed',
-    mode: 'independent',
-    text: 'SYNTHESIZED_FINAL_TEXT',
-    warnings: ['safe summary warning'],
-    singleOpinion: false,
-    validSeats: 2,
-    sameModel: false,
-    synthesizer,
-    summary: { validSeats: 2, note: 'safe summary metadata' },
-  })
-  assert.equal(Object.hasOwn(completed, 'seats'), false)
-  assert.equal(Object.hasOwn(completed, 'originals'), false)
-  const serialized = JSON.stringify(completed)
-  assert.equal(serialized.includes('RAW_SEAT_ALPHA_MUST_NOT_LEAK'), false)
-  assert.equal(serialized.includes('RAW_ORIGINAL_BETA_MUST_NOT_LEAK'), false)
-  assert.equal(serialized.includes('SYNTHESIZED_FINAL_TEXT'), true)
   assert.equal(Object.hasOwn(current, 'seats'), true, 'the service result is not mutated')
   assert.equal(Object.hasOwn(current, 'originals'), true, 'the service result is not mutated')
-  const rendered = tool.output.render(args, completed)[0].text
-  assert.match(rendered, /Council review status: completed \(mode: independent\)\./)
-  assert.match(rendered, /SYNTHESIZED_FINAL_TEXT/)
-  assert.doesNotMatch(rendered, /RAW_SEAT_ALPHA_MUST_NOT_LEAK/)
-  assert.match(rendered, /Present only the synthesized result above/)
+  assert.match(completed.result, /Council review status: completed \(mode: independent\)\./)
+  assert.match(completed.result, /SYNTHESIZED_FINAL_TEXT/)
+  assert.match(completed.result, /safe summary metadata/)
+  assert.doesNotMatch(completed.result, /RAW_SEAT_ALPHA_MUST_NOT_LEAK|RAW_ORIGINAL_BETA_MUST_NOT_LEAK/)
+  assert.match(completed.result, /Present only the synthesized result above/)
 
   current = {
-    status: 'ready_for_main',
-    mode: 'main',
-    instructions: 'MAIN_INSTRUCTIONS_RETAINED',
-    seats: [{ id: 'alpha', status: 'completed', text: 'MAIN_RAW_SEAT_RETAINED' }],
-    originals: [{ id: 'beta', status: 'completed', text: 'MAIN_RAW_ORIGINAL_RETAINED' }],
-    warnings: ['main handoff warning'],
+    status: 'aborted',
+    mode: 'independent',
+    code: 'COUNCIL_WAIT_TIMEOUT',
+    message: 'Council reached the configured wait limit (1 min).',
+    seats: [{ id: 'alpha', status: 'failed' }],
   }
-  const ready = await tool.execute(args, exec)
-  assert.equal(ready, current)
-  assert.equal(ready.seats[0].text, 'MAIN_RAW_SEAT_RETAINED')
-  assert.equal(ready.originals[0].text, 'MAIN_RAW_ORIGINAL_RETAINED')
-  assert.match(tool.output.render(args, ready)[0].text, /MAIN_RAW_SEAT_RETAINED/)
-
-  for (const status of ['failed', 'aborted']) {
-    current = {
-      status,
-      mode: 'independent',
-      code: 'COUNCIL_TEST_FAILURE',
-      message: 'failure detail retained',
-      seats: [{ id: 'alpha', status: 'failed', text: 'FAILED_SEAT_RETAINED' }],
-      originals: [{ id: 'beta', text: 'FAILED_ORIGINAL_RETAINED' }],
-    }
-    const unchanged = await tool.execute(args, exec)
-    assert.equal(unchanged, current, status)
-    assert.equal(unchanged.seats[0].text, 'FAILED_SEAT_RETAINED', status)
-    assert.equal(unchanged.originals[0].text, 'FAILED_ORIGINAL_RETAINED', status)
-  }
+  assert.deepEqual(await tool.execute(args, exec), { status: 'running', jobId: 'council-job-2' })
+  const timeout = await jobs[1].done
+  assert.equal(timeout.status, 'failed', 'expiry is not a user kill')
+  assert.equal(timeout.detail, 'COUNCIL_WAIT_TIMEOUT')
+  assert.match(timeout.result, /COUNCIL_WAIT_TIMEOUT/)
+  assert.match(timeout.result, /configured wait limit \(1 min\)/)
 })
 
 test('council rendering preserves ready_for_main originals/instructions and isolates completed synthesis', () => {
@@ -5769,6 +5766,7 @@ test('explicit council request locks the root to slim_auto_council until it is i
   }
   const h = createHarness({ config: makeConfig({ delegationStrategy: 'balanced', council: councilSettings() }), council })
   const root = createRoot(h)
+  const jobs = captureCouncilJobs(root.agent.ctx)
   const guard = h.globalActiveGuards()[0].fn
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
@@ -5782,7 +5780,8 @@ test('explicit council request locks the root to slim_auto_council until it is i
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
 
   const result = await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
-  assert.equal(result.status, 'completed')
+  assert.equal(result.status, 'running')
+  assert.equal((await jobs[0].done).status, 'completed')
   assert.equal(councilCalls.length, 1)
   assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'the lock lifts after slim_auto_council is entered')
 
@@ -5818,153 +5817,112 @@ test('a PTC-only root may call its outer run_code but inner bindings still hit t
   h.dispose()
 })
 
-test('PTC council publishes one owned job and survives the outer call ending', async t => {
-  let hooks, jobSpec, runSignal, release, rejectOrAbort = false, calls = 0
-  const council = { async execute(_parent, _args, signal, meta) {
-    calls++
-    runSignal = signal
-    assert.equal(meta.background, true)
-    return new Promise(resolve => {
-      release = resolve
-      signal.addEventListener('abort', () => { rejectOrAbort = true; resolve({ status: 'aborted', code: 'COUNCIL_ABORTED' }) }, { once: true })
+test('Native and PTC council return one owned job before seats finish, detached from the outer call', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      const calls = []
+      let release
+      const council = {
+        async execute(parent, args, signal, meta) {
+          calls.push({ parent, args, signal, meta })
+          return new Promise(resolve => {
+            release = resolve
+            signal.addEventListener('abort', () => resolve({ status: 'aborted', code: 'COUNCIL_ABORTED' }), { once: true })
+          })
+        },
+      }
+      const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+      t.after(h.dispose)
+      const root = createRoot(h, 'root-jobs', { ptc })
+      const { agent } = root
+      const jobs = captureCouncilJobs(agent.ctx)
+      const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+      const guard = h.globalActiveGuards()[0].fn
+      const outer = new AbortController()
+      const callId = ptc ? 'outer:ptc:1' : 'outer'
+      const toolStep = { id: 'host-council-step' }
+      const exec = {
+        agent, signal: outer.signal, name: COUNCIL_TOOL_NAME, definition: tool, callId, rootCallId: 'outer', toolStep,
+        ...(ptc ? { parent: { name: 'run_code' } } : {}),
+      }
+      h.emit('session/event', agent.session, policyUserEvent('/council review this change'))
+      assert.match(guard({ agent, name: 'read' }), /Call slim_auto_council now as your first tool call/)
+      assert.equal(guard(exec), undefined)
+
+      const args = { question: 'review this change' }
+      const receipt = await Promise.race([tool.execute(args, exec), new Promise(resolve => setImmediate(resolve))])
+      assert.deepEqual(receipt, { status: 'running', jobId: 'council-job-1' })
+      assert.match(tool.output.render(args, receipt)[0].text, /independent, already-authorized work or yield.*completion notice/)
+      assert.equal(guard({ agent, name: 'read' }), undefined, 'council-first unlocks on entry, not completion')
+      const first = jobs[0]
+      assert.equal(first.spec.owner, agent.session.id)
+      assert.deepEqual(first.spec.toolCall, { callId, rootCallId: 'outer' })
+      assert.equal(calls[0].parent, agent)
+      assert.equal(calls[0].args, args)
+      assert.equal(calls[0].meta.toolStep, toolStep)
+      assert.deepEqual(calls[0].meta, { callId, rootCallId: 'outer', toolStep, background: true })
+      outer.abort()
+      assert.equal(calls[0].signal.aborted, false)
+
+      const nextCallId = ptc ? 'another:ptc:1' : 'another'
+      const next = { ...exec, signal: new AbortController().signal, callId: nextCallId, rootCallId: 'another' }
+      delete next.toolStep
+      const duplicateArgs = { question: 'do not duplicate' }
+      const duplicate = await tool.execute(duplicateArgs, next)
+      assert.equal(duplicate.status, 'running')
+      assert.equal(duplicate.jobId, first.id)
+      assert.equal(duplicate.alreadyRunning, true)
+      assert.match(tool.output.render(duplicateArgs, duplicate)[0].text, /No new question or seats were started/)
+      assert.equal(jobs.length, 1)
+      assert.equal(calls.length, 1)
+      release({ status: 'completed', mode: 'independent', text: 'verified result' })
+      const completed = await first.done
+      assert.equal(completed.status, 'completed')
+      assert.match(completed.result, /verified result/)
+
+      assert.deepEqual(await tool.execute({ question: 'another explicit review' }, next), { status: 'running', jobId: 'council-job-2' })
+      assert.deepEqual(calls[1].meta, { callId: nextCallId, rootCallId: 'another', background: true })
+      jobs[1].cancel()
+      const killed = await jobs[1].done
+      assert.equal(killed.status, 'killed')
+      assert.match(killed.result, /COUNCIL_ABORTED/)
+      assert.equal(calls[1].signal.aborted, true)
+      assert.equal(next.signal.aborted, false, 'killing the council does not cancel its parent turn')
     })
-  } }
-  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
-  t.after(h.dispose)
-  const root = createRoot(h, 'root-jobs', { ptc: true })
-  root.agent.ctx.jobs = { start(spec) { jobSpec = spec; hooks = spec.run(); return 'council-job' } }
-  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
-  const outer = new AbortController()
-  const exec = { agent: root.agent, signal: outer.signal, parent: {}, callId: 'inner', rootCallId: 'outer' }
-  assert.deepEqual(await tool.execute({ question: 'review this change' }, exec), { status: 'running', jobId: 'council-job' })
-  assert.equal(jobSpec.owner, root.agent.session.id)
-  assert.equal(jobSpec.toolCall.rootCallId, 'outer')
-  outer.abort()
-  assert.equal(runSignal.aborted, false)
-  const next = { ...exec, signal: new AbortController().signal }
-  const duplicate = await tool.execute({ question: 'do not duplicate' }, next)
-  assert.equal(duplicate.status, 'running')
-  assert.equal(duplicate.jobId, 'council-job')
-  assert.equal(duplicate.alreadyRunning, true)
-  assert.match(duplicate.message, /No new question/)
-  assert.equal(calls, 1)
-  release({ status: 'completed', mode: 'independent', text: 'verified result', seats: [{ text: 'internal-seat-text' }] })
-  const result = await hooks.done
-  assert.equal(result.status, 'completed')
-  assert.match(result.result, /verified result/)
-  assert.doesNotMatch(result.result, /internal-seat-text/)
-  await tool.execute({ question: 'another explicit review' }, next)
-  hooks.cancel()
-  assert.equal((await hooks.done).status, 'killed')
-  assert.equal(rejectOrAbort, true)
+  }
 })
 
-test('slim_auto_council forwards a trusted host toolStep on native calls and omits it when absent', async t => {
-  const calls = []
-  const council = {
-    async execute(parent, args, signal, call) {
-      calls.push({ parent, args, signal, call })
-      return { status: 'completed', mode: 'independent', text: 'synthesis' }
-    },
-  }
-  const h = createHarness({
-    config: makeConfig({ council: councilSettings() }),
-    council,
-  })
-  t.after(h.dispose)
-  const root = createRoot(h)
-  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
-  const signal = new AbortController().signal
-  const step = { id: 'host-step-council-native' }
-  const args = { question: 'Should the host step be forwarded?' }
-  const withStep = await tool.execute(args, {
-    agent: root.agent,
-    signal,
-    callId: 'call-0',
-    rootCallId: 'call-0',
-    toolStep: step,
-  })
-  assert.equal(withStep.status, 'completed')
-  assert.equal(withStep.text, 'synthesis')
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].parent, root.agent)
-  assert.equal(calls[0].args, args)
-  assert.equal(calls[0].signal, signal)
-  assert.equal(calls[0].call.toolStep, step)
-  assert.deepEqual(Object.keys(calls[0].call).sort(), ['callId', 'rootCallId', 'toolStep'])
-  assert.equal(calls[0].call.callId, 'call-0')
-  assert.equal(calls[0].call.rootCallId, 'call-0')
+test('Native and PTC council refuse unavailable jobs without starting seats inline', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      let calls = 0
+      const council = { execute() { calls++; return { status: 'completed' } } }
+      const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
+      t.after(h.dispose)
+      const root = createRoot(h, 'root-no-jobs', { ptc })
+      const { agent } = root
+      const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+      const args = { question: 'review this change' }
+      const exec = { agent, ...(ptc ? { parent: {} } : {}) }
+      const missing = await tool.execute(args, exec)
+      assert.equal(missing.status, 'failed')
+      assert.equal(missing.code, 'COUNCIL_JOBS_UNAVAILABLE')
+      assert.match(missing.message, /background-job controller.*No seats were started/)
 
-  const withoutStep = await tool.execute(args, {
-    agent: root.agent,
-    signal,
-    callId: 'opaque-call-1',
-    rootCallId: 'opaque-root-1',
-  })
-  assert.equal(withoutStep.status, 'completed')
-  assert.equal(calls.length, 2)
-  assert.equal(Object.hasOwn(calls[1].call, 'toolStep'), false)
-  assert.deepEqual(Object.keys(calls[1].call).sort(), ['callId', 'rootCallId'])
-})
+      agent.ctx.jobs = { start() { throw new Error('JOB_CONTROLLER_UNAVAILABLE') } }
+      const refused = await tool.execute(args, exec)
+      assert.equal(refused.status, 'failed')
+      assert.equal(refused.code, 'COUNCIL_JOBS_UNAVAILABLE')
+      assert.match(refused.message, /refused to register.*No seats were started/)
 
-test('PTC background slim_auto_council forwards the trusted host toolStep into the detached council run without changing job identity', async t => {
-  const metas = []
-  const releases = []
-  const jobSpecs = []
-  const hooksList = []
-  const council = {
-    async execute(_parent, _args, _signal, meta) {
-      metas.push(meta)
-      return new Promise(resolve => { releases.push(resolve) })
-    },
+      const jobs = captureCouncilJobs(agent.ctx)
+      const cancelled = await tool.execute(args, { ...exec, signal: AbortSignal.abort() })
+      assert.equal(cancelled.status, 'aborted')
+      assert.equal(cancelled.code, 'COUNCIL_ABORTED')
+      assert.equal(jobs.length, 0)
+      assert.equal(calls, 0)
+    })
   }
-  const h = createHarness({ config: makeConfig({ council: councilSettings() }), council })
-  t.after(h.dispose)
-  const root = createRoot(h, 'root-council-step', { ptc: true })
-  root.agent.ctx.jobs = {
-    start(spec) {
-      jobSpecs.push(spec)
-      hooksList.push(spec.run())
-      return `council-job-${jobSpecs.length}`
-    },
-  }
-  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
-  const step = { id: 'host-step-council-ptc' }
-  const accepted = await tool.execute({ question: 'PTC council with host step' }, {
-    agent: root.agent,
-    signal: new AbortController().signal,
-    parent: {},
-    callId: 'call-0:ptc:1',
-    rootCallId: 'call-0',
-    toolStep: step,
-  })
-  assert.deepEqual(accepted, { status: 'running', jobId: 'council-job-1' })
-  assert.equal(metas.length, 1)
-  assert.equal(metas[0].background, true)
-  assert.equal(metas[0].callId, 'call-0:ptc:1')
-  assert.equal(metas[0].rootCallId, 'call-0')
-  assert.equal(metas[0].toolStep, step)
-  assert.deepEqual(jobSpecs[0].toolCall, { callId: 'call-0:ptc:1', rootCallId: 'call-0' })
-  assert.equal(jobSpecs[0].owner, root.agent.session.id)
-  releases[0]({ status: 'completed', mode: 'independent', text: 'verified result' })
-  const firstDone = await hooksList[0].done
-  assert.equal(firstDone.status, 'completed')
-  assert.match(firstDone.result, /verified result/)
-
-  const second = await tool.execute({ question: 'PTC council without host step' }, {
-    agent: root.agent,
-    signal: new AbortController().signal,
-    parent: {},
-    callId: 'call-1:ptc:1',
-    rootCallId: 'call-1',
-  })
-  assert.deepEqual(second, { status: 'running', jobId: 'council-job-2' })
-  assert.equal(metas.length, 2)
-  assert.equal(Object.hasOwn(metas[1], 'toolStep'), false)
-  assert.equal(metas[1].background, true)
-  releases[1]({ status: 'completed', mode: 'independent', text: 'verified again' })
-  const secondDone = await hooksList[1].done
-  assert.equal(secondDone.status, 'completed')
 })
 
 test('aggressive delegation gate blocks self-work until a completed slim_auto_orchestrator delegation in that turn', async () => {
@@ -6065,13 +6023,16 @@ test('explicit council request runs before delegation, then aggressive mode stil
   }
   const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }), council })
   const root = createRoot(h)
+  const jobs = captureCouncilJobs(root.agent.ctx)
   const guard = h.globalActiveGuards()[0].fn
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council 分析这个工作区'))
   assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
   assert.match(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), /slim_auto_council/)
-  await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
+  const receipt = await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
+  assert.equal(receipt.status, 'running')
+  assert.equal((await jobs[0].done).status, 'completed')
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_orchestrator/)
 
   await orchestratorTool(h, root).execute({ role: 'oracle', prompt: 'verify claims' }, {

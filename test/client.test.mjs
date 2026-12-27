@@ -263,6 +263,7 @@ test('model check lives in Advanced tools and tests unsaved settings', async t =
     { id: 'oracle-1', route: { provider: 'q', model: 'c' }, effort: 'default' },
   ])
   assert.equal(input.targets.some(target => target.id === 'oracle'), false)
+  assert.deepEqual(input.targets.at(-1), { id: 'synthesis', route: 'inherit', effort: 'inherit' })
   const judge = { status: 'skipped', code: 'localRules', provider: 'p', model: 'judge' }
   const rows = input.targets.map(target => ({ id: target.id, provider: 'p', model: 'a',
     modelCheck: { status: 'passed', ...(target.id === 'main' ? { effort: 'high', averageLatencyMs: 1250, latencySamples: 2 } : {}) },
@@ -1148,9 +1149,9 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources/i)
   const limits = [
     ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
-      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源.*未核实/, /合成后.*恢复/],
+      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源.*未核实/],
     ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use MCP or LSP.*call agent tools.*messaging and delegation/i,
-      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources.*unverified/i, /restored after synthesis/i],
+      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
     host.render(lang)
@@ -1161,8 +1162,8 @@ test('council clarifies independent permissions, startup failures and which sett
     assert.match(host.find('h3', label)['aria-description'], help)
   }
   host.useMain(true)
-  for (const [lang, label, , , , , restored] of limits) {
-    assert.match(report(lang), restored)
+  for (const [lang, label] of limits) {
+    host.render(lang)
     assert.throws(() => host.find('fieldset', label), /missing fieldset/)
   }
   assert.equal(host.calls, 0)
@@ -1187,15 +1188,24 @@ test('settings describe read-only council seats and explain why independent cont
   const english = textOf(host.render())
   assert.match(english, /available.*permission.*fixer.*oracle.*designer/i)
   assert.match(english, /main model.*review.*evidence.*decid/i)
+  assert.match(english, /Native and PTC.*background.*job ID is not a result.*job_output.*job_kill/i)
+  assert.match(english, /Overall council wait limit.*default 99999.*stops only the council/)
+  assert.match(english, /uses its current effort at synthesis.*previously saved.*retained but has no effect/i)
+  assert.doesNotMatch(english, /restored after synthesis/i)
   const chinese = textOf(host.render('zh'))
   assert.match(chinese, /角色可用.*权限允许.*fixer.*oracle.*designer/)
   assert.match(chinese, /主模型.*审查证据.*裁决/)
-  assert.match(host.find('input', '由主模型合成')['aria-description'], /委派.*验证.*独立合成器.*保留/)
-  const main = host.find('label', '主模型合成强度').children[1]
-  assert.match(main['aria-description'], /合成.*沿用.*默认.*动态.*原生/)
+  assert.match(chinese, /原生和 PTC.*后台.*任务 ID 不是结果.*job_output.*job_kill/)
+  assert.match(chinese, /整场议会.*默认 99999.*只停止议会/)
+  assert.match(chinese, /沿用合成时的推理强度.*以前保存.*保留.*不影响后台议会/)
+  assert.doesNotMatch(chinese, /合成后.*恢复/)
+  assert.match(host.find('input', '由主模型合成')['aria-description'], /委派.*验证.*独立合成器.*保留.*沿用合成时的推理强度/)
+  assert.throws(() => host.find('label', '主模型合成强度'), /missing label/)
   assert.throws(() => host.find('select', '独立合成模型 · 模型来源'), /missing select/)
   assert.throws(() => host.find('textarea', '独立合成模型 · 附加提示词'), /missing textarea/)
-  assert.equal(host.find('input', '最大等待（分钟）').value, 99999)
+  const wait = host.find('input', '最大等待（分钟）')
+  assert.equal(wait.value, 99999)
+  assert.match(wait['aria-description'], /1–99999 分钟，默认 99999.*只停止议会/)
   host.click('启用议会')
   host.render('zh')
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /启用议会/)
@@ -1524,12 +1534,20 @@ test('council admissionWaitMs defaults cleanly, rejects invalid values and saves
   assert.equal(host.find('input', '席位等待上限（毫秒）').disabled, true)
 })
 
-test('main synthesis can choose its own effort and keeps hidden independent data until restore', async t => {
+test('background main synthesis preserves unused settings without validating or testing its legacy effort', async t => {
   const synthesizer = { model: { provider: 'p', model: 'removed' }, effort: 'high', prompt: 'Summarize independently.' }
-  const host = fixture(t, { ...defaultConfig(), council: { useMain: true, synthesizer } })
+  const mainEffort = 'removed-tier'
+  const host = fixture(t, { ...defaultConfig(), council: { useMain: true, synthesizer, mainEffort, maxWaitMinutes: 90 } })
   host.render()
   assert.equal(host.calls, 0)
   assert.equal(host.page().issues.length, 0)
+  const pending = host.click('Test models')
+  const [{ init, reply }] = host.requests
+  const { targets } = JSON.parse(init.body)
+  assert.deepEqual(targets.filter(target => ['main', 'main-synthesis', 'synthesis'].includes(target.id)),
+    [{ id: 'main', route: 'inherit', effort: 'dynamic' }])
+  reply({ interrupted: false, rows: targets.map(({ id }) => ({ id, modelCheck: { status: 'passed' } })) })
+  await pending
   host.useMain(false)
   await setImmediate()
   host.render()
@@ -1545,26 +1563,23 @@ test('main synthesis can choose its own effort and keeps hidden independent data
   assert.equal(wait.children[0].tag, 'span')
   assert.equal(textOf(wait.children[0]), 'Maximum wait (min)')
   assert.equal(wait.children[1], host.find('input', 'Maximum wait (min)'))
-  assert.equal(wait.children[1].value, 99999)
+  assert.equal(wait.children[1].value, 90)
+  assert.match(wait.children[1]['aria-description'], /1–99999 minutes, default 99999.*stops only the council/)
   const changeWait = value => {
     host.find('input', 'Maximum wait (min)').onChange({ target: { value } })
     host.render()
   }
-  changeWait('100000')
-  assert.equal(host.find('button', 'Save changes').disabled, true)
+  for (const invalid of ['0', '100000']) {
+    changeWait(invalid)
+    assert.equal(host.find('button', 'Save changes').disabled, true)
+  }
   changeWait('90')
-  const level = host.find('label', 'Main synthesis effort').children[1]
-  assert.equal(level.disabled, false)
-  assert.equal(level.value, 'inherit')
-  assert.deepEqual(level.children.map(item => item.value), ['inherit', 'default', 'dynamic', 'high', 'auto', 'low'])
-  host.change('Main synthesis effort', 'nonexistent')
-  assert.equal(host.find('button', 'Save changes').disabled, true)
-  host.change('Main synthesis effort', 'low')
+  assert.throws(() => host.find('label', 'Main synthesis effort'), /missing label/)
   host.click('Read-only seat · delta')
   host.render()
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.useMain, true)
-  assert.equal(host.snapshot.value.council.mainEffort, 'low')
+  assert.equal(host.snapshot.value.council.mainEffort, mainEffort)
   assert.equal(host.snapshot.value.council.maxWaitMinutes, 90)
   assert.deepEqual(host.snapshot.value.council.synthesizer, synthesizer)
   host.render()
@@ -1572,9 +1587,11 @@ test('main synthesis can choose its own effort and keeps hidden independent data
   assert.equal(host.find('select', 'Independent synthesizer · Model').value, 'removed')
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.choose('Independent synthesizer · Model', 'a')
+  changeWait('91')
   await host.click('Save changes')
   assert.equal(host.snapshot.value.council.useMain, false)
-  assert.equal(host.snapshot.value.council.mainEffort, 'low')
+  assert.equal(host.snapshot.value.council.mainEffort, mainEffort)
+  assert.equal(host.snapshot.value.council.maxWaitMinutes, 91)
   assert.equal(host.snapshot.value.council.synthesizer.effort, 'high')
   assert.equal(host.snapshot.value.council.synthesizer.model.model, 'a')
 })
