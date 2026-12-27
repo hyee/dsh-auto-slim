@@ -3259,3 +3259,113 @@ test('council step identity falls back per actual host ToolStep when no valid op
     await env.ledger.close()
   }
 })
+
+test('ledger write deadline: pending real puts cannot delay cancellation or restart seats', { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const oldQuestion = 'old write deadline question'
+  const freshQuestion = 'fresh council while old write is pending'
+  for (const pendingState of ['planned', 'dispatched', 'running']) {
+    const entered = deferred()
+    const release = deferred()
+    const records = new Map()
+    let gated = false
+    const table = {
+      get: key => records.get(key), entries: () => records.entries(), delete: async key => records.delete(key),
+      async put(key, value) {
+        const last = value.attempts.at(-1)
+        if (!gated && last.role === 'councillor-alpha' && last.state === pendingState) { gated = true; entered.resolve(key); await release.promise }
+        records.set(key, structuredClone(value))
+      },
+    }
+    const ledger = createTaskLedger({ storageDomain: { async open() { return { table: () => table, async close() {} } } } })
+    let alpha
+    const config = councilSnapshot({ useMain: false, seats: { gamma: seat({ enabled: false }) } })
+    config.council.maxWaitMinutes = 1
+    const env = createEnvironment({
+      config, ledger, councilOptions: { cancelGraceMs: 20 },
+      host: {
+        start(spec, tools) {
+          const text = spec.prompt[0].text
+          if (!text.includes('Council seat alpha') || !text.includes(oldQuestion)) {
+            return settledActivation(spec.childId, text.includes('independent Council synthesizer') ? 'SYNTH OK' : 'SEAT OK')
+          }
+          alpha = { childId: spec.childId, tools, terminal: deferred(), teardown: deferred(), disposeCalls: 0 }
+          tools.manual()
+          tools.startEvent()
+          return {
+            childId: spec.childId, result: alpha.terminal.promise,
+            dispose() { alpha.disposeCalls += 1; return alpha.teardown.promise },
+          }
+        },
+      },
+    })
+    const oldInfo = { callId: `deadline-${pendingState}-old`, rootCallId: 'deadline-root', background: true }
+    let activeTaskId
+    let settled
+    let execution
+    try {
+      execution = env.council.execute(env.parent, { question: oldQuestion }, undefined, oldInfo)
+      void execution.then(result => { settled = { result } }, error => { settled = { error } })
+      const oldTaskId = await entered.promise
+      t.mock.timers.tick(60000)
+      await flush()
+      if (pendingState !== 'planned') {
+        t.mock.timers.tick(20)
+        await flush()
+      }
+      assert.ok(settled, `council.execute must settle while the ${pendingState} table.put is pending`)
+      assert.equal(settled.error, undefined)
+      const result = settled.result
+      assert.equal(result.status, 'aborted'); assert.equal(result.code, 'COUNCIL_WAIT_TIMEOUT')
+      assert.equal(env.host.starts.some(spec => spec.prompt[0].text.includes('independent Council synthesizer')), false)
+      if (pendingState === 'planned') {
+        const fresh = await env.council.execute(env.parent, { question: freshQuestion }, undefined,
+          { callId: 'deadline-fresh', rootCallId: 'deadline-root', background: true })
+        assert.equal(fresh.status, 'completed')
+        assert.equal(fresh.text, 'SYNTH OK')
+        assert.equal(env.host.starts.length, 3)
+        assert.equal(env.host.starts.every(spec => spec.prompt[0].text.includes(freshQuestion)), true)
+      } else {
+        assert.equal(alpha.disposeCalls, 1)
+        activeTaskId = env.registry.inner.activeTaskIdOf(alpha.childId)
+        assert.equal(typeof activeTaskId, 'string')
+        assert.equal(env.registry.inner.lookup(alpha.childId)?.taskId, activeTaskId)
+        assert.deepEqual(env.registry.calls.finish.filter(entry => entry.id === activeTaskId), [])
+      }
+      const startsBeforeRelease = env.host.starts.length
+      release.resolve()
+      await flush()
+      assert.equal(settled.result, result)
+      assert.equal(env.host.starts.length, startsBeforeRelease)
+      assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes(oldQuestion)
+        && spec.prompt[0].text.includes('Council seat alpha')).length, pendingState === 'planned' ? 0 : 1)
+      if (pendingState !== 'planned') {
+        assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), activeTaskId)
+        assert.deepEqual(env.registry.calls.finish.filter(entry => entry.id === activeTaskId), [])
+        alpha.teardown.resolve()
+        alpha.terminal.resolve({ output: [], stopReason: 'aborted' })
+        alpha.tools.endEvent('aborted')
+        await flush()
+        assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), undefined)
+        assert.deepEqual(env.registry.calls.finish.filter(entry => entry.id === activeTaskId).map(entry => entry.status), ['aborted'])
+        assert.equal(env.host.starts.length, startsBeforeRelease)
+      }
+      const inspection = await ledger.inspectTask(oldTaskId)
+      assert.equal(inspection.ok, true); assert.equal(inspection.found, true)
+      assert.deepEqual(inspection.task.attempts.map(attempt => [attempt.attemptId, attempt.state]), [['a1', 'cancelled']])
+      const startsBeforeReplay = env.host.starts.length
+      const replay = await env.council.execute(env.parent, { question: oldQuestion }, undefined, oldInfo)
+      assert.equal(replay.status, 'failed')
+      assert.equal(replay.code, 'COUNCIL_DUPLICATE_REQUEST')
+      assert.equal(env.host.starts.length, startsBeforeReplay)
+    } finally {
+      release.resolve()
+      alpha?.teardown.resolve()
+      alpha?.terminal.resolve({ output: [], stopReason: 'aborted' })
+      alpha?.tools.endEvent('aborted')
+      await env.council.dispose()
+      await ledger.close()
+    }
+  }
+})

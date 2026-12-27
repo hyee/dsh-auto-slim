@@ -18,7 +18,7 @@ const CREATE_TIMEOUT_MS = 15_000
 const RUN_TIMEOUT_MS = 20_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const READ_WRAPPER = 'slim_auto_read'
-const READ_ONLY_TOOLS = Object.freeze(['glob', 'grep', 'read', READ_WRAPPER])
+const READ_ONLY_TOOLS = Object.freeze(['glob', 'grep', 'read', 'read_image', 'skill', READ_WRAPPER])
 const COUNCIL_LABEL_PATTERN = /(?:^|[\s:/_-])(?:council|councillor|synthesizer)(?:$|[\s:/_-])/i
 const SYNTH_LABEL_PATTERN = /synthesi[sz]er|synthesis/i
 const QUESTION = 'What is 2 + 2? Return the answer and a one-line reason.'
@@ -131,7 +131,7 @@ function createMockAdapter(LlmAdapter, calls, state) {
         state.parentCalls = (state.parentCalls ?? 0) + 1
         call.parentCall = state.parentCalls
         call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
-        if (state.parentCalls === 1 || state.parentCalls === 3) {
+        if (state.parentCalls === 1 || (state.parentCalls === 3 && state.parentInlineNotice !== true)) {
           const start = state.parentCalls === 1
           const name = start ? TOOL_NAME : JOB_OUTPUT
           const id = `council-probe-${name}-${randomUUID()}`
@@ -149,11 +149,13 @@ function createMockAdapter(LlmAdapter, calls, state) {
           call.finished = true
           return
         }
-        if (state.parentCalls !== 2 && state.parentCalls !== 4) throw new Error('council probe saw an unexpected parent request')
+        if (state.parentCalls !== 2 && state.parentCalls !== 4 && !(state.parentCalls === 3 && state.parentInlineNotice === true)) throw new Error('council probe saw an unexpected parent request')
         const result = options.messages?.find(message => message.role === 'tool' && message.toolCallId === state.parentToolCallId)
         call.seenToolResult = textBlocks(result?.content)
         if (state.parentCalls === 2) state.parentJobId = runningCouncilJobId(call.seenToolResult)
-        call.text = state.parentCalls === 2 ? 'MAIN_COUNCIL_RUNNING_ACK' : 'MAIN_COUNCIL_HANDOFF_ACK'
+        call.text = state.parentCalls === 3 && state.parentInlineNotice === true
+          ? 'MAIN_COUNCIL_NOTICE_INLINE_ACK'
+          : state.parentCalls === 2 ? 'MAIN_COUNCIL_RUNNING_ACK' : 'MAIN_COUNCIL_HANDOFF_ACK'
       }
       let text
       if (kind === 'synth') {
@@ -255,6 +257,8 @@ export async function probeCouncil(ctx, hostRequire) {
   let mainTurnParentHandle
   let mainTurnParentSessionId
   let allowMainTurnParent = false
+  let inlineParentSessionId
+  let allowInlineParent = false
   let entry
   let store
   let initialConfig
@@ -265,6 +269,7 @@ export async function probeCouncil(ctx, hostRequire) {
   let toolAvailable = false
   let main = null
   let independent = null
+  let inlineNotice = null
   let mainEffortTurn = null
 
   try {
@@ -286,7 +291,9 @@ export async function probeCouncil(ctx, hostRequire) {
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId : undefined
       const isParent = sessionId === parentSessionId
         || (mainTurnParentSessionId !== undefined && sessionId === mainTurnParentSessionId)
-      const allowParent = allowMainTurnParent && sessionId === mainTurnParentSessionId
+        || (inlineParentSessionId !== undefined && sessionId === inlineParentSessionId)
+      const allowParent = (allowMainTurnParent && sessionId === mainTurnParentSessionId)
+        || (allowInlineParent && sessionId === inlineParentSessionId)
       if (provider === MOCK_PROVIDER && marked && !hasPurpose && (!isParent || allowParent)) return next()
       if (provider !== MOCK_PROVIDER) guard.blockedNonLocal++
       else guard.blockedOther++
@@ -555,6 +562,18 @@ export async function probeCouncil(ctx, hostRequire) {
       }
       return terminal
     }
+    const waitForSettlement = async (owner, release, label) => {
+      const observed = Promise.withResolvers()
+      const dispose = jobs.events.subscribe({ owner }, (event) => {
+        if (event.type === 'settled') observed.resolve(event)
+      })
+      try {
+        release()
+        return await withTimeout(observed.promise, RUN_TIMEOUT_MS, `${label} settlement`)
+      } finally {
+        dispose()
+      }
+    }
     const runCouncil = async (label, expectedStatus, useMain) => {
       adapterState.mode = useMain ? 'main' : 'independent'
       adapterState.seatIndex = 0
@@ -789,6 +808,7 @@ export async function probeCouncil(ctx, hostRequire) {
       adapterState.seatGate = seatGate.promise
       adapterState.seatStarted = seatStarted.resolve
       let job
+      let settlement
       let receiptText
       let afterReceipt
       let afterSettlement
@@ -805,14 +825,12 @@ export async function probeCouncil(ctx, hostRequire) {
         if (receipt?.isError === true || jobId === undefined) throw new Error(`main-effort turn: missing running receipt: ${receiptText}`)
         await withTimeout(seatStarted.promise, RUN_TIMEOUT_MS, 'main-effort gated seat request')
         expect(adapterState.seatCalls.every(call => call.finished === false), 'main-effort turn: a seat finished before the receipt turn ended')
+        expect(turnParent.status === 'idle', 'main-effort turn: parent did not yield idle before releasing seats')
         afterReceipt = projectRoute(turnParent.model.current())
-        job = await waitForCouncil('main-effort turn', jobId, mainTurnParentSessionId, seatGate.resolve)
+        settlement = await waitForSettlement(mainTurnParentSessionId, seatGate.resolve, 'main-effort turn')
+        job = settlement.job
         afterSettlement = projectRoute(turnParent.model.current())
-        turnParent.followup(createUserMessage({
-          content: [{ type: 'text', text: 'Collect the finished Council with job_output and confirm the main synthesis handoff.' }],
-          source: { kind: 'user' },
-        }))
-        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort terminal handoff turn')
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort completion wake turn')
       } finally {
         allowMainTurnParent = false
         seatGate.resolve()
@@ -861,13 +879,21 @@ export async function probeCouncil(ctx, hostRequire) {
         && event.data?.message?.toolCallId === toolCallEvents[index]?.data?.callId),
       'main-effort turn: successful Native tool results are missing or do not match their tool calls')
       const turns = parentEvents.filter(event => event.type === 'turn/end')
+      const notices = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'tool-jobs')
+      const prompts = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
       const registered = parentEvents.find(event => event.type === 'job/registered' && event.data?.jobId === job.id)
       const settled = parentEvents.find(event => event.type === 'job/settled' && event.data?.jobId === job.id)
+      expect(settlement.awaited === false && settlement.cause === 'producer' && settlement.job.status === 'completed',
+        'main-effort turn: settlement was not an unawaited completed producer result')
       expect(turns.length === 2 && turns.every(event => event.data?.reason?.kind === 'completed')
         && registered?.data?.toolCall?.callId === toolCallEvents[0]?.data?.callId
         && registered?.seq < toolResultEvents[0]?.seq && toolResultEvents[0]?.seq < turns[0]?.seq
         && turns[0]?.seq < settled?.seq && settled?.seq < toolCallEvents[1]?.seq,
       'main-effort turn: expected owned job registration, receipt, first turn end, settlement, then collection')
+      expect(notices.length === 1 && notices[0]?.data?.source?.form === 'notice' && prompts.length === 1
+        && textBlocks(notices[0]?.data?.content).includes(job.id)
+        && settled?.seq < notices[0]?.seq && notices[0]?.seq < toolCallEvents[1]?.seq,
+      'main-effort turn: expected one automatic completion notice from the only user prompt before job_output')
       const terminalText = textBlocks(toolResultEvents[1]?.data?.message?.content)
       expect(parentCalls[3]?.seenToolResult === terminalText
         && terminalText.startsWith('Council review status: ready_for_main.') && terminalText.endsWith('[status: completed]')
@@ -904,11 +930,83 @@ export async function probeCouncil(ctx, hostRequire) {
       }
     }
 
+    const runInlineNotice = async () => {
+      const owner = `council-probe-inline-${randomUUID()}`
+      const handle = await withTimeout(agents.create({
+        sessionId: owner,
+        agentOptions: { provider: MOCK_PROVIDER, model: EXEC_MODEL },
+        meta: { cwd: process.cwd() },
+      }), CREATE_TIMEOUT_MS, 'inline-notice parent creation')
+      const turnParent = handle.agent
+      const seatGate = Promise.withResolvers()
+      const seatStarted = Promise.withResolvers()
+      const callsBefore = calls.length
+      const blockedBefore = { nonLocal: guard.blockedNonLocal, other: guard.blockedOther }
+      inlineParentSessionId = owner
+      allowInlineParent = true
+      try {
+        const sessionTitle = (typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined) ?? ctx.sessionTitle
+        try { sessionTitle?.rename?.(turnParent.session, 'council probe inline notice') } catch (error) {
+          failures.push(`inline notice: could not pin the session title: ${errorMessage(error)}`)
+        }
+        Object.assign(adapterState, {
+          parentSessionId: owner, parentCalls: 0, parentInlineNotice: true,
+          mode: 'independent', seatIndex: 0, seatCalls: [], synthCalls: [], synthSessionId: undefined,
+          seatGate: seatGate.promise, seatStarted: seatStarted.resolve,
+        })
+        turnParent.followup(createUserMessage({
+          content: [{ type: 'text', text: 'Run a council review for 2 + 2 and acknowledge its running receipt.' }],
+          source: { kind: 'user' },
+        }))
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'inline notice running receipt turn')
+        const receipt = turnParent.session.snapshotEvents().find(event => event.type === 'tool/result')?.data?.message
+        const receiptText = textBlocks(receipt?.content)
+        const jobId = runningCouncilJobId(receiptText)
+        if (receipt?.isError === true || jobId === undefined) throw new Error(`inline notice: missing running receipt: ${receiptText}`)
+        expect(turnParent.status === 'idle', 'inline notice: Native parent did not yield idle before releasing seats')
+        await withTimeout(seatStarted.promise, RUN_TIMEOUT_MS, 'inline notice gated seat start')
+        expect(adapterState.seatCalls.every(call => call.finished === false), 'inline notice: a seat finished before the parent yielded')
+        const settlement = await waitForSettlement(owner, seatGate.resolve, 'inline notice')
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'inline notice woken turn')
+        const parentEvents = turnParent.session.snapshotEvents()
+        const parentCalls = calls.slice(callsBefore).filter(call => call.sessionId === owner)
+        const notices = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'tool-jobs')
+        const prompts = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
+        const noticeText = textBlocks(notices[0]?.data?.content)
+        const toolCalls = parentEvents.filter(event => event.type === 'tool/call')
+        const turns = parentEvents.filter(event => event.type === 'turn/end')
+        const settled = parentEvents.find(event => event.type === 'job/settled' && event.data?.jobId === jobId)
+        expect(settlement.awaited === false && settlement.cause === 'producer' && settlement.job.status === 'completed',
+          `inline notice: expected an unawaited completed settlement, got ${JSON.stringify(settlement)}`)
+        expect(notices.length === 1 && notices[0]?.data?.source?.form === 'notice' && prompts.length === 1
+          && noticeText.includes(SYNTH_TEXT) && noticeText.includes('Additional result data:')
+          && noticeText.endsWith('Present only the synthesized result above; do not re-synthesize or supplement it with raw seat material.'),
+          'inline notice: short completed result was not delivered once inline with its synthesis and footer')
+        expect(turns.length === 2 && turns.every(event => event.data?.reason?.kind === 'completed')
+          && turns[0]?.seq < settled?.seq && settled?.seq < notices[0]?.seq && notices[0]?.seq < turns[1]?.seq,
+          'inline notice: expected receipt turn end, idle settlement, notice, then woken turn')
+        expect(parentCalls.length === 3 && parentCalls.every(call => call.kind === 'parent')
+          && toolCalls.length === 1 && toolCalls[0]?.data?.name === TOOL_NAME,
+          'inline notice: expected three parent calls and no job_output after the inline notice')
+        expect(guard.blockedNonLocal === blockedBefore.nonLocal && guard.blockedOther === blockedBefore.other,
+          'inline notice: guard blocked a request during the scenario')
+        return { jobId, parentSessionId: owner, noticeBytes: Buffer.byteLength(noticeText), parentCalls: parentCalls.length, toolCalls: [TOOL_NAME], awaited: settlement.awaited }
+      } finally {
+        allowInlineParent = false
+        seatGate.resolve()
+        adapterState.parentInlineNotice = false
+        try { await withTimeout(handle.dispose(), DISPOSE_TIMEOUT_MS, 'inline notice parent dispose') } catch (error) {
+          failures.push(`inline notice parent dispose: ${errorMessage(error)}`)
+        }
+      }
+    }
     if (toolAvailable) {
       await setCouncil(true)
       main = await runCouncil('main', 'ready_for_main', true)
       await setCouncil(false)
       independent = await runCouncil('independent', 'completed', false)
+      await setCouncil(false, { mainEffort: 'follow' })
+      inlineNotice = await runInlineNotice()
       mainEffortTurn = await runMainEffortTurn()
     }
 
@@ -937,6 +1035,7 @@ export async function probeCouncil(ctx, hostRequire) {
     failures.push(`probe-council: ${errorMessage(error)}`)
   } finally {
     allowMainTurnParent = false
+    allowInlineParent = false
     if (configChanged && entry !== undefined) {
       try {
         await entry.update({ config: structuredClone(initialConfig) })
@@ -962,6 +1061,7 @@ export async function probeCouncil(ctx, hostRequire) {
     toolAvailable,
     main,
     independent,
+    inlineNotice,
     mainEffortTurn,
     synthesisFixture: {
       path: fixturePath,
@@ -981,11 +1081,12 @@ export async function probeCouncil(ctx, hostRequire) {
     },
     notes: [
       'The direct Native tool receipts identify real owned Council jobs. A scoped wait suppresses completion wakes before collecting the exact terminal text.',
-      'Seats and the independent synthesis actor expose exactly the host glob, grep and read tools and the plugin slim_auto_read wrapper, checked against the registered schemas. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats\' 2 + 2 = 5 claim.',
+      'Seats and the independent synthesis actor expose exactly the host glob, grep, read, read_image and skill tools and the plugin slim_auto_read wrapper, checked against the registered schemas. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats\' 2 + 2 = 5 claim.',
       'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
-      'The separate Native parent finishes the receipt turn with mock seats still gated, then receives ready_for_main via real job_output in a later turn. Its routes stay low despite the configured high council effort; no independent synthesis runs.',
-      'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort turn uses a separate parent and does not alter those reports.',
-      'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort turn scenario.',
+      'The separate Native parent finishes the receipt turn with mock seats still gated, then is woken by one unawaited completion notice and collects ready_for_main via real job_output. Its routes stay low despite the configured high council effort; no independent synthesis runs.',
+      'A second Native parent lets the short independent completed job settle unawaited after its receipt turn ends; its single tool-jobs notice carries the complete synthesis inline, with no job_output call.',
+      'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort and inline-notice turns use separate parents and do not alter those reports.',
+      'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort and inline-notice scenarios.',
     ],
     failures,
   }

@@ -4,7 +4,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const SMOKE = join(dirname(fileURLToPath(import.meta.url)), 'smoke-host.mjs')
+const SCRIPTS = dirname(fileURLToPath(import.meta.url))
+const SMOKE = join(SCRIPTS, 'smoke-host.mjs')
+const SLIM_AUTO_READ_HOST_TEST = join(SCRIPTS, '..', 'test', 'slim-auto-read-host.test.mjs')
 
 function main() {
   let options
@@ -39,12 +41,20 @@ function main() {
 
   const smokeArgs = [SMOKE, '--host', configured]
   if (options.keep) smokeArgs.push('--keep')
-  const result = spawnSync(process.execPath, smokeArgs, { stdio: 'inherit' })
-  if (result.error !== undefined) {
-    process.stderr.write(`test:host: FAILED — ${result.error.message}\n`)
+  const env = { ...process.env, DSH_HOST_ROOT: configured }
+  delete env.NODE_TEST_CONTEXT
+  const smoke = spawnSync(process.execPath, smokeArgs, { env, stdio: 'inherit' })
+  if (smoke.error !== undefined) {
+    process.stderr.write(`test:host: FAILED — ${smoke.error.message}\n`)
     return 1
   }
-  return result.status ?? 1
+  if (smoke.status !== 0) return smoke.status ?? 1
+  const probe = spawnSync(process.execPath, ['--test', SLIM_AUTO_READ_HOST_TEST], { env, stdio: 'inherit' })
+  if (probe.error !== undefined) {
+    process.stderr.write(`test:host: FAILED — ${probe.error.message}\n`)
+    return 1
+  }
+  return probe.status ?? 1
 }
 
 process.exitCode = main()

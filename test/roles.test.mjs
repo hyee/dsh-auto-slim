@@ -80,6 +80,15 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.match(prompt, /delegated children cannot spawn subagents/i)
     assert.match(prompt, /Do not repeat the task text/i)
     assert.equal(/inheritContext|\bfork\b|subagent_fork/i.test(prompt), false)
+    assert.match(prompt, /When available, use `read_image`, `read_audio`, or `read_video` for supported media; for Office documents or PDFs, load `skill\(\{name:'office'\}\)` first\./)
+    if (READ_ONLY_ROLES.has(role)) {
+      assert.match(prompt, /Read-only roles may load only the `office` skill and no other skill/)
+      assert.match(prompt, /never overwrite source files or persist temporary outputs/)
+    } else {
+      assert.equal(prompt.includes('Read-only roles may load only'), false)
+      assert.equal(prompt.includes('never overwrite source files or persist temporary outputs'), false)
+      assert.equal(prompt.includes('keep your existing writer permissions unchanged'), false)
+    }
   }
 
   for (const role of ['explorer', 'oracle', 'observer']) {

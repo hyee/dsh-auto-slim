@@ -9,7 +9,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createSlimAutoReadTool } from '../lib/slim-auto-read.js'
 
 const hostRoot = process.env.DSH_HOST_ROOT?.trim()
-const HOST_VERSION = '0.3.0-rc.4'
 const PROBE = 'slim_auto_read_probe'
 const CONTENT_PROBE = 'slim_auto_read_content_probe'
 const WAIT_TOOL = 'wait_for_abort'
@@ -18,21 +17,28 @@ const HOST_PROBE = 'probe_host'
 test('native nested execute keeps host scope, policy, observation, cancellation and rollout boundaries', {
   skip: !hostRoot && 'set DSH_HOST_ROOT to enable the installed-host probe',
   timeout: 60_000,
-}, async () => {
+}, async (t) => {
   const requireHost = createRequire(join(resolve(hostRoot), 'package.json'))
-  for (const name of ['dsh', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-tool-fs', 'dsh-tool-fs-search']) {
-    assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, HOST_VERSION)
-  }
   const hostImport = name => import(pathToFileURL(requireHost.resolve(name)).href)
   const [
     { Context }, { ToolsService, defineTool }, { ToolStep }, { NativeToolRegistry },
     { LocalFileSystem }, { LocalSubprocessRuntime }, fsTool, fsSearch,
+    { getDshRuntimeVersion, evaluatePluginCompatibility },
   ] = await Promise.all([
     hostImport('@deepseek-ai/cordis'), hostImport('@deepseek-ai/dsh-tools'),
     hostImport('@deepseek-ai/dsh-tools/pipeline'), hostImport('@deepseek-ai/dsh-tool-registry-native'),
     hostImport('@deepseek-ai/dsh-fs-local'), hostImport('@deepseek-ai/dsh-subprocess-local'),
     hostImport('@deepseek-ai/dsh-tool-fs'), hostImport('@deepseek-ai/dsh-tool-fs-search'),
+    hostImport('@deepseek-ai/dsh-app-boot'),
   ])
+  const runtimeVersion = getDshRuntimeVersion()
+  t.diagnostic(`slim-auto-read host probe runtime version: ${runtimeVersion}`)
+  const pluginManifest = createRequire(import.meta.url)('../package.json')
+  const compatibility = evaluatePluginCompatibility(pluginManifest)
+  assert.equal(compatibility, undefined, `dsh-auto-slim@${pluginManifest.version} is incompatible with DSH ${runtimeVersion}: ${JSON.stringify(compatibility)}`)
+  for (const name of ['dsh', 'dsh-app-boot', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-tool-fs', 'dsh-tool-fs-search', 'dsh-fs-local', 'dsh-subprocess-local']) {
+    assert.equal(requireHost(`@deepseek-ai/${name}/package.json`).version, runtimeVersion, `@deepseek-ai/${name} must match runtime ${runtimeVersion}`)
+  }
 
   const fixturePath = fileURLToPath(import.meta.url)
   const fixtureDir = dirname(fixturePath)

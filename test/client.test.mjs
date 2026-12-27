@@ -1141,17 +1141,21 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*MCP/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
-  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源/)
+  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
+  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*先加载 office 技能.*读取 PDF、Office 文件.*仅用于查找并核对已引用来源，不扩大调查范围/)
+  assert.doesNotMatch(zh, /只能用宿主的 read/)
   const en = report('en')
   assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources/i)
+  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
+  assert.match(en, /host and model support.*can also read images, audio, and video.*load the office skill first.*read PDF and Office files.*limited to finding and checking already-cited sources.*no expanded investigation/i)
+  assert.doesNotMatch(en, /only the host’s read/i)
   const limits = [
     ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
-      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源.*未核实/],
+      /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*先加载 office 技能.*读取 PDF、Office 文件.*仅用于查找并核对已引用来源，不扩大调查范围.*未核实/],
     ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use MCP or LSP.*call agent tools.*messaging and delegation/i,
-      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources.*unverified/i],
+      /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load the office skill first.*read PDF and Office files.*limited to finding and checking already-cited sources.*no expanded investigation.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
     host.render(lang)
@@ -1159,7 +1163,9 @@ test('council clarifies independent permissions, startup failures and which sett
     assert.match(note, unverified)
     assert.match(note, restricted)
     assert.match(note, noRunClaim)
-    assert.match(host.find('h3', label)['aria-description'], help)
+    const description = host.find('h3', label)['aria-description']
+    assert.match(description, help)
+    assert.doesNotMatch(description, lang === 'zh' ? /只能用宿主的 read/ : /only the host’s read/i)
   }
   host.useMain(true)
   for (const [lang, label] of limits) {

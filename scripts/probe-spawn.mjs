@@ -29,7 +29,7 @@ const PROGRESS_STAGES = new Set([
   'completed', 'failed', 'cancelled', 'unreconciled',
 ])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
-const READONLY_TOOLS = ['read', 'glob', 'grep', 'slim_auto_read']
+const READONLY_TOOLS = ['read', 'glob', 'grep', 'read_image', 'skill', 'slim_auto_read']
 const FEEDBACK_TOOL = 'slim_auto_feedback'
 const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
 const ASK_USER_TOOL = 'ask_user_question'
@@ -484,6 +484,9 @@ export async function probeSpawn(ctx, hostRequire) {
       if (pluginChild) {
         requirePluginChildInput(label, childCall)
         recordClaimedWriterTools(label, role, tools)
+        const missingCommonTools = ORDINARY_READONLY_TOOLS.filter(name => !tools.includes(name))
+        expect(missingCommonTools.length === 0,
+          `${label}: ordinary specialist model tools ${JSON.stringify(tools)} are missing ${JSON.stringify(missingCommonTools)}`)
       }
       if (hostNative) requireHostNativeChildInput(label, childCall)
       let promptIsolation
@@ -911,6 +914,9 @@ export async function probeSpawn(ctx, hostRequire) {
       const childCall = childCalls.at(-1)
       expect(childCall?.tools?.includes(FEEDBACK_TOOL) === true,
         `${label}: ordinary specialist child model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${FEEDBACK_TOOL}`)
+      const missingCommonTools = ORDINARY_READONLY_TOOLS.filter(name => !childCall?.tools?.includes(name))
+      expect(missingCommonTools.length === 0,
+        `${label}: ordinary specialist model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${JSON.stringify(missingCommonTools)}`)
       requirePluginChildInput(label, childCall)
       recordClaimedWriterTools(label, args.role, childCall?.tools)
       if (options.expectedChildId !== undefined) {

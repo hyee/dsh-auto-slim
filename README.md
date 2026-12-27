@@ -95,8 +95,10 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 | **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：同 `explorer` | 能力优先 |
 | **`designer`**（设计） | 前端实现、布局/视觉/动效/响应式与交互打磨 | 可写文件、可在宿主授权下运行命令/检查 | 前端/视觉能力优先 |
 | **`fixer`**（实现） | 按明确规格做有界修改，**编写/补充并运行测试**，报告精确命令、退出码与跳过项 | 同 `designer`（可写、可跑测试） | 性价比优先，失败再升级 |
-| **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `explorer`；当前**无 `read_image`**、Shell 或附件转发 | 视觉能力优先 |
+| **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `explorer`；无 Shell 或附件转发 | 视觉能力优先 |
 | **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：`read`/`glob`/`grep`、`slim_auto_read`（仅插件自有定义）、宿主已有的 `web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`（由另一插件提供，沿用该插件自身授权）、`slim_auto_feedback`、获准只读 MCP | 性价比优先 |
+
+- **所有普通角色按宿主能力读取媒体与文档**：宿主提供对应工具时可用 `read_image`/`read_audio`（`read_video` 仅在宿主提供时可用）；Office 文档和 PDF 先加载 `skill({name:'office'})`，再用 `document_render`/`document_convert`/`document_recalculate`。只读角色仅可加载该 skill，禁止其它 skill；不得覆盖源文件或持久保存临时输出；`designer`/`fixer` 现有写权限不变。
 
 共通规则：
 
@@ -143,14 +145,14 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 - **触发**：说“请用议会评审这个方案”或写 `/council 评审…`（`/council` 只是文本前缀，**不是注册的 slash 命令**；疑问句不触发）。插件与议会开启且工具已注册时，明确请求把根会话首个工具锁定为 `slim_auto_council`（PTC-only 根可在 `run_code` 内调 `tools.slim_auto_council`），进入工具体即解锁；不要求普通专家启用。
 - **后台评审（原生与 PTC）**：两种入口都返回所属会话的 `jobId`，**不是评审结果**。可继续已授权且不依赖评审的工作，否则等待完成通知；必要时用 `job_output` 取结果，不轮询、不重复开会。等待超时或中途引导（steer）只会结束本次等待，不会取消议会；要取消请用 `job_kill`。销毁所属会话或停止宿主也会取消任务。
 - **整场超时**：「最大等待（分钟）」即 `council.maxWaitMinutes`，默认 **99999 分钟**，可设为 1–99999 的整数，已保存的值不变。它不受外层 `run_code` 或 `job_output` 的等待期限限制；到期只停止议会，不中止主会话或其他工作。
-- **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只有 `read`/`glob`/`grep` 和插件自有的只读批量包装器 `slim_auto_read`**（仅接受插件自有定义，含 origin 派生副本），无 MCP/Shell/写入/消息/委派/`slim_auto_feedback`。
+- **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只读工具限于宿主提供的 `read`/`glob`/`grep`/`read_image`/`read_audio`（仅宿主存在时可用 `read_video`）、经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有的只读批量包装器 `slim_auto_read`**（仅接受插件自有定义，含 origin 派生副本）；只读角色禁止其它 skill；无 MCP/Shell/写入/消息/委派/`slim_auto_feedback`。
 - **模型**：独立于普通方案且无 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
 - **入场与重试**：`admissionWaitMs` 默认 **30,000 ms**（1–2,147,483,647），整场共享一个事件驱动截止；超时只停未入场的等待、不停运行中席位，但未入场即启动失败。每席最多 **2 次尝试（一次重试）**，仅可重试预检失败、证明未启动的拒绝或已核实非取消失败，沿用同一路由；取消、入场失败、未核实或台账拒绝不重试。
 - **严格出结论门槛**：任一席位未启动/未入场、台账拒绝、终态未核实，整场**不合成也不给 `ready_for_main`**（不做部分拼接）。全部选定席实际启动且终态核实（含明确失败）后，须有 **≥1** 份非空有效完成意见：1 份标 `singleOpinion`（非共识），0 份失败；取消整场为 `aborted`。
 
 | 模式 | 行为 |
 | --- | --- |
-| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。只准用宿主核实的 `read`/`grep`/`glob`，以及插件自有、仅用于批量读取和检索**已引用**来源的只读批量包装器 `slim_auto_read` 查找核对引用；`slim_auto_read` 不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/MCP/LSP/消息/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
+| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。只准用宿主核实的 `read`/`grep`/`glob`、宿主提供且仅用于核对已引用来源的 `read_image`/`read_audio`（仅宿主存在时可用 `read_video`）及经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有、仅用于批量读取和检索**已引用**来源的只读批量包装器 `slim_auto_read` 查找核对引用；只读角色禁止其它 skill；`slim_auto_read` 不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/MCP/LSP/消息/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
 | **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `slim_auto_orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。主模型沿用合成时的推理强度；旧 `council.mainEffort` 配置保留，但不影响后台议会，设置页也不提供该选项。 |
 
 ## Auto Level：自动推理强度
@@ -267,7 +269,7 @@ node scripts/migrate-task-ledger.mjs --storage-root "<绝对存储根路径>" --
 
 ```sh
 node scripts/build-client.mjs --check
-npm test                                  # 未设 DSH_HOST_ROOT 时 1 项宿主存储探针跳过
+npm test                                  # 未设 DSH_HOST_ROOT 时，需宿主安装的探针会跳过
 DSH_HOST_ROOT=F:/dsh npm test             # PowerShell: $env:DSH_HOST_ROOT = 'F:/dsh'
 npm run test:regression
 npm run test:perf                         # 配置读取/失效语义，不是延迟基准
@@ -278,13 +280,13 @@ DSH_HOST_ROOT=F:/dsh npm run check:release
 ```
 
 - **正式验收/CI 运行 `npm run check:release`**（自带 `--require-host`）：不加时若无宿主，`test:host` 打印 `SKIP` 且退出 0，`npm run check` 也会带 SKIP 通过。`--host` 优先于 `DSH_HOST_ROOT`；`--keep` 保留隔离临时 profile 供排查（勿上传发布）。
-- 宿主烟测使用临时 profile 和本地内存模型，不调外部模型、不碰运行中的 `4080`；覆盖真实加载、PTC 工具面、原生/PTC 入口诊断、文件冲突拒写、路由和跨重启账本。迁移探针独立验证旧格式拒绝、离线迁移、重启零补判和回滚恢复。浏览器探针仅手动授权运行。
+- `test:host` 依次运行宿主烟测与已安装宿主的 `slim_auto_read` 探针；烟测使用临时 profile 和本地内存模型，不调外部模型、不碰运行中的 `4080`；覆盖真实加载、PTC 工具面、原生/PTC 入口诊断、文件冲突拒写、路由和跨重启账本。迁移探针独立验证旧格式拒绝、离线迁移、重启零补判和回滚恢复。浏览器探针仅手动授权运行。
 - **历史实测记录（基线 `638686c`，当时另含文档与打包清单改动；宿主 `F:/dsh` 为 `0.3.0-rc.4`）**：`--check` 通过；`npm test` 未设宿主根为 **999 过 / 1 跳过 / 0 败**，设 `DSH_HOST_ROOT=F:/dsh` 为 **1000/1000 通过、0 跳过**；严格 `test:host` 与 `test:host:migration` 均 **PASS（退出 0）**。该记录不覆盖之后集成中的修复，也未在本次文档更新中重跑，不代表运行中的 `4080` 已加载本工作区版本。
 
 ## 已知边界
 
 - **P0-05 / S-01 未满足**：没有确定性的自然语言任务归属门控；普通委派靠模型显式调用 `slim_auto_orchestrator`，纯文本直答无法可靠前置拦截；`aggressive` 也有当轮解锁边界。
-- **Observer 工具面窄于定位**：无 `read_image` 与附件转发，图像须能经允许的只读/MCP 工具读取。
+- **Observer 仍无 Shell 与附件转发**：媒体及文档读取依赖宿主提供对应工具与 `office` skill；不可用时，图像须能经允许的只读/MCP 工具读取。
 - **无硬超时保证**；跨轮 Auto 上下文只覆盖主会话；锁/进度/回执/便签为内存态。Auto 实时明细只在进程内存；持久历史只保存最多 1,024 个会话的按来源/档位决策聚合（次数、整数累计耗时、最后判定时间），超限淘汰最后实际决策最早的会话，旧详细域不换算；突发退出可能丢失未落盘的尾部，缺失或未知的覆盖标记不视为完整或 0；`scope` 与租约不是 OS 沙箱。
 - **P2 待办，不是现有功能**：跨实例热重载的显式归属交接，以及区分“整场评审的终态结果”与“收尾回复”，均尚待实现；重载后仍须用精确 ID 核对，插件不会自动接管旧任务。
 - **统计只基于上报**且总览不含 Auto 开销；声明兼容 **DSH `0.3.0` 预发布版本至 `<0.7.0`** 且按**单进程**协调，宿主权限与沙箱是最终边界。
