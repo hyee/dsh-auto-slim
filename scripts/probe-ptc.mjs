@@ -7,7 +7,7 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
 const READ_TOOLS = ['glob', 'grep', 'read']
-const FEEDBACK_TOOL = 'report_to_parent'
+const FEEDBACK_TOOL = 'slim_auto_feedback'
 const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL].sort()
 const CHILD_TEXT = 'PTC_PROBE_CHILD_COMPLETED'
 const CREATE_TIMEOUT_MS = 15_000
@@ -210,7 +210,7 @@ export async function probePtc(ctx, hostRequire) {
     }, { prepend: true })
 
     const parentTools = parent.ctx.tools
-    const orchestratorTool = parentTools?.get('orchestrator', parent) ?? parentTools?.get('orchestrator')
+    const orchestratorTool = parentTools?.get('slim_auto_orchestrator', parent) ?? parentTools?.get('slim_auto_orchestrator')
     expect(orchestratorTool !== undefined && typeof parentTools?.execute === 'function',
       'orchestrator tool is not mounted on the parent tools root')
     if (orchestratorTool !== undefined) {
@@ -219,7 +219,7 @@ export async function probePtc(ctx, hostRequire) {
         calls: [{
           type: 'tool-call',
           id: `ptc-probe-${randomUUID()}`,
-          name: 'orchestrator',
+          name: 'slim_auto_orchestrator',
           arguments: JSON.stringify({
             role: 'explorer',
             prompt: 'Read ptc-probe-target.txt once and reply with the probe completion text.',
@@ -282,14 +282,14 @@ export async function probePtc(ctx, hostRequire) {
     councilGuard = {
       visible, onlyRealTransport, readAllowedBeforeCouncil,
       readBinding: bindings.includes('read'),
-      councilBinding: bindings.includes('slim_council'),
+      councilBinding: bindings.includes('slim_auto_council'),
       outerAllowed: check('run_code', {}) === undefined,
-      innerReadDenied: /explicitly requested a council review.*slim_council/i.test(readDenial?.reason ?? ''),
-      slimCouncilAllowed: check('slim_council', { question: 'Review this isolated PTC probe.' }) === undefined,
+      innerReadDenied: /explicitly requested a council review.*slim_auto_council/i.test(readDenial?.reason ?? ''),
+      slimCouncilAllowed: check('slim_auto_council', { question: 'Review this isolated PTC probe.' }) === undefined,
       executed: false,
     }
     expect(councilGuard.onlyRealTransport && councilGuard.readBinding && councilGuard.councilBinding,
-      'PTC council guard: expected real run_code projection with read and slim_council bindings')
+      'PTC council guard: expected real run_code projection with read and slim_auto_council bindings')
     expect(councilGuard.readAllowedBeforeCouncil && councilGuard.outerAllowed
       && councilGuard.innerReadDenied && councilGuard.slimCouncilAllowed,
     'PTC council guard: expected read to become council-gated while the outer transport and council binding remained allowed')

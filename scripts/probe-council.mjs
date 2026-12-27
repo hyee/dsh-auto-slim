@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'council-probe'
 const EXEC_MODEL = 'council-exec'
-const TOOL_NAME = 'slim_council'
+const TOOL_NAME = 'slim_auto_council'
 const MODELS = {
   [EXEC_MODEL]: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
 }
@@ -784,8 +784,8 @@ export async function probeCouncil(ctx, hostRequire) {
       }
       expect(parentCalls.length === 3, `main-effort turn: parent calls ${parentCalls.length}, expected 3`)
       expect(parentCalls.every(call => call.kind === 'parent'), 'main-effort turn: unexpected parent call kind')
-      expect(parentCalls[0]?.tools?.includes(TOOL_NAME) === true, 'main-effort turn: slim_council is not visible to the parent model')
-      expect(parentCalls[0]?.toolCall === true, 'main-effort turn: first parent response is not a slim_council tool call')
+      expect(parentCalls[0]?.tools?.includes(TOOL_NAME) === true, 'main-effort turn: slim_auto_council is not visible to the parent model')
+      expect(parentCalls[0]?.toolCall === true, 'main-effort turn: first parent response is not a slim_auto_council tool call')
       expect(parentCalls[1]?.seatsFinishedBeforeStart === true, 'main-effort turn: the high-effort request started before both seats finished')
       expect(sameRoute(afterSynthesis, originalRoute),
         `main-effort turn: route after synthesis ${JSON.stringify(afterSynthesis)} != ${JSON.stringify(originalRoute)}`)
@@ -917,7 +917,7 @@ export async function probeCouncil(ctx, hostRequire) {
       mainTurnParentBlocked: guard.mainTurnParentBlocked,
     },
     notes: [
-      'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_council tool call.',
+      'The direct main-mode check inspects the returned verification instructions and both seat originals; the separate main-effort turn drives a real parent Agent through the agent loop with a mock-model slim_auto_council tool call.',
       'The independent synthesis actor exposes exactly the host glob, grep and read tools on every request (checked as a sorted set against host definitions, including their actual schemas): it uses glob to locate one real fixture, grep to find its cited line, then read to load its content; each subsequent request must observe the earlier real result, and only a final request that has seen the path, grep line, token and finding may return the synthesis; the finding refutes the seats\' 2 + 2 = 5 claim.',
       'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
       'The main-effort turn uses a separate parent session and asserts request/header, llm/stream and adapter routes: original low, council mainEffort high for the next main request, then the restored original low; it also requires no independent synthesis call.',

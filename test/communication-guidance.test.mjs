@@ -266,6 +266,38 @@ function stubAgent(input = {}) {
   }
 }
 
+test('complete personas keep scoped communication in the required runtime context', () => {
+  const host = createHost()
+  for (const [mode, names, advice] of [
+    ['parent', { self: 'lead' }, 'the native slim_auto_orchestrator tool'],
+    ['ordinary', { parent: 'lead', self: 'fixer' }, 'use slim_auto_feedback only when appropriate'],
+    ['council', { parent: 'lead', self: 'seat' }, 'Your final response is the seat or synthesis result'],
+  ]) {
+    const agent = host.createAgent({ label: mode, names })
+    const registeredSections = []
+    agent.ctx.systemPrompt.getSectionOrder = () => 0
+    agent.ctx.systemPrompt.section = definition => {
+      registeredSections.push(definition)
+      return () => {}
+    }
+    agent.ctx.systemPrompt.section({ name: 'deployment:persona-prefix', text: 'Complete persona', complete: true })
+    host.setSuppressed(agent, true)
+    const handle = registerCommunicationContext(agent, { mode, route: 'native' })
+    assert.equal(handle.mounted, true)
+
+    // The host selects only the complete section; required contexts still render.
+    const assembly = { ...host.assemble(agent), sections: registeredSections.filter(section => section.complete) }
+    assert.deepEqual(assembly.sections.map(section => section.name), ['deployment:persona-prefix'])
+    for (const step of [assembly, host.refreshContext(assembly, agent)]) {
+      assert.deepEqual(step.contexts.map(context => context.name), ['subagent:identity'])
+      const guidance = guidanceOf(step.contexts[0].text, names)
+      assert.ok(guidance.includes(advice), mode)
+      assert.ok(!guidance.includes(NATIVE_FINISH), mode)
+    }
+    handle.dispose()
+  }
+})
+
 test('mounts the scoped rc.4 context with host order, required state and a lifecycle disposer', () => {
   const host = createHost()
   const parent = host.createAgent({ label: 'parent', names: { self: 'lead' } })
@@ -299,8 +331,8 @@ test('mounts the scoped rc.4 context with host order, required state and a lifec
   const guidance = guidanceOf(rewritten, { self: 'lead' })
   assertParentCommon(guidance)
   assertCompleteArgs(guidance)
-  assert.ok(guidance.includes('the native orchestrator tool'))
-  assert.ok(!guidance.includes('inside run_code, call tools.orchestrator'))
+  assert.ok(guidance.includes('the native slim_auto_orchestrator tool'))
+  assert.ok(!guidance.includes('inside run_code, call tools.slim_auto_orchestrator'))
   assert.equal(host.refreshContext(assembled, parent).contexts[1].text, rewritten)
 
   result.dispose()
@@ -338,8 +370,8 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.equal(routeCalls[0].length, 0)
   assertParentCommon(guidance)
   assertCompleteArgs(guidance)
-  assert.ok(guidance.includes('the native orchestrator tool'))
-  assert.ok(!guidance.includes('inside run_code, call tools.orchestrator'))
+  assert.ok(guidance.includes('the native slim_auto_orchestrator tool'))
+  assert.ok(!guidance.includes('inside run_code, call tools.slim_auto_orchestrator'))
   assert.ok(!guidance.includes('No delegation entry is verified for this step'))
 
   route = COMMUNICATION_ROUTES.PTC
@@ -349,9 +381,9 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.equal(identityPart(ptcText), identityHeader(names))
   assertParentCommon(ptcGuidance)
   assertCompleteArgs(ptcGuidance)
-  assert.ok(ptcGuidance.includes('inside run_code, call tools.orchestrator'))
-  assert.ok(ptcGuidance.includes('do not invoke an outer orchestrator tool directly'))
-  assert.ok(!ptcGuidance.includes('the native orchestrator tool'))
+  assert.ok(ptcGuidance.includes('inside run_code, call tools.slim_auto_orchestrator'))
+  assert.ok(ptcGuidance.includes('do not invoke an outer slim_auto_orchestrator tool directly'))
+  assert.ok(!ptcGuidance.includes('the native slim_auto_orchestrator tool'))
   assert.ok(!ptcGuidance.includes('No delegation entry is verified for this step'))
   assert.equal(refreshedPtc.contexts.find(entry => entry.name === 'host:working-directory').text, 'Working directory: /workspace/example')
 
@@ -365,7 +397,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
     assertParentCommon(simpleGuidance)
     assert.ok(simpleGuidance.includes(expected))
     assert.ok(!simpleGuidance.includes(unavailable))
-    assert.ok(!simpleGuidance.includes('orchestrator'))
+    assert.ok(!simpleGuidance.includes('slim_auto_orchestrator'))
     assert.ok(simpleGuidance.includes('complete prompt'))
   }
 
@@ -373,9 +405,9 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const fallbackText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text
   let fallbackGuidance = guidanceOf(fallbackText, names)
   assert.ok(fallbackGuidance.includes('No delegation entry is verified for this step'))
-  assert.ok(fallbackGuidance.includes('do not call or guess an orchestrator route'))
-  assert.ok(!fallbackGuidance.includes('the native orchestrator tool'))
-  assert.ok(!fallbackGuidance.includes('tools.orchestrator'))
+  assert.ok(fallbackGuidance.includes('do not call or guess a slim_auto_orchestrator route'))
+  assert.ok(!fallbackGuidance.includes('the native slim_auto_orchestrator tool'))
+  assert.ok(!fallbackGuidance.includes('tools.slim_auto_orchestrator'))
 
   routeThrows = true
   const thrownText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text
@@ -393,7 +425,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const directWithoutContext = definition.text()
   const directWithToolStep = definition.text({ toolStep: { route: 'ptc' } })
   assert.equal(directWithToolStep, directWithoutContext)
-  assert.ok(guidanceOf(directWithToolStep, names).includes('the native orchestrator tool'))
+  assert.ok(guidanceOf(directWithToolStep, names).includes('the native slim_auto_orchestrator tool'))
   assert.equal(routeCalls.at(-1).length, 0)
   result.dispose()
 })
@@ -402,18 +434,18 @@ test('static parent routes and omitted route stay conditional and never guess', 
   const cases = [
     {
       value: COMMUNICATION_ROUTES.NATIVE,
-      includes: ['the native orchestrator tool'],
-      excludes: ['inside run_code, call tools.orchestrator', 'No delegation entry is verified for this step'],
+      includes: ['the native slim_auto_orchestrator tool'],
+      excludes: ['inside run_code, call tools.slim_auto_orchestrator', 'No delegation entry is verified for this step'],
     },
     {
       value: COMMUNICATION_ROUTES.PTC,
-      includes: ['inside run_code, call tools.orchestrator', 'do not invoke an outer orchestrator tool directly'],
-      excludes: ['the native orchestrator tool', 'No delegation entry is verified for this step'],
+      includes: ['inside run_code, call tools.slim_auto_orchestrator', 'do not invoke an outer slim_auto_orchestrator tool directly'],
+      excludes: ['the native slim_auto_orchestrator tool', 'No delegation entry is verified for this step'],
     },
     {
       value: COMMUNICATION_ROUTES.UNAVAILABLE,
-      includes: ['No delegation entry is verified for this step', 'do not call or guess an orchestrator route'],
-      excludes: ['the native orchestrator tool', 'tools.orchestrator'],
+      includes: ['No delegation entry is verified for this step', 'do not call or guess a slim_auto_orchestrator route'],
+      excludes: ['the native slim_auto_orchestrator tool', 'tools.slim_auto_orchestrator'],
     },
   ]
   for (const entry of cases) {
@@ -440,7 +472,7 @@ test('static parent routes and omitted route stay conditional and never guess', 
   const guidance = guidanceOf(text, names)
   assertParentCommon(guidance)
   assertCompleteArgs(guidance)
-  assert.ok(guidance.includes('the native orchestrator tool or, inside run_code, its verified tools.orchestrator binding'))
+  assert.ok(guidance.includes('the native slim_auto_orchestrator tool or, inside run_code, its verified tools.slim_auto_orchestrator binding'))
   assert.ok(guidance.includes('do not guess a route'))
   assert.ok(!guidance.includes('No delegation entry is verified for this step'))
   result.dispose()
@@ -479,7 +511,7 @@ test('ordinary and council modes use fixed static text and preserve native ident
   const ordinaryText = host.assemble(ordinaryOne).contexts.find(entry => entry.name === 'subagent:identity').text
   const ordinaryGuidance = guidanceOf(ordinaryText, namesOne)
   assert.ok(ordinaryGuidance.includes('Your final response is normally returned to the delegating agent by the host; do not also send it with send_message.'))
-  assert.ok(ordinaryGuidance.includes('report_to_parent'))
+  assert.ok(ordinaryGuidance.includes('slim_auto_feedback'))
   assert.ok(ordinaryGuidance.includes('blocker'))
   assert.ok(ordinaryGuidance.includes('decision_needed'))
   assert.ok(ordinaryGuidance.includes('evidence'))
@@ -489,7 +521,7 @@ test('ordinary and council modes use fixed static text and preserve native ident
   assert.ok(ordinaryGuidance.includes('does not replace your final response'))
   assert.ok(ordinaryGuidance.includes('grants no permission'))
   assert.ok(ordinaryGuidance.includes('Do not use send_message for parent feedback, your final result, or to contact another Auto Slim child, including a sibling.'))
-  assert.ok(ordinaryGuidance.includes('coordinate scope and dependencies using report_to_parent with kind decision_needed'))
+  assert.ok(ordinaryGuidance.includes('coordinate scope and dependencies using slim_auto_feedback with kind decision_needed'))
   assert.ok(ordinaryGuidance.includes('If send_message is available, it is only for other host-native or unowned agents'))
   assert.ok(ordinaryGuidance.includes('If list_agents is available, use list_agents({})'))
   assert.ok(!ordinaryGuidance.includes('When you finish, use send_message'))
@@ -510,10 +542,10 @@ test('ordinary and council modes use fixed static text and preserve native ident
   const councilText = host.assemble(council).contexts.find(entry => entry.name === 'subagent:identity').text
   const councilGuidance = guidanceOf(councilText, councilNames)
   assert.ok(councilGuidance.includes('Your final response is the seat or synthesis result collected by the host; return it normally and do not also send it with send_message.'))
-  assert.ok(councilGuidance.includes('Do not use send_message or report_to_parent for parent feedback, progress, or your final result'))
+  assert.ok(councilGuidance.includes('Do not use send_message or slim_auto_feedback for parent feedback, progress, or your final result'))
   assert.ok(councilGuidance.includes('follow your council prompt and return your result in your final response'))
   assert.ok(!councilGuidance.includes('When you finish, use send_message'))
-  assert.ok(!councilGuidance.includes('use report_to_parent only'))
+  assert.ok(!councilGuidance.includes('use slim_auto_feedback only'))
   assert.ok(!councilGuidance.includes(councilNames.parent))
   assert.ok(!councilGuidance.includes(councilNames.self))
   const councilDefinition = host.definitionsFor(council)[0]
@@ -559,8 +591,8 @@ test('scoped shadow survives refresh and suppression while native agents and oth
 
   const parentText = identityText(parent)
   const ordinaryText = identityText(ordinary)
-  assert.ok(guidanceOf(parentText, { self: 'lead' }).includes('the native orchestrator tool'))
-  assert.ok(guidanceOf(ordinaryText, { parent: 'lead', self: 'fixer' }).includes('report_to_parent'))
+  assert.ok(guidanceOf(parentText, { self: 'lead' }).includes('the native slim_auto_orchestrator tool'))
+  assert.ok(guidanceOf(ordinaryText, { parent: 'lead', self: 'fixer' }).includes('slim_auto_feedback'))
   assert.notEqual(ordinaryText, nativeText({ parent: 'lead', self: 'fixer' }))
   assert.equal(host.globalDefinition('subagent:identity'), originalNativeDefinition)
 

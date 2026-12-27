@@ -885,9 +885,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const state = { toolCallId: null }
       const h = addHandler(sessionId, async function* ({ n, call }) {
         if (n === 0) {
-          expect(call.tools.includes('orchestrator'), 'native normal: parent first step lacks orchestrator')
+          expect(call.tools.includes('slim_auto_orchestrator'), 'native normal: parent first step lacks orchestrator')
           state.toolCallId = 'de-native-normal-call-' + randomUUID()
-          yield* emitToolCall(state.toolCallId, 'orchestrator', {
+          yield* emitToolCall(state.toolCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_NATIVE_NORMAL_' + id,
           })
           return
@@ -895,7 +895,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         yield* emitText('DE_PARENT_FINAL_NATIVE_NORMAL_' + id)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native normal orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native normal orchestrator registration')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
         const resultIndex = observed.results.length
@@ -905,7 +905,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await idle(parent)
         const callId = state.toolCallId
         expect(typeof callId === 'string' && callId.length > 0, 'native normal: no host call id recorded')
-        const callEvents = sessionEventsSince(sessionId, eventIndex, 'tool/call').filter(event => event.data?.callId === callId && event.data?.name === 'orchestrator')
+        const callEvents = sessionEventsSince(sessionId, eventIndex, 'tool/call').filter(event => event.data?.callId === callId && event.data?.name === 'slim_auto_orchestrator')
         expectCount(callEvents, 1, 'native normal host tool/call')
         checkEnteredCall(sessionId, callId, callId, 'native', evIndex, startIndex)
         const resultEvent = sessionEventsSince(sessionId, eventIndex, 'tool/result').find(event => eventMessageId(event) === callId)
@@ -974,13 +974,13 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
         { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
         {
-          name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
+          name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'slim_auto_orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
           childReply: 'DE_CHILD_DONE_NATIVE_SPAWN_ELIDED_' + id,
           expectedLabel: 'explorer',
         },
-        { name: 'legacy-spawn-nonempty-childId', tool: 'orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
-        { name: 'legacy-spawn-nonempty-pipeline', tool: 'orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
+        { name: 'legacy-spawn-nonempty-childId', tool: 'slim_auto_orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
+        { name: 'legacy-spawn-nonempty-pipeline', tool: 'slim_auto_orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
         { name: 'advisory-changed-prompt-1', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_ONE_' + id, intent: 'spawn' } },
         { name: 'advisory-changed-prompt-2', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_TWO_' + id, intent: 'spawn' } },
         { name: 'advisory-changed-prompt-3', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'intent', args: { role: 'explorer', prompt: 'DE_NATIVE_ADVISORY_THREE_' + id, intent: 'spawn' } },
@@ -995,7 +995,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
           const names = toolNamesOf(options?.tools)
-          expect(names.includes('orchestrator') && names.includes('slim_auto_delegate'),
+          expect(names.includes('slim_auto_orchestrator') && names.includes('slim_auto_delegate'),
             'native slim: real model host tools lack orchestrator/slim_auto_delegate: ' + JSON.stringify(names))
           checkSlimDelegateSchema(options?.tools?.find(tool => tool.name === 'slim_auto_delegate'), 'native slim')
         }
@@ -1010,7 +1010,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         yield* emitText('DE_PARENT_FINAL_NATIVE_SLIM_' + id + '_' + n)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined && getTool(parent, 'slim_auto_delegate') !== undefined,
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined && getTool(parent, 'slim_auto_delegate') !== undefined,
           SETTLE_TIMEOUT_MS, 'native slim: both orchestrator and slim_auto_delegate registration')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
@@ -1141,11 +1141,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const state = { outerCallId: null, innerId: null, hostDispatch: null, startEvent: null, outerEvent: null }
       const h = addHandler(sessionId, async function* ({ n, call }) {
         if (n === 0) {
-          expect(call.tools.includes('run_code') && !call.tools.includes('orchestrator'),
+          expect(call.tools.includes('run_code') && !call.tools.includes('slim_auto_orchestrator'),
             'ptc normal: first step tools = ' + JSON.stringify(call.tools))
           state.outerCallId = 'de-ptc-normal-outer-' + randomUUID()
           const args = { role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_PTC_NORMAL_' + id }
-          const code = ['const r = await tools.orchestrator(' + JSON.stringify(args) + ')', 'inspect(r)'].join('\n')
+          const code = ['const r = await tools.slim_auto_orchestrator(' + JSON.stringify(args) + ')', 'inspect(r)'].join('\n')
           yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry probe PTC normal' })
           return
         }
@@ -1156,7 +1156,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(names.length === 1 && names[0] === 'run_code', 'ptc normal: visible root tools = ' + JSON.stringify(names))
         try {
           const bindings = ptcRegistry.bindings(parent).map(tool => tool.name)
-          expect(bindings.includes('orchestrator'), 'ptc normal: official root has no orchestrator binding: ' + JSON.stringify(bindings))
+          expect(bindings.includes('slim_auto_orchestrator'), 'ptc normal: official root has no orchestrator binding: ' + JSON.stringify(bindings))
         } catch (error) { failures.push('ptc normal bindings read: ' + errorMessage(error)) }
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
@@ -1170,9 +1170,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           .find(event => event.data?.name === 'run_code' && event.data?.callId === outerCallId)
         expect(outerToolCall !== undefined, 'ptc normal: host run_code tool/call missing')
         const dispatchStarts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         const dispatches = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         expect(dispatchStarts.length === 1, 'ptc normal: expected one PTC dispatch-start, got ' + dispatchStarts.length)
         expect(dispatches.length === 1, 'ptc normal: expected one PTC dispatch, got ' + dispatches.length)
         const innerId = dispatchStarts[0]?.data?.subCallId
@@ -1268,13 +1268,13 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
         { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
         {
-          name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'orchestrator', outcome: 'spawn',
+          name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'slim_auto_orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
           childReply: 'DE_CHILD_DONE_PTC_SPAWN_ELIDED_' + id,
           expectedLabel: 'explorer',
         },
-        { name: 'legacy-spawn-nonempty-childId', tool: 'orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
-        { name: 'legacy-spawn-nonempty-pipeline', tool: 'orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
+        { name: 'legacy-spawn-nonempty-childId', tool: 'slim_auto_orchestrator', outcome: 'invalid', field: 'childId', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, childId: 'not-a-child' } },
+        { name: 'legacy-spawn-nonempty-pipeline', tool: 'slim_auto_orchestrator', outcome: 'invalid', field: 'pipeline', args: { role: 'explorer', intent: 'spawn', prompt: invalidPrompt, pipeline: [{ role: 'explorer', prompt: invalidPrompt }] } },
       ]
       const suiteProgram = steps.map((step, index) => [
         'try {',
@@ -1331,7 +1331,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(names.length === 1 && names[0] === 'run_code', 'ptc slim: visible root tools = ' + JSON.stringify(names))
         try {
           const bindings = ptcRegistry.bindings(parent).map(tool => tool.name)
-          expect(bindings.includes('orchestrator') && bindings.includes('slim_auto_delegate'),
+          expect(bindings.includes('slim_auto_orchestrator') && bindings.includes('slim_auto_delegate'),
             'ptc slim: official root lacks orchestrator/slim_auto_delegate binding: ' + JSON.stringify(bindings))
         } catch (error) { failures.push('ptc slim bindings read: ' + errorMessage(error)) }
         const evIndex = observed.evidence.length
@@ -1347,7 +1347,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const advisoryOuter = outerIds[1]
         const finalOuter = outerIds[2]
         const eventsForOuter = (name, root) => sessionEventsSince(sessionId, eventIndex, name)
-          .filter(event => event.data?.rootCallId === root && event.data?.name === 'slim_auto_delegate' || event.data?.rootCallId === root && event.data?.name === 'orchestrator')
+          .filter(event => event.data?.rootCallId === root && event.data?.name === 'slim_auto_delegate' || event.data?.rootCallId === root && event.data?.name === 'slim_auto_orchestrator')
         const suiteStarts = eventsForOuter('tool/ptc-dispatch-start', suiteOuter)
         const suiteSettles = eventsForOuter('tool/ptc-dispatch', suiteOuter)
         expectCount(suiteStarts, steps.length, 'ptc slim suite inner dispatch-start')
@@ -1518,7 +1518,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const state = { invalidCallIds: [], validCallId: null }
       const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
-          const schema = options.tools.find(tool => tool.name === 'orchestrator')
+          const schema = options.tools.find(tool => tool.name === 'slim_auto_orchestrator')
           expect(schema?.description?.includes('Minimal ordinary first dispatch') === true, 'native p2: model schema did not advertise the minimum')
           expect(schema?.parameters?.properties?.childId !== undefined && schema?.parameters?.properties?.pipeline !== undefined
             && !schema.parameters.required?.some(name => name === 'childId' || name === 'pipeline'), 'native p2: placeholders were not optional in model schema')
@@ -1530,18 +1530,18 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         if (n < malformed.length) {
           const callId = 'de-native-p2-invalid-' + randomUUID()
           state.invalidCallIds.push(callId)
-          yield* emitToolCall(callId, 'orchestrator', { role: 'explorer', prompt: invalidPrompt, ...malformed[n].args })
+          yield* emitToolCall(callId, 'slim_auto_orchestrator', { role: 'explorer', prompt: invalidPrompt, ...malformed[n].args })
           return
         }
         if (n === malformed.length) {
           state.validCallId = 'de-native-p2-valid-' + randomUUID()
-          yield* emitToolCall(state.validCallId, 'orchestrator', { role: 'explorer', prompt: childMarker })
+          yield* emitToolCall(state.validCallId, 'slim_auto_orchestrator', { role: 'explorer', prompt: childMarker })
           return
         }
         yield* emitText('DE_PARENT_FINAL_NATIVE_P2_' + id)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native p2 orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'native p2 orchestrator registration')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
         const startIndex = observed.starts.length
@@ -1603,23 +1603,23 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const guardArgs = { role: 'explorer', intent: 'spawn', prompt: guardPrompt, description: guardDescription }
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
-          const binding = systemText.match(/^  orchestrator: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)?.[1] ?? ''
+          const binding = systemText.match(/^  slim_auto_orchestrator: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)?.[1] ?? ''
           expect(binding.includes('childId?: string;') && binding.includes('pipeline?:'), 'ptc p2: actual SDK did not declare optional childId and pipeline')
           expect(systemText.includes('Minimal ordinary first dispatch'), 'ptc p2: model prompt lacked minimal dispatch guidance')
           const validArgs = { role: 'explorer', prompt: childMarker }
           const lines = [
             "let guardState = 'not-caught'",
             'try {',
-            '  await tools.orchestrator(' + JSON.stringify(guardArgs) + ')',
+            '  await tools.slim_auto_orchestrator(' + JSON.stringify(guardArgs) + ')',
             '} catch (error) {',
             "  guardState = 'caught'",
             '}',
             'inspect({ guardState })',
             ...malformed.flatMap(({ args }, n) => [
-              'const invalid' + n + ' = await tools.orchestrator(' + JSON.stringify({ role: 'explorer', prompt: invalidPrompt, ...args }) + ')',
+              'const invalid' + n + ' = await tools.slim_auto_orchestrator(' + JSON.stringify({ role: 'explorer', prompt: invalidPrompt, ...args }) + ')',
               'inspect(invalid' + n + ')',
             ]),
-            'const valid = await tools.orchestrator(' + JSON.stringify(validArgs) + ')',
+            'const valid = await tools.slim_auto_orchestrator(' + JSON.stringify(validArgs) + ')',
             'inspect(valid)',
           ]
           state.programCode = lines.join('\n')
@@ -1631,7 +1631,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       try {
         guardOff = ctx.tools.guard((exec) => {
           try {
-            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.name !== 'slim_auto_orchestrator') return undefined
             if (exec?.agent?.session?.id !== sessionId) return undefined
             if (exec?.arguments?.description !== guardDescription) return undefined
             return GUARD_MESSAGE
@@ -1651,9 +1651,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(outerResultEvent !== undefined, 'ptc p2: outer run_code tool/result missing')
         expect(outerResultEvent?.data?.message?.isError !== true, 'ptc p2: outer run_code failed even though program catches the rejection')
         const starts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         const expectedInner = malformed.length + 2
         expect(starts.length === expectedInner, 'ptc p2: unexpected inner dispatch start count ' + starts.length)
         expect(settles.length === expectedInner, 'ptc p2: unexpected inner dispatch settle count ' + settles.length)
@@ -1759,7 +1759,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const lines = [
             "let bindingState = 'present'",
             'try {',
-            "  if (tools['orchestrator'] === undefined) bindingState = 'absent'",
+            "  if (tools['slim_auto_orchestrator'] === undefined) bindingState = 'absent'",
             '} catch (error) {',
             "  bindingState = 'absent-threw'",
             '}',
@@ -1778,7 +1778,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await waitFor(() => {
           try {
             const names = ptcRegistry.bindings(parent).map(tool => tool.name)
-            return names.includes('orchestrator') && names.includes('slim_auto_delegate')
+            return names.includes('slim_auto_orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
         }, SETTLE_TIMEOUT_MS, 'ptc missing: initial orchestrator and slim_auto_delegate bindings')
         ptcRegistry.bindings = function (scope, toolStep) {
@@ -1786,12 +1786,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const scopeSession = scope?.session?.id
           const stepSession = toolStep?.agent?.session?.id
           if (scopeSession !== sessionId && stepSession !== sessionId) return list
-          return list.filter(tool => tool.name !== 'orchestrator')
+          return list.filter(tool => tool.name !== 'slim_auto_orchestrator')
         }
         ptcRegistry.binding = function (name, scope, toolStep) {
           const scopeSession = scope?.session?.id
           const stepSession = toolStep?.agent?.session?.id
-          if (name === 'orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return undefined
+          if (name === 'slim_auto_orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return undefined
           return originalBindingMethod.call(this, name, scope, toolStep)
         }
         const evIndex = observed.evidence.length
@@ -1828,7 +1828,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const missingPrompt = h.records[0]?.prompt ?? ''
         expect(verifiedSlimGuidanceSeen(missingPrompt),
           'ptc missing: independently verified slim_auto_delegate binding was not recommended')
-        expect(!/verified `orchestrator` binding/.test(missingPrompt),
+        expect(!/verified `slim_auto_orchestrator` binding/.test(missingPrompt),
           'ptc missing: prompt still claimed the unavailable legacy orchestrator binding was verified')
         details.surface = missingSurface.slice(0, 2)
         details.checks = {
@@ -1856,7 +1856,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       details.parentSessionId = sessionId
       const state = { outerCallId: null, foreignHits: 0 }
       const foreign = defineTool({
-        name: 'orchestrator',
+        name: 'slim_auto_orchestrator',
         description: 'DE delegation-entry probe foreign same-name orchestrator fixture; not dsh-auto-slim',
         parameters: { marker: { type: 'string', description: 'probe marker' } },
         output: {
@@ -1876,7 +1876,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           state.outerCallId = 'de-ptc-conflict-outer-' + randomUUID()
           const args = { marker: 'DE_CONFLICT_MARKER_' + id }
           const lines = [
-            'const r = await tools.orchestrator(' + JSON.stringify(args) + ')',
+            'const r = await tools.slim_auto_orchestrator(' + JSON.stringify(args) + ')',
             'inspect(r)',
           ]
           yield* emitToolCall(state.outerCallId, 'run_code', { code: lines.join('\n'), description: 'delegation-entry PTC conflict fixture' })
@@ -1892,7 +1892,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await waitFor(() => {
           try {
             const names = ptcRegistry.bindings(parent).map(tool => tool.name)
-            return names.includes('orchestrator') && names.includes('slim_auto_delegate')
+            return names.includes('slim_auto_orchestrator') && names.includes('slim_auto_delegate')
           } catch { return false }
         }, SETTLE_TIMEOUT_MS, 'ptc conflict: initial orchestrator and slim_auto_delegate bindings')
         ptcRegistry.bindings = function (scope, toolStep) {
@@ -1900,12 +1900,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const scopeSession = scope?.session?.id
           const stepSession = toolStep?.agent?.session?.id
           if (scopeSession !== sessionId && stepSession !== sessionId) return list
-          return list.map(tool => tool.name === 'orchestrator' ? foreign : tool)
+          return list.map(tool => tool.name === 'slim_auto_orchestrator' ? foreign : tool)
         }
         ptcRegistry.binding = function (name, scope, toolStep) {
           const scopeSession = scope?.session?.id
           const stepSession = toolStep?.agent?.session?.id
-          if (name === 'orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return foreign
+          if (name === 'slim_auto_orchestrator' && (scopeSession === sessionId || stepSession === sessionId)) return foreign
           return originalBindingMethod.call(this, name, scope, toolStep)
         }
         const evIndex = observed.evidence.length
@@ -1919,7 +1919,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(outerResult !== undefined && outerResult.data?.message?.isError !== true,
           'ptc conflict: outer run_code failed')
         const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         expect(settles.length === 1, 'ptc conflict: expected one inner dispatch settle, got ' + settles.length)
         const innerId = settles[0]?.data?.subCallId
         expect(typeof innerId === 'string' && innerId.length > 0 && innerId !== outerCallId, 'ptc conflict: inner subCallId missing')
@@ -1944,7 +1944,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const conflictPrompt = h.records[0]?.prompt ?? ''
         expect(verifiedSlimGuidanceSeen(conflictPrompt),
           'ptc conflict: independently verified slim_auto_delegate binding was not recommended')
-        expect(!/verified `orchestrator` binding/.test(conflictPrompt),
+        expect(!/verified `slim_auto_orchestrator` binding/.test(conflictPrompt),
           'ptc conflict: prompt still claimed the shadowed legacy orchestrator binding was verified')
         details.surface = conflicts.slice(0, 2)
         details.checks = {
@@ -1977,7 +1977,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n }) {
         if (n === 0) {
           state.callId = 'de-native-guard-call-' + randomUUID()
-          yield* emitToolCall(state.callId, 'orchestrator', {
+          yield* emitToolCall(state.callId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: guardDescription,
           })
           return
@@ -1986,10 +1986,10 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       })
       let guardOff
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard native: orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard native: orchestrator registration')
         guardOff = ctx.tools.guard((exec) => {
           try {
-            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.name !== 'slim_auto_orchestrator') return undefined
             if (exec?.agent?.session?.id !== sessionId) return undefined
             if (exec?.arguments?.description !== guardDescription) return undefined
             return GUARD_MESSAGE
@@ -2069,7 +2069,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         if (n === 0) {
           state.outerCallId = 'de-ptc-guard-outer-' + randomUUID()
           const guardArgs = { role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: guardDescription }
-          const code = 'await tools.orchestrator(' + JSON.stringify(guardArgs) + ')'
+          const code = 'await tools.slim_auto_orchestrator(' + JSON.stringify(guardArgs) + ')'
           yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry PTC guard-before-body' })
           return
         }
@@ -2078,11 +2078,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       let guardOff
       try {
         await waitFor(() => {
-          try { return ptcRegistry.bindings(parent).some(tool => tool.name === 'orchestrator') } catch { return false }
+          try { return ptcRegistry.bindings(parent).some(tool => tool.name === 'slim_auto_orchestrator') } catch { return false }
         }, SETTLE_TIMEOUT_MS, 'guard ptc: orchestrator binding')
         guardOff = ctx.tools.guard((exec) => {
           try {
-            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.name !== 'slim_auto_orchestrator') return undefined
             if (exec?.agent?.session?.id !== sessionId) return undefined
             if (exec?.arguments?.description !== guardDescription) return undefined
             return GUARD_MESSAGE
@@ -2100,9 +2100,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await idle(parent)
         const outerCallId = state.outerCallId
         const starts = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch-start')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         const settles = sessionEventsSince(sessionId, eventIndex, 'tool/ptc-dispatch')
-          .filter(event => event.data?.name === 'orchestrator' && event.data?.rootCallId === outerCallId)
+          .filter(event => event.data?.name === 'slim_auto_orchestrator' && event.data?.rootCallId === outerCallId)
         expectCount(starts, 1, 'guard ptc dispatch-start')
         expectCount(settles, 1, 'guard ptc dispatch settle')
         const innerId = starts[0]?.data?.subCallId
@@ -2170,7 +2170,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n }) {
         if (n === 0) {
           state.callId = 'de-native-fault-call-' + randomUUID()
-          yield* emitToolCall(state.callId, 'orchestrator', {
+          yield* emitToolCall(state.callId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: forbiddenChild, description: faultDescription,
           })
           return
@@ -2179,10 +2179,10 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       })
       let guardOff
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard fault: orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'guard fault: orchestrator registration')
         guardOff = ctx.tools.guard((exec) => {
           try {
-            if (exec?.name !== 'orchestrator') return undefined
+            if (exec?.name !== 'slim_auto_orchestrator') return undefined
             if (exec?.agent?.session?.id !== sessionId) return undefined
             if (exec?.arguments?.description !== faultDescription) return undefined
           } catch {
@@ -2270,7 +2270,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         if (n < 3) {
           const invalidId = 'de-repeat-invalid-call-' + n + '-' + randomUUID()
           state.invalidCallIds.push(invalidId)
-          yield* emitToolCall(invalidId, 'orchestrator', invalidArgs)
+          yield* emitToolCall(invalidId, 'slim_auto_orchestrator', invalidArgs)
           return
         }
         if (n === 3) {
@@ -2279,7 +2279,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           state.advisorySeenAtThreshold = call.delegationAdvisorySeen === true
           state.repeatSeenAtThreshold = call.delegationAdvisoryRepeatSeen === true
           state.validCallId = 'de-repeat-valid-call-' + randomUUID()
-          yield* emitToolCall(state.validCallId, 'orchestrator', {
+          yield* emitToolCall(state.validCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker, description: 'DE_REPEAT_VALID_' + id,
           })
           return
@@ -2287,7 +2287,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         yield* emitText('DE_PARENT_FINAL_REPEAT_' + id)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'repeat: orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'repeat: orchestrator registration')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
         const startIndex = observed.starts.length
@@ -2409,7 +2409,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n, call }) {
         if (n === 0) {
           state.backgroundCallId = 'de-stale-bg-' + randomUUID()
-          yield* emitToolCall(state.backgroundCallId, 'orchestrator', {
+          yield* emitToolCall(state.backgroundCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker,
             description: 'DE_STALE_BACKGROUND_' + id, waitMode: 'background',
           })
@@ -2422,26 +2422,26 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           state.step2Entered.resolve()
           await state.step2Release.promise
           state.staleCallId = 'de-stale-call-' + randomUUID()
-          yield* emitToolCall(state.staleCallId, 'orchestrator', {
+          yield* emitToolCall(state.staleCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: 'DE_STALE_SHOULD_NOT_START_' + id,
             description: 'DE_STALE_STALE_CALL_' + id,
           })
           return
         }
         state.afterCalls.push({ index: n, tools: call.tools, prompt: call.prompt })
-        if (call.tools.includes('orchestrator')) state.reenabledCallObserved = true
+        if (call.tools.includes('slim_auto_orchestrator')) state.reenabledCallObserved = true
         yield* emitText('DE_PARENT_FINAL_STALE_' + id + '_' + n)
       })
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: initial orchestrator registration')
-        ownedBefore = getTool(parent, 'orchestrator')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: initial orchestrator registration')
+        ownedBefore = getTool(parent, 'slim_auto_orchestrator')
         const evIndex = observed.evidence.length
         const eventIndex = observed.events.length
         const resultIndex = observed.results.length
         const startIndex = observed.starts.length
         followup(parent, 'DE_PARENT_PROMPT_STALE_' + id)
         await withTimeout(state.step2Entered.promise, FLOW_TIMEOUT_MS, 'stale: second model step entry')
-        expect(state.step2SnapshotDeclarations?.includes('orchestrator') === true,
+        expect(state.step2SnapshotDeclarations?.includes('slim_auto_orchestrator') === true,
           'stale: held model step snapshot lacks orchestrator: ' + JSON.stringify(state.step2SnapshotDeclarations))
         const backgroundResult = hostResultOf(sessionId, state.backgroundCallId)
         const receipt = backgroundResult?.value
@@ -2456,12 +2456,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(progressBefore.some(item => item.stage === 'running'), 'stale: background task is not visibly running before disable: ' + JSON.stringify(progressBefore))
         const beforeChangeCount = observed.changes.length
         settings.setSession(sessionId, { enabled: false })
-        await waitFor(() => getTool(parent, 'orchestrator') === undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator removed after session disable')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') === undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator removed after session disable')
         await delay(40)
         const settledChangeCount = observed.changes.length
         await delay(120)
         expect(observed.changes.length === settledChangeCount, 'stale: tool change review did not settle after disable')
-        expect(state.step2SnapshotDeclarations?.includes('orchestrator') === true, 'stale: captured step snapshot mutated during disable')
+        expect(state.step2SnapshotDeclarations?.includes('slim_auto_orchestrator') === true, 'stale: captured step snapshot mutated during disable')
         progressAfterDisable = (await progressTracker.snapshot(sessionId)).items
         expect(isDeepStrictEqual(progressAfterDisable, progressBefore),
           'stale: existing task progress changed after tool surface change: ' + JSON.stringify({ before: progressBefore, after: progressAfterDisable }))
@@ -2496,7 +2496,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const afterStaleProgress = (await progressTracker.snapshot(sessionId)).items
         expect(isDeepStrictEqual(afterStaleProgress, progressBefore),
           'stale: existing task progress changed after the stale call was rejected')
-        expect(state.afterCalls.some(entry => !entry.tools.includes('orchestrator')),
+        expect(state.afterCalls.some(entry => !entry.tools.includes('slim_auto_orchestrator')),
           'stale: a following model step still saw the removed orchestrator entry')
         const childAfterStale = await (async () => {
           try {
@@ -2520,18 +2520,18 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await idle(parent).catch(() => {})
         const beforeReenable = observed.changes.length
         settings.setSession(sessionId, { enabled: true })
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator restored after re-enable')
-        const restoredTool = getTool(parent, 'orchestrator')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'stale: orchestrator restored after re-enable')
+        const restoredTool = getTool(parent, 'slim_auto_orchestrator')
         expect(restoredTool === ownedBefore, 'stale: re-enabled orchestrator is not the same plugin-owned definition')
         await delay(40)
         const afterReenable = observed.changes.length
         await delay(100)
         expect(observed.changes.length === afterReenable, 'stale: tool change review did not settle after re-enable')
         followup(parent, 'DE_PARENT_PROMPT_STALE_RECOVER_' + id)
-        await waitFor(() => state.afterCalls.some(entry => entry.tools.includes('orchestrator')), SETTLE_TIMEOUT_MS, 'stale: new step sees restored orchestrator')
+        await waitFor(() => state.afterCalls.some(entry => entry.tools.includes('slim_auto_orchestrator')), SETTLE_TIMEOUT_MS, 'stale: new step sees restored orchestrator')
         await idle(parent)
         expect(state.reenabledCallObserved, 'stale: new model step did not re-identify the restored orchestrator entry')
-        const newCall = [...h.records].reverse().find(entry => entry.tools.includes('orchestrator'))
+        const newCall = [...h.records].reverse().find(entry => entry.tools.includes('slim_auto_orchestrator'))
         expect(newCall?.prompt.includes('You can hand self-contained tasks to specialist subagents') === true
           || verifiedSlimGuidanceSeen(newCall?.prompt),
         'stale: restored step prompt lacks verified delegation guidance for either owned entry')
@@ -2567,7 +2567,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n }) {
         if (n === 0) {
           state.callId = 'de-delayed-call-' + randomUUID()
-          yield* emitToolCall(state.callId, 'orchestrator', {
+          yield* emitToolCall(state.callId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker,
             description: 'DE_DELAY_DESCRIPTION_' + id, waitMode: 'background',
           })
@@ -2580,7 +2580,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const originalStart = subagents.startActivation
       let patched = false
       try {
-        await waitFor(() => getTool(parent, 'orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'delay: orchestrator registration')
+        await waitFor(() => getTool(parent, 'slim_auto_orchestrator') !== undefined, SETTLE_TIMEOUT_MS, 'delay: orchestrator registration')
         const wrapper = async function (spec) {
           const promptText = JSON.stringify(spec?.prompt ?? '') + ' ' + String(spec?.label ?? '')
           if (state.targetWrapped === 0 && promptText.includes(childMarker)) {
@@ -2707,7 +2707,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const names = toolNamesOf(options?.tools)
           expect(names.includes('slim_auto_workspace_status'),
             'native workspace status: real model host tools lack slim_auto_workspace_status: ' + JSON.stringify(names))
-          expect(names.includes('slim_auto_delegate') && names.includes('orchestrator'),
+          expect(names.includes('slim_auto_delegate') && names.includes('slim_auto_orchestrator'),
             'native workspace status: real model host tools lack the delegation entries: ' + JSON.stringify(names))
           checkWorkspaceStatusSchema(options?.tools?.find(tool => tool.name === 'slim_auto_workspace_status'), 'native workspace status')
           state.noPathsCallId = 'de-native-workspace-status-noargs-' + randomUUID()
@@ -2740,7 +2740,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         }
         if (n === 5) {
           state.delegateCallId = 'de-native-workspace-status-handoff-' + randomUUID()
-          yield* emitToolCall(state.delegateCallId, 'orchestrator', {
+          yield* emitToolCall(state.delegateCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker, scope: [presentPath],
             waitMode: 'background', description: 'DE_WORKSPACE_STATUS_HANDOFF_' + id,
           })
@@ -2763,7 +2763,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         details.parentSessionId = sessionId
         await waitFor(() => getTool(parent, 'slim_auto_workspace_status') !== undefined
           && getTool(parent, 'slim_auto_delegate') !== undefined
-          && getTool(parent, 'orchestrator') !== undefined,
+          && getTool(parent, 'slim_auto_orchestrator') !== undefined,
         SETTLE_TIMEOUT_MS, 'native workspace status: root tool registration')
         const evIndex = observed.evidence.length
         const startIndex = observed.starts.length
@@ -2876,8 +2876,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         const childCall = childToolCalls.find(entry => entry.marker === childMarker)
         expect(childCall !== undefined && !childCall.tools.includes('slim_auto_workspace_status'),
           'native workspace status: root-only status tool leaked into child model tools: ' + JSON.stringify(childCall?.tools))
-        expect(childCall !== undefined && childCall.tools.includes('report_to_parent'),
-          'native workspace status: held explorer child lost its expected report_to_parent tool: ' + JSON.stringify(childCall?.tools))
+        expect(childCall !== undefined && childCall.tools.includes('slim_auto_feedback'),
+          'native workspace status: held explorer child lost its expected slim_auto_feedback tool: ' + JSON.stringify(childCall?.tools))
 
         let pwshAllowedAfterHandoff = null
         if (typeof ctx.tools.checkGuards === 'function') {

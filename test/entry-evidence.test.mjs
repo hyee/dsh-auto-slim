@@ -25,12 +25,12 @@ function createHost() {
 }
 
 function nativeExec(callId, rootCallId = callId, sessionId = 'session-1') {
-  return { name: 'orchestrator', callId, rootCallId, agent: { session: { id: sessionId } } }
+  return { name: 'slim_auto_orchestrator', callId, rootCallId, agent: { session: { id: sessionId } } }
 }
 
 function innerExec(callId, rootCallId, sessionId = 'session-1') {
   return {
-    name: 'orchestrator',
+    name: 'slim_auto_orchestrator',
     callId,
     rootCallId,
     agent: { session: { id: sessionId } },
@@ -217,7 +217,7 @@ test('subscribing mid-call and seeing only the outer result is unknown, not no-c
   host.emit('tools/result', outerExec('outer-midcall-2'), { isError: false, content: [] })
   assert.equal(host.recorded.at(-1).state, 'unknown')
 
-  host.emit('session/event', { id: 'session-1' }, { type: 'tool/call', data: { callId: 'outer-native-start', name: 'orchestrator' } })
+  host.emit('session/event', { id: 'session-1' }, { type: 'tool/call', data: { callId: 'outer-native-start', name: 'slim_auto_orchestrator' } })
   host.emit('tools/result', outerExec('outer-native-start'), { isError: false, content: [] })
   assert.equal(host.recorded.at(-1).state, 'unknown')
 
@@ -355,31 +355,31 @@ test('bounded stores stay within maxTracked across refused and duplicate input',
   observer.dispose()
 })
 
-test('entered and result identities require actual valid host ids and the orchestrator name', () => {
+test('entered and result identities require actual valid host ids and the slim_auto_orchestrator name', () => {
   const host = createHost()
   const observer = createEntryEvidence(host.ctx, { recordEvent: host.recordEvent })
   const invalid = [
     null,
     {},
-    { name: 'orchestrator', callId: 'x' },
-    { name: 'orchestrator', rootCallId: 'x' },
-    { name: 'orchestrator', callId: '', rootCallId: '' },
-    { name: 'orchestrator', callId: 'bad id', rootCallId: 'bad id' },
-    { name: 'orchestrator', callId: 'x'.repeat(513), rootCallId: 'x'.repeat(513) },
-    { name: 'read', callId: 'not-orchestrator', rootCallId: 'not-orchestrator' },
-    { name: 'orchestrator', callId: 123, rootCallId: 123 },
-    { name: 'orchestrator', callId: 'no-session-here', rootCallId: 'no-session-here' },
+    { name: 'slim_auto_orchestrator', callId: 'x' },
+    { name: 'slim_auto_orchestrator', rootCallId: 'x' },
+    { name: 'slim_auto_orchestrator', callId: '', rootCallId: '' },
+    { name: 'slim_auto_orchestrator', callId: 'bad id', rootCallId: 'bad id' },
+    { name: 'slim_auto_orchestrator', callId: 'x'.repeat(513), rootCallId: 'x'.repeat(513) },
+    { name: 'read', callId: 'not-slim_auto_orchestrator', rootCallId: 'not-slim_auto_orchestrator' },
+    { name: 'slim_auto_orchestrator', callId: 123, rootCallId: 123 },
+    { name: 'slim_auto_orchestrator', callId: 'no-session-here', rootCallId: 'no-session-here' },
     { get name() { throw new Error('boom') } },
   ]
   for (const exec of invalid) assert.equal(observer.entered(exec), false)
   assert.equal(host.recorded.length, 0)
 
-  host.emit('tools/result', { name: 'orchestrator', callId: 'bad id', rootCallId: 'bad id' }, { isError: true })
+  host.emit('tools/result', { name: 'slim_auto_orchestrator', callId: 'bad id', rootCallId: 'bad id' }, { isError: true })
   host.emit('tools/result', { name: 'read', callId: 'read-call', rootCallId: 'read-call' }, { isError: false })
   host.emit('tools/result', null, { isError: false })
   assert.equal(host.recorded.length, 0)
 
-  host.emit('tools/result', { name: 'orchestrator', callId: 'missing-root' }, { isError: false })
+  host.emit('tools/result', { name: 'slim_auto_orchestrator', callId: 'missing-root' }, { isError: false })
   assert.equal(host.recorded.length, 0)
   observer.dispose()
 })
@@ -512,7 +512,7 @@ test('same call and root ids in two sessions never cross-prove body entry, start
   assert.equal(session2Inner.sessionId, 'session-2')
   assert.equal(session2Inner.state, 'unknown')
 
-  host.emit('tools/result', { name: 'orchestrator', callId: 'no-session', rootCallId: 'no-session' }, { isError: false })
+  host.emit('tools/result', { name: 'slim_auto_orchestrator', callId: 'no-session', rootCallId: 'no-session' }, { isError: false })
   assert.equal(host.recorded.some(event => event.callId === 'no-session'), false)
   host.emit('session/event', null, { type: 'tool/call', data: { callId: 'outer-no-session', name: 'run_code' } })
   host.emit('tools/result', outerExec('outer-no-session'), { isError: false })

@@ -22,7 +22,6 @@ import {
   createTaskRegistry,
   inspectScopeCalls,
   MAX_CONFLICT_NOTICES,
-  MAX_ENDED_TASKS,
   MAX_OCCUPANCY_MATCHES_PER_PATH,
   MAX_OCCUPANCY_PATHS,
   MAX_OCCUPANCY_RESERVATIONS,
@@ -33,6 +32,8 @@ import {
 import { PATH_WRITE_TOOL_NAMES, SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 
 const SELECTION = { provider: 'mock-provider', model: 'mock-model', reasoningEffort: 'high' }
+
+const ENDED_CHURN = 1024
 
 function reserveFor(registry, overrides = {}) {
   return registry.reserve({
@@ -406,12 +407,12 @@ test('forget cancels an active unstarted reservation; ended children stay for co
   assert.notEqual(registry.lookup('child-2'), undefined)
 })
 
-test('ended history is bounded while active claims are never evicted', () => {
+test('ended ownership survives churn past 1024 endings while active claims are never evicted', () => {
   const registry = createTaskRegistry()
   const active = reserveFor(registry, { prompt: 'Active task', scope: ['/repo/active'] })
   claimFor(registry, active, 'active-child')
 
-  for (let index = 1; index <= MAX_ENDED_TASKS + 1; index += 1) {
+  for (let index = 1; index <= ENDED_CHURN + 1; index += 1) {
     const handle = registry.reserve({
       parentId: 'parent-1',
       role: 'oracle',
@@ -428,11 +429,18 @@ test('ended history is bounded while active claims are never evicted', () => {
     assert.equal(handle.finish('completed'), true)
   }
 
+  const oldest = registry.lookup('ended-1')
+  assert.notEqual(oldest, undefined)
+  assert.equal(oldest.childId, 'ended-1')
+  assert.equal(oldest.parentId, 'parent-1')
+  assert.equal(oldest.role, 'oracle')
   assert.notEqual(registry.lookup('active-child'), undefined)
-  assert.equal(registry.lookup('ended-1'), undefined)
-  assert.notEqual(registry.lookup('ended-2'), undefined)
-  assert.notEqual(registry.lookup(`ended-${MAX_ENDED_TASKS + 1}`), undefined)
+  assert.notEqual(registry.lookup(`ended-${ENDED_CHURN + 1}`), undefined)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/active/file.js' }, 'parent-1')), undefined)
+  const direct = registry.guard(execFor('send_message', { agent: 'ended-1', message: 'continue' }, 'parent-1'))
+  assert.match(direct, /blocked native send_message/i)
+  assert.match(direct, /childId "ended-1"/)
+  assert.match(direct, /slim_auto_orchestrator/)
   assert.throws(
     () => registry.resume('active-child', {
       parentId: 'parent-1',
@@ -441,15 +449,6 @@ test('ended history is bounded while active claims are never evicted', () => {
       selection: SELECTION,
     }),
     error => error.code === 'CHILD_TASK_ACTIVE',
-  )
-  assert.throws(
-    () => registry.resume('ended-1', {
-      parentId: 'parent-1',
-      role: 'oracle',
-      prompt: 'Evicted history is gone.',
-      selection: SELECTION,
-    }),
-    error => error.code === 'CHILD_NOT_FOUND',
   )
 
   active.finish('completed')
@@ -461,6 +460,19 @@ test('ended history is bounded while active claims are never evicted', () => {
     selection: SELECTION,
   })
   assert.equal(continued.finish('completed'), true)
+
+  const oldestContinued = registry.resume('ended-1', {
+    parentId: 'parent-1',
+    role: 'oracle',
+    prompt: 'Continue the oldest ended child with its original role and scope.',
+  })
+  assert.deepEqual(oldestContinued.scopeKeys, ['posix:/repo/ended'])
+  assert.equal(registry.lookup('ended-1').role, 'oracle')
+  assert.equal(registry.lookup('ended-1').parentId, 'parent-1')
+  assert.equal(registry.activeTaskIdOf('ended-1'), oldestContinued.id)
+  assert.deepEqual(registry.lookup('ended-1').selection, SELECTION)
+  assert.equal(oldestContinued.finish('completed'), true)
+  assert.equal(registry.lookup('ended-1').taskId, oldestContinued.id)
 })
 
 test('dispose clears state, disables the guard, and rejects new work', () => {
@@ -811,15 +823,15 @@ test('guard is synchronous, destructures safely, and never throws on malformed i
   assert.equal(guard({ name: 'write', arguments: { file_path: '/x' }, agent: { id: 'unrelated' } }), undefined)
 })
 
-test('guard blocks native send_message to registered plugin children and redirects to orchestrator', () => {
+test('guard blocks native send_message to registered plugin children and redirects to slim_auto_orchestrator', () => {
   const registry = createTaskRegistry()
   const active = reserveFor(registry)
   claimFor(registry, active, 'child-1')
 
   const direct = registry.guard(execFor('send_message', { agent: 'child-1', message: 'continue' }, 'parent-1'))
   assert.match(direct, /blocked native send_message/i)
-  assert.match(direct, /bypass orchestrator/i)
-  assert.match(direct, /orchestrator/)
+  assert.match(direct, /bypass slim_auto_orchestrator/i)
+  assert.match(direct, /slim_auto_orchestrator/)
   assert.match(direct, /childId "child-1"/)
   assert.match(direct, /incremental continuation/i)
 
@@ -827,7 +839,7 @@ test('guard blocks native send_message to registered plugin children and redirec
     const denial = registry.guard(execFor('send_message', { agent: 'child-1', message: 'continue' }, sender))
     assert.match(denial, /verified direct parent|cross-parent|not verified/i)
     assert.match(denial, /childId "child-1"/)
-    assert.match(denial, /orchestrator/)
+    assert.match(denial, /slim_auto_orchestrator/)
   }
   for (const args of [
     { subagent_id: 'child-1', message: 'legacy argument' },
@@ -856,7 +868,7 @@ test('guard blocks native send_message to registered plugin children and redirec
   assert.notEqual(registry.lookup('child-1'), undefined)
   assert.match(
     registry.guard(execFor('send_message', { agent: 'child-1', message: 'more' }, 'parent-1')),
-    /orchestrator.*childId "child-1"/i,
+    /slim_auto_orchestrator.*childId "child-1"/i,
   )
 
   const nested = registry.reserve({
@@ -1270,7 +1282,7 @@ test('guard blocks same-tree name and session message bypasses without affecting
 
   assert.match(
     registry.guard(execFor('session_send_message', { session_id: 'child-1', message: 'hi' }, 'parent-1')),
-    /blocked session_send_message.*orchestrator.*childId "child-1"/i,
+    /blocked session_send_message.*slim_auto_orchestrator.*childId "child-1"/i,
   )
   assert.equal(
     registry.guard(execFor('session_send_message', { session_id: 'other-session', message: 'hi' }, 'parent-1')),
@@ -1737,7 +1749,7 @@ test('B01: repeated resumes keep one bounded history entry and never evict activ
   claimFor(registry, ended, 'resumed-child')
   assert.equal(ended.finish('completed'), true)
 
-  for (let index = 1; index <= MAX_ENDED_TASKS + 5; index += 1) {
+  for (let index = 1; index <= ENDED_CHURN + 5; index += 1) {
     const resumed = registry.resume('resumed-child', {
       parentId: 'parent-1',
       role: 'fixer',
@@ -1770,7 +1782,7 @@ test('B01: repeated resumes keep one bounded history entry and never evict activ
     ]),
     { outOfScopePaths: ['/repo/active/a.js'], ambiguousWriteTools: [], shellTools: [] },
   )
-  for (let index = 1; index <= MAX_ENDED_TASKS + 2; index += 1) {
+  for (let index = 1; index <= ENDED_CHURN + 2; index += 1) {
     const other = registry.reserve({
       parentId: 'parent-2',
       role: 'oracle',
@@ -3269,10 +3281,10 @@ test('root-to-child message denial names role, childId, prompt and explicit inte
   assert.match(direct, /with role "fixer", childId "child-1", a non-empty prompt/)
   assert.match(direct, /explicit intent "append" if the child is running, or "continue" if it is an eligible idle child/)
   assert.match(direct, /Do not guess its state/)
-  assert.match(direct, /native orchestrator tool, or tools\.orchestrator inside run_code when that is the verified PTC entry/)
+  assert.match(direct, /native slim_auto_orchestrator tool, or tools\.slim_auto_orchestrator inside run_code when that is the verified PTC entry/)
   assert.match(direct, /visible and verified for this turn/)
   assert.match(direct, /This denial sent nothing and does not resend automatically/)
-  assert.match(direct, /bypass orchestrator/)
+  assert.match(direct, /bypass slim_auto_orchestrator/)
 
   const oracleDenial = registry.guard(execFor('send_message', { agent: 'child-oracle', message: 'more' }, 'parent-1'))
   assert.match(oracleDenial, /childId "child-oracle" \(registered role "oracle"\)/)
@@ -3281,13 +3293,13 @@ test('root-to-child message denial names role, childId, prompt and explicit inte
   const sessionDenial = registry.guard(execFor('session_send_message', { session_id: 'child-1', message: 'more' }, 'parent-1'))
   assert.match(sessionDenial, /blocked session_send_message to childId "child-1" \(registered role "fixer"\)/)
   assert.match(sessionDenial, /intent "append" if the child is running/)
-  assert.match(sessionDenial, /tools\.orchestrator inside run_code/)
+  assert.match(sessionDenial, /tools\.slim_auto_orchestrator inside run_code/)
 
   assert.equal(registry.guard(execFor('send_message', { agent: 'parent-1', message: 'report' }, 'child-1', '/repo', { parentSession: 'parent-1' })), undefined)
   const sibling = registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'child-oracle', '/repo', { parentSession: 'parent-1' }))
   assert.match(sibling, /blocked native send_message/)
   assert.match(sibling, /not a verified direct parent/)
-  assert.match(sibling, /Nothing was sent.*report_to_parent.*decision_needed/)
+  assert.match(sibling, /Nothing was sent.*slim_auto_feedback.*decision_needed/)
   assert.equal(/registered role/.test(sibling), false)
   assert.equal(/intent "append"/.test(sibling), false)
   assert.match(registry.guard(execFor('send_message', { agent: 'child-1', message: 'hi' }, 'parent-2')), /blocked native send_message/)

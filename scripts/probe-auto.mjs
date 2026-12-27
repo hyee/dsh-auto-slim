@@ -21,7 +21,7 @@ const TURN_TIMEOUT_MS = 10_000
 const DISPOSE_TIMEOUT_MS = 5_000
 const MANUAL_SETTLE_MS = 50
 const TOOL_SYNC_TIMEOUT_MS = 3_000
-const PLUGIN_TOOLS = ['orchestrator', 'slim_council']
+const PLUGIN_TOOLS = ['slim_auto_orchestrator', 'slim_auto_council']
 const DECISION_SUMMARY_ROW_KEYS = ['count', 'lastAt', 'level', 'source', 'totalMs']
 
 function errorMessage(error) {

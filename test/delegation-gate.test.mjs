@@ -19,8 +19,8 @@ function makePtcExec(session, options = {}) {
   const bindings = options.bindings ?? [
     { name: 'read' },
     { name: 'bash' },
-    { name: 'slim_council' },
-    { name: 'orchestrator' },
+    { name: 'slim_auto_council' },
+    { name: 'slim_auto_orchestrator' },
   ]
   const agent = { session }
   const root = {
@@ -142,7 +142,7 @@ test('an empty real user turn resets both prior delegation unlock and council in
   assert.match(gate.check(exec('bash')), /user turn has no completed .*delegation yet/, 'an image-only turn does not inherit an old handoff')
 
   gate.observeUserMessage(session, '/council review the earlier change')
-  assert.match(gate.check(exec('read')), /slim_council/, 'the council lock was pending')
+  assert.match(gate.check(exec('read')), /slim_auto_council/, 'the council lock was pending')
   gate.observeUserMessage(session, '')
   assert.equal(gate.check(exec('read')), undefined, 'an image-only turn does not inherit a pending council request')
   assert.match(gate.check(exec('bash')), /user turn has no completed .*delegation yet/, 'aggressive gating resets for the new image-only turn')
@@ -165,24 +165,24 @@ test('delegation gate resets per turn and only accepts completed or accepted del
   assert.equal(gate.check(exec('bash')), undefined, 'no gate without an observed user turn')
 
   gate.observeUserMessage(session, '先处理 top 5，并自动更新插件和 commit')
-  assert.match(gate.check(exec('run_code')), /orchestrator/, 'an unconfirmed run_code is a self-executing code tool')
-  assert.match(gate.check(exec('bash')), /orchestrator/)
-  assert.match(gate.check(exec('edit')), /orchestrator/)
+  assert.match(gate.check(exec('run_code')), /slim_auto_orchestrator/, 'an unconfirmed run_code is a self-executing code tool')
+  assert.match(gate.check(exec('bash')), /slim_auto_orchestrator/)
+  assert.match(gate.check(exec('edit')), /slim_auto_orchestrator/)
   assert.equal(gate.check(exec('read')), undefined)
-  assert.match(gate.check(exec('subagent')), /orchestrator/)
-  assert.equal(gate.check(exec('orchestrator')), undefined)
+  assert.match(gate.check(exec('subagent')), /slim_auto_orchestrator/)
+  assert.equal(gate.check(exec('slim_auto_orchestrator')), undefined)
 
   gate.noteDelegationResult(session, { status: 'failed', code: 'CHILD_ERROR' })
-  assert.match(gate.check(exec('bash')), /orchestrator/)
+  assert.match(gate.check(exec('bash')), /slim_auto_orchestrator/)
   gate.noteDelegationResult(session, { status: 'aborted' })
-  assert.match(gate.check(exec('bash')), /orchestrator/)
+  assert.match(gate.check(exec('bash')), /slim_auto_orchestrator/)
   gate.noteDelegationResult(session, { status: 'accepted' })
   assert.equal(gate.check(exec('bash')), undefined)
   assert.equal(gate.check(exec('run_code')), undefined, 'an accepted delegation also unlocks run_code')
 
   gate.observeUserMessage(session, '再处理下一个问题')
-  assert.match(gate.check(exec('bash')), /orchestrator/, 'a new user turn requires its own delegation')
-  assert.match(gate.check(exec('run_code')), /orchestrator/, 'run_code is gated again in the new turn')
+  assert.match(gate.check(exec('bash')), /slim_auto_orchestrator/, 'a new user turn requires its own delegation')
+  assert.match(gate.check(exec('run_code')), /slim_auto_orchestrator/, 'run_code is gated again in the new turn')
   assert.ok(MAIN_SELF_WORK_TOOL_NAMES.includes('bash'))
   assert.ok(NATIVE_DELEGATION_TOOL_NAMES.includes('subagent'))
 })
@@ -197,14 +197,14 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   })
   const exec = (name) => ({ agent: { session }, name })
   gate.observeUserMessage(session, '启动议会，分析这个工作区')
-  assert.match(gate.check(exec('run_code')), /slim_council/, 'an unconfirmed run_code must not bypass the council lock')
+  assert.match(gate.check(exec('run_code')), /slim_auto_council/, 'an unconfirmed run_code must not bypass the council lock')
   const ptc = makePtcExec(session)
   assert.equal(gate.check(ptc), undefined, 'a confirmed PTC outer transport stays reachable')
-  assert.match(gate.check({ ...ptc, name: 'bash' }), /slim_council/, 'inner PTC bindings are checked by their real name')
-  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
-  assert.match(gate.check(exec('bash')), /slim_council/)
-  assert.match(gate.check(exec('read')), /slim_council/)
-  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.match(gate.check({ ...ptc, name: 'bash' }), /slim_auto_council/, 'inner PTC bindings are checked by their real name')
+  assert.equal(gate.check({ ...ptc, name: 'slim_auto_council' }), undefined)
+  assert.match(gate.check(exec('bash')), /slim_auto_council/)
+  assert.match(gate.check(exec('read')), /slim_auto_council/)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
   gate.noteCouncilStarted(session)
   assert.equal(gate.check(exec('bash')), undefined)
 
@@ -235,19 +235,19 @@ test('only a confirmed PTC-only root may send run_code through the gates', () =>
     makePtcExec(session, { bindings: 'not-an-array' }),
   ]
   for (const exec of unconfirmed) {
-    assert.match(gate.check(exec), /orchestrator/, 'unconfirmed run_code must fail closed as self-work')
+    assert.match(gate.check(exec), /slim_auto_orchestrator/, 'unconfirmed run_code must fail closed as self-work')
   }
 
   const unreadable = makePtcExec(session)
   unreadable.agent.ctx.tools.getAll = () => { throw new Error('surface unavailable') }
-  assert.match(gate.check(unreadable), /orchestrator/)
+  assert.match(gate.check(unreadable), /slim_auto_orchestrator/)
 
   const brokenBindings = makePtcExec(session)
   brokenBindings.agent.ctx.tools.selectBaseRoot = () => ({
     getAll: () => [{ name: 'run_code' }],
     bindings: () => { throw new Error('bindings unavailable') },
   })
-  assert.match(gate.check(brokenBindings), /orchestrator/)
+  assert.match(gate.check(brokenBindings), /slim_auto_orchestrator/)
 
   for (const exec of [
     makePtcExec(session),
@@ -258,10 +258,10 @@ test('only a confirmed PTC-only root may send run_code through the gates', () =>
   }
   const ptc = makePtcExec(session)
   assert.equal(gate.check({ ...ptc, name: 'read' }), undefined)
-  assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined)
-  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
-  assert.match(gate.check({ ...ptc, name: 'bash' }), /orchestrator/)
-  assert.match(gate.check({ ...ptc, name: 'write_file' }), /orchestrator/)
+  assert.equal(gate.check({ ...ptc, name: 'slim_auto_orchestrator' }), undefined)
+  assert.equal(gate.check({ ...ptc, name: 'slim_auto_council' }), undefined)
+  assert.match(gate.check({ ...ptc, name: 'bash' }), /slim_auto_orchestrator/)
+  assert.match(gate.check({ ...ptc, name: 'write_file' }), /slim_auto_orchestrator/)
 })
 
 test('shared self-work names cover write/shell aliases without blocking read-only tools', () => {
@@ -274,7 +274,7 @@ test('shared self-work names cover write/shell aliases without blocking read-onl
   gate.observeUserMessage(session, '实现这个改动')
   const exec = name => ({ agent: { session }, name })
   for (const name of [...PATH_WRITE_TOOL_NAMES, ...SHELL_TOOL_NAMES, 'terminal_open', 'terminal_exec', 'cua_run_code']) {
-    assert.match(gate.check(exec(name)), /orchestrator/, name)
+    assert.match(gate.check(exec(name)), /slim_auto_orchestrator/, name)
   }
   for (const name of ['read', 'glob', 'grep', 'read_image', 'list_agents', 'skill', 'todo_write']) {
     assert.equal(gate.check(exec(name)), undefined, name)
@@ -309,25 +309,25 @@ test('aggressive self-work requires verified delegation while native substitutio
 
   proof = { route: 'native', state: 'own', stale: false }
   const nativeBash = gate.check(exec('bash', { callId: 'c1' }))
-  assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active and the user turn has no completed orchestrator delegation yet\./)
-  assert.match(nativeBash, /First call orchestrator for the clear subtask/)
+  assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active and the user turn has no completed slim_auto_orchestrator delegation yet\./)
+  assert.match(nativeBash, /First call slim_auto_orchestrator for the clear subtask/)
   assert.match(nativeBash, /Do not run bash yourself/)
   const nativeObserved = observed.at(-1)
   assert.equal(nativeObserved[0], session)
   assert.equal(nativeObserved[1].callId, 'c1')
-  assert.match(gate.check(exec('subagent')), /call orchestrator with role and a complete prompt/)
+  assert.match(gate.check(exec('subagent')), /call slim_auto_orchestrator with role and a complete prompt/)
 
   proof = { route: 'ptc', state: 'own', stale: false }
   const ptcBash = gate.check(exec('bash'))
   assert.match(ptcBash, /aggressive delegation is active/)
   assert.match(ptcBash, /Do not run bash yourself/)
-  assert.match(ptcBash, /Inside run_code, first call tools\.orchestrator/)
-  assert.doesNotMatch(ptcBash, /First call orchestrator/)
-  assert.doesNotMatch(ptcBash, /Do not call an outer orchestrator/)
+  assert.match(ptcBash, /Inside run_code, first call tools\.slim_auto_orchestrator/)
+  assert.doesNotMatch(ptcBash, /First call slim_auto_orchestrator/)
+  assert.doesNotMatch(ptcBash, /Do not call an outer slim_auto_orchestrator/)
   const ptcNative = gate.check(exec('subagent_fork'))
   assert.match(ptcNative, /Do not use subagent_fork/)
-  assert.match(ptcNative, /inside run_code, call tools\.orchestrator with role/)
-  assert.match(ptcNative, /Do not call an outer orchestrator tool directly/)
+  assert.match(ptcNative, /inside run_code, call tools\.slim_auto_orchestrator with role/)
+  assert.match(ptcNative, /Do not call an outer slim_auto_orchestrator tool directly/)
 
   proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper' }
   assert.equal(gate.check(exec('bash')), undefined)
@@ -347,7 +347,7 @@ test('aggressive self-work requires verified delegation while native substitutio
       assert.match(denied, /stale because the effective tool surface changed during this model step/)
       assert.match(denied, new RegExp(`Do not use ${name};`))
       assert.match(denied, /do not replay this call/)
-      assert.doesNotMatch(denied, /First call orchestrator|call orchestrator with role|tools\.orchestrator|orchestrator tool is available/)
+      assert.doesNotMatch(denied, /First call slim_auto_orchestrator|call slim_auto_orchestrator with role|tools\.slim_auto_orchestrator|slim_auto_orchestrator tool is available/)
     }
   }
 
@@ -368,7 +368,7 @@ test('aggressive self-work requires verified delegation while native substitutio
       assert.match(denied, /no delegation entry is currently confirmed available/)
       assert.match(denied, /do not substitute built-in subagent or workflow tools/)
       assert.match(denied, /Wait for the next model step to re-resolve the current tool surface/)
-      assert.doesNotMatch(denied, /First call orchestrator|call orchestrator with role|tools\.orchestrator|orchestrator tool is available|Inside run_code/)
+      assert.doesNotMatch(denied, /First call slim_auto_orchestrator|call slim_auto_orchestrator with role|tools\.slim_auto_orchestrator|slim_auto_orchestrator tool is available|Inside run_code/)
     }
   }
 
@@ -376,13 +376,13 @@ test('aggressive self-work requires verified delegation while native substitutio
   assert.equal(gate.check(exec('bash')), undefined)
   assert.match(gate.check(exec('subagent')), /could not be verified/)
   proof = { route: 'ptc', state: 'own', stale: false }
-  assert.match(gate.check(exec('bash')), /first call tools\.orchestrator/)
+  assert.match(gate.check(exec('bash')), /first call tools\.slim_auto_orchestrator/)
 
   const before = observed.length
   assert.equal(gate.check(exec('read')), undefined)
   assert.equal(gate.check(exec('glob')), undefined)
-  assert.equal(gate.check(exec('orchestrator')), undefined)
-  assert.equal(gate.check(exec('slim_council')), undefined)
+  assert.equal(gate.check(exec('slim_auto_orchestrator')), undefined)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
   assert.equal(observed.length, before)
   gate.noteDelegationResult(session, { status: 'accepted' })
   assert.equal(gate.check(exec('bash')), undefined)
@@ -454,7 +454,7 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   gate.observeUserMessage(session, '/council review the workspace')
   const councilDenied = gate.check(exec('slim_auto_workspace_status'))
   assert.match(councilDenied, /explicitly requested a council review/)
-  assert.match(councilDenied, /Call slim_council now as your first tool call/)
+  assert.match(councilDenied, /Call slim_auto_council now as your first tool call/)
   assert.doesNotMatch(councilDenied, /For read-only workspace and task status/)
   assert.equal(statusCalls, before)
 })
@@ -476,8 +476,8 @@ test('council-first stops recommending a positively shadowed, stale or missing c
   })
   const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
   gate.observeUserMessage(session, '/council review this change')
-  assert.equal(gate.check(exec('slim_council')), undefined)
-  assert.match(gate.check(exec('read')), /Call slim_council now as your first tool call/)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
+  assert.match(gate.check(exec('read')), /Call slim_auto_council now as your first tool call/)
 
   for (const [sample, reason] of [
     [{ route: 'native', state: 'conflict', stale: false, registered: true }, /same-name conflict or is shadowed by a definition this plugin does not own/],
@@ -486,42 +486,42 @@ test('council-first stops recommending a positively shadowed, stale or missing c
     [{ route: 'native', state: 'own', stale: false, registered: false }, /not registered for this step/],
   ]) {
     proof = sample
-    for (const name of ['slim_council', 'read', 'bash']) {
+    for (const name of ['slim_auto_council', 'read', 'bash']) {
       const denied = gate.check(exec(name))
       assert.equal(typeof denied, 'string', name)
       assert.match(denied, reason)
       assert.match(denied, /other tools remain blocked by the council-first request/i)
-      assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
-      assert.doesNotMatch(denied, /call tools\.slim_council/)
+      assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
+      assert.doesNotMatch(denied, /call tools\.slim_auto_council/)
     }
   }
 
   proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper', stale: false, registered: true }
-  assert.equal(gate.check(exec('slim_council')), undefined)
-  assert.match(gate.check(exec('read')), /Call slim_council now as your first tool call/)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
+  assert.match(gate.check(exec('read')), /Call slim_auto_council now as your first tool call/)
 
   for (const sample of [
     { route: 'native', state: 'unknown', stale: false, registered: true },
     { route: 'unknown', state: 'unknown', stale: false, registered: true },
   ]) {
     proof = sample
-    for (const name of ['slim_council', 'read', 'bash']) {
+    for (const name of ['slim_auto_council', 'read', 'bash']) {
       const denied = gate.check(exec(name))
       assert.match(denied, /could not be verified/)
       assert.match(denied, /other tools remain blocked by the council-first request/i)
-      assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
+      assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
     }
   }
   proof = 'throw'
-  const thrownDenial = gate.check(exec('slim_council'))
+  const thrownDenial = gate.check(exec('slim_auto_council'))
   assert.match(thrownDenial, /could not be verified/)
-  assert.doesNotMatch(thrownDenial, /Call slim_council now as your first tool call/)
+  assert.doesNotMatch(thrownDenial, /Call slim_auto_council now as your first tool call/)
   assert.match(gate.check(exec('bash')), /other tools remain blocked by the council-first request/i)
 
   proof = { route: 'native', state: 'own', stale: false, registered: true }
   const before = calls
-  assert.equal(gate.check(exec('slim_council')), undefined)
-  assert.match(gate.check(exec('bash')), /Call slim_council now as your first tool call/)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
+  assert.match(gate.check(exec('bash')), /Call slim_auto_council now as your first tool call/)
   assert.equal(calls - before, 2, 'the exact proof is re-read for each guarded call')
 })
 
@@ -541,7 +541,7 @@ test('PTC outer transport and council-first policy stay exactly as before with o
   gate.observeUserMessage(session, '修复缺陷')
   const ptc = makePtcExec(session)
   assert.equal(gate.check(ptc), undefined, 'confirmed PTC outer transport is still reachable')
-  assert.equal(gate.check({ ...ptc, name: 'orchestrator' }), undefined, 'orchestrator name exemption unchanged')
+  assert.equal(gate.check({ ...ptc, name: 'slim_auto_orchestrator' }), undefined, 'slim_auto_orchestrator name exemption unchanged')
   assert.equal(ownershipCalls, 0)
   assert.equal(gate.check({ ...ptc, name: 'bash' }), undefined)
   assert.equal(ownershipCalls, 1)
@@ -552,6 +552,6 @@ test('PTC outer transport and council-first policy stay exactly as before with o
   const beforeCouncil = ownershipCalls
   assert.match(gate.check({ ...ptc, name: 'read' }), /^dsh-auto-slim: the user explicitly requested a council review\./)
   assert.equal(ownershipCalls, beforeCouncil)
-  assert.equal(gate.check({ ...ptc, name: 'slim_council' }), undefined)
+  assert.equal(gate.check({ ...ptc, name: 'slim_auto_council' }), undefined)
   assert.equal(gate.check(wrapper), undefined)
 })

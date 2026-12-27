@@ -9,9 +9,9 @@ import {
   DELEGATION_FEEDBACK_REPEAT_THRESHOLD,
 } from '../lib/delegation-feedback.js'
 
-const ORCHESTRATOR = 'orchestrator'
+const ORCHESTRATOR = 'slim_auto_orchestrator'
 const owned = { name: ORCHESTRATOR, marker: 'owned-definition' }
-const councilOwned = { name: 'slim_council', marker: 'owned-council-definition' }
+const councilOwned = { name: 'slim_auto_council', marker: 'owned-council-definition' }
 const slimOwned = { name: 'slim_auto_delegate', marker: 'owned-slim-definition' }
 const SECRET_ARGS = 'SECRET_ARGUMENT_VALUE_NEVER_ECHO'
 const SECRET_RESULT = 'SECRET_RESULT_PAYLOAD_NEVER_ECHO'
@@ -552,7 +552,7 @@ test('genuine user turns clear only that Agent and reset its streak; synthetic m
   assert.equal(fb.status(a), pendingA, 'runtime-context snapshot is synthetic')
   host.emit('session/event', a.session, userMessageEvent('tool notice', { kind: 'user', form: 'notice' }))
   assert.equal(fb.status(a), pendingA, 'a formed user-role notice is synthetic')
-  host.emit('session/event', a.session, { type: 'tool/call', data: { name: 'orchestrator' } })
+  host.emit('session/event', a.session, { type: 'tool/call', data: { name: 'slim_auto_orchestrator' } })
   assert.equal(fb.status(a), pendingA)
 
   host.emit('session/event', a.session, userMessageEvent('a real new user question'))
@@ -630,7 +630,7 @@ test('functional invalid identity ignores per-call host metadata and synthetic u
         id: `reminder-${index}`,
         role: 'user',
         content: [{ type: 'text', text: `SECRET_REMINDER_${index}` }],
-        source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'orchestrator x 3' },
+        source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'slim_auto_orchestrator x 3' },
       }],
       meta: { transportCall: index },
       transportExtra: `per-call-${index}`,
@@ -901,7 +901,7 @@ test('claimed synthetic notices never reset; genuine claims reset the invalid st
     ['runtime-context', { kind: 'runtime-context', form: 'snapshot', sections: [] }],
     ['agent-message', { kind: 'agent-message' }],
     ['agent-message-relay', { kind: 'agent-message', form: 'relay' }],
-    ['repeat-tool-reminder', { kind: 'repeat-tool-reminder', form: 'notice', summary: 'orchestrator x 3' }],
+    ['repeat-tool-reminder', { kind: 'repeat-tool-reminder', form: 'notice', summary: 'slim_auto_orchestrator x 3' }],
     ['user-form-notice', { kind: 'user', form: 'notice', summary: 'synthetic' }],
     ['user-form-snapshot', { kind: 'user', form: 'snapshot', sections: [] }],
   ]
@@ -941,14 +941,14 @@ test('the definition descriptor may carry its own name and a second owned tool i
   const host = createHost()
   const fb = createDelegationFeedback(host.ctx, { owned: [owned, councilOwned] })
   const a = agent('council')
-  host.emit('tools/result', execFor(a, { name: 'slim_council', definition: councilOwned }), hostFailure('APPROVAL_UNAVAILABLE'))
+  host.emit('tools/result', execFor(a, { name: 'slim_auto_council', definition: councilOwned }), hostFailure('APPROVAL_UNAVAILABLE'))
   assert.ok(fb.status(a).includes('APPROVAL_UNAVAILABLE'))
-  host.emit('tools/result', execFor(a, { name: 'slim_council', definition: owned }), hostFailure('APPROVAL_REJECTED'))
+  host.emit('tools/result', execFor(a, { name: 'slim_auto_council', definition: owned }), hostFailure('APPROVAL_REJECTED'))
   assert.ok(fb.status(a).includes('APPROVAL_UNAVAILABLE'), 'a different owned name cannot borrow another name\'s definition')
   fb.dispose()
 })
 
-test('legacy orchestrator structured INVALID_ARGUMENT groups prompt-only rewrites by field and malformed shape until corrected', () => {
+test('slim_auto_orchestrator structured INVALID_ARGUMENT groups prompt-only rewrites by field and malformed shape until corrected', () => {
   const host = createHost()
   const fb = feedbackFor(host)
   const a = agent('legacy-group')

@@ -5,6 +5,7 @@ import { join, resolve as resolvePath } from 'node:path'
 import test from 'node:test'
 import {
   CHILD_DENY_TOOLS,
+  COUNCIL_READ_TOOLS,
   COUNCIL_TOOL_NAME,
   DEFAULT_BACKGROUND_WAIT_MS,
   FILE_CONFLICT_REPORT_KIND,
@@ -24,6 +25,7 @@ import {
   mountOrchestrator,
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
+import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
@@ -209,6 +211,7 @@ function createHarness(options = {}) {
     ...(options.council === undefined ? {} : { council: options.council }),
     ...(options.entryEvidence === undefined ? {} : { entryEvidence: options.entryEvidence }),
     ...(options.scopeParentOf === undefined ? {} : { scopeParentOf: options.scopeParentOf }),
+    ...(options.getSlimAutoReadTool === undefined ? {} : { getSlimAutoReadTool: options.getSlimAutoReadTool }),
   })
 
   let counter = 0
@@ -627,7 +630,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/inbox/claimed', 'loader/volatile-update', 'session/event', 'tools/change', 'tools/result'])
 
   const definition = h.defineToolCalls[0]
-  assert.equal(definition.name, 'orchestrator')
+  assert.equal(definition.name, 'slim_auto_orchestrator')
   assert.deepEqual(Object.keys(definition.parameters).sort(), [
     'childId', 'description', 'inheritContext', 'intent', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'waitMode',
   ])
@@ -750,7 +753,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.equal(section.interpolate, false)
   const text = section.text()
   assert.match(text, /## Delegating work to specialists/)
-  assert.match(text, /`orchestrator`/)
+  assert.match(text, /`slim_auto_orchestrator`/)
   assert.match(text, /`explorer`/)
   assert.match(text, /`librarian`/)
   assert.match(text, /Workspace status \(optional, read-only\): call `slim_auto_workspace_status` with optional `paths`/)
@@ -946,7 +949,7 @@ test('council-first still blocks workspace status and calling status cannot sati
   h.emit('session/event', root.agent.session, policyUserEvent('/council review this workspace'))
   const denied = guard({ agent: root.agent, name: WORKSPACE_STATUS_TOOL_NAME })
   assert.match(denied, /explicitly requested a council review/)
-  assert.match(denied, /Call slim_council now as your first tool call/)
+  assert.match(denied, /Call slim_auto_council now as your first tool call/)
   const statusTool = workspaceStatusTool(h, root)
   assert.ok(statusTool)
   await statusTool.execute({}, { agent: root.agent, signal: new AbortController().signal })
@@ -1109,7 +1112,7 @@ test('workspace status same-name conflicts are independent across native and PTC
 
   const h = createHarness()
   const root = createRoot(h, 'status-sibling-conflict', {
-    hostTools: [...DEFAULT_HOST_TOOLS, 'orchestrator'],
+    hostTools: [...DEFAULT_HOST_TOOLS, 'slim_auto_orchestrator'],
   })
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
@@ -1720,7 +1723,7 @@ test('slim_auto_delegate accepts only role, prompt and optional literal scope wi
   })
   const root = createRoot(h)
   const tool = slimDelegateTool(h, root)
-  assert.ok(tool, 'slim_auto_delegate is mounted beside orchestrator')
+  assert.ok(tool, 'slim_auto_delegate is mounted beside slim_auto_orchestrator')
   assert.deepEqual(Object.keys(tool.parameters).sort(), ['prompt', 'role', 'scope'])
   assert.equal(tool.parameters.role.required, true)
   assert.equal(tool.parameters.prompt.required, true)
@@ -1851,7 +1854,7 @@ test('slim_auto_delegate accepts only role, prompt and optional literal scope wi
   h.dispose()
 })
 
-test('slim_auto_delegate shares root, claimed-child and live-config refusal with orchestrator', async () => {
+test('slim_auto_delegate shares root, claimed-child and live-config refusal with slim_auto_orchestrator', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h)
@@ -1904,7 +1907,7 @@ test('slim_auto_delegate only satisfies the aggressive gate after a completed or
 
   h.emit('session/event', root.agent.session, policyUserEvent('修复这个工作区的缺陷'))
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_delegate/)
-  assert.match(guard({ agent: root.agent, name: 'edit' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'edit' }), /slim_auto_orchestrator/)
   assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'slim_auto_delegate' }), undefined)
 
@@ -2250,7 +2253,7 @@ test('configuration read failures keep the system prompt static and log raw erro
       '',
       'Specialist delegation is unavailable in this session: configuration could not be read.',
       '',
-      'No orchestrator tool is registered until the conflict or configuration problem is resolved.',
+      'No slim_auto_orchestrator tool is registered until the conflict or configuration problem is resolved.',
     ].join('\n'),
   )
   for (const leak of ['EACCES', 'private-user', 'secret-token', '/tmp/a.js', 'at load', 'config load failed']) {
@@ -2340,7 +2343,7 @@ test('tool registration failure notices stay static while raw errors go to the l
   assert.equal(h.activeTools(root).length, 0)
 
   const dealText = section.text()
-  assert.match(dealText, /Specialist delegation is unavailable in this session: the orchestrator tool could not be registered; the slim_auto_delegate tool could not be registered\./)
+  assert.match(dealText, /Specialist delegation is unavailable in this session: the slim_auto_orchestrator tool could not be registered; the slim_auto_delegate tool could not be registered\./)
   assert.equal(dealText.includes('register exploded'), false)
   assert.equal(dealText.includes('raw-secret'), false)
   const councilSection = h.activeSections(root)
@@ -2348,11 +2351,11 @@ test('tool registration failure notices stay static while raw errors go to the l
     .find(definition => definition.name === 'auto-slim:council')
   assert.ok(councilSection)
   const councilText = councilSection.text()
-  assert.match(councilText, /Council review is unavailable in this session: the slim_council tool could not be registered\./)
+  assert.match(councilText, /Council review is unavailable in this session: the slim_auto_council tool could not be registered\./)
   assert.equal(councilText.includes('register exploded'), false)
   assert.equal(councilText.includes('raw-secret'), false)
   assert.equal(
-    h.warnings.some(message => message.includes('could not register the orchestrator tool (register exploded at /tmp/private/secret-token=raw-secret)')),
+    h.warnings.some(message => message.includes('could not register the slim_auto_orchestrator tool (register exploded at /tmp/private/secret-token=raw-secret)')),
     true,
   )
   assert.equal(
@@ -2360,7 +2363,7 @@ test('tool registration failure notices stay static while raw errors go to the l
     true,
   )
   assert.equal(
-    h.warnings.some(message => message.includes('could not register the slim_council tool (register exploded at /tmp/private/secret-token=raw-secret)')),
+    h.warnings.some(message => message.includes('could not register the slim_auto_council tool (register exploded at /tmp/private/secret-token=raw-secret)')),
     true,
   )
 })
@@ -2490,7 +2493,7 @@ test('session switches never loosen started child guards and subscriptions are c
   assert.equal(h.activeGuards(child).length, 1)
   assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
   assert.match(childGuard({ agent: child.agent, name: 'bash' }), /read-only specialist role "explorer"/)
-  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['report_to_parent'])
+  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['slim_auto_feedback'])
 
   const guardCount = h.globalActiveGuards().length
   assert.equal(guardCount, 1)
@@ -2534,9 +2537,37 @@ test('an in-flight council call is not cancelled by its session switch', async (
   assert.equal(result.text, 'late synthesis')
 })
 
+test('superseded bare host tool names neither block the prefixed root tools nor become plugin aliases', () => {
+  const legacyBareNames = ['orchestrator', 'slim_council', 'report_to_parent']
+  const council = {
+    async execute() {
+      return { status: 'completed', mode: 'independent', text: 'synthesis' }
+    },
+  }
+  const h = createHarness({
+    config: makeConfig({ council: councilSettings() }),
+    council,
+  })
+  const root = createRoot(h, 'root-prefixed', { hostTools: [...legacyBareNames] })
+  const ownNames = h.activeTools(root).map(entry => entry.tool.name).sort()
+  assert.deepEqual(ownNames, [
+    ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
+    SLIM_AUTO_RESUME_TOOL_NAME, SLIM_AUTO_TASK_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME,
+  ].sort())
+  assert.deepEqual(ownNames.filter(name => name === ORCHESTRATOR_TOOL_NAME || name === COUNCIL_TOOL_NAME).sort(), [
+    'slim_auto_council', 'slim_auto_orchestrator',
+  ])
+  for (const name of legacyBareNames) {
+    assert.equal(ownNames.includes(name), false, name + ' must not be registered as a plugin alias')
+    assert.equal(h.defineToolCalls.some(definition => definition.name === name), false)
+  }
+  assert.equal(h.warnings.some(message => /conflict/.test(message) && /orchestrator|slim_auto_council/.test(message)), false)
+  h.dispose()
+})
+
 test('existing conflicting tool names block registration without being overwritten', () => {
   const h = createHarness()
-  const conflictingTools = [...DEFAULT_HOST_TOOLS, 'orchestrator']
+  const conflictingTools = [...DEFAULT_HOST_TOOLS, 'slim_auto_orchestrator']
   const root = createRoot(h, 'root-1', { hostTools: conflictingTools })
   assert.deepEqual(root.state.toolRegistrations.map(entry => entry.tool.name), [
     SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
@@ -2545,10 +2576,10 @@ test('existing conflicting tool names block registration without being overwritt
   assert.equal(h.activeRestrictions(root).length, 1)
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /Minimal new ordinary delegation: call \`slim_auto_delegate\`/)
-  assert.doesNotMatch(section.text(), /with the \`orchestrator\` tool:/)
-  assert.doesNotMatch(section.text(), /No orchestrator tool is registered/)
+  assert.doesNotMatch(section.text(), /with the \`slim_auto_orchestrator\` tool:/)
+  assert.doesNotMatch(section.text(), /No slim_auto_orchestrator tool is registered/)
   assert.deepEqual(h.conflictCalls, [conflictingTools])
-  assert.equal(h.warnings.some(message => /orchestrator/.test(message) && /conflict/.test(message)), true)
+  assert.equal(h.warnings.some(message => /slim_auto_orchestrator/.test(message) && /conflict/.test(message)), true)
 
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
@@ -2558,7 +2589,7 @@ test('existing conflicting tool names block registration without being overwritt
   ].sort())
   assert.equal(h.activeRestrictions(root).length, 1)
   const check = h.conflictCalls[h.conflictCalls.length - 1]
-  assert.equal(check.includes('orchestrator'), false)
+  assert.equal(check.includes('slim_auto_orchestrator'), false)
   assert.equal(check.includes(SLIM_AUTO_DELEGATE_TOOL_NAME), false)
   assert.equal(check.includes('bash'), true)
   assert.deepEqual(check, DEFAULT_HOST_TOOLS.filter(name => !SPAWN_MASK_TOOLS.includes(name)))
@@ -2572,7 +2603,7 @@ test('existing conflicting tool names block registration without being overwritt
   assert.equal(h.activeRestrictions(root).length, 0)
   const expectedVisible = [...DEFAULT_HOST_TOOLS.filter(name => !SPAWN_MASK_TOOLS.includes(name)), 'pipeline']
   assert.deepEqual(h.conflictCalls[h.conflictCalls.length - 1], expectedVisible)
-  assert.equal(h.conflictCalls[h.conflictCalls.length - 1].includes('orchestrator'), false)
+  assert.equal(h.conflictCalls[h.conflictCalls.length - 1].includes('slim_auto_orchestrator'), false)
   assert.match(section.text(), /pipeline/)
   assert.equal(root.state.allTools.includes('pipeline'), true)
 
@@ -2595,7 +2626,7 @@ test('live legacy package conflicts from the loader block registration with real
   ])
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /dsh-opencode-slim/)
-  assert.match(section.text(), /No orchestrator tool is registered/)
+  assert.match(section.text(), /No slim_auto_orchestrator tool is registered/)
   loaderEntries.length = 0
   h.emit('loader/volatile-update', {})
   assert.equal(h.activeTools(root).length, 5)
@@ -2614,14 +2645,14 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
   lookupTable.set('child-explorer', childRecord('root-1', 'explorer'))
   const childTools = [
     'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow',
-    'orchestrator', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'slim_auto_orchestrator', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
     'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__crm__create_invoice', 'mcp__context7__resolve',
   ]
   const child = h.addAgent({ id: 'child-explorer', parentId: 'root-1', hostTools: childTools })
   h.emit('agent/created', { agent: child.agent })
 
   assert.equal(h.lookupCalls.includes('child-explorer'), true)
-  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['report_to_parent'])
+  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['slim_auto_feedback'])
   assert.equal(h.activeSections(child).length, 0)
   assert.equal(child.state.getAllCalls.length >= 2, true)
   assert.equal(child.state.getAllCalls.every(scope => scope === child.agent), true)
@@ -2637,8 +2668,8 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
     assert.equal(check(name), undefined, `${name} must stay allowed`)
   }
   for (const name of [
-    'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow', 'orchestrator',
-    'slim_council', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator',
+    'slim_auto_council', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
     'mcp__docs__get_page', 'mcp__docs__delete_page',
     'mcp__crm__create_invoice', 'mcp__context7__resolve', 'mcp__docs__unknown',
     'late_registered_tool',
@@ -2729,12 +2760,18 @@ test('malformed and ambiguous MCP names are absent from the read-only mask and r
   }
 })
 
-test('librarian adds only host-provided read/research tools and never widens other roles', () => {
+test('librarian adds approved read/research tools, slim_auto_read and platform_search without widening other roles', () => {
   assert.deepEqual([...LIBRARIAN_READ_TOOLS], [
-    'read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
   ])
   assert.equal(LIBRARIAN_READ_TOOLS.includes('read_image'), false)
+  assert.equal(LIBRARIAN_READ_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), true)
+  assert.equal(LIBRARIAN_READ_TOOLS.includes('platform_search'), true)
+  assert.equal(TRUSTED_READ_TOOLS.includes('platform_search'), false)
+  assert.equal(COUNCIL_READ_TOOLS.includes('platform_search'), false)
 
+  const ownedSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'owned slim result' } }
+  const hostDefinitions = { [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim }
   const lookupTable = new Map()
   const h = createHarness({
     config: makeConfig({
@@ -2745,17 +2782,18 @@ test('librarian adds only host-provided read/research tools and never widens oth
       policies: { docs: 'read-only', crm: 'read-only' },
     }),
     lookup: id => lookupTable.get(id),
+    getSlimAutoReadTool: () => ownedSlim,
   })
   const hostTools = [
     ...LIBRARIAN_READ_TOOLS,
     'bash', 'write', 'edit', 'read_image', 'subagent', 'subagent_fork', 'workflow',
-    'orchestrator', 'slim_council', 'run_code', 'web_crawl',
+    'slim_auto_orchestrator', 'slim_auto_council', 'run_code', 'web_crawl',
     'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__crm__read_item',
     'mcp__context7__resolve',
   ]
 
   lookupTable.set('child-librarian', childRecord('root-1', 'librarian'))
-  const librarian = h.addAgent({ id: 'child-librarian', parentId: 'root-1', hostTools })
+  const librarian = h.addAgent({ id: 'child-librarian', parentId: 'root-1', hostTools, hostDefinitions })
   h.emit('agent/created', { agent: librarian.agent })
   assert.deepEqual(h.activeRestrictions(librarian), [{
     allow: [
@@ -2766,26 +2804,51 @@ test('librarian adds only host-provided read/research tools and never widens oth
   for (const name of [
     ...LIBRARIAN_READ_TOOLS, 'mcp__docs__get_page', 'mcp__docs__delete_page',
   ]) {
-    assert.equal(librarianGuard({ agent: librarian.agent, name }), undefined, `${name} must stay allowed`)
+    assert.equal(
+      librarianGuard({
+        agent: librarian.agent,
+        name,
+        ...(name === SLIM_AUTO_READ_TOOL_NAME ? { definition: ownedSlim } : {}),
+      }),
+      undefined,
+      `${name} must stay allowed`,
+    )
   }
+  assert.equal(
+    librarianGuard({ agent: librarian.agent, name: 'platform_search' }),
+    undefined,
+    'platform_search stays allowed by name under its own external plugin authorization',
+  )
   for (const name of [
     'bash', 'write', 'edit', 'read_image', 'subagent', 'subagent_fork', 'workflow',
-    'orchestrator', 'slim_council', 'run_code', 'web_crawl',
+    'slim_auto_orchestrator', 'slim_auto_council', 'run_code', 'web_crawl',
     'mcp__crm__read_item', 'mcp__context7__resolve',
   ]) {
     const denial = librarianGuard({ agent: librarian.agent, name })
     assert.equal(typeof denial, 'string', `${name} must be denied`)
     assert.match(denial, /librarian role "librarian"/)
   }
+  assert.match(
+    librarianGuard({ agent: librarian.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: { name: SLIM_AUTO_READ_TOOL_NAME } }),
+    /not plugin-owned/,
+  )
 
   lookupTable.set('child-explorer-book', childRecord('root-1', 'explorer'))
-  const explorer = h.addAgent({ id: 'child-explorer-book', parentId: 'root-1', hostTools })
+  const explorer = h.addAgent({ id: 'child-explorer-book', parentId: 'root-1', hostTools, hostDefinitions })
   h.emit('agent/created', { agent: explorer.agent })
   assert.deepEqual(h.activeRestrictions(explorer), [{
-    allow: ['read', 'glob', 'grep', 'mcp__docs__get_page', 'mcp__docs__delete_page'],
+    allow: ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'mcp__docs__get_page', 'mcp__docs__delete_page'],
   }])
   const explorerGuard = h.activeGuards(explorer)[0]
-  for (const name of ['web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'web_crawl', 'bash']) {
+  assert.equal(
+    explorerGuard({ agent: explorer.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    undefined,
+    'owned slim_auto_read is available to read-only specialists',
+  )
+  for (const name of [
+    'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'web_crawl', 'bash',
+    'platform_search',
+  ]) {
     const denial = explorerGuard({ agent: explorer.agent, name })
     assert.equal(typeof denial, 'string', `${name} must not be granted to explorer`)
     assert.match(denial, /read-only specialist role "explorer"/)
@@ -2798,39 +2861,447 @@ test('librarian adds only host-provided read/research tools and never widens oth
   assert.equal(typeof librarianGuard({ agent: librarian.agent, name: 'mcp__docs__get_page' }), 'string')
   assert.equal(librarianGuard({ agent: librarian.agent, name: 'web_search' }), undefined)
   assert.equal(librarianGuard({ agent: librarian.agent, name: 'exa_fetch' }), undefined)
+  assert.equal(librarianGuard({ agent: librarian.agent, name: 'platform_search' }), undefined)
+  assert.equal(
+    librarianGuard({ agent: librarian.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    undefined,
+  )
 })
 
-test('councillor seats keep exactly three tools; unknown roles stay zero; council gets only the exact host read/grep/glob definitions on native surfaces', () => {
+test('read policy includes slim_auto_read on every delegated read surface and restores platform_search for librarians', () => {
+  assert.deepEqual([...TRUSTED_READ_TOOLS], ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME])
+  assert.deepEqual([...COUNCIL_READ_TOOLS], ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME])
+  assert.deepEqual([...LIBRARIAN_READ_TOOLS], [
+    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
+  ])
+  for (const tools of [TRUSTED_READ_TOOLS, COUNCIL_READ_TOOLS, LIBRARIAN_READ_TOOLS, CHILD_DENY_TOOLS]) {
+    assert.equal(Object.isFrozen(tools), true)
+  }
+  assert.equal(TRUSTED_READ_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), true)
+  assert.equal(COUNCIL_READ_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), true)
+  assert.equal(LIBRARIAN_READ_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), true)
+  assert.equal(LIBRARIAN_READ_TOOLS.includes('platform_search'), true)
+  assert.equal(TRUSTED_READ_TOOLS.includes('platform_search'), false)
+  assert.equal(COUNCIL_READ_TOOLS.includes('platform_search'), false)
+  assert.equal(CHILD_DENY_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), false, 'write children already inherit slim_auto_read')
+  assert.notStrictEqual(TRUSTED_READ_TOOLS, COUNCIL_READ_TOOLS, 'council keeps its independent order')
+})
+
+test('slim_auto_read is visible and authorized for every role on Native and PTC policy surfaces only through its owned definition', () => {
+  const ownedSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'owned slim result' } }
+  const hostRead = { name: 'read', execute() { return 'host read result' } }
+  const hostGrep = { name: 'grep', execute() { return 'host grep result' } }
+  const hostGlob = { name: 'glob', execute() { return 'host glob result' } }
+  const hostDefinitions = {
+    read: hostRead, grep: hostGrep, glob: hostGlob,
+    [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
+  }
+  const baseHostTools = ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write']
+  const librarianHostTools = [
+    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME,
+    'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
+    'bash', 'write',
+  ]
   const lookupTable = new Map()
-  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  const h = createHarness({
+    lookup: id => lookupTable.get(id),
+    getSlimAutoReadTool: () => ownedSlim,
+  })
+  const surfaces = [['native', {}], ['ptc', { ptc: true }]]
+  const originSlim = { name: SLIM_AUTO_READ_TOOL_NAME, origin: ownedSlim }
+
+  const root = createRoot(h, 'policy-root', { hostTools: baseHostTools, hostDefinitions })
+  assert.equal(root.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, root.agent), ownedSlim)
+  assert.equal(root.agent.ctx.tools.get('read', root.agent), hostRead)
+  assert.deepEqual(h.activeRestrictions(root), [{ deny: [...SPAWN_MASK_TOOLS] }])
+  assert.equal(
+    h.activeRestrictions(root).some(entry => entry.deny?.includes(SLIM_AUTO_READ_TOOL_NAME)),
+    false,
+    'the root keeps slim_auto_read while built-in delegation tools are masked',
+  )
+  assert.deepEqual(h.activeGuards(root), [])
+
+  for (const [surface, extra] of surfaces) {
+    for (const role of ['designer', 'fixer']) {
+      const id = `policy-${surface}-write-${role}`
+      lookupTable.set(id, childRecord('root-1', role))
+      const child = h.addAgent({ id, parentId: 'root-1', hostTools: baseHostTools, hostDefinitions, ...extra })
+      h.emit('agent/created', { agent: child.agent })
+      assert.deepEqual(h.activeRestrictions(child), [{ deny: [...CHILD_DENY_TOOLS] }], id)
+      assert.equal(CHILD_DENY_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), false, id)
+      const guard = h.activeGuards(child)[0]
+      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
+      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME }), undefined, id)
+      if (extra.ptc === true) {
+        assert.equal(
+          child.state.ptcRoot.bindings(child.agent).some(definition => definition.name === SLIM_AUTO_READ_TOOL_NAME),
+          true,
+          `${id}: slim stays in the PTC binding surface`,
+        )
+      } else {
+        assert.equal(child.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), ownedSlim, id)
+      }
+    }
+
+    for (const role of ['explorer', 'oracle', 'observer', 'councillor-alpha']) {
+      const id = `policy-${surface}-${role}`
+      lookupTable.set(id, childRecord('root-1', role))
+      const child = h.addAgent({ id, parentId: 'root-1', hostTools: baseHostTools, hostDefinitions, ...extra })
+      h.emit('agent/created', { agent: child.agent })
+      assert.deepEqual(
+        h.activeRestrictions(child),
+        [{ allow: ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME] }],
+        id,
+      )
+      const guard = h.activeGuards(child)[0]
+      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
+      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: originSlim }), undefined, id)
+      const denial = guard({
+        agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME,
+        definition: { name: SLIM_AUTO_READ_TOOL_NAME },
+      })
+      assert.equal(typeof denial, 'string', id)
+      assert.match(denial, /not plugin-owned/, id)
+      assert.match(
+        denial,
+        role.startsWith('councillor-')
+          ? /council seat role "councillor-alpha".*not plugin-owned/
+          : new RegExp(`read-only specialist role "${role}".*not plugin-owned`),
+        id,
+      )
+      assert.match(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME }), /not plugin-owned/, id)
+      assert.equal(guard({ agent: child.agent, name: 'read' }), undefined, id)
+      assert.equal(child.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), ownedSlim, id)
+      if (extra.ptc === true) {
+        const root = child.state.liveRoot
+        assert.ok(root, id)
+        assert.equal(root.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), ownedSlim, id)
+        assert.equal(root.get('read', child.agent), hostRead, id)
+        assert.equal(root.get('grep', child.agent), hostGrep, id)
+        assert.equal(root.get('run_code', child.agent), undefined, id)
+      }
+    }
+
+    const librarianId = `policy-${surface}-librarian`
+    lookupTable.set(librarianId, childRecord('root-1', 'librarian'))
+    const librarian = h.addAgent({
+      id: librarianId, parentId: 'root-1', hostTools: librarianHostTools, hostDefinitions, ...extra,
+    })
+    h.emit('agent/created', { agent: librarian.agent })
+    assert.deepEqual(h.activeRestrictions(librarian), [{ allow: [...LIBRARIAN_READ_TOOLS] }], librarianId)
+    const librarianGuard = h.activeGuards(librarian)[0]
+    assert.equal(
+      librarianGuard({ agent: librarian.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+      undefined,
+      librarianId,
+    )
+    assert.equal(
+      librarianGuard({ agent: librarian.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: originSlim }),
+      undefined,
+      librarianId,
+    )
+    assert.match(
+      librarianGuard({ agent: librarian.agent, name: SLIM_AUTO_READ_TOOL_NAME }),
+      /librarian role "librarian".*not plugin-owned/,
+      librarianId,
+    )
+    assert.equal(librarianGuard({ agent: librarian.agent, name: 'platform_search' }), undefined, librarianId)
+    assert.equal(librarian.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, librarian.agent), ownedSlim, librarianId)
+    if (extra.ptc === true) {
+      const root = librarian.state.liveRoot
+      assert.equal(root.get(SLIM_AUTO_READ_TOOL_NAME, librarian.agent), ownedSlim, librarianId)
+      assert.equal(root.get('platform_search', librarian.agent)?.name, 'platform_search', librarianId)
+      assert.equal(root.get('read', librarian.agent), hostRead, librarianId)
+      assert.equal(root.get('grep', librarian.agent), hostGrep, librarianId)
+    }
+
+    const councilId = `policy-${surface}-council`
+    lookupTable.set(councilId, childRecord('root-1', 'council'))
+    const council = h.addAgent({
+      id: councilId, parentId: 'root-1', hostTools: baseHostTools, hostDefinitions, ...extra,
+    })
+    h.emit('agent/created', { agent: council.agent })
+    assert.deepEqual(
+      h.activeRestrictions(council),
+      [{ allow: ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME] }],
+      councilId,
+    )
+    const councilGuard = h.activeGuards(council)[0]
+    assert.equal(councilGuard({ agent: council.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, councilId)
+    assert.equal(councilGuard({ agent: council.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: originSlim }), undefined, councilId)
+    assert.match(
+      councilGuard({
+        agent: council.agent, name: SLIM_AUTO_READ_TOOL_NAME,
+        definition: { name: SLIM_AUTO_READ_TOOL_NAME },
+      }),
+      /resolved to a different definition/,
+      councilId,
+    )
+    assert.match(
+      councilGuard({ agent: council.agent, name: SLIM_AUTO_READ_TOOL_NAME }),
+      /no verified definition for the plugin-owned slim_auto_read tool/,
+      councilId,
+    )
+    assert.equal(council.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, council.agent), ownedSlim, councilId)
+    assert.equal(council.state.liveRoot.get(SLIM_AUTO_READ_TOOL_NAME, council.agent), ownedSlim, councilId)
+    assert.equal(council.state.liveRoot.get('read', council.agent), hostRead, councilId)
+    assert.equal(council.state.liveRoot.get('grep', council.agent), hostGrep, councilId)
+
+    const unknownId = `policy-${surface}-unknown`
+    lookupTable.set(unknownId, childRecord('root-1', 'some-future-role'))
+    const unknown = h.addAgent({
+      id: unknownId, parentId: 'root-1', hostTools: baseHostTools, hostDefinitions, ...extra,
+    })
+    h.emit('agent/created', { agent: unknown.agent })
+    assert.deepEqual(h.activeRestrictions(unknown), [{ allow: [] }], unknownId)
+    const unknownGuard = h.activeGuards(unknown)[0]
+    assert.match(
+      unknownGuard({ agent: unknown.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+      /not a supported delegated role/,
+      unknownId,
+    )
+    assert.equal(unknown.agent.ctx.tools.get(SLIM_AUTO_READ_TOOL_NAME, unknown.agent), undefined, unknownId)
+    if (extra.ptc === true) {
+      assert.deepEqual(unknown.state.liveRoot.getAll(unknown.agent), [], unknownId)
+    }
+  }
+  h.dispose()
+})
+
+test('council pins the live plugin-owned slim_auto_read definition, rejects foreign same-name definitions, and omits slim without an owned definition', () => {
+  const ownedSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'owned slim' } }
+  const replacementSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'replacement slim' } }
+  const foreignSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'foreign slim' } }
+  const hostRead = { name: 'read', execute() { return 'host read' } }
+  const hostGrep = { name: 'grep', execute() { return 'host grep' } }
+  const hostGlob = { name: 'glob', execute() { return 'host glob' } }
+  const hostDefinitions = {
+    read: hostRead, grep: hostGrep, glob: hostGlob,
+    [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
+  }
+  const hostTools = ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write']
+  const surfaces = [
+    ['native', {}],
+    ['ptc', { ptc: true }],
+    ['native-origin', { hostOriginCopies: true }],
+    ['ptc-origin', { ptc: true, hostOriginCopies: true }],
+  ]
+  const lookupTable = new Map()
+  let currentOwned = ownedSlim
+  let getterThrows = false
+  const getOwned = () => {
+    if (getterThrows) throw new Error('owned slim getter failed')
+    return currentOwned
+  }
+  const h = createHarness({ lookup: id => lookupTable.get(id), getSlimAutoReadTool: getOwned })
+
+  for (const [surface, extra] of surfaces) {
+    const id = `council-owned-slim-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({ id, parentId: 'root-1', hostTools, hostDefinitions, ...extra })
+    h.emit('agent/created', { agent: child.agent })
+    assert.deepEqual(
+      h.activeRestrictions(child),
+      [{ allow: ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME] }],
+      id,
+    )
+    const root = child.state.liveRoot
+    const slimEntry = root.get(SLIM_AUTO_READ_TOOL_NAME, child.agent)
+    assert.ok(slimEntry, id)
+    if (extra.hostOriginCopies === true) {
+      assert.notEqual(slimEntry, ownedSlim, id)
+      assert.equal(slimEntry.origin, ownedSlim, id)
+    } else {
+      assert.equal(slimEntry, ownedSlim, id)
+    }
+    assert.equal(root.get('read', child.agent) !== undefined, true, id)
+    assert.equal(root.get('grep', child.agent) !== undefined, true, id)
+    assert.equal(root.get('glob', child.agent) !== undefined, true, id)
+    const guard = h.activeGuards(child)[0]
+    assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
+    assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: slimEntry }), undefined, id)
+    assert.equal(
+      guard({
+        agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME,
+        definition: { name: SLIM_AUTO_READ_TOOL_NAME, origin: slimEntry },
+      }),
+      undefined,
+      id,
+    )
+    for (const definition of [
+      foreignSlim,
+      { name: SLIM_AUTO_READ_TOOL_NAME, origin: foreignSlim },
+      hostRead,
+    ]) {
+      const denial = guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition })
+      assert.equal(typeof denial, 'string', id)
+      assert.match(denial, /resolved to a different definition/, id)
+    }
+
+    currentOwned = undefined
+    assert.match(
+      guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+      /no longer verified \(withdrawn\)/,
+      id,
+    )
+    assert.equal(root.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), undefined, id)
+    assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+
+    currentOwned = replacementSlim
+    assert.match(
+      guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+      /no longer verified \(replaced\)/,
+      id,
+    )
+    assert.match(
+      guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: replacementSlim }),
+      /resolved to a different definition/,
+      id,
+    )
+    assert.equal(root.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), undefined, id)
+    assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+
+    currentOwned = ownedSlim
+    assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
+    assert.ok(root.get(SLIM_AUTO_READ_TOOL_NAME, child.agent), id)
+
+    getterThrows = true
+    assert.match(
+      guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+      /no longer verified \(withdrawn\)/,
+      id,
+    )
+    assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+    getterThrows = false
+    assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
+  }
+
+  for (const [surface, extra] of surfaces) {
+    const id = `council-foreign-slim-${surface}`
+    lookupTable.set(id, childRecord('root-1', 'council'))
+    const child = h.addAgent({
+      id,
+      parentId: 'root-1',
+      hostTools,
+      hostDefinitions: { ...hostDefinitions, [SLIM_AUTO_READ_TOOL_NAME]: foreignSlim },
+      ...extra,
+    })
+    assert.throws(
+      () => h.emit('agent/created', { agent: child.agent }),
+      /refusing child role "council".*foreign same-name shadow or collision, not the anchored plugin-owned slim_auto_read registration/,
+      id,
+    )
+  }
+
+  for (const mode of ['missing', 'undefined', 'throwing']) {
+    const lookupTable2 = new Map()
+    const harnessOptions = {
+      lookup: id => lookupTable2.get(id),
+      ...(mode === 'missing' ? {} : mode === 'undefined'
+        ? { getSlimAutoReadTool: () => undefined }
+        : { getSlimAutoReadTool: () => { throw new Error('getter throws') } }),
+    }
+    const h2 = createHarness(harnessOptions)
+    for (const [surface, extra] of [['native', {}], ['ptc', { ptc: true }]]) {
+      const id = `council-slim-${mode}-${surface}`
+      lookupTable2.set(id, childRecord('root-1', 'council'))
+      const child = h2.addAgent({
+        id,
+        parentId: 'root-1',
+        hostTools,
+        hostDefinitions: { ...hostDefinitions, [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim },
+        ...extra,
+      })
+      h2.emit('agent/created', { agent: child.agent })
+      assert.deepEqual(h2.activeRestrictions(child), [{ allow: ['read', 'grep', 'glob'] }], id)
+      assert.deepEqual(
+        child.state.liveRoot.getAll(child.agent).map(entry => entry.name),
+        ['read', 'grep', 'glob'],
+        id,
+      )
+      const guard = h2.activeGuards(child)[0]
+      assert.equal(guard({ agent: child.agent, name: 'read', definition: hostRead }), undefined, id)
+      assert.equal(guard({ agent: child.agent, name: 'grep', definition: hostGrep }), undefined, id)
+      assert.match(
+        guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+        /has no verified plugin-owned slim_auto_read tool available/,
+        id,
+      )
+    }
+    h2.dispose()
+  }
+
+  for (const mode of ['missing', 'throws']) {
+    const lookupTable2 = new Map()
+    const h2 = createHarness({
+      lookup: id => lookupTable2.get(id),
+      ...(mode === 'throws' ? { getSlimAutoReadTool: () => { throw new Error('getter throws') } } : {}),
+    })
+    for (const role of ['explorer', 'librarian', 'councillor-alpha']) {
+      const id = `ordinary-slim-unowned-${mode}-${role}`
+      lookupTable2.set(id, childRecord('root-1', role))
+      const child = h2.addAgent({ id, parentId: 'root-1', hostTools, hostDefinitions })
+      h2.emit('agent/created', { agent: child.agent })
+      const guard = h2.activeGuards(child)[0]
+      const denial = guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim })
+      assert.equal(typeof denial, 'string', id)
+      assert.match(denial, /not plugin-owned/, id)
+      assert.equal(guard({ agent: child.agent, name: 'read' }), undefined, id)
+    }
+    h2.dispose()
+  }
+
+  h.dispose()
+})
+
+test('councillor seats keep exactly four read tools; unknown roles stay zero; council gets only anchored read/grep/glob/slim_auto_read definitions on native surfaces', () => {
+  const lookupTable = new Map()
+  const ownedSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'owned slim result' } }
+  const h = createHarness({
+    lookup: id => lookupTable.get(id),
+    getSlimAutoReadTool: () => ownedSlim,
+  })
   const childTools = [
-    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
     'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover',
-    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_feedback',
     'ask_user_question', 'send_message', 'mcp__docs__get_page', 'run_code',
   ]
   const hostRead = { name: 'read', execute() { return 'host read result' } }
   const hostGrep = { name: 'grep', execute() { return 'host grep result' } }
   const hostGlob = { name: 'glob', execute() { return 'host glob result' } }
-  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
+  const hostDefinitions = {
+    read: hostRead,
+    grep: hostGrep,
+    glob: hostGlob,
+    [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
+  }
   const forbidden = [
     'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
-    'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover', 'orchestrator', 'slim_council', 'subagent', 'subagent_fork',
-    'workflow', 'report_to_parent', 'ask_user_question', 'send_message',
+    'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover', 'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork',
+    'workflow', 'slim_auto_feedback', 'ask_user_question', 'send_message',
     'mcp__docs__get_page', 'run_code', 'arbitrary_tool',
   ]
 
   lookupTable.set('child-seat', childRecord('root-1', 'councillor-alpha'))
-  const seat = h.addAgent({ id: 'child-seat', parentId: 'root-1', hostTools: childTools })
+  const seat = h.addAgent({ id: 'child-seat', parentId: 'root-1', hostTools: childTools, hostDefinitions })
   h.emit('agent/created', { agent: seat.agent })
   assert.deepEqual(h.activeRestrictions(seat), [{ allow: [...TRUSTED_READ_TOOLS] }])
   const seatGuard = h.activeGuards(seat)[0]
   for (const name of ['read', 'glob', 'grep']) {
     assert.equal(seatGuard({ agent: seat.agent, name }), undefined, name)
   }
+  assert.equal(
+    seatGuard({ agent: seat.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    undefined,
+  )
+  assert.match(
+    seatGuard({ agent: seat.agent, name: SLIM_AUTO_READ_TOOL_NAME }),
+    /not plugin-owned/,
+  )
   for (const name of [
     'bash', 'read_image', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
-    'mcp__docs__get_page', 'orchestrator', 'slim_council', 'ask_user_question', 'report_to_parent',
+    'mcp__docs__get_page', 'slim_auto_orchestrator', 'slim_auto_council', 'ask_user_question', 'slim_auto_feedback',
   ]) {
     const denial = seatGuard({ agent: seat.agent, name })
     assert.equal(typeof denial, 'string')
@@ -2845,24 +3316,26 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
     hostDefinitions, ownTools: ['bash', 'cua_run_code'],
   })
   h.emit('agent/created', { agent: council.agent })
-  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME] }])
   assert.equal(council.state.rootCalls.length, 1)
   const councilRoot = council.state.liveRoot
-  assert.deepEqual(councilRoot.getAll(council.agent), [hostRead, hostGrep, hostGlob])
-  for (const name of ['read', 'grep', 'glob']) {
+  assert.deepEqual(councilRoot.getAll(council.agent), [hostRead, hostGrep, hostGlob, ownedSlim])
+  for (const name of ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME]) {
     assert.equal(councilRoot.get(name, council.agent), hostDefinitions[name], name)
   }
   for (const name of forbidden) {
     assert.equal(councilRoot.get(name, council.agent), undefined, name)
   }
-  assert.equal(h.activeTools(council).length, 0, 'council never receives report_to_parent')
+  assert.equal(h.activeTools(council).length, 0, 'council never receives slim_auto_feedback')
   assert.equal(h.activeSections(council).length, 0)
   const councilGuard = h.activeGuards(council)[0]
-  for (const name of ['read', 'grep', 'glob']) {
+  for (const name of ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME]) {
     const hostDefinition = hostDefinitions[name]
     assert.match(
       councilGuard({ agent: council.agent, name }),
-      /no verified definition for the host-provided/,
+      name === SLIM_AUTO_READ_TOOL_NAME
+        ? /no verified definition for the plugin-owned slim_auto_read tool/
+        : /no verified definition for the host-provided/,
       name,
     )
     assert.equal(councilGuard({ agent: council.agent, name, definition: hostDefinition }), undefined, name)
@@ -2896,7 +3369,7 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
     assert.match(denial, /council role "council" may only use the host-provided read tool/, name)
   }
 
-  const withoutCouncilReads = childTools.filter(name => !['read', 'grep', 'glob'].includes(name))
+  const withoutCouncilReads = childTools.filter(name => !['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME].includes(name))
   lookupTable.set('child-council-no-read', childRecord('root-1', 'council'))
   const noRead = h.addAgent({
     id: 'child-council-no-read', parentId: 'root-1', hostTools: withoutCouncilReads,
@@ -2918,7 +3391,11 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
       name,
     )
   }
-  for (const name of ['bash', 'write', 'run_code', 'report_to_parent']) {
+  assert.match(
+    noReadGuard({ agent: noRead.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    /council role "council" has no verified plugin-owned slim_auto_read tool available/,
+  )
+  for (const name of ['bash', 'write', 'run_code', 'slim_auto_feedback']) {
     assert.match(
       noReadGuard({ agent: noRead.agent, name }),
       /council role "council" may only use the host-provided read tool/,
@@ -2945,8 +3422,13 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
       name,
     )
   }
+  assert.match(
+    h.activeGuards(noRestrict)[0]({ agent: noRestrict.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    /has no verified plugin-owned slim_auto_read tool available/,
+  )
 
-  for (const name of ['read', 'grep', 'glob']) {
+  for (const name of ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME]) {
+    const anchorKind = name === SLIM_AUTO_READ_TOOL_NAME ? 'plugin-anchored' : 'host-provided'
     for (const [variant, hostTools] of [
       ['with-host', childTools],
       ['without-name', childTools.filter(tool => tool !== name)],
@@ -2959,7 +3441,7 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
       })
       assert.throws(
         () => h.emit('agent/created', { agent: collision.agent }),
-        new RegExp(`refusing child role "council".*own "${name}" tool collides with the host-provided ${name} tool`),
+        new RegExp(`refusing child role "council".*own "${name}" tool collides with the ${anchorKind} ${name} tool`),
         id,
       )
     }
@@ -2972,6 +3454,10 @@ test('councillor seats keep exactly three tools; unknown roles stay zero; counci
   const unknownGuard = h.activeGuards(unknown)[0]
   assert.match(unknownGuard({ agent: unknown.agent, name: 'read' }), /not a supported delegated role/)
   assert.match(unknownGuard({ agent: unknown.agent, name: 'bash' }), /not a supported delegated role/)
+  assert.match(
+    unknownGuard({ agent: unknown.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    /not a supported delegated role/,
+  )
   assert.equal(h.activeTools(unknown).length, 0)
 })
 
@@ -2988,7 +3474,7 @@ test('verified plugin root mounts parent communication guidance once while deleg
   assert.deepEqual(Object.keys(definition).sort(), ['interpolate', 'name', 'order', 'required', 'text'])
   const text = definition.text()
   assert.match(text, /You are the root agent\. Your name is "lead"\./)
-  assert.match(text, /For follow-ups, use the native orchestrator tool\./)
+  assert.match(text, /For follow-ups, use the native slim_auto_orchestrator tool\./)
   assert.match(text, /For a new task, prefer the verified first-dispatch entry identified by the current delegation guidance/)
   assert.match(text, /or guess another direct route/)
   assert.equal(text.includes('No delegation entry is verified for this step'), false)
@@ -3079,7 +3565,7 @@ test('verified ordinary children and council seats/synthesizers mount the matchi
   assert.equal(contexts[0].order, 120)
   assert.match(contexts[0].text(), /You are a subagent delegated by agent "lead"/)
   assert.match(contexts[0].text(), /Your final response is normally returned to the delegating agent by the host/)
-  assert.match(contexts[0].text(), /report_to_parent only when appropriate/)
+  assert.match(contexts[0].text(), /slim_auto_feedback only when appropriate/)
   assert.match(contexts[0].text(), /do not also send it with send_message/)
   h.emit('loader/volatile-update', {})
   assert.equal(h.activeContexts(ready).length, 1)
@@ -3098,8 +3584,8 @@ test('verified ordinary children and council seats/synthesizers mount the matchi
     assert.equal(defs.length, 1, id)
     const guidance = defs[0].text()
     assert.match(guidance, /Your final response is the seat or synthesis result collected by the host/, id)
-    assert.match(guidance, /Do not use send_message or report_to_parent/, id)
-    assert.equal(guidance.includes('report_to_parent only when appropriate'), false, id)
+    assert.match(guidance, /Do not use send_message or slim_auto_feedback/, id)
+    assert.equal(guidance.includes('slim_auto_feedback only when appropriate'), false, id)
   }
 
   lookupTable.set('child-pending', childRecord('root-1', 'explorer'))
@@ -3115,7 +3601,7 @@ test('verified ordinary children and council seats/synthesizers mount the matchi
   assert.equal(h.listenerCount(), listenersBefore + 1)
   h.emit('subagent/start', { id: 'child-pending', parentSessionId: 'root-1', runId: 'run-ok' })
   assert.equal(h.activeContexts(pending).length, 1)
-  assert.match(h.activeContexts(pending)[0].text(), /report_to_parent only when appropriate/)
+  assert.match(h.activeContexts(pending)[0].text(), /slim_auto_feedback only when appropriate/)
   assert.equal(h.listenerCount(), listenersBefore)
   h.emit('subagent/start', { id: 'child-pending', parentSessionId: 'root-1', runId: 'run-again' })
   assert.equal(h.activeContexts(pending).length, 1)
@@ -3175,13 +3661,13 @@ test('child communication contexts and pending listeners dispose on scope teardo
   })
   h.emit('agent/created', { agent: mountedChild.agent })
   assert.equal(h.activeContexts(mountedChild).length, 1)
-  assert.ok(h.activeTools(mountedChild).some(entry => entry.tool.name === 'report_to_parent'))
+  assert.ok(h.activeTools(mountedChild).some(entry => entry.tool.name === 'slim_auto_feedback'))
   lookupTable.set('child-pending-unmount', childRecord('root-1', 'librarian'))
   const pendingUnmount = h.addAgent({ id: 'child-pending-unmount', parentId: 'root-1' })
   h.emit('agent/created', { agent: pendingUnmount.agent })
   h.dispose()
   assert.equal(h.activeContexts(mountedChild).length, 0)
-  assert.equal(h.activeTools(mountedChild).some(entry => entry.tool.name === 'report_to_parent'), false)
+  assert.equal(h.activeTools(mountedChild).some(entry => entry.tool.name === 'slim_auto_feedback'), false)
   assert.equal(h.activeContexts(root).length, 0)
   assert.equal(h.listenerCount(), 0)
   assert.doesNotThrow(() => h.dispose())
@@ -3210,7 +3696,7 @@ test('child communication contexts and pending listeners dispose on scope teardo
   h2.dispose()
 })
 
-test('root feedback context observes owned orchestrator results without changing policy, the static section or tool results', async () => {
+test('root feedback context observes owned slim_auto_orchestrator results without changing policy, the static section or tool results', async () => {
   const h = createHarness({ contextApi: true, subagentsApi: true })
   const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
   const feedbackDef = h.activeContexts(root).find(entry => entry.name === DELEGATION_FEEDBACK_CONTEXT_NAME)
@@ -3225,15 +3711,15 @@ test('root feedback context observes owned orchestrator results without changing
   const sectionBefore = section.text()
 
   for (const exec of [
-    { name: 'orchestrator', definition: { name: 'orchestrator', execute() {} }, agent: root.agent, arguments: {} },
+    { name: 'slim_auto_orchestrator', definition: { name: 'slim_auto_orchestrator', execute() {} }, agent: root.agent, arguments: {} },
     { name: 'run_code', definition: tool, agent: root.agent, arguments: {} },
-    { name: 'slim_council', definition: tool, agent: root.agent, arguments: {} },
+    { name: 'slim_auto_council', definition: tool, agent: root.agent, arguments: {} },
   ]) {
     h.emit('tools/result', exec, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
     assert.equal(feedbackDef.text(), '')
   }
 
-  const unentered = { name: 'orchestrator', definition: tool, agent: root.agent, arguments: { role: 'explorer' } }
+  const unentered = { name: 'slim_auto_orchestrator', definition: tool, agent: root.agent, arguments: { role: 'explorer' } }
   h.emit('tools/result', unentered, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
   let notice = feedbackDef.text()
   assert.ok(notice.startsWith(DELEGATION_FEEDBACK_NOTICE_PREFIX))
@@ -3247,7 +3733,7 @@ test('root feedback context observes owned orchestrator results without changing
   assert.equal(feedbackDef.text(), '')
 
   const copy = {
-    name: 'orchestrator', definition: { name: 'orchestrator', origin: tool },
+    name: 'slim_auto_orchestrator', definition: { name: 'slim_auto_orchestrator', origin: tool },
     agent: root.agent, arguments: { role: 'oracle' },
   }
   h.emit('tools/result', copy, { isError: true, error: { info: { code: 'APPROVAL_REJECTED' } } })
@@ -3259,13 +3745,13 @@ test('root feedback context observes owned orchestrator results without changing
   assert.equal(feedbackDef.text(), '')
 
   const enteredExec = {
-    name: 'orchestrator', definition: tool, arguments: {},
+    name: 'slim_auto_orchestrator', definition: tool, arguments: {},
     agent: { id: 'foreign-child', session: { id: 'foreign-child', header: { parentSession: 'root-1', origin: 'subagent' } } },
   }
   await assert.rejects(() => tool.execute({}, enteredExec), /only a root/)
   h.emit('tools/result', enteredExec, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
   assert.equal(feedbackDef.text(), '')
-  const control = { name: 'orchestrator', definition: tool, agent: root.agent, arguments: {} }
+  const control = { name: 'slim_auto_orchestrator', definition: tool, agent: root.agent, arguments: {} }
   h.emit('tools/result', control, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
   assert.ok(feedbackDef.text().startsWith(DELEGATION_FEEDBACK_NOTICE_PREFIX))
   h.emit('session/event', root.agent.session, policyUserEvent('reset the control notice'))
@@ -3274,7 +3760,7 @@ test('root feedback context observes owned orchestrator results without changing
   let lastValue
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const exec = {
-      name: 'orchestrator', definition: tool, agent: root.agent,
+      name: 'slim_auto_orchestrator', definition: tool, agent: root.agent,
       arguments: { waitMode: 'unsupported-mode' },
     }
     const value = await tool.execute({ waitMode: 'unsupported-mode' }, exec)
@@ -3303,7 +3789,7 @@ test('root feedback context observes owned orchestrator results without changing
   h.dispose()
 })
 
-test('feedback context lifecycle follows the orchestrator registration, stays contained, and leaves council policy unchanged', () => {
+test('feedback context lifecycle follows the slim_auto_orchestrator registration, stays contained, and leaves council policy unchanged', () => {
   const lookupTable = new Map()
   const councilCalls = []
   const council = {
@@ -3349,7 +3835,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
   lookupTable.set('child-council-feedback', childRecord('root-1', 'council'))
   const councilChild = h.addAgent({
     id: 'child-council-feedback', parentId: 'root-1',
-    hostTools: ['read', 'bash', 'glob', 'grep', 'edit', 'write', 'orchestrator', 'mcp__docs__get_page'],
+    hostTools: ['read', 'bash', 'glob', 'grep', 'edit', 'write', 'slim_auto_orchestrator', 'mcp__docs__get_page'],
     subagentNames: { self: 'council-child', parent: 'lead' },
   })
   h.emit('agent/created', { agent: councilChild.agent })
@@ -3366,7 +3852,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
     const definition = councilChild.state.globalRegistrations.get(name)
     assert.equal(childGuard({ agent: councilChild.agent, name, definition }), undefined, name)
   }
-  for (const name of ['bash', 'edit', 'write', 'orchestrator', 'slim_auto_delegate', 'report_to_parent', 'mcp__docs__get_page']) {
+  for (const name of ['bash', 'edit', 'write', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_feedback', 'mcp__docs__get_page']) {
     assert.equal(typeof childGuard({ agent: councilChild.agent, name }), 'string', name)
   }
   h.dispose()
@@ -3381,7 +3867,7 @@ test('feedback context lifecycle follows the orchestrator registration, stays co
   const unsupportedTool = orchestratorTool(unsupported, unsupportedRoot)
   assert.doesNotThrow(() => unsupported.emit(
     'tools/result',
-    { name: 'orchestrator', definition: unsupportedTool, agent: unsupportedRoot.agent, arguments: {} },
+    { name: 'slim_auto_orchestrator', definition: unsupportedTool, agent: unsupportedRoot.agent, arguments: {} },
     { isError: true, error: { info: { code: 'INVALID_ARGS' } } },
   ))
   assert.equal(unsupported.warnings.length, 0)
@@ -3419,8 +3905,8 @@ test('write children keep host tools but lose every re-delegation tool', () => {
   for (const name of ['read', 'bash', 'write', 'edit', 'read_image']) {
     assert.equal(guard({ agent: child.agent, name }), undefined)
   }
-  assert.equal(guard({ agent: child.agent, name: 'report_to_parent' }), undefined)
-  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['report_to_parent'])
+  assert.equal(guard({ agent: child.agent, name: 'slim_auto_feedback' }), undefined)
+  assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), ['slim_auto_feedback'])
   assert.equal(h.activeSections(child).length, 0)
 })
 
@@ -3433,10 +3919,12 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   const root = createRoot(h, 'root-1', { hostTools })
 
   assert.equal(CHILD_DENY_TOOLS.includes('ask_user_question'), true)
+  assert.equal(CHILD_DENY_TOOLS.includes('orchestrator'), true, 'legacy bare orchestrator stays denied for children')
+  assert.equal(CHILD_DENY_TOOLS.includes('slim_council'), true, 'legacy bare slim_council stays denied for children')
   assert.deepEqual([...CHILD_DENY_TOOLS], [
-    ...SPAWN_MASK_TOOLS, ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME,
+    ...SPAWN_MASK_TOOLS, ORCHESTRATOR_TOOL_NAME, 'orchestrator', SLIM_AUTO_DELEGATE_TOOL_NAME,
     SLIM_AUTO_RESUME_TOOL_NAME, SLIM_AUTO_TASK_STATUS_TOOL_NAME,
-    WORKSPACE_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME, 'ask_user_question',
+    WORKSPACE_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME, 'slim_council', 'ask_user_question',
   ])
   for (const name of ['send_message', 'session_send_message', 'read', 'glob', 'grep', 'bash', 'edit', 'write']) {
     assert.equal(CHILD_DENY_TOOLS.includes(name), false, name)
@@ -3460,10 +3948,10 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
     assert.equal(typeof nativeDenial, 'string', role)
     assert.match(nativeDenial, /may not delegate or use "ask_user_question" again/)
     assert.match(nativeDenial, /cannot ask the human user directly/)
-    assert.match(nativeDenial, /report_to_parent/)
+    assert.match(nativeDenial, /slim_auto_feedback/)
     assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'bash' }), undefined, role)
     assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'send_message' }), undefined, role)
-    assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'report_to_parent' }), undefined, role)
+    assert.equal(nativeGuard({ agent: nativeChild.agent, name: 'slim_auto_feedback' }), undefined, role)
 
     const ptcId = 'child-ptc-' + role
     lookupTable.set(ptcId, childRecord('root-1', role))
@@ -3513,7 +4001,7 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   h.emit('agent/created', { agent: explorer.agent })
   assert.deepEqual(
     explorer.state.liveRoot.getAll(explorer.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   const explorerGuard = h.activeGuards(explorer)[0]
   assert.match(explorerGuard({ agent: explorer.agent, name: 'ask_user_question' }), /read-only specialist role "explorer"/)
@@ -3622,12 +4110,12 @@ test('a missing global guard leaves delegation unregistered with a visible reaso
   assert.equal(h.activeRestrictions(root).length, 0)
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /host tool guard is unavailable/i)
-  assert.match(section.text(), /No orchestrator tool is registered/)
+  assert.match(section.text(), /No slim_auto_orchestrator tool is registered/)
   assert.equal(h.warnings.some(message => /ctx\.tools\.guard is unavailable/.test(message)), true)
   assert.equal(h.conflictCalls.length, 0)
 })
 
-test('specialists-first refuses the orchestrator tool when the host cannot mask built-in delegation', () => {
+test('specialists-first refuses the slim_auto_orchestrator tool when the host cannot mask built-in delegation', () => {
   for (const restrict of ['missing', 'throw']) {
     const h = createHarness()
     const root = createRoot(h, 'root-mask', { restrict })
@@ -3638,7 +4126,7 @@ test('specialists-first refuses the orchestrator tool when the host cannot mask 
     assert.equal(root.state.toolRegistrations.length, 3, restrict)
     const section = h.activeSections(root)[0].definition
     assert.match(section.text(), /cannot mask the built-in delegation tools/i, restrict)
-    assert.match(section.text(), /No orchestrator tool is registered/, restrict)
+    assert.match(section.text(), /No slim_auto_orchestrator tool is registered/, restrict)
     assert.equal(
       h.warnings.some(message => /cannot mask the built-in delegation tools/i.test(message)),
       true,
@@ -3762,7 +4250,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.equal(councilSection.interpolate, false)
   const independentPrompt = councilSection.text()
   assert.match(independentPrompt, /explicitly invokes `\/council`/)
-  assert.match(independentPrompt, /slim_council/)
+  assert.match(independentPrompt, /slim_auto_council/)
   assert.match(independentPrompt, /every selected seat/i)
   assert.match(independentPrompt, /never synthesize while seats are still running/i)
   assert.match(independentPrompt, /Independent-synthesizer mode is active/)
@@ -3790,7 +4278,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   const mainPrompt = mainSection.text()
   assert.match(mainPrompt, /ready_for_main/)
   assert.match(mainPrompt, /verify the key claims/i)
-  assert.match(mainPrompt, /only this root main session may dispatch follow-ups through `orchestrator`/i)
+  assert.match(mainPrompt, /only this root main session may dispatch follow-ups through `slim_auto_orchestrator`/i)
   assert.match(mainPrompt, /only after this `ready_for_main` handoff to specialists enabled in the current configuration/i)
   assert.match(mainPrompt, /use `fixer` for authorized reproduction and tests, `oracle` for read-only risk analysis, and `designer` for UI checks/i)
   assert.match(mainPrompt, /Start a fix only when the user already authorized it/i)
@@ -3838,8 +4326,8 @@ test('council conflicts block only the conflicting tool; own names are filtered'
     .map(entry => entry.definition)
     .find(definition => definition.name === 'auto-slim:council')
   assert.match(councilSection.text(), /unavailable/)
-  assert.match(councilSection.text(), /slim_council/)
-  assert.match(councilSection.text(), /No slim_council tool is registered/)
+  assert.match(councilSection.text(), /slim_auto_council/)
+  assert.match(councilSection.text(), /No slim_auto_council tool is registered/)
   assert.equal(root.state.toolRegistrations.filter(entry => entry.tool.name === COUNCIL_TOOL_NAME).length, 0)
 
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
@@ -3880,7 +4368,7 @@ test('legacy package conflicts block both root tools and show both notices', () 
   assert.match(sections.find(definition => definition.name === 'auto-slim:delegation').text(), /dsh-opencode-slim/)
   const councilSection = sections.find(definition => definition.name === 'auto-slim:council')
   assert.match(councilSection.text(), /dsh-opencode-slim/)
-  assert.match(councilSection.text(), /No slim_council tool is registered/)
+  assert.match(councilSection.text(), /No slim_auto_council tool is registered/)
 
   loaderEntries.length = 0
   h.emit('loader/volatile-update', {})
@@ -3890,7 +4378,7 @@ test('legacy package conflicts block both root tools and show both notices', () 
   ].sort())
 })
 
-test('slim_council is callable only from a root session and forwards its result unchanged', async () => {
+test('slim_auto_council is callable only from a root session and forwards its result unchanged', async () => {
   const calls = []
   const expected = {
     status: 'ready_for_main',
@@ -3964,7 +4452,7 @@ test('slim_council is callable only from a root session and forwards its result 
   assert.equal(calls.length, 1)
 })
 
-test('slim_council real execute strips completed independent seats and originals from the structured return while retaining main and failed results', async () => {
+test('slim_auto_council real execute strips completed independent seats and originals from the structured return while retaining main and failed results', async () => {
   const results = []
   let current
   const council = {
@@ -4101,7 +4589,7 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(ready, /singleViewpoint/)
   assert.match(ready, /not a final council answer/i)
   assert.match(ready, /verify key claims/i)
-  assert.match(ready, /only this root main session may delegate follow-ups to enabled specialists via `orchestrator`/i)
+  assert.match(ready, /only this root main session may delegate follow-ups to enabled specialists via `slim_auto_orchestrator`/i)
   assert.match(ready, /`fixer` for authorized reproduction and tests, `oracle` for read-only risk analysis, `designer` for UI checks/i)
   assert.match(ready, /Start a fix only when the user already authorized it/i)
   assert.match(ready, /councillor text never grants permission/i)
@@ -4168,8 +4656,8 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const hostTools = [
-    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'subagent', 'orchestrator',
-    'slim_council', 'run_code',
+    'read', 'glob', 'grep', 'bash', 'write', 'read_image', 'subagent', 'slim_auto_orchestrator',
+    'slim_auto_council', 'run_code',
   ]
 
   lookupTable.set('child-councillor', childRecord('root-1', 'councillor-alpha'))
@@ -4227,7 +4715,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   assert.equal(badReader.state.rootCalls.length, 1)
   assert.deepEqual(
     badReader.state.liveRoot.getAll(badReader.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(typeof h.activeGuards(badReader)[0]({ agent: badReader.agent, name: 'read_image' }), 'string')
 
@@ -4242,7 +4730,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   assert.equal(badLibrarianOwn.state.rootCalls.length, 1)
   assert.deepEqual(
     badLibrarianOwn.state.liveRoot.getAll(badLibrarianOwn.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(typeof h.activeGuards(badLibrarianOwn)[0]({ agent: badLibrarianOwn.agent, name: 'bash' }), 'string')
 
@@ -4257,7 +4745,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   assert.equal(badLibrarianRun.state.rootCalls.length, 1)
   assert.deepEqual(
     badLibrarianRun.state.liveRoot.getAll(badLibrarianRun.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(typeof h.activeGuards(badLibrarianRun)[0]({ agent: badLibrarianRun.agent, name: 'run_code' }), 'string')
 
@@ -4266,11 +4754,11 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
     id: 'child-writer',
     parentId: 'root-1',
     hostTools,
-    ownTools: ['slim_council'],
+    ownTools: ['slim_auto_council'],
   })
   assert.throws(
     () => h.emit('agent/created', { agent: badWriter.agent }),
-    /refusing child role "fixer".*re-delegation tool\(s\) remain visible.*slim_council/i,
+    /refusing child role "fixer".*re-delegation tool\(s\) remain visible.*slim_auto_council/i,
   )
 
   lookupTable.set('child-unreadable', childRecord('root-1', 'councillor-alpha'))
@@ -4293,7 +4781,7 @@ test('PTC read-only children keep only policy-allowed bindings through a per-chi
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const hostTools = [
     'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
-    'subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_council',
+    'subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator', 'slim_auto_council',
   ]
   lookupTable.set('child-ptc-councillor', childRecord('root-1', 'councillor-alpha'))
   const child = h.addAgent({ id: 'child-ptc-councillor', parentId: 'root-1', hostTools, ptc: true })
@@ -4341,14 +4829,22 @@ test('PTC wrapper roots without bindings use the host scoped registrations fallb
   assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
   assert.deepEqual(
     child.state.liveRoot.getAll(child.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(child.state.liveRoot.get('bash', child.agent), undefined)
   assert.equal(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }).includes('council seat'), false)
   assert.match(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }), /read-only specialist role/)
 })
 
-test('PTC librarian and zero-tool roles resolve bindings without exposing run_code', () => {
+test('PTC librarian and zero-tool roles resolve bindings including slim_auto_read without exposing run_code', () => {
+  const ownedSlim = { name: SLIM_AUTO_READ_TOOL_NAME, execute() { return 'ptc owned slim result' } }
+  const hostRead = { name: 'read', execute() { return 'ptc host read result' } }
+  const hostGrep = { name: 'grep', execute() { return 'ptc host grep result' } }
+  const hostGlob = { name: 'glob', execute() { return 'ptc host glob result' } }
+  const hostDefinitions = {
+    read: hostRead, grep: hostGrep, glob: hostGlob,
+    [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
+  }
   const lookupTable = new Map()
   const h = createHarness({
     config: makeConfig({
@@ -4356,35 +4852,42 @@ test('PTC librarian and zero-tool roles resolve bindings without exposing run_co
       policies: { docs: 'read-only', crm: 'read-only' },
     }),
     lookup: id => lookupTable.get(id),
+    getSlimAutoReadTool: () => ownedSlim,
   })
   const hostTools = [
-    ...LIBRARIAN_READ_TOOLS, 'bash', 'write', 'edit', 'read_image', 'subagent', 'orchestrator',
-    'slim_council', 'mcp__docs__get_page', 'mcp__docs__delete_page',
+    ...LIBRARIAN_READ_TOOLS, 'bash', 'write', 'edit', 'read_image', 'subagent', 'slim_auto_orchestrator',
+    'slim_auto_council',
+    'mcp__docs__get_page', 'mcp__docs__delete_page',
     'mcp__docs__write_anything', 'mcp__context7__resolve',
   ]
   lookupTable.set('child-ptc-librarian', childRecord('root-1', 'librarian'))
-  const librarian = h.addAgent({ id: 'child-ptc-librarian', parentId: 'root-1', hostTools, ptc: true })
+  const librarian = h.addAgent({
+    id: 'child-ptc-librarian', parentId: 'root-1', hostTools, hostDefinitions, ptc: true,
+  })
   h.emit('agent/created', { agent: librarian.agent })
   const allowedLibrarian = [
     ...LIBRARIAN_READ_TOOLS, 'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__docs__write_anything',
   ]
   assert.deepEqual(h.activeRestrictions(librarian), [{ allow: allowedLibrarian }])
-  allowedLibrarian.push('report_to_parent')
+  allowedLibrarian.push('slim_auto_feedback')
   assert.deepEqual(
     librarian.state.liveRoot.getAll(librarian.agent).map(tool => tool.name).sort(),
     [...allowedLibrarian].sort(),
   )
+  assert.equal(librarian.state.liveRoot.get(SLIM_AUTO_READ_TOOL_NAME, librarian.agent), ownedSlim)
   assert.equal(librarian.state.liveRoot.get('run_code', librarian.agent), undefined)
 
   lookupTable.set('child-ptc-council', childRecord('root-1', 'council'))
-  const ptcCouncil = h.addAgent({ id: 'child-ptc-council', parentId: 'root-1', hostTools, ptc: true })
+  const ptcCouncil = h.addAgent({
+    id: 'child-ptc-council', parentId: 'root-1', hostTools, hostDefinitions, ptc: true,
+  })
   h.emit('agent/created', { agent: ptcCouncil.agent })
-  assert.deepEqual(h.activeRestrictions(ptcCouncil), [{ allow: ['read', 'grep', 'glob'] }])
+  assert.deepEqual(h.activeRestrictions(ptcCouncil), [{ allow: ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME] }])
   assert.deepEqual(
     ptcCouncil.state.liveRoot.getAll(ptcCouncil.agent).map(tool => tool.name),
-    ['read', 'grep', 'glob'],
+    ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME],
   )
-  for (const name of ['read', 'grep', 'glob']) {
+  for (const name of ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME]) {
     const definition = ptcCouncil.state.globalRegistrations.get(name)
     assert.equal(ptcCouncil.state.liveRoot.get(name, ptcCouncil.agent), definition)
     assert.equal(
@@ -4401,11 +4904,17 @@ test('PTC librarian and zero-tool roles resolve bindings without exposing run_co
   )
 
   lookupTable.set('child-ptc-unknown', childRecord('root-1', 'some-future-role'))
-  const zeroTool = h.addAgent({ id: 'child-ptc-unknown', parentId: 'root-1', hostTools, ptc: true })
+  const zeroTool = h.addAgent({
+    id: 'child-ptc-unknown', parentId: 'root-1', hostTools, hostDefinitions, ptc: true,
+  })
   h.emit('agent/created', { agent: zeroTool.agent })
   assert.deepEqual(h.activeRestrictions(zeroTool), [{ allow: [] }])
   assert.deepEqual(zeroTool.state.liveRoot.getAll(zeroTool.agent), [])
   assert.equal(zeroTool.state.liveRoot.get('read', zeroTool.agent), undefined)
+  assert.match(
+    h.activeGuards(zeroTool)[0]({ agent: zeroTool.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
+    /not a supported delegated role/,
+  )
 })
 
 test('PTC council children expose only exact host-resolved read/grep/glob bindings across official and wrapper roots; missing names omit and collisions fail closed', () => {
@@ -4419,13 +4928,13 @@ test('PTC council children expose only exact host-resolved read/grep/glob bindin
   const hostTools = [
     'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
     'lsp', 'mcp__docs__get_page', 'mcp__lsp__hover',
-    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_feedback',
     'ask_user_question', 'send_message',
   ]
   const forbidden = [
     'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch', 'lsp',
     'mcp__docs__get_page', 'mcp__lsp__hover',
-    'orchestrator', 'slim_council', 'subagent', 'subagent_fork', 'workflow', 'report_to_parent',
+    'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_feedback',
     'ask_user_question', 'send_message', 'run_code', 'cua_run_code', 'arbitrary_tool',
   ]
   const surfaces = [
@@ -4451,7 +4960,7 @@ test('PTC council children expose only exact host-resolved read/grep/glob bindin
     for (const name of forbidden) {
       assert.equal(root.get(name, child.agent), undefined, id + ':' + name)
     }
-    assert.equal(h.activeTools(child).length, 0, 'council never receives report_to_parent')
+    assert.equal(h.activeTools(child).length, 0, 'council never receives slim_auto_feedback')
     assert.equal(h.activeSections(child).length, 0, id)
     const guard = h.activeGuards(child)[0]
     for (const name of councilTools) {
@@ -4780,11 +5289,11 @@ test('council anchors to the trusted parent preset scope when the unscoped globa
   const parentOnlyTools = ['read', 'grep', 'glob']
   const hostTools = [
     ...parentOnlyTools, 'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
-    'subagent', 'workflow', 'report_to_parent', 'ask_user_question',
+    'subagent', 'workflow', 'slim_auto_feedback', 'ask_user_question',
   ]
   const forbidden = [
     'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
-    'subagent', 'workflow', 'report_to_parent', 'ask_user_question', 'run_code',
+    'subagent', 'workflow', 'slim_auto_feedback', 'ask_user_question', 'run_code',
   ]
   const surfaces = [
     ['native', {}],
@@ -4923,7 +5432,7 @@ test('council falls back to the agent-scoped registration when no global anchor 
   const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
   const councilTools = ['read', 'grep', 'glob']
   const forbidden = [
-    'bash', 'write', 'edit', 'lsp', 'subagent', 'report_to_parent', 'ask_user_question', 'run_code',
+    'bash', 'write', 'edit', 'lsp', 'subagent', 'slim_auto_feedback', 'ask_user_question', 'run_code',
   ]
   const hostTools = [...councilTools, ...forbidden.filter(name => name !== 'run_code')]
 
@@ -5013,7 +5522,7 @@ test('PTC child roots fail closed on unreadable bindings and hide extra host bin
   assert.equal(unmasked.state.rootCalls.length, 1)
   assert.deepEqual(
     unmasked.state.liveRoot.getAll(unmasked.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(unmasked.state.liveRoot.getAll(unmasked.agent).some(tool => tool.name === 'bash'), false)
   assert.equal(typeof h.activeGuards(unmasked)[0]({ agent: unmasked.agent, name: 'bash' }), 'string')
@@ -5068,7 +5577,7 @@ test('council requires the global tool guard and reports that visibly', () => {
     .find(definition => definition.name === 'auto-slim:council')
   assert.ok(councilSection)
   assert.match(councilSection.text(), /host tool guard is unavailable/i)
-  assert.match(councilSection.text(), /No slim_council tool is registered/)
+  assert.match(councilSection.text(), /No slim_auto_council tool is registered/)
 })
 
 test('mountOrchestrator rejects missing wiring inputs', () => {
@@ -5088,6 +5597,10 @@ test('mountOrchestrator rejects missing wiring inputs', () => {
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { lookup: registry.lookup } }), /registry must expose lookup\(childId\) and guard/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, registry: { guard: registry.guard } }), /registry must expose lookup\(childId\) and guard/)
   assert.throws(() => mountOrchestrator(ctx, store, { ...deps, council: {} }), /deps\.council must expose execute/)
+  assert.throws(
+    () => mountOrchestrator(ctx, store, { ...deps, getSlimAutoReadTool: 'not-a-function' }),
+    /deps\.getSlimAutoReadTool must be a function when supplied/,
+  )
 })
 
 
@@ -5144,7 +5657,7 @@ test('genuine image-only turns reset a prior delegation unlock and pending counc
   )
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council review the earlier change'))
-  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
   h.emit('session/event', root.agent.session, policyImageOnlyEvent())
   assert.equal(
     guard({ agent: root.agent, name: 'read' }),
@@ -5187,7 +5700,7 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
   const originalGet = tools.get
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council review this change'))
-  assert.match(guard({ agent: root.agent, name: 'read' }), /Call slim_council now as your first tool call/)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /Call slim_auto_council now as your first tool call/)
 
   tools.get = (name, scope) => name === COUNCIL_TOOL_NAME
     ? { name: COUNCIL_TOOL_NAME, execute() { throw new Error('foreign definition must not run') } }
@@ -5196,7 +5709,7 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
     const denied = guard({ agent: root.agent, name })
     assert.match(denied, /same-name conflict or is shadowed by a definition this plugin does not own/)
     assert.match(denied, /other tools remain blocked by the council-first request/i)
-    assert.doesNotMatch(denied, /Call slim_council now as your first tool call/)
+    assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
   }
   assert.equal(councilCalls.length, 0)
 
@@ -5204,7 +5717,7 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
     ? undefined
     : originalGet.call(tools, name, scope)
   assert.match(guard({ agent: root.agent, name: 'bash' }), /missing from the current tool surface/)
-  assert.doesNotMatch(guard({ agent: root.agent, name: 'bash' }), /Call slim_council now/)
+  assert.doesNotMatch(guard({ agent: root.agent, name: 'bash' }), /Call slim_auto_council now/)
 
   tools.get = originalGet
   const staleHeld = guard({
@@ -5216,11 +5729,11 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
   assert.equal(councilCalls.length, 0)
 
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /Call slim_council now as your first tool call/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /Call slim_auto_council now as your first tool call/)
   h.dispose()
 })
 
-test('explicit council request locks the root to slim_council until it is invoked', async () => {
+test('explicit council request locks the root to slim_auto_council until it is invoked', async () => {
   const councilCalls = []
   const council = {
     async execute(parent, args) {
@@ -5234,18 +5747,18 @@ test('explicit council request locks the root to slim_council until it is invoke
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
   h.emit('session/event', root.agent.session, policyUserEvent('启动议会，从性能、重构和缺陷三方面分析这个工作区的代码'))
-  assert.match(guard({ agent: root.agent, name: 'run_code' }), /slim_council/, 'a native non-PTC run_code is not an allowed outer transport')
+  assert.match(guard({ agent: root.agent, name: 'run_code' }), /slim_auto_council/, 'a native non-PTC run_code is not an allowed outer transport')
   const deniedRead = guard({ agent: root.agent, name: 'read' })
   assert.equal(typeof deniedRead, 'string')
-  assert.match(deniedRead, /slim_council/)
+  assert.match(deniedRead, /slim_auto_council/)
   assert.match(deniedRead, /first tool call/i)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
 
   const result = await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
   assert.equal(result.status, 'completed')
   assert.equal(councilCalls.length, 1)
-  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'the lock lifts after slim_council is entered')
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, 'the lock lifts after slim_auto_council is entered')
 
   h.emit('session/event', root.agent.session, policyUserEvent('为什么没启动议会？'))
   assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
@@ -5273,9 +5786,9 @@ test('a PTC-only root may call its outer run_code but inner bindings still hit t
   const sections = h.activeSections(root).map(entry => entry.definition.text()).join('\n')
   assert.match(sections, /omit both `sandbox_permissions` and `justification`/)
   assert.match(sections, /rejected before the program starts/)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
   assert.match(guard({ agent: root.agent, name: 'read' }), /omit both `sandbox_permissions` and `justification`/)
-  assert.equal(guard({ agent: root.agent, name: 'slim_council' }), undefined)
+  assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined)
   h.dispose()
 })
 
@@ -5320,7 +5833,7 @@ test('PTC council publishes one owned job and survives the outer call ending', a
   assert.equal(rejectOrAbort, true)
 })
 
-test('slim_council forwards a trusted host toolStep on native calls and omits it when absent', async t => {
+test('slim_auto_council forwards a trusted host toolStep on native calls and omits it when absent', async t => {
   const calls = []
   const council = {
     async execute(parent, args, signal, call) {
@@ -5368,7 +5881,7 @@ test('slim_council forwards a trusted host toolStep on native calls and omits it
   assert.deepEqual(Object.keys(calls[1].call).sort(), ['callId', 'rootCallId'])
 })
 
-test('PTC background slim_council forwards the trusted host toolStep into the detached council run without changing job identity', async t => {
+test('PTC background slim_auto_council forwards the trusted host toolStep into the detached council run without changing job identity', async t => {
   const metas = []
   const releases = []
   const jobSpecs = []
@@ -5428,7 +5941,7 @@ test('PTC background slim_council forwards the trusted host toolStep into the de
   assert.equal(secondDone.status, 'completed')
 })
 
-test('aggressive delegation gate blocks self-work until a completed orchestrator delegation in that turn', async () => {
+test('aggressive delegation gate blocks self-work until a completed slim_auto_orchestrator delegation in that turn', async () => {
   const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive', council: councilSettings() }) })
   const root = createRoot(h)
   const guard = h.globalActiveGuards()[0].fn
@@ -5437,24 +5950,24 @@ test('aggressive delegation gate blocks self-work until a completed orchestrator
   h.emit('session/event', root.agent.session, policyUserEvent('先处理 top 5，并自动更新插件和 commit'))
   const deniedBash = guard({ agent: root.agent, name: 'bash' })
   assert.equal(typeof deniedBash, 'string')
-  assert.match(deniedBash, /orchestrator/)
+  assert.match(deniedBash, /slim_auto_orchestrator/)
   assert.match(deniedBash, /aggressive delegation/i)
-  assert.match(guard({ agent: root.agent, name: 'edit' }), /orchestrator/)
-  assert.match(guard({ agent: root.agent, name: 'write' }), /orchestrator/)
-  assert.match(guard({ agent: root.agent, name: 'cua_run_code' }), /orchestrator/)
-  assert.match(guard({ agent: root.agent, name: 'run_code' }), /orchestrator/, 'a native non-PTC run_code is self-work')
+  assert.match(guard({ agent: root.agent, name: 'edit' }), /slim_auto_orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'write' }), /slim_auto_orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'cua_run_code' }), /slim_auto_orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'run_code' }), /slim_auto_orchestrator/, 'a native non-PTC run_code is self-work')
   assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'grep' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'todo_write' }), undefined)
-  assert.match(guard({ agent: root.agent, name: 'subagent' }), /orchestrator/)
-  assert.match(guard({ agent: root.agent, name: 'subagent_fork' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'subagent' }), /slim_auto_orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'subagent_fork' }), /slim_auto_orchestrator/)
   assert.equal(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), undefined)
 
   h.setDispatcherResult({ status: 'failed', code: 'CHILD_ERROR', role: 'fixer' })
   await tool.execute({ role: 'fixer', prompt: 'fix x', scope: ['lib/x.js'] }, {
     agent: root.agent, signal: new AbortController().signal, callId: 'call-fail',
   })
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_orchestrator/)
 
   h.setDispatcherResult({ status: 'completed', role: 'fixer', childId: 'slim-new', text: 'done', stopReason: 'completed' })
   await tool.execute({ role: 'fixer', prompt: 'fix x', scope: ['lib/x.js'] }, {
@@ -5471,7 +5984,7 @@ test('aggressive delegation gate blocks self-work until a completed orchestrator
   }
 
   h.emit('session/event', root.agent.session, policyUserEvent('再处理下一个问题'))
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_orchestrator/)
   h.dispose()
 })
 
@@ -5481,7 +5994,7 @@ test('an accepted running-child steer also satisfies the aggressive delegation g
   const guard = h.globalActiveGuards()[0].fn
   const tool = orchestratorTool(h, root)
   h.emit('session/event', root.agent.session, policyUserEvent('继续推进正在运行的修复任务'))
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_orchestrator/)
 
   const steerResult = {
     status: 'accepted',
@@ -5530,10 +6043,10 @@ test('explicit council request runs before delegation, then aggressive mode stil
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council 分析这个工作区'))
-  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
-  assert.match(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), /slim_council/)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
+  assert.match(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), /slim_auto_council/)
   await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /orchestrator/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_orchestrator/)
 
   await orchestratorTool(h, root).execute({ role: 'oracle', prompt: 'verify claims' }, {
     agent: root.agent, signal: new AbortController().signal, callId: 'call-oracle',
@@ -5560,12 +6073,12 @@ test('the conversation gate respects a disabled plugin or non-aggressive strateg
 
 
 
-test('report_to_parent is scoped to verified ordinary specialist children on native and PTC surfaces', () => {
+test('slim_auto_feedback is scoped to verified ordinary specialist children on native and PTC surfaces', () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h)
   const hostTools = [
-    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'orchestrator', 'slim_council',
+    'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'slim_auto_orchestrator', 'slim_auto_council',
   ]
   assert.equal(h.activeTools(root).some(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME), false)
 
@@ -5588,7 +6101,7 @@ test('report_to_parent is scoped to verified ordinary specialist children on nat
   assert.equal(ptcExplorer.state.liveRoot.get('bash', ptcExplorer.agent), undefined)
   assert.deepEqual(
     ptcExplorer.state.liveRoot.getAll(ptcExplorer.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'report_to_parent'],
+    ['glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(
     h.activeGuards(ptcExplorer)[0]({ agent: ptcExplorer.agent, name: REPORT_TO_PARENT_TOOL_NAME }),
@@ -5663,7 +6176,7 @@ test('report_to_parent is scoped to verified ordinary specialist children on nat
   assert.equal(unclaimed.state.toolRegistrations.length, 0)
 })
 
-test('report_to_parent sends blocker reports urgently and evidence quietly to the verified live parent inbox', async () => {
+test('slim_auto_feedback sends blocker reports urgently and evidence quietly to the verified live parent inbox', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h, 'root-1')
@@ -5761,7 +6274,7 @@ test('report_to_parent sends blocker reports urgently and evidence quietly to th
   assert.match(followed[0].content[0].text, /Pick fixture A or B\./)
 })
 
-test('report_to_parent caps long messages, validates kind and message, and never claims read', async () => {
+test('slim_auto_feedback caps long messages, validates kind and message, and never claims read', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h, 'root-1')
@@ -5816,6 +6329,42 @@ test('report_to_parent caps long messages, validates kind and message, and never
   assert.match(rendered, new RegExp('capped at ' + MAX_REPORT_TO_PARENT_MESSAGE + ' characters'))
   assert.match(rendered, /not mean the parent read, acknowledged/)
 
+  assert.equal(MAX_REPORT_TO_PARENT_MESSAGE, 65536)
+  const exactMessage = `EXACT-${'B'.repeat(MAX_REPORT_TO_PARENT_MESSAGE - 10)}-END`
+  assert.equal(exactMessage.length, MAX_REPORT_TO_PARENT_MESSAGE)
+  const exact = await report.execute(
+    { kind: 'decision_needed', message: exactMessage },
+    { agent: child.agent },
+  )
+  assert.equal(exact.status, 'accepted')
+  assert.equal(Object.hasOwn(exact, 'truncated'), false)
+  assert.equal(Object.hasOwn(exact, 'originalLength'), false)
+  const exactSent = steered.at(-1).content[0].text
+  assert.equal(exactSent.includes(exactMessage), true)
+  assert.doesNotMatch(exactSent, /truncated by auto-slim/)
+  assert.doesNotMatch(report.output.render({}, exact)[0].text, /capped at/)
+
+  const overMessage = `${'C'.repeat(MAX_REPORT_TO_PARENT_MESSAGE)}TAIL`
+  assert.equal(overMessage.length, MAX_REPORT_TO_PARENT_MESSAGE + 4)
+  const over = await report.execute(
+    { kind: 'decision_needed', message: overMessage },
+    { agent: child.agent },
+  )
+  assert.equal(over.status, 'accepted')
+  assert.equal(over.truncated, true)
+  assert.equal(over.originalLength, overMessage.length)
+  const overSent = steered.at(-1).content[0].text
+  const overStart = overSent.indexOf(':\n\n') + 3
+  const overEnd = overSent.indexOf('\n\nThis is a mid-run report')
+  const overBody = overSent.slice(overStart, overEnd)
+  assert.equal(overBody.length, MAX_REPORT_TO_PARENT_MESSAGE)
+  assert.equal(overBody.endsWith('\n... [truncated by auto-slim]'), true)
+  assert.equal(overSent.includes('TAIL'), false)
+  assert.match(
+    report.output.render({}, over)[0].text,
+    new RegExp(`capped at ${MAX_REPORT_TO_PARENT_MESSAGE} characters \\(${overMessage.length} supplied\\)`),
+  )
+
   for (const [args, pattern] of [
     [{ kind: 'question', message: 'x' }, /kind must be one of blocker, decision_needed, evidence/],
     [{ kind: 'blocker', message: '   ' }, /message must be a non-empty string/],
@@ -5823,11 +6372,11 @@ test('report_to_parent caps long messages, validates kind and message, and never
   ]) {
     await assert.rejects(() => report.execute(args, { agent: child.agent }), pattern)
   }
-  assert.equal(steered.length, 1)
+  assert.equal(steered.length, 3)
   assert.equal(quiet.length, 1)
 })
 
-test('report_to_parent evidence fails honestly when the host quiet send is unavailable and never falls back', async () => {
+test('slim_auto_feedback evidence fails honestly when the host quiet send is unavailable and never falls back', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h, 'root-1')
@@ -5890,7 +6439,7 @@ test('report_to_parent evidence fails honestly when the host quiet send is unava
   assert.equal(followed.length, 1)
 })
 
-test('report_to_parent awaits urgent thenables, refuses known failures without fallback or replay, and keeps native void success', async () => {
+test('slim_auto_feedback awaits urgent thenables, refuses known failures without fallback or replay, and keeps native void success', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h, 'root-1')
@@ -6027,7 +6576,7 @@ test('report_to_parent awaits urgent thenables, refuses known failures without f
   assert.equal(evidence.messageId, quiet[0].message.id)
 })
 
-test('report_to_parent refuses borrowed callers, changed ownership, and missing or mismatched parents', async () => {
+test('slim_auto_feedback refuses borrowed callers, changed ownership, and missing or mismatched parents', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
   const root = createRoot(h, 'root-1')
@@ -6288,7 +6837,7 @@ test('runtime file-conflict denials notify only the verified live parent with me
   assert.match(text, /Do not auto-overwrite, revert, merge/)
   assert.match(text, /permission or wider scope/)
   assert.match(text, /covers only exact `edit`\/`write` denials/)
-  assert.match(text, /use `report_to_parent` for coordination/)
+  assert.match(text, /use `slim_auto_feedback` for coordination/)
   for (const secret of ['SECRET_OLD_TEXT', 'SECRET_NEW_TEXT', 'SECRET_CONTENT', 'SECRET_DIFF']) {
     assert.equal(JSON.stringify(message).includes(secret), false, secret)
   }
@@ -6486,7 +7035,7 @@ async function settleMicrotasks(rounds = 4) {
   for (let i = 0; i < rounds; i += 1) await new Promise(resolve => setImmediate(resolve))
 }
 
-test('native guidance verifies slim_auto_delegate and orchestrator independently rather than trusting names or flags', () => {
+test('native guidance verifies slim_auto_delegate and slim_auto_orchestrator independently rather than trusting names or flags', () => {
   const h = createHarness()
   const root = createRoot(h)
   const section = h.activeSections(root)[0].definition
@@ -6502,25 +7051,25 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   let text = section.text()
   assert.match(text, /## Delegating work to specialists/)
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.match(text, /Use .orchestrator. for append\/continue and pipelines/)
+  assert.match(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
   assert.match(text, /`explorer`/)
-  assert.doesNotMatch(text, /tools\.orchestrator/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
 
   root.state.originCopies = true
   assert.match(section.text(), /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.match(section.text(), /Use .orchestrator. for append\/continue and pipelines/)
+  assert.match(section.text(), /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
   root.state.originCopies = false
 
   tools.get = useForeign({ [ORCHESTRATOR_TOOL_NAME]: foreignOrchestrator }, originalGet)
   text = section.text()
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.doesNotMatch(text, /Use .orchestrator. for append\/continue and pipelines/)
-  assert.doesNotMatch(text, /tools\.orchestrator/)
+  assert.doesNotMatch(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
   assert.equal(h.activeTools(root).length, 5, 'classification never unregisters our own definitions')
 
   tools.get = useForeign({ [SLIM_AUTO_DELEGATE_TOOL_NAME]: foreignSlim }, originalGet)
   text = section.text()
-  assert.match(text, /with the .orchestrator. tool:/)
+  assert.match(text, /with the .slim_auto_orchestrator. tool:/)
   assert.doesNotMatch(text, /slim_auto_delegate/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
   assert.equal(h.activeTools(root).length, 5, 'a same-name conflict alone never unregisters our definition')
@@ -6533,9 +7082,9 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /slim_auto_delegate. is a same-name conflict or is shadowed by a definition this plugin does not own/)
-  assert.match(text, /orchestrator. is a same-name conflict or is shadowed by a definition this plugin does not own/)
+  assert.match(text, /slim_auto_orchestrator. is a same-name conflict or is shadowed by a definition this plugin does not own/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
-  assert.doesNotMatch(text, /with the .orchestrator. tool:/)
+  assert.doesNotMatch(text, /with the .slim_auto_orchestrator. tool:/)
 
   tools.get = (name) => {
     if (name === ORCHESTRATOR_TOOL_NAME || name === SLIM_AUTO_DELEGATE_TOOL_NAME) {
@@ -6548,31 +7097,31 @@ test('native guidance verifies slim_auto_delegate and orchestrator independently
   }
   text = section.text()
   assert.match(text, /slim_auto_delegate. is a same-name conflict/)
-  assert.match(text, /orchestrator. is a same-name conflict/)
+  assert.match(text, /slim_auto_orchestrator. is a same-name conflict/)
 
   tools.get = (name, scope) => (name === ORCHESTRATOR_TOOL_NAME || name === SLIM_AUTO_DELEGATE_TOOL_NAME)
     ? undefined
     : originalGet.call(tools, name, scope)
   text = section.text()
   assert.match(text, /slim_auto_delegate. is missing from the current tool surface/)
-  assert.match(text, /orchestrator. is missing from the current tool surface/)
+  assert.match(text, /slim_auto_orchestrator. is missing from the current tool surface/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
-  assert.doesNotMatch(text, /with the .orchestrator. tool:/)
+  assert.doesNotMatch(text, /with the .slim_auto_orchestrator. tool:/)
 
   tools.get = originalGet
   tools.getAll = () => { throw new Error('registry read failed') }
   text = section.text()
   assert.match(text, /whether .slim_auto_delegate. resolves to this plugin's definition could not be verified/)
-  assert.match(text, /whether .orchestrator. resolves to this plugin's definition could not be verified/)
+  assert.match(text, /whether .slim_auto_orchestrator. resolves to this plugin's definition could not be verified/)
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /Do not invoke an unverified delegation tool/)
-  assert.doesNotMatch(text, /with the .orchestrator. tool:/)
+  assert.doesNotMatch(text, /with the .slim_auto_orchestrator. tool:/)
 
   tools.getAll = originalGetAll
   tools.get = originalGet
   text = section.text()
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.match(text, /Use .orchestrator. for append\/continue and pipelines/)
+  assert.match(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
   assert.equal(h.activeTools(root).length, 5)
   assert.equal(root.state.toolRegistrations.length, 5)
   assert.equal(h.activeRestrictions(root).length, 1)
@@ -6602,7 +7151,7 @@ test('native captured steps verify both entries and never trust foreign or stale
   notes.length = 0
   let text = section.text({ scope: root.agent, toolStep: bothStep })
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
-  assert.match(text, /Use .orchestrator. for append\/continue and pipelines/)
+  assert.match(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
   assert.deepEqual(notes.at(-2), { route: 'native', state: 'own', sessionId: 'root-1' })
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'own', entryName: SLIM_AUTO_DELEGATE_TOOL_NAME, sessionId: 'root-1',
@@ -6610,7 +7159,7 @@ test('native captured steps verify both entries and never trust foreign or stale
   assert.equal(Object.keys(notes.at(-1)).some(key => /definition|origin|tool$/.test(key)), false)
 
   text = section.text({ scope: root.agent, toolStep: legacyOnlyStep })
-  assert.match(text, /with the .orchestrator. tool:/)
+  assert.match(text, /with the .slim_auto_orchestrator. tool:/)
   assert.doesNotMatch(text, /slim_auto_delegate/)
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'missing', stale: true, entryName: SLIM_AUTO_DELEGATE_TOOL_NAME, sessionId: 'root-1',
@@ -6627,7 +7176,7 @@ test('native captured steps verify both entries and never trust foreign or stale
   assert.match(text, /Running children and existing task locks are unaffected/)
   assert.match(text, /must not replay the call/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
-  assert.doesNotMatch(text, /with the .orchestrator. tool:/)
+  assert.doesNotMatch(text, /with the .slim_auto_orchestrator. tool:/)
   assert.deepEqual(notes.at(-2), { route: 'native', state: 'own', stale: true, sessionId: 'root-1' })
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'own', stale: true, entryName: SLIM_AUTO_DELEGATE_TOOL_NAME, sessionId: 'root-1',
@@ -6637,16 +7186,16 @@ test('native captured steps verify both entries and never trust foreign or stale
   text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /slim_auto_delegate. is a same-name conflict or is shadowed/)
-  assert.match(text, /orchestrator. is a same-name conflict or is shadowed/)
+  assert.match(text, /slim_auto_orchestrator. is a same-name conflict or is shadowed/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
-  assert.doesNotMatch(text, /with the .orchestrator. tool:/)
+  assert.doesNotMatch(text, /with the .slim_auto_orchestrator. tool:/)
   assert.equal(notes.length, notedBeforePlainAssembly)
 
   const foreignStep = { agent: root.agent, declarations: [{ name: 'read' }, foreignOrchestrator, foreignSlim] }
   text = section.text({ scope: root.agent, toolStep: foreignStep })
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /slim_auto_delegate. is a same-name conflict or is shadowed/)
-  assert.match(text, /orchestrator. is a same-name conflict or is shadowed/)
+  assert.match(text, /slim_auto_orchestrator. is a same-name conflict or is shadowed/)
   assert.deepEqual(notes.at(-2), { route: 'native', state: 'conflict', sessionId: 'root-1' })
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'conflict', entryName: SLIM_AUTO_DELEGATE_TOOL_NAME, sessionId: 'root-1',
@@ -6660,7 +7209,7 @@ test('native captured steps verify both entries and never trust foreign or stale
   h.dispose()
 })
 
-test('PTC guidance verifies slim_auto_delegate and orchestrator bindings independently and re-evaluates conflict, missing and opaque states', () => {
+test('PTC guidance verifies slim_auto_delegate and slim_auto_orchestrator bindings independently and re-evaluates conflict, missing and opaque states', () => {
   const h = createHarness()
   const root = createRoot(h, 'root-ptc', { ptc: true })
   const section = h.activeSections(root)[0].definition
@@ -6677,23 +7226,23 @@ test('PTC guidance verifies slim_auto_delegate and orchestrator bindings indepen
   let text = section.text()
   assert.match(text, /^PTC transport:/)
   assert.match(text, /Minimal new ordinary delegation on this PTC step: inside .run_code., call .tools\.slim_auto_delegate./)
-  assert.match(text, /Use .tools\.orchestrator. inside .run_code. for append\/continue and pipelines/)
+  assert.match(text, /Use .tools\.slim_auto_orchestrator. inside .run_code. for append\/continue and pipelines/)
   assert.match(text, /inside `run_code`/)
   assert.match(text, /Do not call an outer .slim_auto_delegate. tool directly/)
   assert.match(text, /`explorer`/)
-  assert.doesNotMatch(text, /with the `orchestrator` tool:/)
-  assert.doesNotMatch(text, /call `orchestrator`/)
-  assert.doesNotMatch(text, /session selects the PTC|You can hand self-contained tasks to specialist subagents with the `orchestrator` tool/)
+  assert.doesNotMatch(text, /with the `slim_auto_orchestrator` tool:/)
+  assert.doesNotMatch(text, /call `slim_auto_orchestrator`/)
+  assert.doesNotMatch(text, /session selects the PTC|You can hand self-contained tasks to specialist subagents with the `slim_auto_orchestrator` tool/)
 
   root.state.originCopies = true
   assert.match(section.text(), /tools\.slim_auto_delegate/)
-  assert.match(section.text(), /tools\.orchestrator/)
+  assert.match(section.text(), /tools\.slim_auto_orchestrator/)
   root.state.originCopies = false
 
   ptcRoot.bindings = () => [...otherBindings, ownedOrchestrator, foreignSlim]
   text = section.text()
   assert.match(text, /^PTC transport:/)
-  assert.match(text, /tools\.orchestrator/)
+  assert.match(text, /tools\.slim_auto_orchestrator/)
   assert.doesNotMatch(text, /slim_auto_delegate/)
 
   ptcRoot.bindings = () => [...otherBindings, foreignOrchestrator, ownedSlim]
@@ -6701,49 +7250,49 @@ test('PTC guidance verifies slim_auto_delegate and orchestrator bindings indepen
   assert.match(text, /^PTC transport:/)
   assert.match(text, /call .tools\.slim_auto_delegate./)
   assert.match(text, /Do not call an outer .slim_auto_delegate. tool directly/)
-  assert.doesNotMatch(text, /tools\.orchestrator/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
 
   ptcRoot.bindings = () => [...otherBindings, foreignSlim, foreignOrchestrator]
   text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /slim_auto_delegate. is a same-name conflict or is shadowed/)
-  assert.match(text, /orchestrator. is a same-name conflict or is shadowed/)
+  assert.match(text, /slim_auto_orchestrator. is a same-name conflict or is shadowed/)
   assert.doesNotMatch(text, /^PTC transport:/)
   assert.doesNotMatch(text, /tools\.slim_auto_delegate/)
-  assert.doesNotMatch(text, /tools\.orchestrator/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
 
   ptcRoot.bindings = () => ownedBindings.filter(entry => entry.name !== SLIM_AUTO_DELEGATE_TOOL_NAME)
   text = section.text()
   assert.match(text, /^PTC transport:/)
-  assert.match(text, /tools\.orchestrator/)
+  assert.match(text, /tools\.slim_auto_orchestrator/)
   assert.doesNotMatch(text, /slim_auto_delegate/)
 
   ptcRoot.bindings = () => ownedBindings.filter(entry => entry.name !== ORCHESTRATOR_TOOL_NAME)
   text = section.text()
   assert.match(text, /^PTC transport:/)
   assert.match(text, /call .tools\.slim_auto_delegate./)
-  assert.doesNotMatch(text, /tools\.orchestrator/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
 
   ptcRoot.bindings = () => ownedBindings
     .filter(entry => entry.name !== ORCHESTRATOR_TOOL_NAME && entry.name !== SLIM_AUTO_DELEGATE_TOOL_NAME)
   text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /slim_auto_delegate. is missing from the current tool surface/)
-  assert.match(text, /orchestrator. is missing from the current tool surface/)
+  assert.match(text, /slim_auto_orchestrator. is missing from the current tool surface/)
   assert.doesNotMatch(text, /^PTC transport:/)
 
   ptcRoot.bindings = () => { throw new Error('binding view exploded') }
   text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /whether .slim_auto_delegate. resolves to this plugin's definition could not be verified/)
-  assert.match(text, /whether .orchestrator. resolves to this plugin's definition could not be verified/)
+  assert.match(text, /whether .slim_auto_orchestrator. resolves to this plugin's definition could not be verified/)
   assert.doesNotMatch(text, /^PTC transport:/)
 
   ptcRoot.bindings = originalBindings
   text = section.text()
   assert.match(text, /^PTC transport:/)
   assert.match(text, /tools\.slim_auto_delegate/)
-  assert.match(text, /tools\.orchestrator/)
+  assert.match(text, /tools\.slim_auto_orchestrator/)
   assert.equal(h.activeTools(root).length, 5)
   assert.equal(root.state.toolRegistrations.length, 5)
   assert.equal(root.state.rootCalls.length, 0)
@@ -6765,18 +7314,18 @@ test('opaque wrapper roots keep runtime compatibility but get no unverified SDK 
   const text = section.text()
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /whether .slim_auto_delegate. resolves to this plugin's definition could not be verified/)
-  assert.match(text, /whether .orchestrator. resolves to this plugin's definition could not be verified/)
+  assert.match(text, /whether .slim_auto_orchestrator. resolves to this plugin's definition could not be verified/)
   assert.match(text, /Do not invoke an unverified delegation tool/)
   assert.doesNotMatch(text, /opaque wrapper or its effective SDK bindings are unreadable/)
-  assert.doesNotMatch(text, /Availability of .tools.orchestrator. inside .run_code. is unconfirmed/)
+  assert.doesNotMatch(text, /Availability of .tools.slim_auto_orchestrator. inside .run_code. is unconfirmed/)
   assert.match(text, /create a user-visible checklist.*`todo_write` before the first edit/)
   assert.match(text, /update the checklist as soon as each step is verified complete/)
   assert.match(text, /explicit council request still calls the council first/)
   assert.doesNotMatch(text, /^PTC transport:/)
-  assert.doesNotMatch(text, /with the `orchestrator` tool:/)
+  assert.doesNotMatch(text, /with the `slim_auto_orchestrator` tool:/)
   assert.doesNotMatch(text, /Minimal new ordinary delegation/)
   assert.doesNotMatch(text, /You can hand self-contained tasks/)
-  assert.doesNotMatch(text, /tools\.orchestrator\(/)
+  assert.doesNotMatch(text, /tools\.slim_auto_orchestrator\(/)
   assert.deepEqual(
     h.activeTools(root).map(entry => entry.tool.name).sort(),
     [
@@ -6796,13 +7345,13 @@ test('opaque wrapper roots keep runtime compatibility but get no unverified SDK 
   assert.equal(outer, undefined, 'confirmed opaque PTC transport still reaches runtime')
   assert.equal(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), undefined)
   assert.equal(guard({ agent: root.agent, name: SLIM_AUTO_DELEGATE_TOOL_NAME }), undefined)
-  assert.equal(guard({ agent: root.agent, name: 'slim_council' }), undefined, 'existing aggressive exemption is unchanged')
+  assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined, 'existing aggressive exemption is unchanged')
 
   h.emit('session/event', root.agent.session, policyUserEvent('/council 评审这个工作区'))
   assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined)
-  assert.equal(guard({ agent: root.agent, name: 'slim_council' }), undefined)
-  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_council/)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_council/)
+  assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined)
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
 
   const tool = orchestratorTool(h, root)
   const result = await tool.execute(
@@ -6845,7 +7394,7 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
     WORKSPACE_STATUS_TOOL_NAME, SLIM_AUTO_RESUME_TOOL_NAME, SLIM_AUTO_TASK_STATUS_TOOL_NAME,
   ])
   assert.match(h.activeSections(root)[0].definition.text(), /pipeline/)
-  assert.match(h.activeSections(root)[0].definition.text(), /No orchestrator tool is registered/)
+  assert.match(h.activeSections(root)[0].definition.text(), /No slim_auto_orchestrator tool is registered/)
   const readsAtConflict = h.reads()
   await settleMicrotasks()
   assert.equal(h.reads(), readsAtConflict, 'self-emitted events reach a quiet fixed point')
@@ -6866,7 +7415,7 @@ test('tools/change only marks a coalesced dirty flag and reviews outside the eve
   h.dispose()
 })
 
-test('entryEvidence.entered fires only from the verified root orchestrator body and failures are contained', async () => {
+test('entryEvidence.entered fires only from the verified root slim_auto_orchestrator body and failures are contained', async () => {
   const entered = []
   const notes = []
   let enteredBehavior = 'ok'
@@ -6995,7 +7544,7 @@ test('delegation entry ownership proofs report metadata-only stale and unknown s
     agent: root.agent, name: 'bash', toolStep: step,
     callId: 'call-slim-stale', rootCallId: 'root-slim-stale',
   })
-  assert.match(denied, /First call orchestrator for the clear subtask/)
+  assert.match(denied, /First call slim_auto_orchestrator for the clear subtask/)
   assert.match(denied, /Do not run bash yourself/)
   assert.deepEqual(notes.at(-1), {
     route: 'native', state: 'own', stale: true, entryName: SLIM_AUTO_DELEGATE_TOOL_NAME,
@@ -8185,10 +8734,10 @@ test('council-first still blocks task status and resume, and reading status does
   const guard = h.globalActiveGuards()[0].fn
   h.emit('session/event', root.agent.session, policyUserEvent('/council review this plan'))
   const blockedStatus = guard({ agent: root.agent, name: SLIM_AUTO_TASK_STATUS_TOOL_NAME })
-  assert.match(blockedStatus, /Call slim_council now as your first tool call/)
+  assert.match(blockedStatus, /Call slim_auto_council now as your first tool call/)
   assert.match(blockedStatus, /slim_auto_task_status/)
   const blockedResume = guard({ agent: root.agent, name: SLIM_AUTO_RESUME_TOOL_NAME })
-  assert.match(blockedResume, /Call slim_council now as your first tool call/)
+  assert.match(blockedResume, /Call slim_auto_council now as your first tool call/)
   assert.match(blockedResume, /slim_auto_resume/)
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
 
@@ -8198,7 +8747,7 @@ test('council-first still blocks task status and resume, and reading status does
   )
   assert.equal(result.status, 'unknown')
   assert.equal(h.dispatcherCalls.length, 0)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /Call slim_council now as your first tool call/)
+  assert.match(guard({ agent: root.agent, name: 'bash' }), /Call slim_auto_council now as your first tool call/)
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
   h.dispose()
 })

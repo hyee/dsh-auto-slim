@@ -8,9 +8,9 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'fcp-inmem'
 const MODEL = 'fcp-model'
 const ROLE = 'fixer'
-const REPORT_TOOL = 'report_to_parent'
+const REPORT_TOOL = 'slim_auto_feedback'
 const REQUIRED_CHILD_TOOLS = ['edit', 'read', 'write']
-const FORBIDDEN_CHILD_TOOLS = ['orchestrator', 'slim_auto_delegate', 'slim_council', 'subagent', 'subagent_fork', 'run_code']
+const FORBIDDEN_CHILD_TOOLS = ['slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council', 'subagent', 'subagent_fork', 'run_code']
 const CREATE_TIMEOUT_MS = 15_000
 const FLOW_TIMEOUT_MS = 60_000
 const IDLE_TIMEOUT_MS = 15_000
@@ -358,7 +358,7 @@ export async function probeFileConflict(ctx, hostRequire) {
             state.partial.parentConflictCall = state.parentCalls
           }
           if (!state.parentInitialCallId) {
-            if (!tools.includes('orchestrator') || !messagesText.includes(markers.parentTask)) {
+            if (!tools.includes('slim_auto_orchestrator') || !messagesText.includes(markers.parentTask)) {
               failFlow('parent initial model request lacks orchestrator or parent task marker')
               yield* blocked('PROBE_PARENT_SURFACE', 'parent initial surface is incomplete')
               return
@@ -366,11 +366,11 @@ export async function probeFileConflict(ctx, hostRequire) {
             const callId = 'fcp-orchestrator-holder-' + randomUUID()
             state.parentInitialCallId = callId
             state.parentCallsWithHolder = state.parentCalls
-            yield* yieldToolCall(callId, 'orchestrator', { role: ROLE, prompt: holderPrompt, description: 'fcp-holder' })
+            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: holderPrompt, description: 'fcp-holder' })
             return
           }
           if (state.parentRequesterCallId === null) {
-            if (!tools.includes('orchestrator')) {
+            if (!tools.includes('slim_auto_orchestrator')) {
               failFlow('orchestrator is not visible to the parent at the requester dispatch step')
               yield* blocked('PROBE_PARENT_SURFACE', 'orchestrator missing at requester dispatch')
               return
@@ -378,7 +378,7 @@ export async function probeFileConflict(ctx, hostRequire) {
             const callId = 'fcp-orchestrator-requester-' + randomUUID()
             state.parentRequesterCallId = callId
             state.parentCallsWithRequester = state.parentCalls
-            yield* yieldToolCall(callId, 'orchestrator', { role: ROLE, prompt: requesterPrompt, description: 'fcp-requester' })
+            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: requesterPrompt, description: 'fcp-requester' })
             return
           }
           if (state.parentCalls >= 3) parentPastRequester.resolve()

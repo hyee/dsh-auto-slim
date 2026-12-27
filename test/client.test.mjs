@@ -383,6 +383,74 @@ test('settings put core controls first and keep diagnostics, policies and role d
   assert.equal(host.writes.length, 0)
 })
 
+test('compact batch reads default on beside Auto settings and keep their preference when unavailable', async t => {
+  const config = defaultConfig()
+  delete config.slimAutoRead
+  const host = fixture(t, config)
+  const name = 'Compact batch reads'
+  for (const [lang, label, hint] of [
+    ['zh', '紧凑批量读取', /本地 Native.*总开关关闭时不可用.*恢复原选择/],
+    ['en', name, /local Native.*main switch is off.*returns/i],
+  ]) {
+    host.render(lang)
+    const button = host.find('button', label)
+    assert.equal(button['aria-label'], label)
+    assert.equal(button['aria-checked'], true)
+    assert.equal(button.disabled, false)
+    assert.match(button['aria-description'], hint)
+  }
+  let root = host.render('en')
+  const overview = findNode(root, node => hasClass(node, 'overview-panel'))
+  const control = host.find('button', name)
+  const row = findNode(overview, node => hasClass(node, 'row') && node.children.includes(control))
+  const effort = findNode(overview, node => hasClass(node, 'effort-settings'))
+  assert.equal(overview.children.indexOf(row) + 1, overview.children.indexOf(effort))
+  assert.ok(descendants(overview).indexOf(control) < descendants(overview).indexOf(findNode(overview, node => hasClass(node, 'auto-settings'))))
+
+  host.push({ writable: false })
+  root = host.render('en')
+  const locked = host.find('button', name)
+  assert.equal(locked.disabled, true)
+  assert.equal(locked.onClick, undefined)
+  assert.equal(locked['aria-checked'], true)
+  host.push({ writable: true })
+  root = host.render('en')
+
+  host.click('Enable delegation')
+  root = host.render('en')
+  const suspended = host.find('button', name)
+  assert.equal(suspended.disabled, true)
+  assert.equal(suspended.onClick, undefined)
+  assert.equal(suspended['aria-checked'], false, 'main switch off shows the effective off state')
+  assert.equal(host.page().config.slimAutoRead, true, 'the preferred value stays in the draft')
+  await host.click('Save changes')
+  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['enabled'], value: false }], revision: 0 }])
+  root = host.render('en')
+  assert.equal(host.page().config.slimAutoRead, true)
+  assert.equal(host.snapshot.value.slimAutoRead, undefined)
+  host.click('Enable delegation')
+  root = host.render('en')
+  assert.equal(host.find('button', name)['aria-checked'], true)
+  assert.equal(host.find('button', name).disabled, false)
+  await host.click('Save changes')
+  root = host.render('en')
+
+  host.click(name)
+  root = host.render('en')
+  assert.equal(host.find('button', name)['aria-checked'], false)
+  await host.click('Save changes')
+  assert.deepEqual(host.writes[2], { ops: [{ op: 'set', path: ['slimAutoRead'], value: false }], revision: 2 })
+  root = host.render('en')
+  host.click('Enable delegation')
+  root = host.render('en')
+  assert.equal(host.find('button', name)['aria-checked'], false)
+  assert.equal(host.page().config.slimAutoRead, false)
+  host.click('Enable delegation')
+  root = host.render('en')
+  assert.equal(host.find('button', name)['aria-checked'], false)
+  assert.equal(host.find('button', name).disabled, false)
+})
+
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
   const seed = defaultConfig()
   const freeze = value => {
@@ -493,15 +561,15 @@ test('delegation guide follows the chosen strategy and explains which entry poin
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(visible('zh'), /主会话.*隐藏.*原生.*不强制/)
   assert.match(guide('zh'), /独立子任务.*并行/)
-  assert.match(host.find('button', '专家优先')['aria-description'], /subagent.*workflow/)
+  assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
   assert.match(visible('en'), /main session.*hide.*native.*does not force/i)
   host.change('Strategy', 'conservative')
   assert.match(guide('en'), /low-difficulty.*parent context/)
   host.change('Strategy', 'aggressive')
   assert.match(guide('en'), /delegate clear tasks in parallel/i)
   host.click('Prefer specialists')
-  assert.match(visible('en'), /native.*alongside.*orchestrator/i)
-  assert.match(visible('zh'), /原生.*与.*orchestrator.*并存/)
+  assert.match(visible('en'), /native.*alongside.*slim_auto_orchestrator/i)
+  assert.match(visible('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
   assert.equal(host.writes.length, 0)
 })
 
@@ -857,15 +925,15 @@ test('settings explain role model priorities and Fixer test ownership in both la
 test('council explains the request before opening, then separates seating, outcomes and synthesis', t => {
   const host = fixture(t)
   for (const [lang, intro, request, seats, outcomes, synthesis] of [
-    ['zh', /明确.*请用议会评审/, /slim_council.*\/council.*不是.*命令/, /已启用.*2.*5.*同一.*独立.*只读/,
+    ['zh', /明确.*请用议会评审/, /slim_auto_council.*\/council.*不是.*命令/, /已启用.*2.*5.*同一.*独立.*只读/,
       /一份.*不.*共识.*没有.*失败/, /独立合成器.*主模型/],
-    ['en', /explicit.*council review/i, /slim_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
+    ['en', /explicit.*council review/i, /slim_auto_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
       /one.*not.*consensus.*no.*fail/i, /independent synthesizer.*main model/i],
   ]) {
     const root = host.render(lang)
     const council = findNode(root, node => hasClass(node, 'council-settings'))
     assert.match(readingView(root), intro)
-    assert.ok(!readingView(root).includes('slim_council'), 'implementation details stay in the disclosure')
+    assert.ok(!readingView(root).includes('slim_auto_council'), 'implementation details stay in the disclosure')
     assert.match(council.children[0]['aria-description'], request)
     assert.match(host.find('button', lang === 'zh' ? '只读席位 · alpha' : 'Read-only seat · alpha')['aria-description'], seats)
     assert.match(host.find('h3', lang === 'zh' ? '独立合成模型' : 'Independent synthesizer')['aria-description'], outcomes)
@@ -884,17 +952,17 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*MCP/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
-  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*只能用宿主的 read、grep、glob 查找并核对引用来源/)
+  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源/)
   const en = report('en')
   assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools to find and check cited sources/i)
+  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources/i)
   const limits = [
     ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
-      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob 查找并核对引用来源.*未核实/, /合成后.*恢复/],
+      /核对引用不代表执行过命令或测试/, /只能用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*仅可用于读取和检索已引用来源，不扩大调查范围.*查找并核对引用来源.*未核实/, /合成后.*恢复/],
     ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use MCP or LSP.*call agent tools.*messaging and delegation/i,
-      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools to find and check cited sources.*unverified/i, /restored after synthesis/i],
+      /citation check does not show that a command or test ran/i, /only the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*limited to reading and grepping already-cited sources.*adding no new investigation scope.*find and check cited sources.*unverified/i, /restored after synthesis/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
     host.render(lang)

@@ -1,0 +1,91 @@
+# `slim_auto_read`：有界搜索与批量定点读取
+
+> 当前实现是默认开启、可在配置或插件设置页关闭的本地 Native 包装工具，角色授权与 `read` 相同（Native 与 PTC 策略面）；实际派发受下述宿主限制。以下是实现契约与验收范围，不代表已测得模型 Token 收益。
+
+## 目标与取舍
+
+把「搜索定位 → 读取命中附近」合为一次模型工具调用，也允许合并同一阶段的多项定点读取。省的是**模型往返和后续反复重放的输入**，不是保证减少底层文件调用。历史保持只追加，工具 schema 不随请求改动；新增 schema 有成本，缓存命中率百分比不保证上升。
+
+不替换或隐藏原生 `read` / `grep`，不改变 `glob`、宿主权限或现有 GUI，也不扩大既有角色读写边界：`slim_auto_read` 的角色授权与 `read` 相同。不新增依赖、正文缓存、落盘副本、AST 大纲或全文自动翻页。超过边界就明确给出原生回查方向。
+
+## 接口
+
+在隔离 profile 的 `auto-slim` 配置行合并下列字段（保留原有配置），默认 `true`；也可在插件设置页中、Auto Level 之前单独关闭：
+
+```yaml
+- id: auto-slim
+  config:
+    slimAutoRead: false
+```
+
+开关直接读取全局配置中 `enabled` 与 `slimAutoRead` 各自的当前值（解包 volatile，缺省视为 `true`）；插件装配时初始同步，保存后宿主发出 `loader/volatile-update`，仅当变更路径命中这两个字段时重新读取并注册或撤下工具，不主动提交完整配置快照，无需重启或重装。工具有效的条件是 `enabled !== false && slimAutoRead !== false`：关闭 auto-slim 总开关时，即使子偏好仍是 `true` 也不会注册，重新开启后恢复；插件不清除已保存的子偏好，也不扩展会话 API。
+
+工具的角色授权与 `read` 相同：根会话、写角色、`explorer`/`oracle`/`observer`、`librarian`、议会席位和独立合成器在 Native 与 PTC 策略面上均获授权，未知角色仍拒绝。`slim_auto_read` 是 dsh-auto-slim 自有的本地 Native 包装器，只经 `ctx.tools.execute()` 调宿主 `read`/`grep`；普通只读专家、`librarian` 与议席调用只接受本插件注册的定义（含 origin 派生副本），议会（独立合成器）将其固定为 `mode: 'owned'` 锚点，外来同名全局工具被拒绝、也不作为锚点。
+
+现实调用边界：本地 Native 直调可用；auto-slim 会把非写角色的 PTC 子会话工具面转换为经过过滤的合成 Native 根，子会话可在其中调用 `slim_auto_read`。DSH 0.3.0-rc.4 没有同层 PTC 派发 API，真正 PTC 绑定内的调用（真实 PTC 根或写子会话在 `run_code` 中调用 `tools.slim_auto_read`，携带 `exec.parent`）会被工具以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝；非本地 `exec.host` 同样拒绝。PTC 已纳入策略授权，受限的是本宿主上真正嵌套绑定的派发，不是策略排除 PTC，也不代表 `run_code` 内调用可用。
+
+固定入口：`slim_auto_read({ requests: [...] })`，1–4 项，可以混合：
+
+| `mode` | 字段 | 默认与约束 |
+| --- | --- | --- |
+| `read` | `path`, `offset?`, `limit?` | `offset=1`，正安全整数；`limit=40`，1–80 行。`path` 传给原生 `read.file_path`。 |
+| `search` | `pattern`, `path?`, `include?`, `context_lines?` | 正则和筛选原样交给宿主 `grep`；`context_lines=0`，0–8 行，指命中前后补读的行数，不是原生 `grep` 参数。 |
+
+所有项先校验再执行；拒绝无效模式、未知字段、空必填项、危险控制字符和溢出的行号运算。不开自己的正则引擎，不自行展开路径或 glob。路径服从当前宿主的 cwd 和权限。
+
+`limit` 的 40/80 是包装器固定默认/上限，包装器不读取或动态适配宿主配置。内层原生 `read` 仍按宿主 `readLimit`（默认 2000）校验：宿主上限低于请求值或默认值时原生 `read` 会拒绝，应显式传入不超过宿主上限的 `limit`，或改用原生 `read`。
+
+在一次搜索里查看命中与附近行：
+
+```json
+{"requests":[{"mode":"search","pattern":"resolveTarget","path":"lib","include":"*.js","context_lines":2}]}
+```
+
+把独立定位和读取批在同一次调用中：
+
+```json
+{"requests":[{"mode":"search","pattern":"slimAutoRead","path":"lib","include":"*.js"},{"mode":"read","path":"lib/host-entry.js","offset":140,"limit":28}]}
+```
+
+若可靠结果提示应从第 41 行继续，可明确指定下一页：
+
+```json
+{"requests":[{"mode":"read","path":"lib/auto.js","offset":41,"limit":40}]}
+```
+
+## 执行与预算
+
+1. **原生执行。** 只经 `ctx.tools.execute()` 调宿主 `read` / `grep`，携带外层真实 `Agent`、`ToolStep` 与 `AbortSignal`（本地 Native 直调与合成 Native 子根均如此）。不调用工具实现、不直接读磁盘、不用 shell 重跑；定义失效、拒绝审批、guard 拒绝或取消都不得绕过。沿用宿主的作用域和 `fs/observed` 语义。
+2. **可靠命中才补上下文。** 仅从成功、无部分失败且通过一致性证明的 `grep` 最终文本确认路径与行号；原生长行预览以 ` (line truncated)` 结尾时，可用可见预览完成证明校验并规划上下文，不依赖隐藏的 canonical 尾部。同一搜索项内，同文件的相邻／重叠窗口在行数允许时合并，优先命中，避免在上下文中再打印相同命中。全调用最多 **4 个主请求 + 4 个补读窗口**，每个补读窗口最多 **40 行**。为所有主结果和必要诊断预留空间后才能补读，避免读取结果中无法展示的命中；不自动续页或再搜索。
+3. **整个外层结果 8 KiB UTF-8 硬上限。** 标题、正文、诊断和继续提示都计入；按请求留空间，不让长结果盖掉本批的其他失败或进度。保留完整行号和可安全保留的路径／宿主取回提示，先保命中，后给上下文；装不下时明示省略。遇超长行或未知格式，不伪造路径、行号或 EOF。仅在能确认连续输出的情况下给下一 `offset`，不得越过首个未显示的行。中文、emoji、带空格的 Windows 路径计实际 UTF-8 字节，不切坏 Unicode 字符或路径定位。
+
+**内容边界：** 只采用宿主最终的 `result.content`；结构化 `value` 中可用于一致性证明的信息最多证明已显示的原生结果，不能用于重构被隐藏的正文、命中或路径，包括原生长行预览隐藏的 canonical 尾部；`summary` 只报告计数与状态，不提供隐藏正文。疑似改写、原生 spill／部分结果、未知格式、证明失败或不可确认定位时，只显示可见文本，明确告警并在 `summary` 中体现，提示用原生工具窄范围核对，不自动派生新读。宿主提供的 locator 不是本工具的文件副本；重查当前文件不等于恢复旧快照。
+
+**会话边界：** 内层执行省略 `log`，只让外层结果进入会话模型上下文；宿主执行、审核和文件观测事件仍走原流程。不能用“无内层工具结果日志”换取放宽权限。`run_code` 的程序值及内层日志不属本工具优化范围。
+
+## 结构化结果与告警
+
+外层结果除供模型阅读的 `text` 外，还返回结构化输出值 `summary`，字段为 `requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`；模型上下文只渲染 `text`，不渲染 `summary`。
+
+未核实的主结果必须明确告警并计入 `unverifiedCount`，包括过短或疑似改写后的短输出；证明失败同样告警，不是只在截断时提示。`complete` 仅在主结果零错误、未核实主结果为零且无部分/截断告警时为 `true`。`partial` 标记存在部分或截断告警。
+
+## 宿主与审批证据
+
+- [Native 宿主探针](../test/slim-auto-read-host.test.mjs) 已用安装的 DSH **0.3.0-rc.4** 注册表、执行管线及原生 `read` / `grep` 验证底层接缝：同 Agent/步骤、审批与 guard 路径、文件观测、取消、旧定义被撤回时拒绝，以及内层原文不重复写入工具结果。工具声明 `isConcurrencySafe`，探针另以真实的两调用批次和屏障验证两者实际重叠执行，而不只检查静态标志。也验证了 `post-execute` 改写 `content` 后，旧 `value` 仍可能含原文，不能把它送回模型。审批 answerer 和非本地 host 解析在此用桩，不是已验证真实远程或 Web 审批 UI。
+- 单元回归（[slim-auto-read.test.mjs](../test/slim-auto-read.test.mjs)）验证非写 PTC 子会话转换出的合成 Native 根（无 `exec.parent`）可执行 `slim_auto_read` 并运行内层 `read`/`grep`；真实 PTC 绑定嵌套（`exec.parent` 存在）与非本地 `exec.host` 在发起任何子调用前以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝。DSH 0.3.0-rc.4 没有同层 PTC 派发 API，真实 `run_code` 内 `tools.slim_auto_read` 调用在本宿主不可用。
+- rc.4 的 Auto Review 要求在日志找到当前根 `tool/call`。无内层日志、独立身份的子调用在该权限模式下可能被宿主拒绝；保留它的拒绝，不关闭审核、不伪造调用日志或身份。真实交互审批与审计关联未验证，不默认启用。
+- 可用时保留原生 `read` / `grep` 兜底。要回滚，在设置页关闭该工具开关，或显式保存 `slimAutoRead: false`（会即时撤下工具）；关闭 auto-slim 总开关也会撤下工具但保留子偏好。删除该字段会回到默认开启，不能用来关闭工具。无需清理历史或迁移状态。试点或切换前后使用新会话对照，避免工具 schema 切换污染旧会话的缓存样本。
+
+## 验收与度量
+
+- **回归**：默认注册、显式关闭与总开关关闭（即使子偏好为 `true`）、保存后的动态注册/撤下、重复事件不重复注册与卸载清理；所有角色（根、写角色、`explorer`/`oracle`/`observer`、`librarian`、议席与独立合成器）在 Native 与 PTC 策略面获得与 `read` 相同的 `slim_auto_read` 授权，未知角色拒绝；普通只读专家、`librarian` 与议席只接受插件自有定义（含 origin 派生副本），外来同名全局工具被拒绝且不作为议会锚点，议会只固定 `mode: 'owned'` 锚点，`platform_search` 仍仅随 `librarian` 策略列出并沿用另一插件的自身授权；本地 Native 直调与合成 Native 根（无 `exec.parent`）可执行，真实 PTC 绑定嵌套（真实 PTC 根或写子会话的 `run_code` 内 `tools.slim_auto_read`）与非本地 `exec.host` 以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝；混合请求与顺序、预算覆盖所有文本、窗口合并及上限；`summary` 的 `requestCount`/`errorCount`/`unverifiedCount`/`partial`/`complete` 与仅向模型渲染 `text`，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时成立；未核实、过短或疑似改写后的短输出与证明失败均明确告警并计数，不只在截断时告警；成功且无部分失败的 `grep` 预览（含以 ` (line truncated)` 结尾的长行）可用可见内容完成证明并规划上下文，不依赖隐藏 canonical 尾部；无命中、宿主错误、取消、权限拒绝、部分结果、旧定义、中文/emoji/Windows 路径、下游改写不再取回原文；宿主 `readLimit` 低于默认 40 或请求值时原生 `read` 拒绝，显式不超限或回退原生工具，不动态适配配置；声明 `isConcurrencySafe`，以真实两调用批次/屏障验证重叠执行。用真实 Native 管线比较一次可验证的「原生搜索 + 定点读取」与新工具：关键命中/行号相同，统计外层工具往返和内层工作，不拿离线调用数冒充模型请求数。
+- **实测后再推广**：A = 当前；B = 原生预算 + `grep` 后定点 `read`；C = 启用新工具但原生入口仍在。相同任务、文件快照、宿主、provider/model、采样、工具权限及缓存条件，交错运行，记录完成率及证据准确性。按根和相关子会话合计**实际累计输入、未缓存输入、缓存读/写及上报覆盖率、模型请求、原生调用、重读/取回和失败**；C 的 schema 与回退成本都计入。缺失缓存字段不当零。达到同等完成质量、累计输入低于 B、未缓存输入不增加，才值得扩大试点。没有真实 usage 时只报告离线指标。
+
+## 参考方案
+
+| 来源 | 借鉴 / 不移植 |
+| --- | --- |
+| [dsh-tool-token-optimizer：执行后处理](https://github.com/bigfatdsh/dsh-tool-token-optimizer/blob/221fd573c20dc191287c08478d1c0eb173ca7639/lib/index.js#L399-L462) | 新结果只处理一次，预算内保真；不加全工具后处理或额外 spill store。 |
+| [dsh-token-saver：grep 折叠](https://github.com/LoveDoLove/dsh-token-saver/blob/b9563085a361a44800d8015238bcc161bc6ab832/src/lib/fold-grep.ts#L23-L119) | 先保匹配与定位；不对已经分组的原生结果重跑正则或引入通用过滤器。 |
+| [dsh-compressor：历史替换](https://github.com/lifeodyssey/dsh-compressor/blob/76b39ab7ff2f5c4c847ef93f793e3d2e7bb0a3ce/plugins/dsh-compressor/src/session-rewrite.ts#L146-L219) | 取回/回查要明确；不做历史替换、不加取回工具。 |
+| [Awesome Optimizer：v5 迁移](https://github.com/Jaylor-Wang/dsh-awesome-optimizer/blob/v5.1.0/README.md#L13-L26) | 旧 `find_and_read` 作为合并调用的对照思路，v5 已移除；大纲导航仅在数据显示频繁无效翻页时单独评估。 |

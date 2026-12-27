@@ -30,18 +30,18 @@ const PROGRESS_STAGES = new Set([
 ])
 const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
 const READONLY_TOOLS = ['read', 'glob', 'grep']
-const FEEDBACK_TOOL = 'report_to_parent'
+const FEEDBACK_TOOL = 'slim_auto_feedback'
 const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
 const ASK_USER_TOOL = 'ask_user_question'
 const RESUME_TOOL = 'slim_auto_resume'
 const TASK_STATUS_TOOL = 'slim_auto_task_status'
 const RESUME_STATUS_NEXT_ACTION = 'Call slim_auto_resume with exactly this childId and a new prompt. It continues the same settled child using the registered role and original write scope; it never appends to a running child or starts a new child.'
-const ACTIVE_STATUS_NEXT_ACTION = 'A local execution lock is held for this child. Wait for the current run to settle and for completion evidence; slim_auto_resume cannot append to or reopen it. Use the existing orchestrator only when an explicit append is appropriate.'
+const ACTIVE_STATUS_NEXT_ACTION = 'A local execution lock is held for this child. Wait for the current run to settle and for completion evidence; slim_auto_resume cannot append to or reopen it. Use the existing slim_auto_orchestrator only when an explicit append is appropriate.'
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
 const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
-const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'orchestrator', 'slim_auto_delegate', 'slim_council']
+const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council']
 const LIBRARIAN_TOOLS = ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', FEEDBACK_TOOL]
 const ROLE_PROMPT_KEYS = {
   oracle: { own: ['oracleGuide', 'oracleTask'], foreign: ['designerGuide', 'designerTask'] },
@@ -182,7 +182,7 @@ function modelInputFacts(messages) {
       reportToParent: identity.includes(FEEDBACK_TOOL),
       finalResponse: /final (?:answer|response)/i.test(identity),
       sendMessage: identity.includes('send_message'),
-      orchestrator: identity.includes('orchestrator'),
+      orchestrator: identity.includes('slim_auto_orchestrator'),
       nativeOrUnowned: /native|unowned/i.test(identity),
       hostMessageGuidance: identity.includes('To message other agents, use send_message('),
       hostNativeOrUnownedOnly: identity.includes('host-native or unowned agents'),
@@ -190,12 +190,12 @@ function modelInputFacts(messages) {
       pluginOwnedBlocked: identity.includes('plugin-owned')
         && identity.includes('ownership guard blocks send_message'),
       noDirectGuess: identity.includes('do not use it for them or guess another direct route'),
-      routeNative: identity.includes('the native orchestrator tool'),
-      routePtc: identity.includes('tools.orchestrator'),
+      routeNative: identity.includes('the native slim_auto_orchestrator tool'),
+      routePtc: identity.includes('tools.slim_auto_orchestrator'),
       routeUnavailable: identity.includes('No delegation entry is verified for this step'),
       listAgents: identity.includes('list_agents({})'),
       ordinaryFinalResponse: identity.includes('do not also send it with send_message'),
-      ordinaryReportGuidance: identity.includes('use report_to_parent only when appropriate'),
+      ordinaryReportGuidance: identity.includes('use slim_auto_feedback only when appropriate'),
     },
     reportGuidance: messageText.includes(FEEDBACK_TOOL),
     finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
@@ -440,9 +440,9 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(input?.identitySection === true, `${label}: model input has no runtime subagent:identity context`)
       expect(input?.identity?.child === true, `${label}: ordinary plugin child lost the host subagent identity`)
       expect(input?.identity?.finishSendMessage === false, `${label}: ordinary plugin child still receives the host finish send_message instruction`)
-      expect(input?.identity?.reportToParent === true, `${label}: ordinary plugin child identity lacks report_to_parent guidance`)
+      expect(input?.identity?.reportToParent === true, `${label}: ordinary plugin child identity lacks slim_auto_feedback guidance`)
       expect(input?.identity?.ordinaryFinalResponse === true, `${label}: ordinary plugin child identity lacks final-response guidance`)
-      expect(input?.reportGuidance === true, `${label}: ordinary plugin child model input lacks report_to_parent guidance`)
+      expect(input?.reportGuidance === true, `${label}: ordinary plugin child model input lacks slim_auto_feedback guidance`)
       expect(input?.finalResponseGuidance === true, `${label}: ordinary plugin child model input lacks final-answer guidance`)
     }
     const requireHostNativeChildInput = (label, call) => {
@@ -608,7 +608,7 @@ export async function probeSpawn(ctx, hostRequire) {
     }
     let orchestratorTool
     try {
-      orchestratorTool = parentTools?.get('orchestrator', parent) ?? parentTools?.get('orchestrator')
+      orchestratorTool = parentTools?.get('slim_auto_orchestrator', parent) ?? parentTools?.get('slim_auto_orchestrator')
     } catch (error) {
       failures.push(`orchestrator tool lookup: ${errorMessage(error)}`)
     }
@@ -633,7 +633,7 @@ export async function probeSpawn(ctx, hostRequire) {
       gates.push(gate)
       gateQueue.push(gate)
       const executePromise = parentTools.execute({
-        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) }],
         signal: controller.signal,
         agent: parent,
       }).then(value => ({ value }), error => ({ error }))
@@ -782,7 +782,7 @@ export async function probeSpawn(ctx, hostRequire) {
         calls: [{
           type: 'tool-call',
           id: `orchestrator-conflict-${randomUUID()}`,
-          name: 'orchestrator',
+          name: 'slim_auto_orchestrator',
           arguments: JSON.stringify(conflictArgs),
         }],
         signal: new AbortController().signal,
@@ -834,7 +834,7 @@ export async function probeSpawn(ctx, hostRequire) {
       const evidenceMark = evidence.length
       const adapterMark = calls.length
       const executePromise = parentTools.execute({
-        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) }],
         signal: controller.signal,
         agent: parent,
       }).then(value => ({ value }), error => ({ error }))
@@ -1135,7 +1135,7 @@ export async function probeSpawn(ctx, hostRequire) {
         const progressTools = progressParent.ctx?.tools
         let progressOrchestrator
         try {
-          progressOrchestrator = progressTools?.get('orchestrator', progressParent) ?? progressTools?.get('orchestrator')
+          progressOrchestrator = progressTools?.get('slim_auto_orchestrator', progressParent) ?? progressTools?.get('slim_auto_orchestrator')
         } catch (error) {
           throw new Error(`progress: orchestrator tool lookup: ${errorMessage(error)}`)
         }
@@ -1162,7 +1162,7 @@ export async function probeSpawn(ctx, hostRequire) {
         gates.push(gate)
         gateQueue.push(gate)
         const executePromise = progressTools.execute({
-          calls: [{ type: 'tool-call', id: requestId, name: 'orchestrator', arguments: JSON.stringify(args) }],
+          calls: [{ type: 'tool-call', id: requestId, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) }],
           signal: controller.signal,
           agent: progressParent,
         }).then(value => ({ value }), error => ({ error }))
@@ -2015,7 +2015,7 @@ export async function probeSpawn(ctx, hostRequire) {
         waitMode: 'background',
       }
       const executePromise = ambiguityParent.ctx.tools.execute({
-        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'orchestrator', arguments: JSON.stringify(args) }],
+        calls: [{ type: 'tool-call', id: `orchestrator-${randomUUID()}`, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) }],
         signal: new AbortController().signal,
         agent: ambiguityParent,
       })
@@ -2375,7 +2375,7 @@ export async function probeSpawn(ctx, hostRequire) {
           const current = lookupRootTool(TASK_STATUS_TOOL)
           return current !== undefined && current !== oldStatusTool ? current : undefined
         }, TURN_TIMEOUT_MS, 'reattached task status tool')
-        const newOrchestratorTool = lookupRootTool('orchestrator')
+        const newOrchestratorTool = lookupRootTool('slim_auto_orchestrator')
         report.reattach.enabled = {
           option: entry.options?.disabled === false,
           fiberChanged: newFiber !== oldFiber,
@@ -2544,11 +2544,11 @@ export async function probeSpawn(ctx, hostRequire) {
     },
     guard: { blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0), blockedOther: guard.blockedOther, guardCheckBlocked: guard.guardCheckBlocked },
     notes: [
-      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible report_to_parent feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch and feedback (no write, command or delegation tools). The root does not expose report_to_parent.',
+      'Explicit explorer routes and model="inherit" oracle/designer/librarian roles are resolved from the live ConfigStore by the mounted orchestrator for children of one parent session; explorer/oracle stay on trusted read tools plus the model-visible slim_auto_feedback feedback tool, designer keeps non-read tools plus feedback without recursive delegation, and librarian gets only read/glob/grep plus host-present web_search/web_fetch/exa_search/exa_fetch and feedback (no write, command or delegation tools). The root does not expose slim_auto_feedback.',
       'Spawn uses the real host provider with an in-memory mock adapter and a global llm/stream guard; cancellation waits are probe bounds, not host hard timeouts.',
-      'The orchestrator assertion executes the mounted `orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
+      'The orchestrator assertion executes the mounted `slim_auto_orchestrator` tool through parent.ctx.tools.execute; an absent tool fails the probe and is never replaced by a manual spawn.',
       'The progress snapshot is read through getProgressTracker(ctx).snapshot(sessionId) imported from the loaded package entry in an isolated fresh parent session; one real explorer child is observed in-flight (running) and after end (completed) with the same stable item id, which is never printed, and an unrelated session stays empty.',
-      'Communication guidance is asserted from boolean presence flags over the actual adapter options.messages, isolating the runtime subagent:identity section: claimed plugin children at least the real designer and fixer retain their host identity, omit the native finish send_message instruction, and show report_to_parent plus final-response guidance; directly spawned host-native children keep the original host identity and finish send_message line. modelInputFacts does not print prompt text.',
+      'Communication guidance is asserted from boolean presence flags over the actual adapter options.messages, isolating the runtime subagent:identity section: claimed plugin children at least the real designer and fixer retain their host identity, omit the native finish send_message instruction, and show slim_auto_feedback plus final-response guidance; directly spawned host-native children keep the original host identity and finish send_message line. modelInputFacts does not print prompt text.',
       'A userQuestions service is never treated as proof of a usable ask_user_question tool. When the host exposes no registered/visible ask tool, the probe installs a probe-only local no-op ask_user_question binding globally (executing it throws) and disposes it; the parent root must see the actual tool definition and claimed fixer/designer model tool lists sampled from real adapter requests omit it. No new model call is added and the fixture is never invoked.',
       'The reattach safety scenario uses only the isolated temporary profile: an accepted fixer continuation is paused in the mock provider gate, quiet input is parked on the exact live child, the host ancestor interrupt leaves the agent idle with parked input resident and no subagent/end, then the isolated loader entry is disabled and re-enabled. The remounted plugin context is checked for a fresh fiber/tool surface, and the exact task must remain nonterminal in the journal and status without advertising slim_auto_resume while the host child and parked input survive.',
     ],

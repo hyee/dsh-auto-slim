@@ -203,7 +203,7 @@ test('unanimous but wrong add(2, 3) = 4 answers stay raw and cannot count as pro
   assert.match(result.warnings[0], /same-model correlation: seats alpha, beta, gamma were sampled from p\/parent-model/)
   assert.match(result.instructions, /same-model correlation: seats alpha, beta, gamma were sampled from p\/parent-model/)
   assert.match(result.instructions, /Do not treat unanimous or majority agreement as proof/i)
-  assert.match(result.instructions, /delegate follow-up work through `orchestrator` to specialists enabled in the current configuration/i)
+  assert.match(result.instructions, /delegate follow-up work through `slim_auto_orchestrator` to specialists enabled in the current configuration/i)
   assert.match(result.instructions, /only this root main session may dispatch/i)
   assert.match(result.instructions, /only after this `ready_for_main` handoff/i)
   assert.match(result.instructions, /`fixer` for authorized reproduction and tests/i)

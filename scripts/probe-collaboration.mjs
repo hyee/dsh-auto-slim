@@ -7,9 +7,9 @@ const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'collaboration-probe'
 const MODEL = 'collaboration-probe-model'
 const ROLE = 'explorer'
-const REPORT_TOOL = 'report_to_parent'
+const REPORT_TOOL = 'slim_auto_feedback'
 const ASK_USER_TOOL = 'ask_user_question'
-const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'orchestrator', 'slim_auto_delegate', 'slim_council', 'run_code']
+const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council', 'run_code']
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
@@ -86,7 +86,7 @@ function modelInputFacts(messages) {
       reportToParent: identity.includes(REPORT_TOOL),
       finalResponse: /final (?:answer|response)/i.test(identity),
       sendMessage: identity.includes('send_message'),
-      orchestrator: identity.includes('orchestrator'),
+      orchestrator: identity.includes('slim_auto_orchestrator'),
       nativeOrUnowned: /native|unowned/i.test(identity),
       hostMessageGuidance: identity.includes('To message other agents, use send_message('),
       hostNativeOrUnownedOnly: identity.includes('host-native or unowned agents'),
@@ -94,12 +94,12 @@ function modelInputFacts(messages) {
       pluginOwnedBlocked: identity.includes('plugin-owned')
         && identity.includes('ownership guard blocks send_message'),
       noDirectGuess: identity.includes('do not use it for them or guess another direct route'),
-      routeNative: identity.includes('the native orchestrator tool'),
-      routePtc: identity.includes('tools.orchestrator'),
+      routeNative: identity.includes('the native slim_auto_orchestrator tool'),
+      routePtc: identity.includes('tools.slim_auto_orchestrator'),
       routeUnavailable: identity.includes('No delegation entry is verified for this step'),
       listAgents: identity.includes('list_agents({})'),
       ordinaryFinalResponse: identity.includes('do not also send it with send_message'),
-      ordinaryReportGuidance: identity.includes('use report_to_parent only when appropriate'),
+      ordinaryReportGuidance: identity.includes('use slim_auto_feedback only when appropriate'),
     },
     reportGuidance: messageText.includes(REPORT_TOOL),
     finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
@@ -219,7 +219,7 @@ export async function probeCollaboration(ctx, hostRequire) {
     parentInterim: `COLLAB_PARENT_WAITING_${id}`,
   }
   const targetFile = join(process.cwd(), 'collaboration-probe-target.txt')
-  const initialPrompt = `Read collaboration-probe-target.txt once. Before finishing, use report_to_parent with kind blocker and the blocker marker. Wait for the parent's plan update before completing. ${markers.initial}`
+  const initialPrompt = `Read collaboration-probe-target.txt once. Before finishing, use slim_auto_feedback with kind blocker and the blocker marker. Wait for the parent's plan update before completing. ${markers.initial}`
   const planPrompt = `Plan update: after reporting the blocker, perform one read of collaboration-probe-target.txt and then reply with the completion marker. ${markers.plan}`
 
   const planGate = Promise.withResolvers()
@@ -460,8 +460,8 @@ export async function probeCollaboration(ctx, hostRequire) {
 
           if (!adapterState.parentInitialIssued) {
             adapterState.parentInitialIssued = true
-            if (!tools.includes('orchestrator') || !messagesText.includes(markers.parentTask)) {
-              failFlow(`parent initial request lacks orchestrator or parent marker (orchestrator=${tools.includes('orchestrator')}, marker=${messagesText.includes(markers.parentTask)})`)
+            if (!tools.includes('slim_auto_orchestrator') || !messagesText.includes(markers.parentTask)) {
+              failFlow(`parent initial request lacks orchestrator or parent marker (orchestrator=${tools.includes('slim_auto_orchestrator')}, marker=${messagesText.includes(markers.parentTask)})`)
               yield* blocked('PROBE_PARENT_SURFACE', 'parent initial request lacks orchestrator or task marker')
               return
             }
@@ -471,8 +471,8 @@ export async function probeCollaboration(ctx, hostRequire) {
             call.toolCallId = callId
             call.toolCall = 'orchestrator:initial'
             yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'orchestrator', argumentsDelta: JSON.stringify(args) }
-            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'orchestrator', arguments: JSON.stringify(args) } }
+            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'slim_auto_orchestrator', argumentsDelta: JSON.stringify(args) }
+            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) } }
             yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 2 } }
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
@@ -486,7 +486,7 @@ export async function probeCollaboration(ctx, hostRequire) {
               yield* blocked('PROBE_PARENT_CHILD_ID', 'parent request lacked the real child id')
               return
             }
-            if (!tools.includes('orchestrator')) {
+            if (!tools.includes('slim_auto_orchestrator')) {
               failFlow('orchestrator is not visible to the parent at the steer step')
               yield* blocked('PROBE_STEER_SURFACE', 'orchestrator missing at steer step')
               return
@@ -503,8 +503,8 @@ export async function probeCollaboration(ctx, hostRequire) {
             call.toolCallId = callId
             call.toolCall = 'orchestrator:steer'
             yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'orchestrator', argumentsDelta: JSON.stringify(args) }
-            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'orchestrator', arguments: JSON.stringify(args) } }
+            yield { type: 'tool-call-delta', index: 0, id: callId, name: 'slim_auto_orchestrator', argumentsDelta: JSON.stringify(args) }
+            yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'slim_auto_orchestrator', arguments: JSON.stringify(args) } }
             yield { type: 'usage', usage: { inputTokens: 4, outputTokens: 2 } }
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
@@ -582,8 +582,8 @@ export async function probeCollaboration(ctx, hostRequire) {
             ? null
             : { isError: reportResult.data?.message?.isError === true, text: reportText.slice(0, 500) }
           if (reportResult === undefined || reportResult.data?.message?.isError === true) {
-            failFlow(`report_to_parent did not produce a successful tool result (${JSON.stringify(adapterState.partial.reportToolResult)})`)
-            yield* blocked('PROBE_REPORT_RESULT', 'report_to_parent tool result was missing or failed')
+            failFlow(`slim_auto_feedback did not produce a successful tool result (${JSON.stringify(adapterState.partial.reportToolResult)})`)
+            yield* blocked('PROBE_REPORT_RESULT', 'slim_auto_feedback tool result was missing or failed')
             return
           }
           adapterState.childStatusWhileHeld = adapterState.childAgent?.status ?? null
@@ -740,7 +740,7 @@ export async function probeCollaboration(ctx, hostRequire) {
     })
     offToolsResult = ctx.on('tools/result', (exec) => {
       try {
-        if (exec?.name !== 'orchestrator') return
+        if (exec?.name !== 'slim_auto_orchestrator') return
         const sessionId = exec?.agent?.session?.id
         if (sessionId !== parentSessionId) return
         nativeOrchestratorCalls.push({
@@ -904,7 +904,7 @@ export async function probeCollaboration(ctx, hostRequire) {
       `collaboration probe phase task/attempt/child ids do not match the initial spawn: ${JSON.stringify(spawnEvidence)}`)
     expect(nativeOrchestratorCalls.length === 2
       && initialNativeCall !== undefined && appendNativeCall !== undefined
-      && initialNativeCall.name === 'orchestrator' && appendNativeCall.name === 'orchestrator'
+      && initialNativeCall.name === 'slim_auto_orchestrator' && appendNativeCall.name === 'slim_auto_orchestrator'
       && initialNativeCall.sessionId === parentSessionId
       && appendNativeCall.sessionId === parentSessionId
       && typeof initialNativeCall.callId === 'string' && initialNativeCall.callId.length > 0
@@ -948,13 +948,13 @@ export async function probeCollaboration(ctx, hostRequire) {
 
     expect(reportCall !== undefined && reportCall.data?.name === REPORT_TOOL
       && reportArgs?.kind === 'blocker' && reportArgs?.message === markers.blocker,
-      'collaboration probe child did not call report_to_parent with kind blocker and the marker')
+      'collaboration probe child did not call slim_auto_feedback with kind blocker and the marker')
     expect(reportResult !== undefined && reportResult.data?.message?.isError !== true,
-      `collaboration probe report_to_parent result is missing or failed: ${JSON.stringify(adapterState.partial.reportToolResult)}`)
+      `collaboration probe slim_auto_feedback result is missing or failed: ${JSON.stringify(adapterState.partial.reportToolResult)}`)
     expect(reportReceipt !== null && reportReceipt.accepted && reportReceipt.kind === 'blocker'
       && reportReceipt.delivery === 'steer' && typeof reportReceipt.messageId === 'string'
       && reportReceipt.messageId.length > 0 && reportReceipt.notCompletion,
-      `collaboration probe report_to_parent receipt is not accepted steering receipt for the blocker: ${JSON.stringify(reportReceipt)}`)
+      `collaboration probe slim_auto_feedback receipt is not accepted steering receipt for the blocker: ${JSON.stringify(reportReceipt)}`)
     expect(parentInboxInserted.length === 1 && parentInboxInserted[0].senderSessionId === adapterState.childId
       && parentInboxInserted[0].id === reportReceipt?.messageId,
       `collaboration probe parent inbox did not receive exactly one report receipt's agent-message from the child: ${JSON.stringify(parentInboxInserted)}`)
@@ -1082,9 +1082,9 @@ export async function probeCollaboration(ctx, hostRequire) {
       'collaboration probe ordinary plugin child model input still receives the host finish send_message instruction')
     expect(childModelCalls.every(call => call.input?.identity?.reportToParent === true
       && call.input?.identity?.ordinaryFinalResponse === true),
-      'collaboration probe ordinary plugin child identity lacks report_to_parent or final-response guidance')
+      'collaboration probe ordinary plugin child identity lacks slim_auto_feedback or final-response guidance')
     expect(childModelCalls.every(call => call.input?.reportGuidance === true && call.input?.finalResponseGuidance === true),
-      'collaboration probe ordinary plugin child model input lacks report_to_parent or final-answer guidance')
+      'collaboration probe ordinary plugin child model input lacks slim_auto_feedback or final-answer guidance')
     const parentGuidanceFlags = call => call.input?.identity ?? {}
     expect(parentModelCalls.every((call) => {
       const identity = parentGuidanceFlags(call)

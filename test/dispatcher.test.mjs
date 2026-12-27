@@ -1869,9 +1869,100 @@ test('continuation reports CHILD_CONTINUATION_UNAVAILABLE when the host refuses 
   assert.equal(result.status, 'failed')
   assert.equal(result.code, 'CHILD_CONTINUATION_UNAVAILABLE')
   assert.equal(result.causeCode, 'CONTINUATION_UNAVAILABLE')
-  assert.match(result.message, /start a new full task/i)
+  assert.doesNotMatch(result.message, /start a new full task|can no longer be continued/i)
+  assert.match(result.message, /was not sent/i)
+  assert.match(result.message, /Retry the continuation with the same childId/)
   assert.equal(env.host.sends.length, 1)
   assert.equal(env.host.starts.length, 0)
+})
+
+test('a confirmed pre-delivery continuation rejection restores selection, persists noSend, and allows an immediate retry', async (t) => {
+  const { low, high } = effortConfigs()
+  let rejectSend = true
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    configs: [low, high],
+    ledger,
+    host: {
+      send() {
+        if (rejectSend) {
+          const error = new Error('the host persistence store is temporarily unavailable')
+          error.name = 'SubagentError'
+          error.code = 'PERSISTENCE_UNAVAILABLE'
+          throw error
+        }
+        return 'message-after-retry'
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    prompt: 'Finish the first task before a rejected continuation.',
+    scope: ['src'],
+  })
+  assert.equal(first.status, 'completed')
+  const childId = first.childId
+  const before = env.registry.inner.lookup(childId)
+  assert.equal(before.role, 'fixer')
+  assert.deepEqual(before.selection, { provider: 'p', model: 'm1', reasoningEffort: 'low' })
+
+  const rejected = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Continue with the raised effort even though the host refuses delivery.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-pre-delivery-reject'))
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.code, 'CHILD_CONTINUATION_UNAVAILABLE')
+  assert.equal(rejected.causeCode, 'PERSISTENCE_UNAVAILABLE')
+  assert.equal(rejected.attemptId, 'a2')
+  assert.equal(Object.hasOwn(rejected, 'effortRollbackFailed'), false)
+  assert.doesNotMatch(rejected.message, /start a new full task|can no longer be continued/i)
+  assert.match(rejected.message, /was not sent/i)
+  assert.match(rejected.message, /Retry the continuation with the same childId/)
+  assert.equal(env.host.starts.length, 1, 'no new child was started')
+  assert.equal(env.host.sends.length, 1, 'the rejected increment was attempted once')
+  assert.deepEqual(
+    env.host.selects.map(entry => entry.selection.reasoningEffort),
+    ['high', 'low'],
+    'the raised effort was restored before the failed attempt was persisted',
+  )
+  assert.deepEqual(env.registry.inner.lookup(childId), before, 'the claim is preserved')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, 'the lock is free')
+  const failedObserve = ledger.observes.filter(entry => entry.attemptId === 'a2').at(-1)
+  assert.equal(failedObserve.state, 'failed')
+  assert.equal(failedObserve.noSend, true)
+  const failedTask = await ledger.real.inspectTask(first.taskId)
+  assert.deepEqual(
+    failedTask.task.attempts.map(attempt => [attempt.attemptId, attempt.state]),
+    [['a1', 'succeeded'], ['a2', 'failed']],
+  )
+  assert.equal(failedTask.task.attempts[1].noSend, true)
+
+  rejectSend = false
+  const retried = await env.dispatcher.execute(env.parent, {
+    role: 'fixer',
+    childId,
+    prompt: 'Retry the increment after the host recovers.',
+    scope: ['src'],
+  }, undefined, EXEC_INFO.spawn('call-pre-delivery-retry'))
+  assert.equal(retried.status, 'accepted')
+  assert.equal(retried.childId, childId)
+  assert.equal(retried.taskId, first.taskId)
+  assert.equal(retried.attemptId, 'a3')
+  assert.equal(retried.messageId, 'message-after-retry')
+  assert.equal(env.host.starts.length, 1, 'the retry reused the same child')
+  assert.equal(env.host.sends.length, 2, 'only the successful retry was delivered')
+  assert.deepEqual(env.host.selects.map(entry => entry.selection.reasoningEffort), ['high', 'low', 'high'])
+  const retriedTask = await ledger.real.inspectTask(first.taskId)
+  assert.deepEqual(
+    retriedTask.task.attempts.map(attempt => [attempt.attemptId, attempt.state]),
+    [['a1', 'succeeded'], ['a2', 'failed'], ['a3', 'admitted']],
+  )
+  assert.equal(retriedTask.task.attempts[1].noSend, true)
+  assert.equal(Object.hasOwn(retriedTask.task.attempts[2], 'noSend'), false)
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string', 'the retry holds the lock')
 })
 
 test('rejects inheritContext, malformed arguments, and pipeline plus childId without touching the registry', async () => {
@@ -7894,6 +7985,69 @@ test('a slow background dispatch returns accepted after its budget, keeps its lo
   assert.equal(notices.length, 1, 'exactly one completion notice must be delivered')
 })
 
+test('background completion notices keep small final text verbatim and bound oversized text with honest recovery guidance', async () => {
+  async function settle(text, callId) {
+    const notices = []
+    const parent = createParent({ steer: message => notices.push(message) })
+    const gate = deferred()
+    const env = environment({
+      parent,
+      config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+      host: {
+        start(spec) {
+          return {
+            childId: spec.childId,
+            name: spec.childId,
+            result: gate.promise,
+            async dispose() {
+              gate.resolve({ output: [], stopReason: 'aborted' })
+            },
+          }
+        },
+      },
+    })
+    const accepted = await env.dispatcher.execute(env.parent, {
+      role: 'explorer',
+      prompt: 'Return a long final answer.',
+      scope: ['src'],
+    }, undefined, backgroundExec(callId, 10))
+    assert.equal(accepted.status, 'accepted')
+    assert.equal(accepted.background, true)
+    gate.resolve({ output: [{ type: 'text', text }], stopReason: 'completed' })
+    await waitFor(() => notices.length === 1, callId)
+    return { accepted, notice: notices[0], text: noticeText(notices[0]) }
+  }
+
+  const smallText = `SMALL-HEAD\n${'s'.repeat(3978)}\nSMALL-TAIL`
+  assert.equal(smallText.length, 4000)
+  const small = await settle(smallText, 'call-bg-small-text')
+  assert.ok(small.text.includes(`\n\nFinal text:\n${smallText}`))
+  assert.doesNotMatch(small.text, /truncated|omitted|slim_auto_resume|slim_auto_orchestrator continue/i)
+  assert.equal(small.notice.source.stopReason, 'completed')
+  assert.equal(small.notice.source.senderSessionId, small.accepted.childId)
+
+  const exactText = 'e'.repeat(4000)
+  const exact = await settle(exactText, 'call-bg-exact-limit')
+  assert.ok(exact.text.endsWith(`\n\nFinal text:\n${exactText}`))
+  assert.doesNotMatch(exact.text, /truncated|omitted/i)
+
+  const preview = `LONG-HEAD-${'x'.repeat(3989)}`
+  assert.equal(preview.length, 3999)
+  const longText = `${preview}😀${'x'.repeat(2000)}-LONG-TAIL`
+  const long = await settle(longText, 'call-bg-long-text')
+  const omitted = longText.length - preview.length
+  assert.ok(long.text.includes(`\n\nFinal text:\n${preview}\n\n[Background completion notice:`))
+  assert.equal(long.text.includes('LONG-TAIL'), false)
+  assert.ok(long.text.includes(`omitted ${omitted} of ${longText.length} UTF-16 code units`))
+  assert.match(long.text, /This is not the complete result\./)
+  assert.match(long.text, /For the original answer, open the child conversation identified above\./)
+  assert.match(long.text, /this starts another model turn, not a read of the original\./)
+  assert.equal(long.notice.source.stopReason, 'completed')
+  assert.equal(long.notice.source.senderSessionId, long.accepted.childId)
+  assert.equal(long.notice.content[0].text, long.text)
+  assert.ok(long.text.length < longText.length)
+})
+
 test('a zero background wait budget still waits until the real child start is recorded', async () => {
   const releaseStart = deferred()
   const gate = deferred()
@@ -11042,6 +11196,8 @@ test('ordinary childId routing does not steer or continue council actors', async
       assert.equal(result.status, 'failed')
       assert.equal(result.code, 'UNKNOWN_ROLE')
       assert.equal(result.field, 'childId')
+      assert.match(result.message, /the ordinary slim_auto_orchestrator cannot append to or continue a council seat/)
+      assert.match(result.nextAction, /Use slim_auto_orchestrator only for ordinary expert children\./)
       assert.equal(env.registry.inner.activeTaskIdOf(childId), task.id)
     }
     task.finish('completed')

@@ -2,7 +2,7 @@
 
 [English](README_en.md) · **设计文档：[DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0-alpha.6` 是面向 **DeepSeek Harness（DSH）`0.3.0` 至 `<0.7.0`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
+`dsh-auto-slim 0.1.0` 是面向 **DeepSeek Harness（DSH）`0.3.0` 预发布版本至 `<0.7.0`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
 
 ## 用途与来源
 
@@ -17,7 +17,7 @@
 
 ### 安装与隔离
 
-- 声明兼容 **DSH `>=0.3.0 <0.7.0-0`**（`0.3.0` 起至 `<0.7.0`，不含 0.7 预发布）。请用**独立 profile** 安装试用并备份配置。不要与 `dsh-opencode-slim`、`oh-my-dsh-slim`、`dsh-auto-effort`、`dsh-token-usage` 同时启用，或与其他占用 `orchestrator`、`pipeline`、`council`/`councillor` 工具名的插件并存；检测到冲突时插件会拒绝挂载相应入口。
+- 声明兼容 **DSH `>=0.3.0-0 <0.7.0-0`**（`0.3.0` 预发布版本起至 `<0.7.0`，不含 0.7 预发布）。请用**独立 profile** 安装试用并备份配置。不要与 `dsh-opencode-slim`、`oh-my-dsh-slim`、`dsh-auto-effort`、`dsh-token-usage` 同时启用，或与其他占用 `slim_auto_orchestrator`、`slim_auto_council`、`pipeline`、`council`/`councillor` 工具名的插件并存；检测到冲突时插件会拒绝挂载相应入口。其他插件单独占用通用 `orchestrator` 名不再使本插件入口关闭；上述新名冲突及已有包/语义冲突照旧。
 - Web/自建 profile 使用官方 `dsh plugin`（内部调用 pnpm）。桌面版 `desktop` profile 由桌面应用管理，npm CLI 会拒绝，请用桌面应用内插件管理。执行前确认 `DSH_HOME` 指向目标环境；无全局 `dsh` 时可用 `node <DSH安装目录>/node_modules/@deepseek-ai/dsh/lib/bin.js` 代替。
 
 ```sh
@@ -26,7 +26,7 @@ dsh plugin --profile <profile> add /绝对路径/dsh-auto-slim
 
 # 或离线打包安装（安装的是包副本）
 npm pack --offline --ignore-scripts
-dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
+dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
 ```
 
 安装器会识别 `dsh.bundle` 并加入组合包列表。安装/更新后优先走 HMR；若提示需重启或未生效，重启目标实例并**刷新浏览器**。仅改源码或打包不会自动更新正在运行的 profile——尤其当它的依赖链接到另一个快照目录时（本机 `F:\dsh` 当前即如此）。无启动令牌直接访问 `4080` 返回 HTTP 401 是正常保护。
@@ -50,6 +50,27 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 ![Slim委派配置界面](docs/slim_auto_delegation.png)
 
+## 插件提供的工具
+
+以下工具由 dsh-auto-slim 自身注册，不包含 `read`/`glob`/`grep`/`web_search` 等宿主工具或 MCP 工具。`slim_auto_feedback` 仅面向普通专家子会话。`slim_auto_read` 是插件自有的本地 Native 包装器，仅经宿主 `tools.execute` 调用 `read`/`grep`；其角色授权与 `read` 相同：根会话、写角色、`explorer`/`oracle`/`observer`、`librarian`、议会席位和独立合成器在 Native 与 PTC 策略面上均获授权，未知角色仍拒绝；普通只读专家、`librarian` 与议席调用它时只接受插件自有定义（含 origin 派生副本），议会独立合成器将其固定为 `owned` 锚点，外来同名全局工具被拒绝且不作锚点。其余工具面向主会话（根会话），不提供给插件子会话。原生调用使用裸工具名，PTC 在 `run_code` 内以 `tools.<name>` 调用；工具可用性可能取决于宿主支持与插件设置。
+
+DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-slim 会把非写 PTC 子会话转换为过滤后的合成 Native 根，子会话可在其中调用 `slim_auto_read`。真实 PTC 绑定内的调用（真实 PTC 根或写子会话在 `run_code` 中调用 `tools.slim_auto_read`）会被工具以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝，非本地 `exec.host` 同样拒绝；这不代表 `run_code` 内调用可用。
+
+`slim_auto_orchestrator`、`slim_auto_council`、`slim_auto_feedback` 使用本插件专属前缀以避免与其他插件撞名；不保留旧名别名，已有脚本、提示词或自定义集成请按新名调用。`/council` 文本前缀保留，仍不是注册的 slash 命令。
+
+| 工具 | 用途 | 关键边界 |
+| --- | --- | --- |
+| `slim_auto_orchestrator` | 完整/旧版委派入口：向已有子代理追加或续跑、串行 `pipeline`、后台等待模式及旧式调用。 | 新普通任务优先使用 `slim_auto_delegate`。 |
+| `slim_auto_delegate` | 新建一个普通专家任务。 | 仅接受 `role`、`prompt` 和可选的 `scope`；写角色必须提供非空范围。 |
+| `slim_auto_resume` | 向同一父会话下已核实的空闲子代理发送增量。 | 保留原角色和原范围；运行中的子代理经 `slim_auto_orchestrator` 配合 `childId` 转向（steer）。 |
+| `slim_auto_task_status` | 只读查询单个任务或子代理。 | 使用回执中的精确 `id`；不启动、不重试、不轮询。 |
+| `slim_auto_workspace_status` | 只读预检已核实的本地工作区路径、状态与任务占用。 | 可选 `paths`；不接受命令或 `cwd`；不解除 `aggressive` 门控。 |
+| `slim_auto_read` | 本地 Native 有界批量搜索与定点读取（1–4 项）：`read` 默认 40、最多 80 行；`search` 可附带 `context_lines` 0–8（最多 4 个补读窗口，每个最多 40 行）。 | 默认开启，可设 `slimAutoRead: false` 或用设置页开关关闭；角色授权与 `read` 相同：根会话、写角色、`explorer`/`oracle`/`observer`、`librarian`、议席与独立合成器在 Native 与 PTC 策略面上均获授权，未知角色拒绝。只读专家、`librarian` 与议席仅接受插件自有定义（含 origin 派生副本），议会独立合成器仅固定 `owned` 锚点，外来同名全局工具被拒绝/不作锚点。实际调用仅支持本地 Native 直调与过滤后的合成 Native 子根；DSH 0.3.0-rc.4 无同层 PTC 派发 API，真实 PTC 绑定中的 `tools.slim_auto_read` 以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝，非本地 `exec.host` 拒绝。外层结果上限 8 KiB UTF-8，内层原生 `read` 仍受宿主 `readLimit` 校验；保留原生 `read`/`grep` 回查，不替代它们。 |
+| `slim_auto_council` | 召开议会评审。 | 仅在用户明确要求时召开；PTC 将其作为后台任务启动。 |
+| `slim_auto_feedback` | 普通插件专家在运行中向其父会话反馈。 | `kind` 为 `blocker`、`decision_needed` 或 `evidence`；根会话不暴露此工具，议席不可用。 |
+
+`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），设 `slimAutoRead: false` 或用设置页开关可撤下；结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
+
 ## Slim：专家委派指南
 
 ### 默认行为与快速开始
@@ -68,17 +89,17 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 | 角色 | 适合任务 | 权限与实际工具 | 模型建议 |
 | --- | --- | --- | --- |
-| **`explorer`**（探索） | 快速检索、调用链、代码库摸底、长上下文阅读 | **只读**：`read`/`glob`/`grep`、`report_to_parent`、获准只读 MCP | 速度与成本优先 |
+| **`explorer`**（探索） | 快速检索、调用链、代码库摸底、长上下文阅读 | **只读**：`read`/`glob`/`grep`、`slim_auto_read`（仅插件自有定义）、`slim_auto_feedback`、获准只读 MCP | 速度与成本优先 |
 | **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：同 `explorer` | 能力优先 |
 | **`designer`**（设计） | 前端实现、布局/视觉/动效/响应式与交互打磨 | 可写文件、可在宿主授权下运行命令/检查 | 前端/视觉能力优先 |
 | **`fixer`**（实现） | 按明确规格做有界修改，**编写/补充并运行测试**，报告精确命令、退出码与跳过项 | 同 `designer`（可写、可跑测试） | 性价比优先，失败再升级 |
 | **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `explorer`；当前**无 `read_image`**、Shell 或附件转发 | 视觉能力优先 |
-| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：`read`/`glob`/`grep`、宿主已有的 `web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`report_to_parent`、获准只读 MCP | 性价比优先 |
+| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：`read`/`glob`/`grep`、`slim_auto_read`（仅插件自有定义）、宿主已有的 `web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`（由另一插件提供，沿用该插件自身授权）、`slim_auto_feedback`、获准只读 MCP | 性价比优先 |
 
 共通规则：
 
-- 子代理**看不到父会话历史**（`inheritContext: true` 拒绝），`prompt` 必须自包含。所有插件子代理都不能再委派（`subagent`/`subagent_fork`/`workflow`/`orchestrator`/`slim_council`）或调用 `ask_user_question` 直接问用户；最终结果以普通答复交付。
-- 中途上报用普通专家专属的 `report_to_parent`（`kind` + `message` ≤4,000 字符）：`blocker`/`decision_needed` 走紧急通道、可唤醒父会话；`evidence` 静默排队、不唤醒（不支持静默发送则报错，不改走唤醒通道）。`accepted` 只表示请求投递，不表示父已读或任务完成。根会话直接给插件子代理发 `send_message` 会被守卫拦截，改走 `orchestrator` + `childId`。
+- 子代理**看不到父会话历史**（`inheritContext: true` 拒绝），`prompt` 必须自包含。所有插件子代理都不能再委派（`subagent`/`subagent_fork`/`workflow`/`slim_auto_orchestrator`/`slim_auto_council`）或调用 `ask_user_question` 直接问用户；最终结果以普通答复交付。
+- 中途上报用普通专家专属的 `slim_auto_feedback`（`kind` + `message` ≤65,536 字符）：`blocker`/`decision_needed` 走紧急通道、可唤醒父会话；`evidence` 静默排队、不唤醒（不支持静默发送则报错，不改走唤醒通道）。`accepted` 只表示请求投递，不表示父已读或任务完成。根会话直接给插件子代理发 `send_message` 会被守卫拦截，改走 `slim_auto_orchestrator` + `childId`。
 - 每角色/席位/合成器可填最多 **8,000 字符**附加提示词，附加在内置规则后，**只给建议、不改权限**；留空用默认，勿写密钥。
 - **只读 MCP 需双重许可 + 宿主允许**：角色 `externalTools` 允许服务且全局 `externalToolPolicies` 把该服务标为 `read-only`（它只限制只读角色的 MCP，不管网页检索或写角色）。**服务一旦标为只读，本插件放行其全部可无歧义归属的 `mcp__<service>__<tool>` 工具：`mcp__` 后的 bare 部分须恰有一个 `__` 分隔符（重叠位置也计入）、左右两侧均非空，且该服务在 `externalToolPolicies` 中为自有 `'read-only'` 键；缺分隔符、多分隔符、重叠分隔符或空服务名/工具名一律拒绝**，不看 `get_`/`delete_` 前缀——只把整套工具确实只读的服务加入全局可信列表（列表为空则只读角色无 MCP）。
 
@@ -97,8 +118,8 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
 
 - `specialistsFirst`（默认开）在主会话隐藏原生 `subagent`/`subagent_fork`/`workflow`；若宿主不支持隐藏，插件拒绝注册委派入口 以免混用，设为 `false` 可并存。策略 `conservative` 只派低难度自包含任务、`balanced` 默认委派自包含子任务并并行独立任务，二者都是提示引导；`aggressive` 额外启用每用户轮次门控：本轮首次拿到真实委派的 `completed` 或 `accepted` 前，主会话不能自调写入/补丁别名、Shell、代码执行或原生委派工具（只读查询允许）。`accepted` 当轮即解锁（哪怕子任务后失败），且仍拦不住纯文本直答。
 - **派工前只读检查**：主会话可调用 `slim_auto_workspace_status({ paths: ["src/example.js"] })`（PTC 在 `run_code` 内用 `tools.slim_auto_workspace_status`）。它只查询当前经验证的本地工作区，不接收命令或工作目录，不解除 `aggressive` 门控。文件状态与 Auto Slim 在当前进程中可见的任务占用分开报告；空占用不代表没有其他进程或 Shell 在写，未核实或截断也不表示工作树干净。Git 部分仅报告可安全读取的已暂存和未跟踪条目，不运行可能触发 Git 过滤器的未暂存比较；宿主无法完整隔离此读取时（例如 Windows ACL 后端），仍返回可用的路径元数据和任务占用。
-- **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。普通只读角色与议席按已启用工具名限制，假定宿主扩展正确提供对应能力；独立合成器另核验工具定义。
-- **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。默认派发（包括只接受三字段的极简入口）在 `prompt` 的**首个非空行**写一条显式标题元数据：`任务标题：简短动宾标题` 或 `Title: Short task action`（大小写不敏感，接受半角/全角冒号及 `Task title`），完整任务紧随其后；流水线为每个阶段 `prompt` 各写一条。标题只写简短动宾动作，**不要写密钥、凭据、文件路径、URL、日志或任务正文**。插件只解析这一条显式标注行，经清理、明显不安全内容拒绝及按码点限长后作为子代理显示标签（例如 `fixer: 修复结算锁`），不额外调用模型；未标注、空白或明显不安全的标题只回退为角色名，不会摘取任务正文。子代理收到的原始 `prompt` 逐字不变，子代理/会话标识、角色、范围、匹配和账本语义均不变。旧入口的非空显式 `description` 仍优先于标题行（原有清理和角色前缀去重保持）；兼容只影响之后的新派发标题，**不会重命名当前或历史子会话**。追加、流水线或旧版调用仍走 `orchestrator`（PTC 用 `tools.orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
+- **PTC 与只读角色边界**：积极策略与议会先行是工作流门控，只约束原生工具和经 SDK 调用的工具；确认的 PTC-only 根保留外层 `run_code`，其宿主运行时能力仍由宿主约束。插件自有的 `slim_auto_read` 在所有角色的 Native 与 PTC 策略面上与 `read` 同一角色范围；只读专家、`librarian` 和议会调用它时只接受插件自有定义（含 origin 派生副本），议会独立合成器仅将其固定为 `owned` 锚点，外来同名全局工具不受信任。DSH 0.3.0-rc.4 无同层 PTC 派发 API，真实 PTC 绑定内的 `run_code` 调用被 `slim_auto_read` 以 `TOOL_CONTEXT_UNAVAILABLE` 拒绝；非写 PTC 子会话由 auto-slim 转为过滤后的合成 Native 根并可在其中调用，普通 Native 直调可用；非本地 `exec.host` 仍拒绝。
+- **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。默认派发（包括只接受三字段的极简入口）在 `prompt` 的**首个非空行**写一条显式标题元数据：`任务标题：简短动宾标题` 或 `Title: Short task action`（大小写不敏感，接受半角/全角冒号及 `Task title`），完整任务紧随其后；流水线为每个阶段 `prompt` 各写一条。标题只写简短动宾动作，**不要写密钥、凭据、文件路径、URL、日志或任务正文**。插件只解析这一条显式标注行，经清理、明显不安全内容拒绝及按码点限长后作为子代理显示标签（例如 `fixer: 修复结算锁`），不额外调用模型；未标注、空白或明显不安全的标题只回退为角色名，不会摘取任务正文。子代理收到的原始 `prompt` 逐字不变，子代理/会话标识、角色、范围、匹配和账本语义均不变。旧入口的非空显式 `description` 仍优先于标题行（原有清理和角色前缀去重保持）；兼容只影响之后的新派发标题，**不会重命名当前或历史子会话**。追加、流水线或旧版调用仍走 `slim_auto_orchestrator`（PTC 用 `tools.slim_auto_orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
 - **续跑与查状态**：若本轮提供 `slim_auto_resume({ childId, prompt })`，用它增量续跑同一父会话的已核实子代理，沿用角色和原范围，不新建子代理。前次明确失败时先检查已经修改的文件和其他副作用；运行中、已取消、投递或停止未核实的尝试均不续跑。只有原运行可核实，且必须持久化时其终态记录已写入，才返回 `settled`（已结算也可能是核实过的失败或取消，不是成功保证）。只有带窄核实证据的取消（ledger reason `aborted-verified`）才算已核实；仅有 `cancelled` 状态、旧记录（如 reason `aborted`/`cancelled`）或其它原因不报告 `settled`/`verified`，而是 `unreconciled`、`availability: blocked`，并保留 `ledger: cancelled`；这不授权重派、重试或续跑。**续跑尝试的已核实失败算已结算/已核实，但不可再续跑**；只有已核实失败的首派（且锁已释放、父子与角色匹配）才可续跑——失败核验与可续跑资格是两个独立事实。续跑中启动或终态记账遇瞬时写失败时，只对**同一次尝试**作有界补写（最多三轮启动事实修复，再试终态写入），**不重发消息、不新建尝试**；仍写不进则保持未核对并保留锁，不报告已结算。已核实的宿主终态不因调用方之后 abort 被改写为取消或触发回退；调用方 abort 只在能证明尚未发送时记为取消并回滚，消息一旦实际提交，其抛出的 `AbortError` 也不证明未投递。`pending`/`unreconciled` 只是待核对，不等于失败或已停止，不授权重派，也不自动解除锁，可按精确 id 查看只读进度中的当前阶段。按 `taskId` 查到该逻辑任务最新的尝试，按 `childId` 查到该子会话自己的尝试；较早的备选子会话可查到自身尝试，但不具备续跑资格。已结算不证明结算通知已送达，也不代表工作区副作用已经验收。缺结算通知时，可按回执原值调用一次 `slim_auto_task_status({ id })`：`id` 必填，是回执里的完整 `taskId` 或 `childId` 字符串（最多 512 字符，不加类型前缀、不裁剪空白、不接受占位符或额外参数）；旧的 `taskId`/`childId` 参数会被 `INVALID_ARGUMENT` 拒绝，`nextAction` 给出 `{"id":"..."}` 形态。同一字符串若同时是已登记子会话和逻辑任务 ID，按已登记子会话解释（不查询另一身份）；已登记归属为其他父会话、缺失、异常或无法核实，以及台账只有非本父会话证据时，统一返回未核实的 `unknown`，不泄露其他父会话信息。PTC 只走已核实的 `tools` 绑定。状态查询只读，不启动任务或代理，不轮询，也不解除积极策略或议会先行约束。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
 - **`childId` 继续工作**：
@@ -112,22 +133,22 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0-alpha.6.tgz
   续派和 `append` 返回 `accepted` 仅表示已排队/受理。普通续跑不承诺插件一定发结算通知；未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不轮询；`unreconciled` 不授权重派或续跑）。续跑必须把宿主回执的消息 ID 对上该子会话本轮已提交的输入、本轮结束和同一次宿主运行结束；终态落账后才释放本实例的锁。证据不足不会授权重派。发送前已证实的 abort 会取消本次尝试并回滚，不发消息；`sendMessage` 一旦调用，abort（含其抛出的 `AbortError`）不证明未投递，也不会把之后核实的宿主终态改写成取消。启动/终态事实写盘瞬时失败时只对同一尝试有界补写，不重发消息；补写仍失败则保持未核对、保留锁，不报告已结算。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新后台诊断快照，不唤醒父模型。
 - **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
 - **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后**尝试**补一次 `subagent-settled` 结算通知（best effort，不保证送达）。旧入口 `waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样只尝试补一次。未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不是轮询依据；`unreconciled` 不授权重派）。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**；已结算也不等于通知已送达或工作区副作用已验收。普通首派容量已知满时先短暂排队，可取消，超时不启动；容量未知立即拒绝，不消耗判断预算。排队不是已启动。宿主重放同一调用时返回既有 `taskId` 和可核实状态，不派第二个子代理，也不按提示词相似性合并任务。没有硬执行超时保证。
-- **热重载**：根会话会重新挂载工具；若宿主保留旧子会话，旧子仍保有原角色限制，插件撤回旧的 `report_to_parent`。新实例不接管旧归属，也不会重建上一实例的范围锁；**跨实例的显式归属交接属于 P2 待办，不是现有功能**。卸载/热重载不证明旧运行已停止；重载后用原 `taskId` 核对状态，结果待核实时不要续跑或派发重叠工作。
+- **热重载**：根会话会重新挂载工具；若宿主保留旧子会话，旧子仍保有原角色限制，插件撤回旧的 `slim_auto_feedback`。新实例不接管旧归属，也不会重建上一实例的范围锁；**跨实例的显式归属交接属于 P2 待办，不是现有功能**。卸载/热重载不证明旧运行已停止；重载后用原 `taskId` 核对状态，结果待核实时不要续跑或派发重叠工作。
 - **后台进度诊断**：通过 `/api/dsh-auto-slim/progress` 查看会话的只读进度快照，或用 `slim_auto_task_status({ id })` 查询单个任务或子会话。`running` 需台账运行写入与真实 `subagent/start` 对应。台账事实写失败会立即把对应进度降级（尚无子会话/启动证据记失败，否则记未核对并带固定原因）；只有之后收到**同一次尝试**（已有 `childId` 时还须同一 child）的持久终态事实、且降级原因是可恢复的持久化失败时，才恢复并显示终态；宿主启动事件、`admitted`、其它/旧尝试或硬存储故障都不恢复。`pending`/`unreconciled` 不是失败或已停止的结论；插件不会为待核对的首派发送 `subagent-settled` 或唤醒父模型。进度快照不结算任务、不解除锁，也不授权接管或重派。
 
 ## 议会评审（Council）
 
-- **触发**：说“请用议会评审这个方案”或写 `/council 评审…`（`/council` 只是文本前缀，**不是注册的 slash 命令**；疑问句不触发）。插件与议会开启且工具已注册时，明确请求把根会话首个工具锁定为 `slim_council`（PTC-only 根可在 `run_code` 内调 `tools.slim_council`），进入工具体即解锁；不要求普通专家启用。
+- **触发**：说“请用议会评审这个方案”或写 `/council 评审…`（`/council` 只是文本前缀，**不是注册的 slash 命令**；疑问句不触发）。插件与议会开启且工具已注册时，明确请求把根会话首个工具锁定为 `slim_auto_council`（PTC-only 根可在 `run_code` 内调 `tools.slim_auto_council`），进入工具体即解锁；不要求普通专家启用。
 - **PTC 后台等待**：`run_code` 只负责启动议会并返回后台任务 ID，议会使用「最大等待（分钟）」设置，默认 99999 分钟，不受外层 `run_code` 的 10 分钟限制；待任务结束后用 `job_output` 读取结果，需要中止时用 `job_kill`。关闭所属会话或停止宿主会中止任务。若后台议会由主模型合成，使用合成时主模型的当前档位，不会跨轮临时改档。
-- **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只有 `read`/`glob`/`grep`**，无 MCP/Shell/写入/消息/委派/`report_to_parent`。
+- **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只有 `read`/`glob`/`grep` 和插件自有的只读批量包装器 `slim_auto_read`**（仅接受插件自有定义，含 origin 派生副本），无 MCP/Shell/写入/消息/委派/`slim_auto_feedback`。
 - **模型**：独立于普通方案且无 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
 - **入场与重试**：`admissionWaitMs` 默认 **30,000 ms**（1–2,147,483,647），整场共享一个事件驱动截止；超时只停未入场的等待、不停运行中席位，但未入场即启动失败。每席最多 **2 次尝试（一次重试）**，仅可重试预检失败、证明未启动的拒绝或已核实非取消失败，沿用同一路由；取消、入场失败、未核实或台账拒绝不重试。
 - **严格出结论门槛**：任一席位未启动/未入场、台账拒绝、终态未核实，整场**不合成也不给 `ready_for_main`**（不做部分拼接）。全部选定席实际启动且终态核实（含明确失败）后，须有 **≥1** 份非空有效完成意见：1 份标 `singleOpinion`（非共识），0 份失败；取消整场为 `aborted`。
 
 | 模式 | 行为 |
 | --- | --- |
-| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。只准用宿主核实的 `read`/`grep`/`glob` 查找核对**已引用**来源；查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/MCP/LSP/消息/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
-| **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。`council.mainEffort`（默认 `inherit`）合成时临时改主强度并在轮末恢复，用户中途改选优先；`dynamic` 复用主任务判断预算。 |
+| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。只准用宿主核实的 `read`/`grep`/`glob`，以及插件自有、仅用于批量读取和检索**已引用**来源的只读批量包装器 `slim_auto_read` 查找核对引用；`slim_auto_read` 不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/MCP/LSP/消息/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
+| **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `slim_auto_orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。`council.mainEffort`（默认 `inherit`）合成时临时改主强度并在轮末恢复，用户中途改选优先；`dynamic` 复用主任务判断预算。 |
 
 ## Auto Level：自动推理强度
 
@@ -259,8 +280,8 @@ DSH_HOST_ROOT=F:/dsh npm run check:release
 
 ## 已知边界
 
-- **P0-05 / S-01 未满足**：没有确定性的自然语言任务归属门控；普通委派靠模型显式调用 `orchestrator`，纯文本直答无法可靠前置拦截；`aggressive` 也有当轮解锁边界。
+- **P0-05 / S-01 未满足**：没有确定性的自然语言任务归属门控；普通委派靠模型显式调用 `slim_auto_orchestrator`，纯文本直答无法可靠前置拦截；`aggressive` 也有当轮解锁边界。
 - **Observer 工具面窄于定位**：无 `read_image` 与附件转发，图像须能经允许的只读/MCP 工具读取。
 - **无硬超时保证**；跨轮 Auto 上下文只覆盖主会话；锁/进度/回执/便签为内存态。Auto 实时明细只在进程内存；持久历史只保存最多 1,024 个会话的按来源/档位决策聚合（次数、整数累计耗时、最后判定时间），超限淘汰最后实际决策最早的会话，旧详细域不换算；突发退出可能丢失未落盘的尾部，缺失或未知的覆盖标记不视为完整或 0；`scope` 与租约不是 OS 沙箱。
 - **P2 待办，不是现有功能**：跨实例热重载的显式归属交接，以及区分“整场评审的终态结果”与“收尾回复”，均尚待实现；重载后仍须用精确 ID 核对，插件不会自动接管旧任务。
-- **统计只基于上报**且总览不含 Auto 开销；声明兼容 **DSH `0.3.0` 至 `<0.7.0`** 且按**单进程**协调，宿主权限与沙箱是最终边界。
+- **统计只基于上报**且总览不含 Auto 开销；声明兼容 **DSH `0.3.0` 预发布版本至 `<0.7.0`** 且按**单进程**协调，宿主权限与沙箱是最终边界。

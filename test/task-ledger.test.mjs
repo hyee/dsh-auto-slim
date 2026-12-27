@@ -594,6 +594,52 @@ test('storage failures fail closed: no judge invocation, no memory fallback, and
   }
 })
 
+test('a transient read failure refuses only the current operation and the same ledger recovers', async () => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { recordEvent: () => {} })
+  const taskId = 'task-transient-read'
+  assert.deepEqual(await ledger.beginAttempt({ taskId, requestId: 'read-r1', parentId: 'parent-1', role: 'fixer' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'admitted' }), true)
+  const healthy = await ledger.inspectTask(taskId)
+  assert.equal(healthy.ok, true)
+  assert.equal(healthy.found, true)
+  assert.equal(healthy.task.attemptSeq, 1)
+
+  storage.control.rejectReads = true
+  assert.deepEqual(await ledger.inspectTask(taskId), { ok: false, reason: 'storage-unavailable' })
+  assert.equal(ledger.failed, false)
+  assert.deepEqual(await ledger.beginAttempt({ taskId, requestId: 'read-r2', parentId: 'parent-1', role: 'fixer' }), {
+    ok: false,
+    reason: 'storage-unavailable',
+  })
+  assert.equal(ledger.failed, false)
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a1', state: 'running' }), false)
+  assert.equal(ledger.failed, false)
+  let judgeCalls = 0
+  assert.deepEqual(await ledger.judgeOnce({ taskId, revision: 1 }, async () => {
+    judgeCalls += 1
+    return { ok: true, effort: 'high' }
+  }), { ok: false, reason: 'storage-unavailable' })
+  assert.equal(judgeCalls, 0)
+  assert.equal(ledger.failed, false)
+
+  storage.control.rejectReads = false
+  const recovered = await ledger.inspectTask(taskId)
+  assert.deepEqual(recovered, healthy)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'task-transient-read-next', requestId: 'read-r3' }), {
+    ok: true,
+    attemptId: 'a1',
+  })
+  assert.equal(await ledger.observe({
+    taskId, attemptId: 'a1', state: 'dispatched', childId: 'child-transient-read',
+  }), true)
+  assert.equal((await ledger.inspectTask(taskId)).task.attempts[0].state, 'dispatched')
+  await ledger.close()
+})
+
 test('an ordinary put failure refuses only that operation and every ledger operation recovers afterwards', async () => {
   const storage = createStorage()
   const events = []

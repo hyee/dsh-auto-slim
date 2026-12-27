@@ -28,6 +28,7 @@ function normalizeEntryPath(value) {
 
 const HOST_CONFIG_FIELDS = [
   'enabled',
+  'slimAutoRead',
   'specialistsFirst',
   'delegationStrategy',
   'activeScheme',
@@ -460,8 +461,25 @@ function createEntryContext() {
   let evidenceRejects = false
   let rootEffects = 0
   const fiber = { marker: 'plugin-fiber' }
+  const registeredTools = new Set()
+  const toolRegistrations = []
+  const toolDisposals = []
+  const tools = {
+    async execute() {
+      throw new Error('unexpected tools.execute in host-entry lifecycle test')
+    },
+    register(tool) {
+      if (registeredTools.has(tool)) throw new Error('tool already registered')
+      registeredTools.add(tool)
+      toolRegistrations.push(tool)
+      return () => {
+        if (registeredTools.delete(tool)) toolDisposals.push(tool)
+      }
+    },
+  }
   const ctx = {
     fiber,
+    tools,
     on(name, listener) {
       const set = listeners.get(name) ?? new Set()
       set.add(listener)
@@ -489,6 +507,13 @@ function createEntryContext() {
     injected,
     configureCalls,
     evidence,
+    tools,
+    toolRegistrations,
+    toolDisposals,
+    activeTools: () => [...registeredTools],
+    fire(name, ...args) {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
     setEvidenceFailure(value) {
       evidenceFailure = value
     },
@@ -555,9 +580,9 @@ function runHostGate({ args = [], hostRoot } = {}) {
 
 test('publishes only runtime files and keeps private, host engine, MIT license and NOTICE', () => {
   assert.equal(manifest.private, true)
-  assert.equal(manifest.version, '0.1.0-alpha.6')
+  assert.equal(manifest.version, '0.1.0')
   assert.equal(manifest.license, 'MIT')
-  assert.equal(manifest.engines?.dsh, '>=0.3.0 <0.7.0-0')
+  assert.equal(manifest.engines?.dsh, '>=0.3.0-0 <0.7.0-0')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
 
   const files = manifest.files
@@ -629,6 +654,7 @@ test('host entry exports Config, required inject services and the index runtime 
     assert.equal(fields[field].volatileFlag, true, `${field} must be volatile`)
   }
   assert.equal(fields.enabled.defaultValue, true)
+  assert.equal(fields.slimAutoRead.defaultValue, true)
   assert.equal(fields.specialistsFirst.defaultValue, true)
   assert.equal(fields.delegationStrategy.defaultValue, 'balanced')
   assert.deepEqual(fields.delegationStrategy.payload.map(node => node.payload), ['conservative', 'balanced', 'aggressive'])
@@ -763,6 +789,7 @@ test('settings schema adds role prompts without losing stored routing or validat
   assert.equal(parsed.activeScheme.get(), 'custom')
   assert.equal(parsed.delegationStrategy.get(), 'aggressive')
   assert.equal(parsed.mainEffort.get(), 'default')
+  assert.equal(parsed.slimAutoRead.get(), true)
   assert.equal(parsed.council.get().mainEffort, 'inherit')
   assert.equal(parsed.auto.get().judgeModel, 'org/legacy')
   assert.equal(parsed.externalToolPolicies.get().docs, 'read-only')
@@ -791,6 +818,8 @@ test('settings schema adds role prompts without losing stored routing or validat
 
   const defaults = Config({})
   assert.equal(defaults.mainEffort.get(), 'dynamic')
+  assert.equal(defaults.slimAutoRead.get(), true)
+  assert.equal(Config({ slimAutoRead: false }).slimAutoRead.get(), false)
   assert.equal(Config({ mainEffort: 'follow' }).mainEffort.get(), 'follow')
   assert.equal(defaults.council.get().mainEffort, 'inherit')
   assert.equal(Config({ council: { useMain: false, mainEffort: 'high' } }).council.get().mainEffort, 'high')
@@ -891,7 +920,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'createCouncil',
     'mountOrchestrator',
   ])
-  assert.equal(host.listeners.get('loader/volatile-update')?.size, 1)
+  assert.equal(host.listeners.get('loader/volatile-update')?.size, 2)
   assert.deepEqual([...host.listeners.keys()].sort(), [
     'agent/assistant-stream',
     'agent/request',
@@ -970,7 +999,9 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
   const mountCall = stubState.calls.mountOrchestrator
   assert.equal(mountCall.ctx, host.ctx)
   assert.equal(mountCall.store, sessions)
-  assert.deepEqual(Object.keys(mountCall.deps).sort(), ['council', 'defineTool', 'detectConflicts', 'dispatcher', 'entryEvidence', 'registry'])
+  assert.deepEqual(Object.keys(mountCall.deps).sort(), ['council', 'defineTool', 'detectConflicts', 'dispatcher', 'entryEvidence', 'getSlimAutoReadTool', 'registry'])
+  assert.equal(typeof mountCall.deps.getSlimAutoReadTool, 'function')
+  assert.equal(mountCall.deps.getSlimAutoReadTool(), undefined, 'a disabled host exposes no slim_auto_read definition')
   assert.equal(mountCall.deps.council, stubState.council)
   assert.equal(mountCall.deps.defineTool, stubState.defineTool)
   assert.equal(mountCall.deps.dispatcher, stubState.dispatcher)
@@ -1018,6 +1049,247 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
 
   await dispose()
   assert.equal(stubState.events.length, 18)
+})
+
+test('slim_auto_read defaults on and requires both global enabled and slimAutoRead', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  for (const [label, config, expected, savedPreference] of [
+    ['default on', {}, 1, undefined],
+    ['explicit off', { enabled: true, slimAutoRead: false }, 0, false],
+    ['master off with preference on', { enabled: false, slimAutoRead: true }, 0, true],
+  ]) {
+    const host = createEntryContext()
+    const dispose = await hostEntry.apply(host.ctx, config)
+    const store = hostEntry.getConfigStore(host.ctx)
+    const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
+    assert.equal(typeof getSlimAutoReadTool, 'function', label)
+    assert.equal(store.revision(), 0, `${label}: setup leaves the config store lazy`)
+    assert.equal(host.activeTools().length, expected, label)
+    assert.equal(host.toolRegistrations.length, expected, label)
+    for (const tool of host.activeTools()) assert.equal(tool.args[0].name, 'slim_auto_read', label)
+    assert.equal(getSlimAutoReadTool(), host.toolRegistrations[0], `${label}: getter returns the exact registered definition`)
+    assert.equal(store.revision(), 0, `${label}: registration does not commit the config store`)
+    assert.equal(store.current().slimAutoRead, savedPreference, label)
+    await dispose()
+    assert.equal(host.activeTools().length, 0, label)
+    assert.equal(host.toolDisposals.length, expected, label)
+    assert.equal(getSlimAutoReadTool(), undefined, `${label}: dispose clears the owned handle`)
+    assert.equal([...host.listeners.values()].every(set => set.size === 0), true, label)
+  }
+})
+
+test('slim_auto_read live-toggles from volatile settings without duplicate registration or config commits', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  let enabled = true
+  let slimAutoRead = true
+  let enabledReads = 0
+  let slimReads = 0
+  const dispose = await hostEntry.apply(host.ctx, {
+    enabled: { get() { enabledReads += 1; return enabled } },
+    slimAutoRead: { get() { slimReads += 1; return slimAutoRead } },
+  })
+  const store = hostEntry.getConfigStore(host.ctx)
+  const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
+  assert.equal(typeof getSlimAutoReadTool, 'function')
+  const fire = paths => host.fire('loader/volatile-update', paths)
+  assert.equal(store.revision(), 0, 'initial sync must not commit the config store')
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 1)
+  assert.equal(host.toolRegistrations[0].args[0].name, 'slim_auto_read')
+  assert.equal(getSlimAutoReadTool(), host.toolRegistrations[0])
+  assert.deepEqual([enabledReads, slimReads], [1, 1])
+
+  fire([['delegationStrategy']])
+  assert.deepEqual([enabledReads, slimReads], [1, 1], 'unrelated paths do not read tool settings')
+  assert.equal(host.activeTools().length, 1)
+
+  slimAutoRead = false
+  fire([['slimAutoRead']])
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolDisposals.length, 1)
+  assert.equal(getSlimAutoReadTool(), undefined, 'disabling slim_auto_read clears the owned handle')
+  assert.equal(store.revision(), 0)
+  assert.deepEqual([enabledReads, slimReads], [2, 2])
+
+  slimAutoRead = true
+  fire()
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 2)
+  assert.notEqual(host.toolRegistrations[1], host.toolRegistrations[0])
+  assert.equal(host.toolRegistrations[1].args[0].name, 'slim_auto_read')
+  assert.equal(getSlimAutoReadTool(), host.toolRegistrations[1], 'a fresh registration replaces the cleared handle')
+  assert.equal(store.revision(), 0)
+
+  enabled = false
+  fire([['enabled']])
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolDisposals.length, 2)
+  assert.equal(getSlimAutoReadTool(), undefined, 'disabling the plugin clears the owned handle')
+  assert.deepEqual([enabledReads, slimReads], [4, 4])
+  fire([['slimAutoRead']])
+  assert.equal(host.toolRegistrations.length, 2)
+  assert.equal(host.toolDisposals.length, 2)
+  assert.equal(getSlimAutoReadTool(), undefined)
+  assert.equal(store.revision(), 0)
+
+  enabled = true
+  fire([['enabled']])
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 3)
+  assert.notEqual(host.toolRegistrations[2], host.toolRegistrations[1])
+  assert.equal(host.toolRegistrations[2].args[0].name, 'slim_auto_read')
+  assert.equal(getSlimAutoReadTool(), host.toolRegistrations[2])
+
+  slimAutoRead = false
+  fire([['slimAutoRead']])
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolDisposals.length, 3)
+  assert.equal(getSlimAutoReadTool(), undefined)
+  assert.equal(store.revision(), 0, 'toggles must not commit the config store')
+
+  await dispose()
+  assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
+  assert.equal(getSlimAutoReadTool(), undefined, 'dispose clears the owned handle')
+  const readsAtDispose = [enabledReads, slimReads]
+  enabled = true
+  slimAutoRead = true
+  fire()
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolRegistrations.length, 3)
+  assert.equal(getSlimAutoReadTool(), undefined)
+  assert.equal(store.revision(), 0)
+  assert.deepEqual([enabledReads, slimReads], readsAtDispose)
+})
+
+test('slim_auto_read registration failure is contained without retaining a handle or retrying unrelated volatile updates', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const originalRegister = host.tools.register
+  let attempts = 0
+  host.tools.register = tool => {
+    if (tool.args[0].name === 'slim_auto_read') {
+      attempts += 1
+      throw new Error('slim_auto_read already registered by another plugin')
+    }
+    return originalRegister(tool)
+  }
+  let slimAutoRead = true
+  const dispose = await hostEntry.apply(host.ctx, {
+    enabled: true,
+    slimAutoRead: { get() { return slimAutoRead } },
+  })
+
+  assert.equal(typeof dispose, 'function')
+  assert.equal(attempts, 1)
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolRegistrations.length, 0)
+  assert.equal(host.toolDisposals.length, 0)
+  assert.equal(stubState.calls.mountOrchestrator.ctx, host.ctx)
+  assert.equal(typeof stubState.calls.mountOrchestrator.deps.defineTool, 'function')
+  const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
+  assert.equal(typeof getSlimAutoReadTool, 'function')
+  assert.equal(getSlimAutoReadTool(), undefined, 'a failed registration leaves no owned definition')
+  assert.equal(host.listeners.get('loader/volatile-update')?.size, 2)
+
+  host.fire('loader/volatile-update', [['delegationStrategy']])
+  host.fire('loader/volatile-update', [['enabled']])
+  host.fire('loader/volatile-update')
+  assert.equal(attempts, 1, 'unrelated or unchanged volatile updates must not retry registration')
+  assert.equal(host.activeTools().length, 0)
+
+  slimAutoRead = false
+  host.fire('loader/volatile-update', [['slimAutoRead']])
+  assert.equal(attempts, 1)
+  slimAutoRead = true
+  host.fire('loader/volatile-update', [['slimAutoRead']])
+  assert.equal(attempts, 2, 'a fresh off/on preference may retry once')
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolDisposals.length, 0, 'failed registration must not leave a stale unregister handle')
+
+  await dispose()
+  assert.deepEqual(stubState.events, [
+    'createSessionSettings',
+    'createUsageTracker',
+    'createProgressTracker',
+    'createTaskLedger',
+    'mountMainEffort',
+    'createTaskRegistry',
+    'createDispatcher',
+    'createCouncil',
+    'mountOrchestrator',
+    'unmount',
+    'council.dispose',
+    'dispatcher.dispose',
+    'registry.dispose',
+    'disposeMainEffort',
+    'ledger.close',
+    'progress.dispose',
+    'tracker.dispose',
+    'sessions.disposeSessions',
+  ])
+  assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
+  assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
+  await dispose()
+  assert.equal(stubState.calls.entryEvidenceDisposed, 1)
+  assert.equal(stubState.events.filter(event => event === 'unmount').length, 1)
+  host.fire('loader/volatile-update')
+  assert.equal(attempts, 2)
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(host.toolDisposals.length, 0)
+  assert.equal(getSlimAutoReadTool(), undefined)
+})
+
+test('slim_auto_read ownership getter becomes available only after a successful retry and never exposes stale handles', async () => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const originalRegister = host.tools.register
+  let failNext = true
+  host.tools.register = tool => {
+    if (tool.args[0].name === 'slim_auto_read' && failNext) {
+      failNext = false
+      throw new Error('slim_auto_read already registered by another plugin')
+    }
+    return originalRegister(tool)
+  }
+  let enabled = true
+  let slimAutoRead = true
+  const dispose = await hostEntry.apply(host.ctx, {
+    enabled: { get() { return enabled } },
+    slimAutoRead: { get() { return slimAutoRead } },
+  })
+  const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
+  assert.equal(typeof getSlimAutoReadTool, 'function')
+  assert.equal(getSlimAutoReadTool(), undefined, 'failed initial registration is not exposed')
+  assert.equal(host.activeTools().length, 0)
+
+  slimAutoRead = false
+  host.fire('loader/volatile-update', [['slimAutoRead']])
+  assert.equal(getSlimAutoReadTool(), undefined)
+  slimAutoRead = true
+  host.fire('loader/volatile-update', [['slimAutoRead']])
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 1)
+  assert.equal(getSlimAutoReadTool(), host.toolRegistrations[0])
+  assert.equal(host.toolRegistrations[0].args[0].name, 'slim_auto_read')
+
+  enabled = false
+  host.fire('loader/volatile-update', [['enabled']])
+  assert.equal(getSlimAutoReadTool(), undefined)
+  enabled = true
+  host.fire('loader/volatile-update', [['enabled']])
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 2)
+  assert.equal(getSlimAutoReadTool(), host.toolRegistrations[1])
+  assert.notEqual(getSlimAutoReadTool(), host.toolRegistrations[0])
+
+  await dispose()
+  assert.equal(getSlimAutoReadTool(), undefined)
+  assert.equal(host.activeTools().length, 0)
 })
 
 test('host diagnostics publish whitelisted events and report only real config revisions', async () => {

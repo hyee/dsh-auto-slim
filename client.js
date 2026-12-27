@@ -21,9 +21,9 @@ window.__ModuleLoader__.load({
       conservative: ['保守', 'Conservative'], balanced: ['均衡', 'Balanced'], aggressive: ['积极', 'Aggressive'],
       helpEnabled: ['关闭后不再发起插件委派、议会或主模型自动调档，不中断已开始的任务。当前会话可单独覆盖。', 'Off stops new delegations, councils and Auto adjustments, not ongoing work. Override per session.'],
       helpIdle: ['将鼠标停在选项上，或按 Tab 键查看说明。', 'Hover over an option or press Tab for help.'],
-      helpFirst: ['优先使用 orchestrator，隐藏 subagent、subagent_fork 和 workflow，不强制委派。', 'Prefer orchestrator. Hides subagent, subagent_fork and workflow; this does not force delegation.'],
+      helpFirst: ['优先使用 slim_auto_orchestrator，隐藏 subagent、subagent_fork 和 workflow，不强制委派。', 'Prefer slim_auto_orchestrator. Hides subagent, subagent_fork and workflow; this does not force delegation.'],
       firstOn: ['委派可用时，主会话隐藏原生委派入口，改用专家编排器。策略只提供建议，不强制执行。', 'In the main session, hide native delegation tools when specialists are available. A strategy guides but does not force delegation.'],
-      firstOff: ['允许原生委派入口与专家编排器 orchestrator 并存。关闭“专家优先”不会停用专家。', 'Allow native delegation tools alongside orchestrator. Turning off this preference does not disable specialists.'],
+      firstOff: ['允许原生委派入口与专家编排器 slim_auto_orchestrator 并存。关闭“专家优先”不会停用专家。', 'Allow native delegation tools alongside slim_auto_orchestrator. Turning off this preference does not disable specialists.'],
       masterOff: ['此处总开关已关闭。保存后，使用此默认值的会话不再发起插件委派或议会，已开始的任务不受影响。', 'This default is off. After saving, sessions using it cannot start plugin delegations or councils. Ongoing work continues.'],
       noRole: ['当前方案没有启用专家，无法委派。开启任一角色即可参与选择；议会仍按自己的开关运行。', 'No specialists are enabled in this preset. Enable a role to allow delegation. Council has its own switch.'],
       helpStrategy: ['主模型只做重要且需高推理的工作。保守：仅派简单任务。均衡：并行委派。积极：委派优先。模型按角色能力/成本优先级选择，见下方说明。', 'Main model: only important work needing deep reasoning. Conservative: simple tasks. Balanced: parallel. Aggressive: delegate first. Match models to role capability/cost priorities (see below).'],
@@ -121,7 +121,7 @@ window.__ModuleLoader__.load({
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。合成需长文本理解、逻辑归纳与分歧分析，模型选择兼顾能力与成本。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance capability and cost.'],
       helpIndependentSynthesis: ['默认方式。由独立合成器汇总全部席位意见，不调用主模型；切换到主模型合成时会保留此处的设置。', 'Default. The independent synthesizer combines the seat replies without calling the main model; main-model synthesis keeps these settings.'],
       helpSynthesis: ['只影响主模型合成。可沿用当前强度、使用模型默认或动态 Auto；原生 auto 由模型处理。', 'For synthesis only, keep current effort or use model defaults, Dynamic Auto or native auto.'],
-      helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob 查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
+      helpSynthesizer: ['独立合成器只能用宿主的 read、grep、glob，以及插件提供的只读批量包装器 slim_auto_read（仅可用于读取和检索已引用来源，不扩大调查范围）查找并核对引用来源。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use only the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read—limited to reading and grepping already-cited sources and adding no new investigation scope—to find and check cited sources. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
       councilWaitHelp: ['整场议会的等待上限（1–99999 分钟），从下一场起生效。到期会停止进行中的议会。', 'Overall council wait limit (1–99999 minutes), applied from the next review. Expiry cancels the running council.'],
       councilWaitError: ['最大等待时间须为 1 至 99999 之间的整数分钟。', 'Enter a whole number from 1 to 99999 minutes.'],
@@ -173,6 +173,8 @@ window.__ModuleLoader__.load({
       dynamic: ['动态 Auto', 'Dynamic Auto'], mainEffort: ['主模型推理强度', 'Main model effort'],
       unchanged: ['跟随宿主（不接管）', 'Follow host (no override)'],
       manualHint: ['手动档按实际模型复核。在会话中手动改档会接管自动选择；重新选择 Auto 可恢复。', 'Manual levels are checked against the actual model. A manual change in a session takes over until you select Auto again.'],
+      slimAutoRead: ['紧凑批量读取', 'Compact batch reads'],
+      helpSlimAutoRead: ['仅适用于本地 Native。把多项搜索与定点读取合并为一次调用，不替换原生 read / grep；总开关关闭时不可用，重新开启后恢复原选择。', 'Local Native only. Combines searches and targeted reads into one call without replacing native read / grep. Unavailable while the main switch is off; your choice returns when it is on again.'],
       automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
       taskCard: ['跨轮任务便签', 'Cross-turn task card'],
       source: ['判断方式', 'Decision method'], taskModel: ['跟随任务模型', 'Follow task model'],
@@ -191,11 +193,11 @@ window.__ModuleLoader__.load({
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
       councilWhen: ['仅在明确请求时召开，例如“请用议会评审这个方案”。', 'Ask explicitly, e.g. “Please run a council review of this plan.”'],
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
-      meeting: ['主会话按请求调用 slim_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_council on request. “/council review this plan” is an example, not a guaranteed command.'],
+      meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
       meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件，不使用 MCP。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and no MCP.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob 查找并核对引用来源。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools to find and check cited sources. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它只能用宿主的 read、grep、glob，以及插件提供的只读批量包装器 slim_auto_read（仅可用于读取和检索已引用来源，不扩大调查范围）查找并核对引用来源。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use only the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read—limited to reading and grepping already-cited sources and adding no new investigation scope—to find and check cited sources. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
       synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。合成器不能运行 Shell 命令或测试、写入文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. The synthesizer cannot run shell commands or tests, write files, use MCP or LSP, or call agent tools (including messaging and delegation). A citation check does not show that a command or test ran.'],
       synthesisReset: ['此强度只用于主模型合成，合成后恢复原档位。', 'The previous level is restored after synthesis.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
@@ -629,6 +631,7 @@ window.__ModuleLoader__.load({
         council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
         return {
           enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
+          slimAutoRead: raw.slimAutoRead !== false,
           delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
           activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
           externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
@@ -1084,9 +1087,9 @@ window.__ModuleLoader__.load({
     const button = (text, onClick, props) => h('button', { type: 'button', onClick, ...props }, text)
     const describe = text => ({ 'aria-description': text })
     const helpFor = (t, id) => t(`help${id[0].toUpperCase()}${id.slice(1)}`)
-    const toggle = (name, checked, onClick, show, hint) => button(
-      h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), onClick,
-      { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked, ...describe(hint) })
+    const toggle = (name, checked, onClick, show, hint, disabled) => button(
+      h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), disabled ? undefined : onClick,
+      { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked, disabled, ...describe(hint) })
     function select(label, value, choices, change, disabled = false, { retained = value, labelClass = 'grow', ...props } = {}) {
       const unknown = !choices.some(([id]) => id === value)
       return h('label', { className: labelClass }, label,
@@ -1534,6 +1537,10 @@ window.__ModuleLoader__.load({
                 ...describe(t('helpAdvanced')),
               }),
               note(t('modelCheckCostShort'))),
+            h('div', { className: 'row' },
+              toggle(t('slimAutoRead'), config.enabled && config.slimAutoRead !== false,
+                () => edit(['slimAutoRead'], slimAutoRead => !slimAutoRead),
+                true, t('helpSlimAutoRead'), locked || !config.enabled)),
             h(EffortSettings, { t, catalog, config, edit, load: actions.ensureCatalog }),
             h('details', { className: 'guide-details' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
               h('div', { className: 'guide' }, h('small', { className: 'meta' }, `AUTO SLIM / r${page.revision}`), note(t('timing')),

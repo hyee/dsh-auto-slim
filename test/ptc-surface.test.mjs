@@ -9,7 +9,7 @@ import {
   isPtcOnlyTransportRoot,
 } from '../lib/ptc-surface.js'
 
-const ORCHESTRATOR = 'orchestrator'
+const ORCHESTRATOR = 'slim_auto_orchestrator'
 
 function named(name) {
   return { name }

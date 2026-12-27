@@ -76,7 +76,7 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.match(prompt, /## Role rules/)
     assert.match(prompt, /## Handoff/)
     assert.match(prompt, /do not assume you can see the caller's conversation history/i)
-    assert.match(prompt, /Do not delegate further or call `orchestrator`/i)
+    assert.match(prompt, /Do not delegate further or call `slim_auto_orchestrator`/i)
     assert.match(prompt, /delegated children cannot spawn subagents/i)
     assert.match(prompt, /Do not repeat the task text/i)
     assert.equal(/inheritContext|\bfork\b|subagent_fork/i.test(prompt), false)
@@ -186,7 +186,7 @@ test('rolePrompt forbids child-to-child messaging and routes scope coordination 
     const prompt = rolePrompt(role, 'Task')
     assert.match(
       prompt,
-      /- Do not use `send_message` or `session_send_message` to another Auto Slim child; those sends are intentionally blocked\. Coordinate scope or dependencies only through `report_to_parent` with kind `decision_needed`; only your verified parent coordinates\./,
+      /- Do not use `send_message` or `session_send_message` to another Auto Slim child; those sends are intentionally blocked\. Coordinate scope or dependencies only through `slim_auto_feedback` with kind `decision_needed`; only your verified parent coordinates\./,
       role,
     )
     assert.equal(prompt.match(/another Auto Slim child/g)?.length, 1, role)
@@ -264,13 +264,13 @@ test('rolePrompt JSON-escapes declared scope paths and ignores malformed declara
   assert.equal(rolePrompt('explorer', 'Task', '', hostile), rolePrompt('explorer', 'Task'))
 })
 
-test('routingPrompt lists only enabled roles and states the orchestrator contract', () => {
+test('routingPrompt lists only enabled roles and states the slim_auto_orchestrator contract', () => {
   const config = configFor('explorer', { enabled: true })
   config.schemes[0].specialists.oracle = assignment({ enabled: false })
   config.schemes[0].specialists.designer = assignment({ enabled: true })
   const prompt = routingPrompt(config)
 
-  assert.match(prompt, /`orchestrator`/)
+  assert.match(prompt, /`slim_auto_orchestrator`/)
   assert.match(prompt, /`role`/)
   assert.match(prompt, /`prompt`/)
   assert.match(prompt, /`description`/)
@@ -366,7 +366,7 @@ test('librarian is a normal read-only role with routing, prompt, and route suppo
   assert.match(prompt, /Follow host permissions and approval requirements/i)
   assert.match(prompt, /never modify files and never run commands or execute code/i)
   assert.match(prompt, /Do not run commands, tests, or other code execution/i)
-  assert.match(prompt, /Do not delegate further or call `orchestrator`/i)
+  assert.match(prompt, /Do not delegate further or call `slim_auto_orchestrator`/i)
   assert.equal(/Run only validation assigned in the task/.test(prompt), false)
   assert.equal(/Run the validation\/tests assigned in the task/.test(prompt), false)
   assert.equal(/Shell\/terminal tools when the host grants them/.test(prompt), false)
@@ -394,7 +394,7 @@ test('librarian is a normal read-only role with routing, prompt, and route suppo
 test('routingPrompt covers D1-D5 scope, skill, ownership, failure, continuation, and audit guidance', () => {
   const prompt = routingPrompt(defaultConfig())
 
-  assert.match(prompt, /Only an actual `orchestrator` call with its `role`, `prompt`, and `scope` arguments registers a task reservation/i)
+  assert.match(prompt, /Only an actual `slim_auto_orchestrator` call with its `role`, `prompt`, and `scope` arguments registers a task reservation/i)
   assert.match(prompt, /prose or intent reserves nothing/i)
   assert.match(prompt, /For every explicit write delegation, provide `scope`/i)
   assert.match(prompt, /top-level `scope`/i)
@@ -407,7 +407,7 @@ test('routingPrompt covers D1-D5 scope, skill, ownership, failure, continuation,
   assert.match(prompt, /any wider scope must be reported to the caller for coordination first/i)
   assert.match(prompt, /host permissions remain authoritative/i)
 
-  assert.match(prompt, /Only the root \(main\) session may call `orchestrator`/i)
+  assert.match(prompt, /Only the root \(main\) session may call `slim_auto_orchestrator`/i)
   assert.match(prompt, /delegated children cannot delegate again or spawn subagents/i)
   assert.match(prompt, /main model must not concurrently edit paths reserved by that task's scope/i)
 
@@ -430,7 +430,7 @@ test('routingPrompt covers D1-D5 scope, skill, ownership, failure, continuation,
   assert.match(prompt, /verify touched artifacts before trusting a result/i)
   assert.match(prompt, /prefer reviewing diffs\/test evidence returned by the child instead of redoing low-complexity checks on the main model/i)
 
-  assert.match(prompt, /call `orchestrator` with `childId`/i)
+  assert.match(prompt, /call `slim_auto_orchestrator` with `childId`/i)
   assert.match(prompt, /same parent session must be confirmed/i)
   assert.match(prompt, /no new child is created/i)
   assert.match(prompt, /Do not use host-native `send_message`/i)
@@ -650,10 +650,10 @@ test('roleRoutes rejects disabled, missing, and invalid route configurations', (
 })
 
 
-test('role and routing prompts advertise selective report_to_parent feedback without acknowledgement semantics', () => {
+test('role and routing prompts advertise selective slim_auto_feedback feedback without acknowledgement semantics', () => {
   for (const role of ROLE_IDS) {
     const prompt = rolePrompt(role, 'Task')
-    assert.match(prompt, /`report_to_parent`/)
+    assert.match(prompt, /`slim_auto_feedback`/)
     assert.match(prompt, /selectively/)
     assert.match(prompt, /`blocker`/)
     assert.match(prompt, /`decision_needed`/)
@@ -673,7 +673,7 @@ test('role and routing prompts advertise selective report_to_parent feedback wit
   }
 
   const routing = routingPrompt(defaultConfig())
-  assert.match(routing, /report_to_parent/)
+  assert.match(routing, /slim_auto_feedback/)
   assert.match(routing, /selectively send a mid-run/)
   assert.match(routing, /blocker.*decision_needed.*evidence/)
   assert.match(routing, /never read acceptance as proof the report was read, acknowledged, or resolved/)
@@ -696,7 +696,7 @@ test('role and routing prompts state runtime file-conflict coordination boundari
     assert.match(prompt, /wait for owner\/parent coordination and reread the latest file before any new explicit edit\/write tool call/)
     assert.match(prompt, /Other non-conflicting paths can continue/)
     assert.match(prompt, /Do not auto-overwrite, revert, merge, or treat the notice as permission or wider scope/)
-    assert.match(prompt, /If actual writes already exist or indirect commands were used, use `report_to_parent` for coordination/)
+    assert.match(prompt, /If actual writes already exist or indirect commands were used, use `slim_auto_feedback` for coordination/)
   }
   for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
     assert.equal(rolePrompt(role, 'Task').includes('File-conflict coordination'), false, role)
@@ -712,7 +712,7 @@ test('role and routing prompts state runtime file-conflict coordination boundari
   assert.match(routing, /Other non-conflicting paths can continue/)
   assert.match(routing, /Do not auto-overwrite, revert, merge, or give wider scope from a conflict notice/)
   assert.match(routing, /grants no permission and is not a completion result/)
-  assert.match(routing, /If actual writes already exist or indirect commands were used, use `report_to_parent` for coordination/)
+  assert.match(routing, /If actual writes already exist or indirect commands were used, use `slim_auto_feedback` for coordination/)
   assert.match(routing, /automatic guard covers only exact edit\/write denials/)
   assert.equal(routingPrompt(configFor('explorer')).includes('File-conflict coordination'), false)
 })
@@ -749,9 +749,9 @@ test('role prompts deliver the ordinary result in the final answer and reject di
     const prompt = rolePrompt(role, 'Task')
     assert.match(prompt, /ordinary result is your final answer in this turn/i)
     assert.match(prompt, /which the host delivers to the caller/i)
-    assert.match(prompt, /do not duplicate it through `report_to_parent` or a messaging tool/i)
+    assert.match(prompt, /do not duplicate it through `slim_auto_feedback` or a messaging tool/i)
     assert.match(prompt, /Never call `ask_user_question` or ask the human user directly/i)
-    assert.match(prompt, /use `report_to_parent` for a mid-run blocker or decision_needed/i)
+    assert.match(prompt, /use `slim_auto_feedback` for a mid-run blocker or decision_needed/i)
     assert.match(prompt, /state the blockage in your final answer/i)
     assert.match(prompt, /What you report is a claim, not evidence/i)
     assert.match(prompt, /If rework keeps stacking patches or workarounds/i)
@@ -761,7 +761,7 @@ test('role prompts deliver the ordinary result in the final answer and reject di
   assert.match(routing, /a plugin child's ordinary result is its final answer in its own turn, delivered by the host/i)
   assert.match(routing, /Do not ask it to use a messaging tool for that result/i)
   assert.match(routing, /it should not ask the human user directly/i)
-  assert.match(routing, /mid-run blockers or decisions come to you through `report_to_parent`/i)
+  assert.match(routing, /mid-run blockers or decisions come to you through `slim_auto_feedback`/i)
 })
 
 test('role and routing prompts separate validation ownership, evidence, and quote trust from paraphrase', () => {

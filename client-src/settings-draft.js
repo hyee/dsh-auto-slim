@@ -20,6 +20,7 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
     return {
       enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
+      slimAutoRead: raw.slimAutoRead !== false,
       delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
       activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
       externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
