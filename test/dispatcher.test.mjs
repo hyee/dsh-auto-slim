@@ -9885,6 +9885,44 @@ test('replaying a running-child steer cannot resend it or turn it into an idle c
   assert.equal(env.host.sends.length, 1)
 })
 
+test('unrelated append refusals cannot evict queued or unconfirmed steer receipts', async t => {
+  const { env, live, childId, initial, progress } = await setupSteerable(t, { callId: 'steer-retention' })
+  t.after(() => env.dispatcher.dispose())
+  seedEndedChild(env.registry, { childId: 'idle', selection: initial.selection })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const append = (id, target = childId) => env.dispatcher.execute(env.parent, {
+    role: 'explorer', childId: target, intent: 'append', prompt: id,
+  }, undefined, EXEC_INFO.spawn(id))
+  const fillHistory = async prefix => {
+    for (let i = 0; i < 256; i++) assert.equal((await append(prefix + i, 'idle')).reason, 'not-active')
+  }
+
+  const first = await append('unconfirmed')
+  live.inbox.remove = () => false
+  env.events.emit('agent/status', { agent: live.child, status: 'idle' })
+  assert.equal(progress.at(-1).state, 'unconfirmed')
+  const second = await append('queued')
+  for (const prefix of ['before-', 'after-']) {
+    await fillHistory(prefix)
+    for (const [id, receipt] of [['queued', second], ['unconfirmed', first]]) {
+      const replay = await append(id)
+      assert.equal(replay.code, 'TASK_DUPLICATE', id)
+      assert.equal(replay.messageId, receipt.messageId)
+    }
+    assert.equal(live.sent.length, 2)
+    assert.deepEqual(live.inbox.nextStep.map(m => m.id), [first.messageId, second.messageId])
+  }
+
+  emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.pop())
+  t.mock.timers.tick(300_000)
+  live.setStatus('idle')
+  for (const id of ['queued', 'unconfirmed']) assert.equal((await append(id)).code, 'TASK_DUPLICATE')
+  await fillHistory('settled-')
+  for (const id of ['queued', 'unconfirmed']) assert.equal((await append(id)).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(live.sent.length, 2)
+  t.mock.timers.reset()
+})
+
 test('pending steer tracking caps at 256 before host send or replace, retains queued records, and unconfirmed expiry frees a slot', async (t) => {
   const context = await setupSteerable(t, {
     callId: 'call-steer-pending-limit',
