@@ -81,7 +81,7 @@ function grepEnvelope(matches, displayLine = match => match.line) {
   return `Found ${matches.length} ${matches.length === 1 ? 'match' : 'matches'}\n\n${body}`
 }
 
-function createFixture(handler, { getOptions, getSpillStore, hostTools } = {}) {
+function createFixture(handler, { getOptions, getSpillStore, hostTools, isEnabled } = {}) {
   const calls = []
   const tools = {
     async execute(input) {
@@ -93,8 +93,9 @@ function createFixture(handler, { getOptions, getSpillStore, hostTools } = {}) {
   const tool = createSlimAutoReadTool({
     defineTool: fakeDefineTool,
     tools,
-    ...getOptions === undefined ? {} : { getOptions },
-    ...getSpillStore === undefined ? {} : { getSpillStore },
+    isEnabled,
+    getOptions,
+    getSpillStore,
   })
   const agent = { id: 'agent-1' }
   const step = { agent, declarations: [tool], declares(definition) { return definition === tool } }
@@ -146,6 +147,23 @@ test('tool declaration is a bounded local bound-host text tool', () => {
   assert.equal(fixture.tool.isConcurrencySafe({
     requests: Array.from({ length: 4 }, (_, index) => ({ mode: 'search', pattern: `needle-${index}` })),
   }), true)
+})
+
+test('a captured slim_auto_read step cannot start a batch or supplement hits while disabled', async () => {
+  let enabled = false
+  const matches = [{ path: 'a.txt', lineNumber: 4, line: 'needle' }]
+  const fixture = createFixture(input => {
+    enabled = false
+    return resultMap(input, [ok(grepEnvelope(matches), { matches })])
+  }, { isEnabled: agent => agent === fixture.agent && enabled })
+  const search = () => fixture.tool.execute({
+    requests: [{ mode: 'search', pattern: 'needle', context_lines: 1 }],
+  }, fixture.exec())
+  await assert.rejects(search, /disabled/)
+  assert.equal(fixture.calls.length, 0)
+  enabled = true
+  await assert.rejects(search, /disabled/)
+  assert.deepEqual(fixture.calls.flatMap(batch => batch.calls.map(call => call.name)), ['grep'])
 })
 
 test('an official origin-projected definition is accepted only when the current ToolStep declares it', async () => {
@@ -742,6 +760,28 @@ test('oversized complete grep output keeps group structure, header, original loc
   assert.deepEqual(shownRows, Array.from({ length: shownRows.length }, (_, index) => index + 1))
   const nextMatch = ordered[shownRows.length]
   assert.ok(output.includes(`Next omitted match: "${nextMatch.path}":${nextMatch.lineNumber}`))
+  assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
+})
+
+test('incremental search budgeting keeps Unicode rows and notes within the exact byte cap', async () => {
+  const matches = Array.from({ length: 8 }, (_, index) => ({
+    path: index === 0 ? '目录/甲.txt' : '目录/乙.txt',
+    lineNumber: index + 1,
+    line: `匹配🌱${'界'.repeat(61)}-${index + 1}`,
+  }))
+  const fixture = createFixture(input => resultMap(input, [ok(grepEnvelope(matches), { matches })]), {
+    getOptions: () => ({ maxOutputBytes: 1024 }),
+  })
+  const result = await fixture.tool.execute({
+    requests: [{ mode: 'search', pattern: '匹配', context_lines: 0 }],
+  }, fixture.exec())
+  const output = fixture.output(result)
+  const shownRows = [...output.matchAll(/^Line ([1-9]\d*): /gm)].map(match => Number(match[1]))
+  assert.ok(utf8(output) <= 1024)
+  assert.ok(shownRows.length >= 2 && shownRows.length < matches.length)
+  assert.deepEqual(shownRows, Array.from({ length: shownRows.length }, (_, index) => index + 1))
+  assert.ok(output.includes('目录/乙.txt\nLine 2: 匹配🌱'))
+  assert.ok(output.includes(`Next omitted match: "目录/乙.txt":${shownRows.length + 1}.`))
   assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
 })
 

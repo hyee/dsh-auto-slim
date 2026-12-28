@@ -4191,6 +4191,31 @@ test('ledger: a runtime failure keeps the logical task and uses a fresh lock and
     && event.attemptId === 'a1' && event.childId === env.registry.calls.claim[0].childId))
 })
 
+test('ordinary continuation cannot borrow a fallback sibling’s successful attempt', async t => {
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  const env = environment({
+    config: ledgerConfig({ fallback: true }), agents, ledger,
+    host: { start: spec => settledActivation(spec.childId, '', spec.agentOptions.model === 'bad' ? 'error' : 'completed') },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const request = { role: 'explorer', prompt: 'Complete via fallback.' }
+  const success = await env.dispatcher.execute(env.parent, request)
+  assert.equal(success.attemptId, 'a2')
+  const childId = env.host.starts[0].childId
+  agents.add(createLiveChildAgent(childId, { status: 'idle' }).child)
+  for (const intent of [undefined, 'continue']) {
+    const refused = await env.dispatcher.execute(env.parent, { ...request, childId, intent })
+    assert.equal(refused.code, 'TASK_CONTINUATION_DENIED')
+    assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  }
+  assert.equal(env.host.sends.length, 0)
+  const next = await env.dispatcher.execute(env.parent, { ...request, childId: success.childId })
+  assert.equal(next.status, 'accepted')
+  assert.equal(next.attemptId, 'a3')
+  assert.equal(env.host.sends[0].childId, success.childId)
+})
+
 test('ledger: a write-capable failure with observed side effects records failure and never authorizes a retry', async (t) => {
   const ledger = createRecordingLedger(t)
   const env = environment({
@@ -4467,6 +4492,31 @@ test('ledger: cancellation during route resolution records a pre-dispatch cancel
   assert.equal(recorded.filter(event => event.type === 'dispatch.gated').length, 1)
 })
 
+test('repeated failed idle continuations do not consume bounded replay slots', async t => {
+  const ledger = createRecordingLedger(t)
+  let config = ledgerConfig()
+  const env = environment({ store: { current: () => config }, ledger })
+  t.after(() => env.dispatcher.dispose())
+  const spawn = () => env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Initial task.' },
+    undefined, EXEC_INFO.spawn('call-initial-idle'))
+  const initial = await spawn()
+  assert.equal(initial.status, 'completed')
+  const childId = initial.childId
+  config = makeConfig({ explorer: assignment({ enabled: false }) })
+  const args = { role: 'explorer', childId, prompt: 'Unavailable continuation.' }
+  for (let index = 0; index < 300; index += 1) {
+    const result = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn(`call-failed-idle-${index}`))
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'ROLE_DISABLED')
+  }
+  config = ledgerConfig()
+  const replay = await spawn()
+  assert.equal(replay.childId, childId, 'the original local replay record was not evicted')
+  assert.equal(ledger.begins.length, 1, 'no durable replay lookup or new attempt')
+  const retry = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('call-failed-idle-0'))
+  assert.equal(retry.status, 'accepted', 'the failed preflight left no pending identity')
+})
+
 test('ledger: continuation shares the child logical task, increments attempts, and accepted is not completion', async (t) => {
   const recorded = []
   const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
@@ -4681,6 +4731,36 @@ test('ledger: beginAttempt rejections map to explicit failures, release the lock
     assert.equal(env.registry.calls.claim.length, 0, reason)
     assert.equal(env.registry.calls.reserve.length, 1, reason)
     assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'], reason)
+  }
+})
+
+test('an early activation rejection is handled during startup writes even if the ledger refuses one', async t => {
+  for (const refused of [undefined, 'dispatched', 'running']) {
+    const terminal = deferred()
+    let disposals = 0
+    const ledger = createRecordingLedger(t, {
+      async observe(input, real) {
+        if (input.state === 'dispatched') {
+          terminal.reject(new Error('early result rejection'))
+          await new Promise(resolve => setImmediate(resolve)) // unhandled rejections fail node:test here
+        }
+        return input.state === refused ? false : real.observe(input)
+      },
+    })
+    const env = environment({
+      ledger,
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          tools.startEvent()
+          return { childId: spec.childId, result: terminal.promise, dispose() { disposals += 1 } }
+        },
+      },
+    })
+    t.after(() => env.dispatcher.dispose())
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Early rejection.' })
+    assert.equal(result.code, refused ? 'TASK_LEDGER_PERSISTENCE' : 'ACTIVATION_RESULT_REJECTED')
+    assert.equal(disposals, 1)
   }
 })
 
@@ -7272,6 +7352,35 @@ test('a continuation settles only on the exact returned message committed in its
     && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
 })
 
+test('a bound continuation receipt survives 64 later messages in its turn', async t => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({ ledger })
+  t.after(() => env.dispatcher.dispose())
+  const first = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Start.', scope: ['src'] })
+  const { childId } = first
+  const accepted = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: 'Continue.' })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.attemptId, 'a2')
+  assert.ok(accepted.messageId)
+  const session = continuationSession(childId)
+  const run = { childId, runId: 'many-updates' }
+  const emit = (type, seq, data) => env.events.emit('session/event', session, { type, seq, time: seq, data })
+  emitRun(env, 'subagent/start', run)
+  emit('turn/start', 1, { turn: 1 })
+  emit('user/message', 2, { id: accepted.messageId, role: 'user', content: [] })
+  for (let i = 0; i < 64; i++) emit('user/message', i + 3, { id: `other-${i}`, role: 'user', content: [] })
+  emit('turn/end', 67, { turn: 1, reason: { kind: 'completed' } })
+  await settle()
+  assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'completed' })
+  await settle()
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined)
+  const { task } = await ledger.real.inspectTask(first.taskId)
+  assert.deepEqual(task.attempts.map(a => [a.attemptId, a.childId, a.state]), [
+    ['a1', childId, 'succeeded'], ['a2', childId, 'succeeded'],
+  ])
+})
+
 test('a continuation accepts evidence completed before the send receipt and settles on it', async (t) => {
   const ledger = createRecordingLedger(t)
   let env
@@ -9333,6 +9442,64 @@ test('a non-empty scope on an active running-child steer is refused with SCOPE_E
   assert.equal(env.events.total(), 0)
 })
 
+test('replaying an idle continuation after it becomes active cannot convert it into a duplicate steer', async t => {
+  const agents = createAgentsService()
+  const ledger = createRecordingLedger(t)
+  let env
+  let live
+  let sends = 0
+  const runId = 'idle-continuation-run'
+  env = environment({
+    config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
+    ledger,
+    agents,
+    host: {
+      send(parent, childId) {
+        sends += 1
+        live.setStatus('running')
+        emitRun(env, 'subagent/start', { runId, childId })
+        return 'idle-continuation-message'
+      },
+    },
+  })
+  const initial = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Finished first run.' })
+  const childId = initial.childId
+  live = createLiveChildAgent(childId, { status: 'idle' })
+  agents.add(live.child)
+  const args = { role: 'explorer', childId, prompt: 'Continue exactly once.' }
+  const info = EXEC_INFO.spawn('call-idle-continue-once')
+  const run = () => env.dispatcher.execute(env.parent, args, undefined, info)
+  const [first, concurrent] = await Promise.all([run(), run()])
+  assert.equal(first.status, 'accepted', JSON.stringify(first))
+  assert.equal(concurrent.status, 'duplicate')
+  assert.equal(concurrent.code, 'TASK_IN_PROGRESS')
+  assert.equal(sends, 1)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId) !== undefined, true)
+
+  for (let index = 0; index < 2; index += 1) {
+    const replay = await run()
+    assert.equal(replay.status, 'duplicate')
+    assert.equal(replay.code, 'TASK_DUPLICATE')
+    assert.equal(replay.messageId, first.messageId)
+    assert.equal(replay.attemptId, first.attemptId)
+    assert.notEqual(replay.taskStatus, 'failed')
+  }
+  assert.equal(sends, 1, 'running-state replay cannot send the same increment as a steer')
+  assert.equal(live.sent.length, 0)
+  assert.equal(ledger.begins.length, 2, 'one initial spawn and one continuation attempt only')
+
+  emitContinuationTurn(env, { childId, messageId: first.messageId })
+  emitRun(env, 'subagent/end', { runId, childId, stopReason: 'completed' })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'original continuation settles')
+  live.setStatus('idle')
+  const settled = await run()
+  assert.equal(settled.status, 'failed')
+  assert.equal(settled.code, 'TASK_DUPLICATE')
+  assert.equal(ledger.begins.length, 3, 'idle replay is decided by the ledger')
+  assert.equal(sends, 1)
+  await env.dispatcher.dispose()
+})
+
 test('after the active task finishes, childId keeps the ordinary continuation path even with a live Agent present', async (t) => {
   const gate = deferred()
   const agents = createAgentsService()
@@ -9564,6 +9731,34 @@ async function finishSteerable(context) {
   await waitFor(() => context.env.registry.calls.finish.length === 1, 'background completion after steer test')
   await context.env.dispatcher.dispose()
 }
+
+test('replaying a running-child steer cannot resend it or turn it into an idle continuation', async t => {
+  const { env, gate, ledger, live, childId } = await setupSteerable(t, { callId: 'first-steer-replay' })
+  t.after(() => env.dispatcher.dispose())
+  const args = { role: 'explorer', childId, prompt: 'Inspect exactly once.' }
+  const info = EXEC_INFO.spawn('steer-replay')
+  const run = () => env.dispatcher.execute(env.parent, args, undefined, info)
+  const sent = await run()
+  assert.equal(sent.delivery, 'steer')
+  assert.equal((await run()).code, 'TASK_DUPLICATE')
+  assert.equal(live.sent.length, 1)
+  emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.shift())
+  gate.resolve({ output: [], stopReason: 'completed' })
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'steered run ended')
+  live.setStatus('idle')
+  const replay = await run()
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.messageId, sent.messageId)
+  assert.equal(replay.taskId, sent.taskId)
+  const conflict = await env.dispatcher.execute(env.parent, { ...args, prompt: 'Changed.' }, undefined, info)
+  assert.equal(conflict.code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(env.host.sends.length, 0)
+  const fresh = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('new-increment'))
+  assert.equal(fresh.status, 'accepted')
+  assert.equal(env.host.sends.length, 1)
+})
 
 test('pending steer tracking caps at 256 before host send or replace, retains queued records, and unconfirmed expiry frees a slot', async (t) => {
   const context = await setupSteerable(t, {

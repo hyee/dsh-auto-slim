@@ -612,6 +612,80 @@ test('dynamic council seats and the independent synthesizer attribute actual sta
   }
 })
 
+test('seats and independent synthesis judge the question without role or synthesis instructions', async t => {
+  for (const mode of ['local', 'model']) {
+    const env = createEnvironment({
+      config: councilSnapshot({
+        auto: { mode, judgeModel: 'model' },
+        seats: { alpha: seat({ effort: 'dynamic' }), beta: seat({ enabled: false }), gamma: seat({ effort: 'dynamic' }) },
+        synthesizer: { model: 'inherit', effort: 'dynamic', prompt: '' },
+      }),
+      host: { start: spec => settledActivation(spec.childId, 'reviewed') },
+    })
+    t.after(() => env.council.dispose())
+    const question = mode === 'local' ? 'Fix a typo in README.md' : '## 任务\n复核支付流水中计税方式'
+    const result = await env.council.execute(env.parent, { question })
+    assert.equal(result.status, 'completed')
+    assert.equal(env.host.starts.length, 3)
+    if (mode === 'local') {
+      assert.deepEqual(env.host.starts.map(spec => spec.agentOptions.reasoningEffort), ['low', 'low', 'low'])
+      continue
+    }
+    const { streams } = env.llm.calls
+    assert.equal(streams.length, 3)
+    for (const call of streams) {
+      const prompt = call.messages[0].content[0].text
+      assert.match(prompt, /复核支付流水中计税方式/)
+      assert.doesNotMatch(prompt, /Council seat|independent Council synthesizer|reviewed/)
+    }
+    const codeOnly = await env.council.execute(env.parent, { question: 'const token = process.env.SECRET_TOKEN' })
+    assert.equal(codeOnly.status, 'completed')
+    assert.equal(streams.length, 3, 'no safe summary, so no additional judge call')
+  }
+})
+
+test('a refused council retry ledger reservation blocks synthesis despite a verified first terminal', async () => {
+  const starts = []
+  const ledger = {
+    begins: [],
+    beginAttempt(input) {
+      this.begins.push(input)
+      if (input.role === 'councillor-alpha' && input.retry) return { ok: false, reason: 'persistence' }
+      return { ok: true, attemptId: `a${this.begins.filter(item => item.taskId === input.taskId).length}` }
+    },
+    async observe() { return true },
+  }
+  const env = createEnvironment({
+    ledger,
+    config: councilSnapshot({
+      useMain: false,
+      seats: {
+        alpha: seat(),
+        beta: seat(),
+        gamma: seat({ enabled: false }),
+      },
+      synthesizer: { model: 'inherit', effort: 'default', prompt: '' },
+    }),
+    host: { start(spec) {
+      starts.push(spec)
+      return spec.prompt[0].text.includes('Council seat alpha')
+        ? settledActivation(spec.childId, 'temporary failure', 'error')
+        : settledActivation(spec.childId, 'valid opinion')
+    } },
+  })
+  const result = await env.council.execute(env.parent, { question: 'Review the change' })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED')
+  const alpha = result.seats.find(seat => seat.id === 'alpha')
+  assert.equal(alpha.status, 'unverified')
+  assert.equal(alpha.ledgerRefused, true)
+  assert.equal(alpha.verifiedTerminal, false)
+  assert.equal(alpha.attempts, 1)
+  assert.equal(alpha.attemptHistory[0].verifiedTerminal, true)
+  assert.equal(starts.filter(spec => spec.label === 'council-synthesis').length, 0)
+  assert.equal(starts.length, 2)
+})
+
 test('capacity recovery admits waiting seats promptly in seat order', async () => {
   const seen = []
   const delays = { alpha: 10, beta: 70, gamma: 10 }

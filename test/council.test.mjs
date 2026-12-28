@@ -1193,6 +1193,122 @@ test('the configured council deadline cancels the active review, not a previous 
   assert.deepEqual(result.seats.map(entry => entry.status), ['completed', 'aborted'])
 })
 
+test('the council deadline returns promptly from a hung host child startup and retains its uncertain child lock', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const started = deferred()
+  const late = deferred()
+  const config = councilSnapshot({ useMain: true, seats: { gamma: seat({ enabled: false }) } })
+  config.council.maxWaitMinutes = 1
+  const env = environment({
+    config,
+    host: { limit: 1, start(spec) { started.resolve(spec); return late.promise } },
+  })
+  const execution = env.council.execute(env.parent, { question: 'bounded startup' })
+  const spec = await started.promise
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(60000)
+  const result = await execution
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.code, 'COUNCIL_WAIT_TIMEOUT')
+  assert.equal(result.seats[0].status, 'unverified')
+  assert.equal(env.registry.inner.activeTaskIdOf(spec.childId), env.registry.inner.lookup(spec.childId).taskId)
+  let disposeCalls = 0
+  late.resolve({
+    childId: spec.childId,
+    result: Promise.resolve({ output: [], stopReason: 'aborted' }),
+    async dispose() { disposeCalls += 1 },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(disposeCalls, 1, 'a late activation is disposed after the caller already received its timeout')
+  assert.equal(env.registry.inner.activeTaskIdOf(spec.childId), undefined, 'late matching start and end release the claim')
+  await env.council.dispose()
+})
+
+test('cancelling a stalled council startup stops waiting after the configured grace period', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const started = deferred()
+  const late = deferred()
+  const controller = new AbortController()
+  const env = environment({
+    config: councilSnapshot({ useMain: true, seats: { gamma: seat({ enabled: false }) } }),
+    councilOptions: { cancelGraceMs: 20 },
+    host: { limit: 1, start(spec) { started.resolve(spec); return late.promise } },
+  })
+  const execution = env.council.execute(env.parent, { question: 'cancel during startup' }, controller.signal)
+  const spec = await started.promise
+  let result
+  execution.then(value => { result = value })
+  controller.abort()
+  t.mock.timers.tick(20)
+  await new Promise(resolve => setImmediate(resolve))
+  try {
+    assert.equal(result?.code, 'COUNCIL_ABORTED')
+    assert.equal(result.seats[0].status, 'unverified')
+    assert.ok(env.registry.inner.activeTaskIdOf(spec.childId))
+  } finally {
+    late.resolve(settledActivation(spec.childId, '', 'aborted'))
+    await env.council.dispose()
+  }
+  assert.equal(env.registry.inner.activeTaskIdOf(spec.childId), undefined)
+})
+
+test('late startup rejection releases only a proven unstarted child after a durable cancellation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const variant of ['confirmed', 'unknown', 'write-refused']) {
+    const started = deferred()
+    const late = deferred()
+    const writes = []
+    const config = councilSnapshot({ useMain: true, seats: { gamma: seat({ enabled: false }) } })
+    config.council.maxWaitMinutes = 1
+    const env = environment({
+      config,
+      ledger: {
+        async beginAttempt() { return { ok: true, attemptId: 'a1' } },
+        async observe(input) { writes.push(input); return input.state !== 'cancelled' || variant !== 'write-refused' },
+      },
+      host: { limit: 1, start(spec) { started.resolve(spec); return late.promise } },
+    })
+    t.after(() => env.council.dispose())
+    const execution = env.council.execute(env.parent, { question: 'late refusal' })
+    const { childId } = await started.promise
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(60_000)
+    assert.equal((await execution).code, 'COUNCIL_WAIT_TIMEOUT')
+    assert.ok(env.registry.inner.activeTaskIdOf(childId))
+    const before = writes.length
+    const error = new Error('late refusal')
+    if (variant !== 'unknown') Object.assign(error, { name: 'SubagentError', code: 'MODEL_UNAVAILABLE' })
+    late.reject(error)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(writes.slice(before).map(w => [w.state, w.childId]),
+      variant === 'unknown' ? [] : [['cancelled', undefined]], variant)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId) === undefined, variant === 'confirmed', variant)
+    if (variant === 'confirmed') assert.equal(env.registry.inner.lookup(childId), undefined)
+  }
+})
+
+test('the council deadline interrupts a hung synthesizer context-window preflight', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const resolvingModelInfo = deferred()
+  const entered = deferred()
+  const config = councilSnapshot({ useMain: false })
+  config.council.maxWaitMinutes = 1
+  const env = environment({
+    config,
+    llm: { resolveModelInfo: () => { entered.resolve(); return resolvingModelInfo.promise } },
+    host: { start(spec) { return settledActivation(spec.childId, spec.prompt[0].text.includes('Council seat') ? 'opinion' : 'should not run') } },
+  })
+  const execution = env.council.execute(env.parent, { question: 'bounded model info' })
+  await entered.promise
+  t.mock.timers.tick(60000)
+  const result = await execution
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.code, 'COUNCIL_WAIT_TIMEOUT')
+  assert.equal(env.host.starts.every(spec => spec.prompt[0].text.includes('Council seat')), true)
+  await env.council.dispose()
+  resolvingModelInfo.resolve({ context: { contextWindow: 100000 } })
+})
+
 test('cancellation disposes active seats, confirms their terminal state, and never synthesizes', async () => {
   let resolveBothStarted
   const bothStarted = new Promise(resolve => { resolveBothStarted = resolve })
@@ -1321,7 +1437,8 @@ test('per-role dynamic effort receives onJudge with the parent session id and th
   assert.equal(env.llm.calls.prepareCall.length, 1)
   assert.equal(env.llm.calls.streams.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
-  assert.ok(judgeTask.includes('Council seat alpha'))
+  assert.ok(judgeTask.includes('Dynamic effort question'))
+  assert.equal(judgeTask.includes('Council seat alpha'), false)
   assert.ok(judgeTask.length <= 250)
   assert.equal(judgeTask.includes('ALPHA DYNAMIC GUIDE'), false)
 })

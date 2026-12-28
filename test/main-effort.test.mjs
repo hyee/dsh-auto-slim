@@ -888,6 +888,33 @@ test('a matching manual selection during validation is recognized after the stal
   dispose()
 })
 
+test('a repeated current selection during validation does not take over Auto', async t => {
+  const host = createHost()
+  const gate = deferred()
+  host.ctx.emit = host.emit
+  host.ctx.llm = createLlm({ catalog: () => gate.promise })
+  const { apply } = await import('../index.js')
+  t.after(apply(host.ctx))
+  const store = createSessionSettings(createStore({ enabled: true, mainEffort: 'dynamic' }))
+  const fixture = createAgent(host, { current: { provider: 'p', model: 'm', reasoningEffort: 'high' } })
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  t.after(mount(host, store, { resolveEffort: resolver }))
+  const { agent } = fixture
+  host.emit('agent/created', { agent })
+
+  agent.followup(userMessage('first'))
+  await until(() => host.ctx.llm.calls.some(call => call.op === 'catalog'))
+  agent.model.select(agent.model.current())
+  gate.resolve(true)
+  await until(() => fixture.delivered.length === 1)
+  assert.equal(store.getSession(agent.id).mainEffort, 'dynamic')
+  agent.followup(userMessage('second'))
+  await until(() => fixture.delivered.length === 2)
+  assert.equal(resolver.calls.length, 2)
+  agent.model.select({ ...agent.model.current(), reasoningEffort: 'low' })
+  assert.equal(store.getSession(agent.id).mainEffort, 'follow')
+})
+
 test('a config change during judgement keeps the started request and applies next time', async () => {
   const host = createHost()
   host.ctx.llm = createLlm()
@@ -1093,6 +1120,28 @@ test('a session-menu change during catalog validation cancels the old Auto judge
     reasoningEffort: 'max',
   }], 'catalog validation for the old Auto intent must not commit its low result')
   dispose()
+})
+
+test('a running turn during selection validation defers commit and delivery until idle', async t => {
+  const host = createHost()
+  const gate = deferred()
+  host.ctx.llm = createLlm({ resolveConfig: async config => { await gate.promise; return config } })
+  const fixture = createAgent(host)
+  const resolver = createResolver(options => selectionFromRoute(options, 'high'))
+  t.after(mount(host, createStore({ mainEffort: 'dynamic' }), { resolveEffort: resolver }))
+  const { agent } = fixture
+  host.emit('agent/created', { agent })
+
+  agent.followup(userMessage('wait for the running turn'))
+  await until(() => host.ctx.llm.calls.some(call => call.op === 'resolve-config'))
+  agent.setStatus('running')
+  gate.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(fixture.order, [])
+  agent.setStatus('idle')
+  await until(() => fixture.delivered.length === 1)
+  assert.deepEqual(fixture.order, ['select', 'followup'])
+  assert.equal(resolver.calls.length, 1)
 })
 
 test('a session-menu change during selection validation invalidates the old selection before commit', async () => {
@@ -2715,6 +2764,36 @@ test('a manual takeover aborts the in-flight task card and keeps its late result
   assert.equal(context?.taskCard, undefined, 'a late card must not overwrite the cleared state')
   assert.equal(context?.previousSummary, task)
   dispose()
+})
+
+test('a global disable between delivery and turn end suppresses the pending task card', async t => {
+  const host = createHost()
+  host.ctx.llm = createLlm()
+  const base = createStore({ enabled: true, mainEffort: 'dynamic', auto: { mode: 'model', taskCard: true } })
+  const fixture = createAgent(host)
+  const { agent } = fixture
+  const cards = []
+  t.after(mount(host, createSessionSettings(base), {
+    resolveEffort: options => selectionFromRoute(options, 'high'),
+    updateTaskCard: ({ task }) => cards.push(task),
+  }))
+  host.emit('agent/created', { agent })
+
+  agent.followup(userMessage('first'))
+  await until(() => fixture.delivered.length === 1)
+  base.set({ enabled: false })
+  host.emit('loader/volatile-update', [['enabled']])
+  host.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1 } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(cards, [])
+
+  base.set({ enabled: true })
+  host.emit('loader/volatile-update', [['enabled']])
+  agent.followup(userMessage('second'))
+  await until(() => fixture.delivered.length === 2)
+  host.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 2 } })
+  await until(() => cards.length === 1)
+  assert.deepEqual(cards, ['second'])
 })
 
 test('disabling the session aborts an in-flight task card and rejects its late result', async () => {

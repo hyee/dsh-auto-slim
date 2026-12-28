@@ -215,6 +215,8 @@ function createHarness(options = {}) {
     return detectConflictsFn(target, names)
   }
 
+  let counter = 0
+  if (options.liveRoots) ctx.agents = { list: () => options.liveRoots.map(id => addAgent({ id }).agent) }
   let dispose = mountOrchestrator(ctx, store, {
     defineTool,
     dispatcher,
@@ -226,7 +228,6 @@ function createHarness(options = {}) {
     ...(options.getSlimAutoReadTool === undefined ? {} : { getSlimAutoReadTool: options.getSlimAutoReadTool }),
   })
 
-  let counter = 0
   function addAgent(agentOptions = {}) {
     const id = agentOptions.id ?? `agent-${++counter}`
     const state = {
@@ -531,6 +532,7 @@ function createHarness(options = {}) {
     const agent = {
       id,
       session: { id, header },
+      model: { current: () => ({ provider: 'provider-a', model: 'model-a' }) },
       ctx: agentCtx,
       ...(state.parentScope === undefined ? {} : { parentScope: state.parentScope }),
     }
@@ -2389,6 +2391,18 @@ test('tool registration failure notices stay static while raw errors go to the l
     h.warnings.some(message => message.includes('could not register the slim_auto_council tool (register exploded at /tmp/private/secret-token=raw-secret)')),
     true,
   )
+})
+
+test('startup and later root attachment sync each new root once; global updates still sync all', t => {
+  const liveRoots = ['session-A', 'session-B', 'session-C']
+  const h = createHarness({ sessionApi: true, liveRoots })
+  t.after(h.dispose)
+  assert.deepEqual(h.effectiveConfigCalls, liveRoots)
+  createRoot(h, 'session-D')
+  const all = [...liveRoots, 'session-D']
+  assert.deepEqual(h.effectiveConfigCalls, all)
+  h.emit('loader/volatile-update')
+  assert.deepEqual(h.effectiveConfigCalls, [...all, ...all])
 })
 
 test('session menu switches only that session and stale tools honour the effective config', async () => {
@@ -5114,9 +5128,10 @@ test('a synthetic Native child root hides slim_auto_read after withdrawal withou
   const projected = { name, origin: owned }
   const read = { name: 'read' }
   let currentOwned = owned
+  let hiddenFor
   const h = createHarness({
     lookup: () => childRecord('root-1', 'explorer'),
-    getSlimAutoReadTool: () => currentOwned,
+    getSlimAutoReadTool: viewer => viewer && viewer === hiddenFor ? undefined : currentOwned,
   })
   const { agent, state } = h.addAgent({
     parentId: 'root-1', ptc: true, hostTools: ['read', name],
@@ -5126,6 +5141,12 @@ test('a synthetic Native child root hides slim_auto_read after withdrawal withou
   const root = state.liveRoot
   assert.equal(root.get(name, agent), projected)
   assert.ok(root.getAll(agent).includes(projected))
+  hiddenFor = agent
+  assert.equal(root.get(name, agent), undefined)
+  assert.ok(!root.getAll(agent).includes(projected))
+  assert.equal(root.get('read', agent), read)
+  hiddenFor = undefined
+  assert.equal(root.get(name, agent), projected)
 
   currentOwned = undefined
   assert.equal(root.get(name, agent), undefined)
@@ -8165,6 +8186,58 @@ test('a verified continuation failure is settled but is not eligible for slim_au
   assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
   assert.equal(h.dispatcherCalls.length, 0)
   h.dispose()
+})
+
+test('task status requires a live role route and a verified resume entry for both ids', async t => {
+  const childId = 'route-child'
+  const taskId = 'route-task'
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: id => id === childId ? narrowClaim(childId, 'fixer', 'lock') : undefined })
+    t.after(h.dispose)
+    h.registry.identityOf = () => ({ taskId })
+    h.registry.activeTaskIdOf = () => undefined
+    const root = createRoot(h, 'root-1', { ptc })
+    const { agent } = root
+    const tool = taskStatusTool(h, root)
+    const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
+    const exec = { agent, toolStep, name: tool.name, definition: tool }
+    await seedTaskThrough(t, h, { taskId, childId })
+    const check = async availability => {
+      for (const id of [childId, taskId]) {
+        const view = await tool.execute({ id }, exec)
+        assert.deepEqual([view.status, view.verified, view.availability], ['settled', true, availability], id)
+        assert.equal(view.nextAction.includes('Call slim_auto_resume'), availability === 'available')
+        assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a/)
+      }
+    }
+    await check('available')
+    const pending = tool.execute({ id: childId }, exec)
+    h.setSessionConfig(agent.id, makeConfig({ disabled: ['fixer'] }))
+    assert.equal((await pending).availability, 'blocked', 'route changed while the ledger read was pending')
+    await check('blocked')
+    h.setSessionConfig(agent.id, undefined)
+    const current = agent.model.current
+    agent.model.current = () => { throw new Error('private-route-error') }
+    await check('blocked')
+    agent.model.current = current
+    await check('available')
+    h.setConfig(makeConfig({ assignments: { fixer: { model: { provider: 'provider-b', model: 'model-b' }, fallbacks: [] } } }))
+    await check('blocked')
+    h.setConfig(makeConfig({ assignments: { fixer: {
+      model: { provider: 'provider-b', model: 'model-b' },
+      fallbacks: [{ provider: 'provider-a', model: 'model-a', effort: 'high' }],
+    } } }))
+    await check('available')
+    const withoutResume = entry => entry.name !== SLIM_AUTO_RESUME_TOOL_NAME
+    if (ptc) {
+      const bindings = root.state.ptcRoot.bindings(agent).filter(withoutResume)
+      root.state.ptcRoot.bindings = () => bindings
+    } else {
+      toolStep.declarations = toolStep.declarations.filter(withoutResume)
+    }
+    await check('blocked')
+    assert.equal(h.dispatcherCalls.length, 0)
+  }
 })
 
 test('slim_auto_task_status reports settled, pending and unreconciled same-parent evidence read-only', async (t) => {

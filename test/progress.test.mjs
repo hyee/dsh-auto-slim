@@ -906,6 +906,25 @@ test('a pre-opened council seat leaves waiting when its real admission is grante
   }
 })
 
+test('a queued replay refused by the ledger leaves no phantom wait in a fresh tracker', async t => {
+  const { ctx } = createHostContext()
+  const ledger = createTaskLedger(ctx)
+  t.after(() => ledger.close())
+  const taskId = digest('old-spawn')
+  const request = { taskId, requestId: 'old', parentId: 'root', role: 'fixer', scopeKeys: [] }
+  const { attemptId } = await ledger.beginAttempt(request)
+  assert.equal(await ledger.observe({ taskId, attemptId, state: 'dispatched', childId: 'old-child' }), true)
+  assert.equal(await ledger.observe({ taskId, attemptId, state: 'succeeded' }), true)
+
+  const tracker = createProgressTracker(ctx)
+  t.after(tracker.dispose)
+  createTaskLedger(ctx, { onProgress: tracker.onLedgerEvent })
+  tracker.onProgress({ parentId: 'root', taskId, role: 'fixer', stage: 'waiting' })
+  assert.equal(itemOf(tracker, 'root', taskId).stage, 'waiting')
+  assert.equal((await ledger.beginAttempt(request)).reason, 'duplicate')
+  assert.deepEqual(tracker.snapshot('root').items, [])
+})
+
 test('a replayed request never rewrites the real role, waiting layer, or reconciled outcome', async () => {
   const host = createHostContext()
   const tracker = createProgressTracker(host.ctx)

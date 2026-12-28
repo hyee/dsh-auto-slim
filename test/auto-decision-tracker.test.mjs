@@ -145,6 +145,23 @@ test("Auto collects true attempts including header reuse, but counts each task o
   assert.equal(tracker.report("child").requests, 0, "the result belongs to the parent panel")
 })
 
+test("the 51st request flags truncated recent history without dropping counts", t => {
+  const { tracker, emit } = hostFixture(t, ["main"])
+  const agent = { session: { id: "root", requestHeader: () => ({ config: { provider: "p", model: "m" } }) } }
+  const release = tracker.bindSession("root", info("root"))
+  for (let i = 1; i <= 50; i++) emit({ agent, frame: startFrame(String(i)) })
+  assert.equal(tracker.report("root").truncated, false)
+  emit({ agent, frame: startFrame("51") })
+  release()
+  const report = tracker.report("root")
+  assert.equal(report.requests, 51)
+  assert.equal(report.recentRequests.length, 50)
+  assert.equal(report.recentRequests[0].attemptId, "2")
+  assert.equal(report.recentRequests.at(-1).attemptId, "51")
+  assert.equal(report.truncated, true)
+  assert.equal(report.incomplete, true)
+})
+
 test("Auto groups returned levels by task, independently of host attempts", t => {
   const { tracker, emit } = hostFixture(t, ["main", "delegation", "council"])
   const role = { sessionId: "root", scope: "delegation", taskId: "task" }
@@ -579,6 +596,58 @@ test("eviction waits for the durable overflow marker and deletes before writing 
   assert.equal(backend.state.global.overflow, true)
   assert.equal(await second.tracker.dispose(), true)
 })
+
+test("a full failed batch does not strand the next pending aggregate", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const backend = persistentDomain()
+  const { records, faults } = backend.state
+  backend.state.global = { schema: 1, dirty: false, overflow: true }
+  const limits = { ownersPerFlush: 1, retryBackoffMs: 0, flushDelayMs: 1000 }
+  const { tracker } = hostFixture(t, ["main"], { storageDomain: backend, limits })
+  await tracker.readReport("first")
+  faults.put = ({ key }) => { if (key === storageKeyOf("first")) throw new Error("EIO") }
+  for (const id of ["first", "second"]) tracker.noteDecision(withStats(info(id), sample("local", "low", 1, 100)))
+  t.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(records.size, 0)
+  faults.put = undefined
+  t.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual([...records.keys()], [storageKeyOf("second")])
+})
+
+for (const [failure, replace] of [["delete", true], ["delete", false], ["marker", true]]) {
+  test(`failed ${failure} retries at 30s ${replace ? "before a blocked replacement" : "without pending writes"}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const advance = async ms => {
+      t.mock.timers.tick(ms)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    const backend = persistentDomain()
+    const { records, faults, ops } = backend.state
+    const oldKey = storageKeyOf("old"), newKey = storageKeyOf("new")
+    const record = lastAt => ({ schema: 1, buckets: [{ source: "local", level: null, count: 1, totalMs: 1, lastAt }] })
+    backend.state.global = { schema: 1, dirty: false, overflow: false }
+    records.set(oldKey, record(100))
+    if (!replace) records.set(newKey, record(200))
+    const limits = { aggregates: 1, retryBackoffMs: 0, flushDelayMs: 1000 }
+    const { tracker } = hostFixture(t, ["main"], { storageDomain: backend, limits })
+    await tracker.readReport("old")
+    let attempts = 0
+    faults[failure] = () => { attempts++; throw new Error("EIO") }
+    if (replace) tracker.noteDecision(withStats(info("new"), sample("local", null, 1, 200)))
+    await advance(1000)
+    assert.equal(attempts, AUTO_DECISION_LIMITS.writeAttempts)
+    faults[failure] = undefined
+    await advance(29_999)
+    assert.equal(records.has(oldKey), true)
+    assert.equal(records.has(newKey), !replace)
+    await advance(1)
+    assert.deepEqual([...records], [[newKey, record(200)]])
+    assert.equal(backend.state.global.overflow, true)
+    assert.deepEqual(ops.filter(op => op.type !== "marker").map(op => op.type), replace ? ["delete", "put"] : ["delete"])
+  })
+}
 
 test("without delete support persisted aggregate slots are not evicted or overwritten", async t => {
   const backend = persistentDomain({ withDelete: false })

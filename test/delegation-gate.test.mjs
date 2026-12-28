@@ -50,6 +50,10 @@ test('explicit council requests match imperative leading forms only', () => {
     '请用议会分析一下',
     '请马上启动议会评审这次改动',
     '召开议会，讨论方案',
+    '请召开一次议会评审',
+    '请使用这个议会讨论设计',
+    '启动议会后不要运行测试',
+    'Please start a council review without running tests',
     '议会评审这个 PR',
     'Please start a council review of this repo',
     'Can you convene a council to review the design?',
@@ -63,6 +67,12 @@ test('explicit council requests match imperative leading forms only', () => {
     '给我讲讲 council 是什么',
     '不要启动议会',
     '议会没启动',
+    '运行测试，不要启动议会',
+    '启动任务，但不用议会',
+    'Run tests without council',
+    'Run tests without the council',
+    "Run tests, don't start a council review",
+    'Run tests; never convene a council',
     'I read the council notes yesterday.',
     "Don't start a council review",
     "Please don't start a council review",
@@ -208,8 +218,11 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   gate.noteCouncilStarted(session)
   assert.equal(gate.check(exec('bash')), undefined)
 
-  gate.observeUserMessage(session, '为什么没启动议会？')
-  assert.equal(gate.check(exec('bash')), undefined)
+  for (const text of ['为什么没启动议会？', '运行测试，不要启动议会', '用这个分支修复议会统计',
+    'Run tests without council', 'Use this branch to fix council stats']) {
+    gate.observeUserMessage(session, text)
+    assert.equal(gate.check(exec('bash')), undefined, text)
+  }
 })
 
 test('only a confirmed PTC-only root may send run_code through the gates', () => {

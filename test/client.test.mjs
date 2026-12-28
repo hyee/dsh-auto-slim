@@ -298,6 +298,36 @@ test('model check lives in Advanced tools and tests unsaved settings', async t =
   assert.deepEqual(host.writes, [])
 })
 
+test('model checks validate the actual targets, including a disabled specialist’s fallback but not the judge', async t => {
+  const config = defaultConfig()
+  config.schemes[0].specialists.explorer.fallbacks = [{ provider: 'p', model: 'b', effort: 'low' }]
+  const host = fixture(t, config)
+  host.render()
+  host.expand(0)
+  host.render()
+  await setImmediate()
+  host.render()
+  host.change('Temperature', '3')
+  host.click('Explorer · explorer')
+  host.render()
+  const start = host.find('button', 'Test models')
+  assert.equal(start.disabled, true)
+  await start.onClick()
+  assert.equal(host.requests.length, 0)
+  host.change('Temperature', '0')
+  host.change('Decision method', 'model')
+  host.change('Timeout (ms)', '99')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  const pending = host.click('Test models')
+  const [{ init, reply }] = host.requests
+  const { targets, auto } = JSON.parse(init.body)
+  assert.equal(auto, null)
+  assert.equal(targets.find(target => target.id === 'explorer-1').route.temperature, 0)
+  reply({ interrupted: false, rows: targets.map(({ id }) => ({ id, modelCheck: { status: 'passed' } })) })
+  await pending
+  assert.equal(host.page().modelCheck.state, 'done')
+})
+
 test('cancelling model checks aborts the request and ignores late results', async t => {
   const host = fixture(t)
   host.render()
@@ -1360,6 +1390,28 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   assert.equal(host.calls, 1)
 })
 
+test('fallback duplicates include temperature, treating blank as the provider default', async t => {
+  const config = defaultConfig()
+  const role = config.schemes[0].specialists.explorer
+  role.model = { provider: 'p', model: 'a', temperature: 0.2 }
+  role.fallbacks = [{ provider: 'p', model: 'a', effort: 'default' }]
+  const host = fixture(t, config)
+  host.render()
+  host.expand(0)
+  host.render()
+  await setImmediate()
+  host.render()
+  host.change('Temperature', '')
+  assert.equal(host.page().issues[0].reason, 'duplicateFallback')
+  host.change('Temperature', '0.2')
+  host.change('Temperature', '0.2', 1)
+  assert.equal(host.page().issues[0].reason, 'duplicateFallback')
+  host.change('Temperature', '0.7', 1)
+  await host.click('Save changes')
+  const saved = host.snapshot.value.schemes[0].specialists.explorer
+  assert.deepEqual([saved.model.temperature, saved.fallbacks[0].temperature], [0.2, 0.7])
+})
+
 test('model directory retry and host reset reject stale responses, including pending writes', async t => {
   const config = defaultConfig()
   config.schemes[0].specialists.fixer.model = { provider: 'p', model: 'gone' }
@@ -1414,6 +1466,35 @@ test('legacy preview clears pasted data, displays no secrets and never mutates',
   assert.match(output, /Fallbacks"," · ","1"/)
   assert.equal(host.writes.length, 0)
   assert.equal(host.page().dirty, false)
+})
+
+test('legacy judge strings keep their runtime meaning and are not rewritten by unrelated edits', async t => {
+  for (const judgeModel of [' MODEL ', '  ', 'fast', ' p/org/a ']) {
+    const host = fixture(t, { ...defaultConfig(), auto: { mode: 'model', judgeModel } })
+    host.catalog = async () => ({ ok: true, value: { groups: [{ id: 'p', models: [{ id: 'org/a' }] }] } })
+    host.render()
+    await setImmediate()
+    const view = host.render()
+    const selected = host.find('label', 'Judge model').children[1].value
+    if (judgeModel === 'fast') assert.match(textOf(view), /Task provider · fast/)
+    else if (judgeModel.includes('/')) {
+      assert.equal(selected, 'fixed')
+      assert.equal(host.find('label', 'Provider').children[1].value, 'p')
+      assert.equal(host.find('label', 'Model').children[1].value, 'org/a')
+    } else assert.equal(selected, 'model')
+    host.change('Timeout (ms)', '6000')
+    await host.click('Save changes')
+    assert.equal(host.snapshot.value.auto.judgeModel, judgeModel)
+    if (judgeModel.includes('/')) {
+      host.render()
+      host.change('Temperature', '0')
+      await host.click('Save changes')
+      assert.deepEqual(host.snapshot.value.auto.judgeModel, { provider: 'p', model: 'org/a', temperature: 0 })
+    }
+  }
+  const invalid = fixture(t, { ...defaultConfig(), auto: { mode: 'model', judgeModel: 'p/' } })
+  invalid.render()
+  assert.equal(invalid.page().issues[0].reason, 'incomplete')
 })
 
 test('main effort distinguishes host, dynamic and native Auto; judge route and timeout are validated', async t => {

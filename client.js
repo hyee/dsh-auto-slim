@@ -90,7 +90,7 @@ window.__ModuleLoader__.load({
       roleWrite: ['可在宿主授权内写文件、运行命令，不能再委派。', 'Can write files and run commands if the host allows, but cannot delegate further.'],
       fixerTests: ['Fixer 同时承担测试工作：编写或补充回归测试、运行相关测试/检查，并报告精确命令、结果与跳过项；失败先按范围修复，无法解决再升级。', 'Fixer also owns testing: write or extend regression tests, run the relevant tests/checks, and report exact commands, results and skips; fix within scope first, escalate when unresolved.'],
       continueRoute: ['续派须沿用原供应商和模型。更换其中之一，请新建委派。', 'Continue with the same provider and model. Start a new delegation to switch either.'],
-      retryRoute: ['最多 3 个，按顺序尝试。允许同一供应商和模型搭配不同强度；完全相同的供应商、模型和强度才算重复。取消后不重试。', 'Up to 3, tried in order. The same provider and model may be used at a different effort; only an identical provider, model and effort count as a duplicate. No retry after cancellation.'],
+      retryRoute: ['最多 3 个，按顺序尝试。供应商、模型、强度和温度全部相同才算重复。取消后不重试。', 'Up to 3, tried in order. Only identical provider, model, effort and temperature settings count as duplicates. No retry after cancellation.'],
       retryRead: ['预检失败、启动被拒或只读任务执行失败时，才可能切换备选。', 'A failed preflight, rejected start or failed read-only task may use the next fallback.'],
       retryWrite: ['启动后，只有能核实全程仅查看或搜索文件时才可重试。写入、Shell、MCP 或操作不明时不自动改派。', 'After launch, only verified file reads and searches allow retry. A write, Shell, MCP or unknown action blocks automatic retry.'],
       toolsRead: ['仅限 MCP。服务还须列入“可信只读服务”并获宿主授权。此处不控制网页检索。', 'MCP only. Services must also be trusted as read-only and permitted by the host. This does not control web search.'],
@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
       helpEffort: ['默认由模型决定，继承沿用主模型强度。动态 Auto 按任务选档，原生 auto 由模型处理。', 'Use the model default or inherit parent effort. Dynamic Auto picks per task; native auto is model-driven.'],
       helpInherit: ['沿用主模型当前的推理强度。', 'Use the main model’s current reasoning effort.'],
       helpPrompt: ['最多 8000 个字符。只补充指引，不改变权限。留空使用默认提示词，不要填写密钥。', 'Add up to 8000 characters of guidance, not permissions. Leave blank for defaults. Omit secrets.'],
-      helpAdd: ['最多 3 个备选。按顺序尝试不同的供应商与模型组合，可能改由另一家供应商处理。', 'Add up to 3 different provider/model pairs. A retry can send the task to another provider.'],
+      helpAdd: ['最多 3 个备选，按顺序尝试，可能改由另一家供应商处理。', 'Add up to 3 fallbacks, tried in order. A retry can send the task to another provider.'],
       helpAtLimit: ['已有 3 个备选模型。先删除一个，再添加新的备选。', 'All 3 fallback slots are in use. Remove one before adding another.'],
       helpUp: ['将这个备选模型前移一位，让它在允许重试时更早被尝试。', 'Move this fallback one place earlier in the retry order.'],
       helpDeleteFallback: ['只删除这个备选，不改变主选模型和其他备选的相对顺序。', 'Remove this fallback only. Keep the primary model and the order of other fallbacks.'],
@@ -191,6 +191,7 @@ window.__ModuleLoader__.load({
       automation: ['Auto 判断设置', 'Auto settings'], local: ['本地规则', 'Local rules'], judge: ['判断模型', 'Judge model'],
       taskCard: ['跨轮任务便签', 'Cross-turn task card'],
       source: ['判断方式', 'Decision method'], taskModel: ['跟随任务模型', 'Follow task model'],
+      taskProvider: ['任务供应商', 'Task provider'],
       taskHint: ['请求时使用任务的供应商和模型，届时检查可用性。', 'The task provider and model are resolved and checked at request time.'],
       available: ['目录可用', 'Available in catalog'],
       autoLocal: ['按任务选强度，不调用判断模型。短追问可沿用上一轮的档位。', 'Choose effort without a judge call. Short follow-ups can reuse the previous level.'],
@@ -202,7 +203,7 @@ window.__ModuleLoader__.load({
       failure: ['判断失败时', 'If judging fails'], council: ['议会', 'Council'], councilEnable: ['启用议会', 'Enable council'],
       admissionWait: ['席位等待上限（毫秒）', 'Seat wait limit (ms)'],
       admissionWaitError: [`请输入 1 至 ${maxAdmissionWaitMs} 之间的整数毫秒数。`, `Enter a whole number from 1 to ${maxAdmissionWaitMs} ms.`],
-      duplicateFallback: ['同一供应商、模型和强度已存在。', 'Duplicate provider, model and effort route.'],
+      duplicateFallback: ['同一供应商、模型、强度和温度的组合已存在。', 'Duplicate provider, model, effort and temperature settings.'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
       councilWhen: ['仅在明确请求时召开，例如“请用议会评审这个方案”。', 'Ask explicitly, e.g. “Please run a council review of this plan.”'],
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
@@ -797,6 +798,14 @@ window.__ModuleLoader__.load({
     const settingLevels = (t, items) => effortChoices(t, items).map(([id, label]) => [id, label, t(id === 'auto' ? 'helpNative' : 'helpLevel')])
     const enabledSeats = council => seats.filter(id => council.seats[id].enabled)
     const catalogError = catalog => catalog.status === 'error' ? 'catalogError' : 'catalogLoading'
+    function judgeRoute(value) {
+      if (typeof value !== 'string') return value ?? 'model'
+      const id = value.trim()
+      if (!id || /^model$/i.test(id)) return 'model'
+      const slash = id.indexOf('/')
+      return slash < 0 ? id : { provider: id.slice(0, slash), model: id.slice(slash + 1) }
+    }
+    const invalidTemperature = value => value != null && (!Number.isFinite(value) || value < 0 || value > 2)
     function routeError(catalog, route, effort) {
       if (route === 'inherit') {
         if (effortModes.includes(effort)) return null
@@ -804,8 +813,7 @@ window.__ModuleLoader__.load({
         return catalog.levels.some(e => e.id === effort) ? null : 'missingLevel'
       }
       if (!route?.provider || !route.model) return 'incomplete'
-      if (route.temperature != null && (typeof route.temperature !== 'number' || !Number.isFinite(route.temperature)
-        || route.temperature < 0 || route.temperature > 2)) return 'temperatureError'
+      if (invalidTemperature(route.temperature)) return 'temperatureError'
       if (catalog.status !== 'ready') return catalogError(catalog)
       const model = modelOf(catalog, route)
       if (!model) return 'missing'
@@ -837,8 +845,9 @@ window.__ModuleLoader__.load({
       if (!Number.isInteger(council.maxWaitMinutes) || council.maxWaitMinutes < 1 || council.maxWaitMinutes > councilWaitMinutes) {
         issues.push({ role: 'council', reason: 'councilWaitError' })
       }
-      if (config.enabled && auto.mode === 'model' && auto.judgeModel !== 'model') {
-        const reason = routeError(catalog, auto.judgeModel, 'default')
+      const judge = judgeRoute(auto.judgeModel)
+      if (config.enabled && auto.mode === 'model' && typeof judge !== 'string') {
+        const reason = routeError(catalog, judge, 'default')
         if (reason) issues.push({ role: 'judge', reason })
       }
       if (config.enabled && council.enabled) {
@@ -871,7 +880,7 @@ window.__ModuleLoader__.load({
           const reason = routeError(catalog, route, effort)
           if (reason && (active || reason === 'incomplete')) issues.push({ scheme, role, i, reason })
           if (route && route !== 'inherit' && route.provider && route.model) {
-            const key = JSON.stringify([route.provider, route.model, effort])
+            const key = JSON.stringify([route.provider, route.model, effort, route.temperature])
             if (seenRoutes.has(key)) issues.push({ scheme, role, i, reason: 'duplicateFallback' })
             else seenRoutes.add(key)
           }
@@ -905,7 +914,7 @@ window.__ModuleLoader__.load({
         }
         if (!council.useMain) add('synthesis', council.synthesizer.model, council.synthesizer.effort)
       }
-      return { targets, auto: null }
+      return targets.some(({ route }) => invalidTemperature(route?.temperature)) ? null : { targets, auto: null }
     }
 
     function validModelChecks(report, plan) {
@@ -963,6 +972,7 @@ window.__ModuleLoader__.load({
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
           writable: !!(ready && host.writable), conflict, dirty: !!draft,
+          checkPlan: config && modelCheckPlan(config),
           issues: config ? errors(config, catalog) : [],
         }
         for (const listener of listeners) listener()
@@ -1032,7 +1042,8 @@ window.__ModuleLoader__.load({
       }
       async function checkModels(view) {
         if (pendingCheck || view !== snapshot || !view.writable || view.conflict || saving || disposed || !mounted) return
-        const plan = modelCheckPlan(view.config)
+        const plan = view.checkPlan
+        if (!plan) return
         const controller = new AbortController()
         const active = { controller }
         pendingCheck = active
@@ -1300,8 +1311,9 @@ window.__ModuleLoader__.load({
     }
     function EffortSettings({ t, catalog, config, edit, load }) {
       const { auto, mainEffort } = config
-      const judge = auto.judgeModel
-      const fixed = judge !== 'model'
+      const judge = judgeRoute(auto.judgeModel)
+      const fixed = typeof judge !== 'string'
+      const legacy = !fixed && judge !== 'model' && `${t('taskProvider')} · ${judge}`
       const problem = auto.mode === 'model' && fixed && routeError(catalog, judge, 'default')
       const group = fixed && providerOf(catalog, judge)
       const set = (field, value) => edit(['auto', field], value)
@@ -1319,19 +1331,19 @@ window.__ModuleLoader__.load({
               mode => set('mode', mode), false, describe(t('helpSource'))),
             auto.mode === 'model' && h(React.Fragment, null,
               h('div', { className: 'grid' },
-                select(t('judge'), fixed ? 'fixed' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
-                  value => set('judgeModel', value === 'model' ? 'model' : { provider: '', model: '' }), false, describe(t('helpJudge'))),
+                select(t('judge'), fixed ? 'fixed' : legacy ? 'legacy' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
+                  value => set('judgeModel', value === 'model' ? 'model' : { provider: '', model: '' }), false, { retained: legacy, ...describe(t('helpJudge')) }),
                 fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set('judgeModel', { provider, model: '' }),
                   !catalog.groups.length, describe(t('helpJudgeProvider'))),
-                fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', current => ({ ...current, model })),
+                fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', { ...judge, model }),
                   !group, describe(t('helpJudgeModel')))),
-              h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? t('taskHint') :
+              h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? legacy || t('taskHint') :
                 `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
               h('div', { className: 'guide' }, note(t('judgeInput')), note(t('judgeFallback')))),
             h('div', { className: auto.mode === 'model' && fixed ? 'grid request-fields judge-fields' : 'grid' },
               auto.mode === 'model' && fixed && h(RequestFields, { t, route: judge, context: t('judge'),
                 disabled: !judge.provider || !judge.model,
-                change: patch => set('judgeModel', current => ({ ...current, ...patch })) }),
+                change: patch => set('judgeModel', { ...judge, ...patch }) }),
               h('label', null, t('timeout'), h('input', { type: 'number', min: 100, max: 60000, step: 1,
                 ...describe(t(auto.mode === 'model' ? 'helpTimeout' : 'helpLocalTimeout')),
                 disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set('timeoutMs', inputNumber(e.target.value)) })),
@@ -1454,8 +1466,8 @@ window.__ModuleLoader__.load({
             className: 'quiet', disabled: !page.writable || page.saving || page.conflict, ...describe(t('helpRefresh')),
           }),
           running ? button(t('modelCheckCancel'), actions.cancelModelCheck) : button(t('modelCheckStart'), () => actions.checkModels(page), {
-            disabled: !page.writable || page.saving || page.conflict || page.issues.some(issue => ['timeoutError', 'temperatureError'].includes(issue.reason)),
-            ...describe(t('modelCheckHelp')),
+            disabled: !page.writable || page.saving || page.conflict || !page.checkPlan,
+            ...describe(t(page.checkPlan ? 'modelCheckHelp' : 'temperatureError')),
           })),
         note(t('modelCheckCostShort')),
         h('details', { className: 'model-check-help' }, h('summary', describe(t('modelCheckLatencyHint')), t('settingsHelp')),
@@ -1524,7 +1536,7 @@ window.__ModuleLoader__.load({
         ['schemes', current.schemes.findIndex(s => s.id === current.activeScheme), ...path], value,
       ]])
       const { auto, mainEffort, council } = config
-      const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && auto.judgeModel !== 'model') ||
+      const needsCatalog = open || !mainModes.includes(mainEffort) || (auto.mode === 'model' && typeof judgeRoute(auto.judgeModel) !== 'string') ||
         (council.enabled && (enabledSeats(council).some(id => needsLevels(council.seats[id])) ||
           (!council.useMain && needsLevels(council.synthesizer)))) || roles.some(role => {
         const a = scheme.specialists[role]

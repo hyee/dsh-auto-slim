@@ -383,7 +383,7 @@ const SLIM_AUTO_READ_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
 export function createSlimAutoReadTool(options) {
   state.calls.createSlimAutoReadTool = options
-  return { name: 'stub-tool', args: [{ name: 'slim_auto_read', ...options }] }
+  return { name: 'slim_auto_read', args: [{ name: 'slim_auto_read', ...options }] }
 }
 `
 
@@ -1136,6 +1136,42 @@ test('slim_auto_read defaults on and requires both global enabled and slimAutoRe
     assert.equal(getSlimAutoReadTool(), undefined, `${label}: dispose clears the owned handle`)
     assert.equal([...host.listeners.values()].every(set => set.size === 0), true, label)
   }
+})
+
+test('slim_auto_read follows the viewing session and its parent without touching other sessions', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  let source
+  host.tools.include = registry => { source = registry; return () => { source = undefined } }
+  const dispose = await hostEntry.apply(host.ctx, {})
+  t.after(dispose)
+  const { createSessionSettings } = await import('../lib/session-settings.js')
+  const settings = createSessionSettings(stubState.sessions.store)
+  t.after(() => settings.disposeSessions())
+  stubState.sessions.getSession = settings.getSession
+  const a = { id: 'agent-a', session: { id: 'a' } }
+  const b = { session: { id: 'b' } }
+  const child = { session: { id: 'child', header: { parentSession: 'a', origin: 'subagent' } } }
+  settings.setSession('a', { enabled: false })
+  const tool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool()
+  const { isEnabled } = stubState.calls.createSlimAutoReadTool
+  assert.deepEqual(source.getAll(), [tool])
+  assert.equal(source.get('read', b), undefined)
+  for (const [agent, visible] of [[a, false], [child, false], [b, true]]) {
+    assert.deepEqual(source.getAll(agent), visible ? [tool] : [])
+    assert.equal(source.get('slim_auto_read', agent), visible ? tool : undefined)
+    assert.equal(stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool(agent), visible ? tool : undefined)
+    assert.equal(isEnabled(agent), visible)
+  }
+  settings.setSession('a', { enabled: true })
+  assert.equal(source.get('slim_auto_read', a), tool)
+  assert.equal(isEnabled(child), true)
+  settings.setSession('child', { enabled: false })
+  assert.equal(isEnabled(child), false)
+  assert.equal(isEnabled(a), true)
+  await dispose()
+  assert.equal(isEnabled(a), false)
 })
 
 test('slim_auto_read live-toggles from volatile settings without duplicate registration or config commits', async () => {

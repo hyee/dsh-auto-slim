@@ -2630,6 +2630,29 @@ test('delete failures never falsify a successful observe and unknown-state or cl
 
 const retentionJudge = (ledger, taskId) => ledger.judgeOnce({ taskId }, () => ({ ok: true, effort: 'high' }))
 
+test('retention retries transient reads before deleting and recovers without another request', async t => {
+  const timers = mockRetentionTimers(t)
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage), { maxRetainedTasks: 1 })
+  t.after(() => ledger.close())
+  await retentionJudge(ledger, 'read-old')
+  storage.control.beforePut = (_, record) => {
+    if (record.judgement.status === 'done') storage.control.rejectReads = true
+  }
+  assert.deepEqual(await retentionJudge(ledger, 'read-new'), { ok: true, effort: 'high' })
+  assert.deepEqual(timers.delays(), [100])
+  timers.fireOne()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(storage.control.deleteCalls, [])
+  assert.deepEqual(timers.delays(), [200])
+  storage.control.rejectReads = false
+  timers.fireOne()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(storage.control.deleteCalls, ['read-old'])
+  assert.equal(ledger.getRetentionStats().excessCompletions, 0)
+  assert.deepEqual(timers.delays(), [])
+})
+
 test('retention coalesces bounded retries with backoff without leaking storage errors', async (t) => {
   const timers = mockRetentionTimers(t)
   const storage = createStorage()
