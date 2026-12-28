@@ -109,3 +109,16 @@ test('save rejects non-JSON values only in emitted fields', () => {
     ])
   }
 })
+
+test('all three decision timings round-trip through drafts and saves', () => {
+  for (const trigger of ['turn', 'step', 'adaptive']) {
+    const stored = { schemes: [{ id: 'default', auto: { trigger } }] }
+    const base = freeze(draftOf(stored))
+    assert.equal(base.schemes[0].auto.trigger, trigger)
+    assert.deepEqual(operations(base, base, new Set(), stored), [])
+    const edit = updateDraft(base, base, new Set(), [[['schemes', 0, 'name'], 'Renamed']])
+    const saved = operations(base, edit.value, edit.dirty, stored)
+    assert.equal(saved.length, 1)
+    assert.equal(saved[0].value[0].auto.trigger, trigger)
+  }
+})

@@ -53,6 +53,10 @@ function createHost() {
     emit(name, ...args) {
       for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
     },
+    preStep(payload, next) {
+      const [listener] = listeners.get('agent/pre-step')
+      return listener(payload, next)
+    },
     count(name) {
       return listeners.get(name)?.size ?? 0
     },
@@ -414,11 +418,143 @@ test('a main session is wrapped and no agent/request listener is installed', () 
   assert.deepEqual(host.names(), [
     'agent/created',
     'agent/disposed',
+    'agent/pre-step',
     'agent/status',
+    'agent/turn-stopping',
     'loader/volatile-update',
     'session/event',
   ])
   dispose()
+})
+
+async function startStepTurn(t, { trigger = 'step', llm = createLlm(), ...options } = {}) {
+  const host = createHost()
+  host.ctx.llm = llm
+  const store = createSessionStore({ enabled: true, mainEffort: 'dynamic', auto: { mode: 'model', trigger } })
+  const fixture = createAgent(host, { markRunning: true })
+  const { agent } = fixture
+  const controller = new AbortController()
+  const dispose = mount(host, store, options)
+  t.after(dispose)
+  host.emit('agent/created', { agent })
+  const message = userMessage('Fix a typo')
+  agent.followup(message)
+  await until(() => fixture.delivered.length === 1)
+  const event = (type, step, data = {}) => host.emit('session/event', agent.session, { type, data: { turn: 7, step, ...data } })
+  async function step(number, messages = [], kind = 'enter') {
+    const decision = Object.freeze(kind === 'reject' ? { kind } : { kind, messages, startsRequestSeries: true })
+    let calls = 0
+    const result = await host.preStep({ agent, turn: 7, step: number, messages, signal: controller.signal,
+      modelSelection: Object.freeze(agent.model.current()) }, async () => { calls++; return decision })
+    assert.equal(calls, 1)
+    assert.equal(result, decision)
+  }
+  await step(1, [message, userMessage('PRIVATE-SYSTEM', { source: { kind: 'system' } })])
+  return { ...fixture, host, store, controller, dispose, step, event }
+}
+
+test('step budgets follow accepted steps, not retries, empty wakes or the main task id', async t => {
+  const llm = createLlm()
+  llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } })
+  const prompts = [], keys = [], mainTasks = new WeakMap()
+  llm.prepareCall = async config => ({ config, async *stream(request) {
+    prompts.push(JSON.stringify([request.messages, request.system]))
+    yield { type: 'text-delta', index: 0, text: prompts.length === 2 ? 'high' : 'low' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  } })
+  const ledger = { judgeOnce(key, run) { keys.push(key); return run() } }
+  const { step, event, agent, selections, store } = await startStepTurn(t, { llm, ledger, mainTasks })
+  await step(1, [userMessage('duplicate')])
+  await step(2)
+  await step(2, [userMessage('disallowed')], 'reject')
+  assert.equal(keys.length, 2)
+  assert.equal(agent.model.current().reasoningEffort, 'high')
+  event('tool/call', 1, { name: 'read', arguments: 'PRIVATE-ARGS' })
+  event('tool/result', 1, { message: { isError: true, content: 'PRIVATE-RESULT' }, error: { reason: 'PRIVATE-ERROR' } })
+  event('tool/result', 1, { message: { isError: false } })
+  await step(2)
+  await step(2, [userMessage('duplicate')])
+  event('tool/result', 2, { message: { isError: false } })
+  await step(3)
+  assert.equal(keys.length, 4)
+  assert.equal(new Set(keys.map(key => key.taskId)).size, 4)
+  assert.equal(keys[0].taskId, mainTasks.get(agent))
+  assert.ok(keys.every(key => key.sessionId === agent.id))
+  assert.doesNotMatch(prompts.join(''), /PRIVATE|duplicate|disallowed/)
+  assert.match(prompts[1], /Fix a typo/)
+  assert.doesNotMatch(prompts[0], /Current step:/)
+  assert.match(prompts[1], /Current step: 1; phase: working.*next step \(2\)/)
+  assert.match(prompts[2], /Current step: 2; phase: tool-failure/)
+  assert.match(prompts[3], /Current step: 3; phase: working/)
+  assert.deepEqual(selections.map(s => s.reasoningEffort), ['low', 'high', 'low'])
+  assert.deepEqual(store.manualCalls(), [])
+})
+
+test('adaptive follows phase changes and user steering, not repeated tools or step numbers', async t => {
+  const resolveEffort = createResolver(o => selectionFromRoute(o, 'low'))
+  const { step, event } = await startStepTurn(t, { trigger: 'adaptive', resolveEffort })
+  for (const [i, name] of ['read', 'edit', 'write', 'pwsh', 'pwsh'].entries()) {
+    event('tool/call', i + 1, { name })
+    event('tool/result', i + 1, { message: { isError: false } })
+    await step(i + 2)
+  }
+  await step(7, [userMessage('Investigate the crash')])
+  await step(8, [userMessage('Investigate the crash')])
+  assert.deepEqual(resolveEffort.calls.map(o => o.autoContext?.step), [undefined, 3, 5, 7])
+  assert.deepEqual(resolveEffort.calls.slice(1).map(o => o.autoContext.phase), ['editing', 'executing', 'executing'])
+  assert.equal(resolveEffort.calls.at(-1).task, 'Investigate the crash')
+})
+
+for (const action of ['manual', 'session', 'preset', 'disable', 'abort', 'unmount']) {
+  test(`late step judgement cannot override ${action}`, async t => {
+    const pending = deferred()
+    const resolveEffort = createResolver(o => o.autoContext?.step === 3 ? pending.promise : selectionFromRoute(o, o.autoContext ? 'high' : 'low'))
+    const { agent, step, event, store, host, selections, controller, dispose } = await startStepTurn(t, { resolveEffort })
+    event('tool/result', 1, { message: { isError: true } })
+    await step(2)
+    assert.equal(agent.model.current().reasoningEffort, 'high')
+    event('tool/result', 2, { message: { isError: false } })
+    const running = step(3)
+    await until(() => resolveEffort.calls.length === 4)
+    const last = resolveEffort.calls.at(-1)
+    if (action === 'manual') agent.model.select({ provider: 'p2', model: 'm2', reasoningEffort: 'max' })
+    if (action === 'session') store.write(agent.id, { mainEffort: 'max' })
+    if (action === 'preset' || action === 'disable') {
+      store.setGlobal(action === 'preset' ? { auto: { mode: 'local', trigger: 'adaptive' } } : { enabled: false })
+      host.emit('loader/volatile-update')
+    }
+    if (action === 'abort') {
+      controller.abort()
+      event('turn/end', 3, { reason: { kind: 'aborted' } })
+      assert.equal(agent.model.current().reasoningEffort, 'high', 'no synchronous append from session/event')
+    }
+    if (action === 'unmount') dispose()
+    assert.equal(last.signal.aborted, true)
+    pending.resolve(selectionFromRoute(last, 'max'))
+    await running
+    host.emit('agent/turn-stopping', { agent, turn: 7 })
+    const manual = action === 'manual'
+    assert.deepEqual(selections.map(s => s.reasoningEffort), ['low', 'high', manual ? 'max' : 'low'])
+    assert.equal(agent.model.current().model, manual ? 'm2' : 'model-a')
+    assert.deepEqual(store.manualCalls(), manual ? [agent.id] : [])
+  })
+}
+
+test('step effort validation cannot overwrite a manual choice matching its pending target', async t => {
+  const gate = deferred()
+  const llm = createLlm({ resolveConfig: config => config.reasoningEffort === 'high' ? gate.promise : config })
+  const resolveEffort = createResolver(o => selectionFromRoute(o, o.autoContext?.step === 2 ? 'high' : 'low'))
+  const { step, event, agent, store, selections } = await startStepTurn(t, { llm, resolveEffort })
+  event('tool/result', 1, { message: { isError: true } })
+  const running = step(2)
+  await until(() => llm.calls.some(c => c.config?.reasoningEffort === 'high'))
+  agent.model.select({ ...agent.model.current(), reasoningEffort: 'high' })
+  gate.resolve(agent.model.current())
+  await running
+  event('turn/end', 2, { reason: { kind: 'completed' } })
+  await Promise.resolve()
+  assert.deepEqual(store.manualCalls(), [agent.id])
+  assert.deepEqual(selections.map(s => s.reasoningEffort), ['low', 'high'])
 })
 
 test('active mode resolves, selects, then calls the original in order with complete arguments', async () => {

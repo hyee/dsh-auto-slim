@@ -360,16 +360,79 @@ test('hidden errors select and focus the correct preset, independent fields surv
   assert.equal(host.page().dirty, false)
 })
 
+test('all decision timings are selectable, keep drafts across presets and persist the chosen timing', async t => {
+  const config = { ...defaultConfig(), activeScheme: 'B', schemes: [
+    { id: 'A', name: 'Alpha', auto: { trigger: 'turn' } },
+    { id: 'B', name: 'Beta', auto: { trigger: 'step' } },
+  ] }
+  const host = fixture(t, config)
+  let view = host.tab('other')
+  assert.equal(host.find('input', 'Per step').checked, true)
+  assert.match(readingView(view), /Preference: Per step/)
+  assert.match(textOf(view), /Evaluate the level for the next step on each step\. A judge model adds latency and cost\./)
+  assert.match(textOf(view), /first step keeps the entry level.*same step are not re-decided.*next step/i)
+  assert.doesNotMatch(textOf(view), /This host|cannot be selected|not been verified|one judgement per task|per task at most/i)
+  for (const [label, checked] of [['Per turn', false], ['Per step', true], ['Adaptive', false]]) {
+    const input = host.find('input', label)
+    assert.ok(!input.disabled, label)
+    assert.equal(typeof input.onChange, 'function', label)
+    assert.equal(input.checked, checked, label)
+  }
+  for (const [label, trigger] of [['Per turn', 'turn'], ['Adaptive', 'adaptive'], ['Per step', 'step'], ['Adaptive', 'adaptive']]) {
+    host.find('input', label).onChange()
+    host.render()
+    assert.equal(host.scheme().auto.trigger, trigger, label)
+  }
+  view = host.tab('other', 'zh')
+  assert.match(textOf(view), /每步看本地信号，有变化才重判，下一步生效。/)
+  assert.match(textOf(view), /首步沿用入口档位，同一步重试不重判；后续判断下一步生效。/)
+  assert.doesNotMatch(textOf(view), /本机实际|暂不可选|每个任务最多判断一次|每个逻辑任务最多|每步重新判断/)
+  host.tab('general')
+  host.change('Active preset', 'A')
+  view = host.tab('other')
+  assert.equal(host.scheme().auto.trigger, 'turn')
+  assert.equal(host.find('input', 'Per turn').checked, true)
+  host.find('input', 'Per step').onChange()
+  host.render()
+  assert.equal(host.scheme().auto.trigger, 'step')
+  host.tab('general')
+  host.change('Active preset', 'B')
+  view = host.tab('other')
+  assert.equal(host.scheme().auto.trigger, 'adaptive')
+  assert.equal(host.find('input', 'Adaptive').checked, true)
+  await host.click('Save changes')
+  assert.equal(host.writes.length, 1)
+  assert.deepEqual(host.writes[0].ops.map(op => [op.op, ...op.path]), [['set', 'schemes']])
+  const saved = host.writes[0].ops[0].value
+  const savedA = saved.find(scheme => scheme.id === 'A')
+  const savedB = saved.find(scheme => scheme.id === 'B')
+  assert.equal(savedA.auto.trigger, 'step')
+  assert.equal(savedB.auto.trigger, 'adaptive')
+  assert.deepEqual(savedA.auto, { ...savedB.auto, trigger: 'step' })
+  assert.equal(savedA.auto.mode, 'local')
+  const reloaded = fixture(t, host.snapshot.value)
+  reloaded.tab('other')
+  assert.equal(reloaded.find('input', 'Adaptive').checked, true)
+  reloaded.tab('general')
+  reloaded.change('Active preset', 'A')
+  reloaded.tab('other')
+  assert.equal(reloaded.find('input', 'Per step').checked, true)
+  assert.equal(reloaded.writes.length, 0)
+})
+
 test('duplicate captures unsaved settings including hidden routes; delete and new never recycle IDs', async t => {
   const host = fixture(t, { enabled: false, activeScheme: 'preset-1', schemes: [{ id: 'preset-1', name: 'Review', auto: { trigger: 'step' },
     council: { useMain: true, synthesizer: { model: { provider: 'private', model: 'hidden', temperature: 0 } } } }] })
   const view = host.tab('other')
-  assert.match(readingView(view), /Preference: Per step.*This host: per turn/)
-  assert.equal(host.find('input', 'Per step').disabled, true)
-  assert.equal(host.find('input', 'Adaptive').disabled, true)
-  assert.equal(host.find('input', 'Per turn').disabled, false)
-  assert.match(textOf(view), /Per-step and Adaptive have not been verified on this host and cannot be selected; a saved preference is kept and shown/)
-  assert.match(textOf(host.tab('other', 'zh')), /每步判断和智能动态尚未在此宿主验证，暂不可选；已保存的原偏好会保留并显示/)
+  assert.match(readingView(view), /Preference: Per step/)
+  for (const [label, checked] of [['Per turn', false], ['Per step', true], ['Adaptive', false]]) {
+    const input = host.find('input', label)
+    assert.ok(!input.disabled, label)
+    assert.equal(typeof input.onChange, 'function', label)
+    assert.equal(input.checked, checked, label)
+  }
+  assert.doesNotMatch(textOf(view), /This host|cannot be selected|not been verified|one judgement per task|per task at most/i)
+  assert.doesNotMatch(textOf(host.tab('other', 'zh')), /本机实际|暂不可选|每个任务最多判断一次|每个逻辑任务最多/)
   host.tab('other')
   host.find('input', 'Per turn').onChange()
   assert.equal(host.scheme().auto.trigger, 'turn')
@@ -1035,7 +1098,7 @@ test('settings explain main effort, judge scope and failure choices; session con
   assert.match(help('Main model effort'), /host.*default.*Dynamic Auto.*native auto/i)
   const summary = () => findNode(host.render(), node => hasClass(node, 'auto-settings')).children[0]
   assert.match(summary()['aria-description'], /Dynamic Auto/)
-  assert.match(help('Decision method'), /local.*once.*task/i)
+  assert.match(help('Decision method'), /local.*decision timing.*card/i)
   assert.match(help('Timeout (ms)'), /local rules/i)
   field('Main model effort').onFocus()
   await setImmediate()
@@ -1052,7 +1115,7 @@ test('settings explain main effort, judge scope and failure choices; session con
   assert.match(help('Model'), /judge/i)
   assert.match(select('If judging fails')['aria-description'], /local.*default/i)
   const zhAutoView = host.render('zh')
-  assert.match(help('判断来源'), /本地.*最多.*一次/)
+  assert.match(help('判断来源'), /本地.*判断策略.*便签/)
   assert.match(help('判断超时（毫秒）'), /不.*任务/)
   assert.match(findNode(zhAutoView, node => hasClass(node, 'auto-settings')).children[0]['aria-description'], /只.*强度.*不.*任务模型/)
   host.menu('S')
@@ -1237,7 +1300,6 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   host.expand(2)
   const writing = textOf(host.render())
   assert.match(writing, /write.*Shell.*MCP.*automatic retry/i)
-  assert.match(writing, /MCP.*does not restrict.*writ/i)
   assert.match(writing, /instructions.*permissions/i)
   host.expand(4)
   const librarian = textOf(host.render())
@@ -1473,9 +1535,11 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.equal(host.writes.length, 0)
 })
 
-test('read-only roles keep MCP scope controls and explain skills, MCP and verified-parent feedback', async t => {
+test('only read-only roles show MCP scope controls and saving preserves hidden service lists', async t => {
   const config = defaultConfig()
   Object.assign(config.schemes[0].specialists.explorer, { externalTools: ['docs'] })
+  Object.assign(config.schemes[0].specialists.designer, { externalTools: ['design'] })
+  Object.assign(config.schemes[0].specialists.fixer, { externalTools: ['build'] })
   Object.assign(config.schemes[0].specialists.observer, { externalTools: ['obs'] })
   Object.assign(config.schemes[0].specialists.librarian, { externalTools: ['docs', 'archive'] })
   const host = fixture(t, config)
@@ -1485,7 +1549,6 @@ test('read-only roles keep MCP scope controls and explain skills, MCP and verifi
     if (toggle['aria-expanded'] !== true) toggle.onClick()
     return host.render(language)
   }
-  const selectNode = language => node => node.tag === 'select' && node['aria-label'] === (language === 'zh' ? '外部工具范围' : 'External tools')
   const copy = {
     zh: {
       skills: /可加载宿主可用的任意技能.*加载技能不授予额外工具或权限/,
@@ -1506,12 +1569,22 @@ test('read-only roles keep MCP scope controls and explain skills, MCP and verifi
   }
   const expectedTools = { explorer: ['docs'], oracle: null, observer: ['obs'], librarian: ['docs', 'archive'] }
   for (const language of ['zh', 'en']) {
-    for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
+    const label = language === 'zh' ? '外部工具范围' : 'External tools'
+    for (const role of specialists) {
       const root = open(language, role)
       const roleNode = findNode(root, node => hasClass(node, 'role') && hasClass(node, 'is-open'))
       const text = textOf(roleNode)
-      const tools = findAllNodes(roleNode, selectNode(language))
-      assert.equal(tools.length, 1)
+      const summaries = findAllNodes(roleNode, node => node.tag === 'summary' && textOf(node) === label)
+      const tools = findAllNodes(roleNode, node => node.tag === 'select' && node['aria-label'] === label)
+      const textareas = findAllNodes(roleNode, node => node.tag === 'textarea')
+      if (role === 'designer' || role === 'fixer') {
+        assert.equal(summaries.length, 0, role)
+        assert.equal(tools.length, 0, role)
+        assert.equal(textareas.length, 1, role)
+        continue
+      }
+      assert.equal(summaries.length, 1, role)
+      assert.equal(tools.length, 1, role)
       assert.ok(!tools[0].disabled)
       assert.equal(tools[0].value, expectedTools[role] ? 'selected' : 'all')
       assert.match(text, copy[language].skills)
@@ -1520,10 +1593,13 @@ test('read-only roles keep MCP scope controls and explain skills, MCP and verifi
       assert.doesNotMatch(text, copy[language].forbidden)
       if (copy[language].role[role]) assert.match(text, copy[language].role[role])
       if (role === 'librarian') assert.match(text, copy[language].five)
-      const textareas = findAllNodes(roleNode, node => node.tag === 'textarea')
       if (expectedTools[role]) assert.equal(textareas.at(-1).value, expectedTools[role].join('\n'))
       else assert.equal(textareas.length, 1)
     }
+  }
+  for (const role of ['designer', 'fixer']) {
+    open('en', role)
+    host.prompt(role, 'Keep changes small.')
   }
   open('en', 'explorer')
   host.prompt('explorer', 'Trace calls.')
@@ -1535,6 +1611,8 @@ test('read-only roles keep MCP scope controls and explain skills, MCP and verifi
   assert.equal(saved.librarian.prompt, 'Cite primary docs.')
   assert.deepEqual(saved.explorer.externalTools, ['docs'])
   assert.equal(saved.oracle.externalTools, 'all')
+  assert.deepEqual(saved.designer.externalTools, ['design'])
+  assert.deepEqual(saved.fixer.externalTools, ['build'])
   assert.deepEqual(saved.observer.externalTools, ['obs'])
   assert.deepEqual(saved.librarian.externalTools, ['docs', 'archive'])
   assert.equal(host.writes.length, 1)

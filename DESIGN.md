@@ -171,7 +171,7 @@ The effective defaults supplied by `Config` on normal host load are:
 | `externalToolPolicies` | `{}` | Only entries with value `'read-only'` survive normalization. |
 | `mainEffort` | `'dynamic'` | Schema accepts string; UI offers `follow`, `default`, `dynamic`, native `auto`, and catalog manual tiers. |
 | `auto.mode` | `'local'` | `'local'` or `'model'`. |
-| `auto.trigger` | `'adaptive'` | Stored preference: `'turn'`, `'step'` or `'adaptive'`. Only `'turn'` is effective; see §10. |
+| `auto.trigger` | `'adaptive'` | Timing: `'turn'` keeps the entry level, `'step'` evaluates each step for the next step, `'adaptive'` checks local signals each step and re-decides only on changes. See §10. |
 | `auto.judgeModel` | `'model'` | `'model'` (follow target task model), `{ provider, model }`, or schema-permitted string such as `'provider/model'`. |
 | `auto.timeoutMs` | `5000` | Integer `100`–`60000` ms. Bounds judge wait, not task execution. |
 | `auto.failure` | `'local'` | `'local'` (local-rule fallback) or `'default'` (omit effort). |
@@ -680,7 +680,7 @@ Several similarly named settings must not be conflated:
 | `mainEffort: 'dynamic'` | Enables Dynamic Auto for eligible main user text messages. Algorithm comes from `auto.mode`. |
 | `mainEffort` manual tier or native `'auto'` | Validates and commits that exact tier on the current main model before inbox enqueue. Unsupported tier fails without silent downgrade; message still delivered unchanged. |
 | `auto.mode: 'local'` | Dynamic decisions use deterministic local rules only. No judge model call and no task-card call. |
-| `auto.mode: 'model'` | Dynamic decisions may ask a judge model once per logical task budget. Local/model-default fallback follows failure rules. |
+| `auto.mode: 'model'` | Dynamic decisions may ask a judge model; call frequency follows `auto.trigger` and the judge budget in §10. Local/model-default fallback follows failure rules. |
 | Specialist `effort` | Independent of `mainEffort`. Default `'default'`; set `'dynamic'` explicitly to use Auto Level for that role/candidate. |
 | Council seat / synthesizer `effort` | Independent of `mainEffort`. Default `'inherit'`; set `'dynamic'` explicitly to use Auto Level. |
 
@@ -779,10 +779,10 @@ A judge verdict of `'off'` on a non-small short follow-up is guarded: when `'off
 
 ### Budget, caching, and task identity
 
-In normal host wiring every Dynamic Auto consumer receives the durable task ledger. `judgeOnce` deduplicates by logical `taskId` (not by prompt hash, target model, or config revision). Consequences:
+In normal host wiring every Dynamic Auto consumer receives the durable task ledger. `judgeOnce` deduplicates by logical `taskId` (not by prompt hash, target model, or config revision). Main-session step decisions use a distinct step-scoped id derived from the task id, turn and step; retries of the same step reuse that id. Consequences:
 
 - Concurrent candidates for one logical task share one in-flight verdict; changing candidate models revalidates the cached effort against each candidate's declared tiers and `resolveCallConfig` instead of paying for a new judge.
-- Later continuation steps or parameter changes with the same logical task id do not get a fresh judge merely because configuration changed. Budget occupancy is one slot per retained `taskId`.
+- Later continuation steps or parameter changes with the same logical task id do not get a fresh task-level judge merely because configuration changed. Budget occupancy is one slot per retained `taskId`. `step`, and `adaptive` when signals change, may judge once for each eligible later step under its step-scoped id; retries of the same step do not create another slot.
 - Changing a task id creates a new logical budget. Main task ids are reserved synchronously from session plus browser `source.rpcId`, falling back to message id and then a UUID: queued/running supplements, busy steers, and empty retries of the current task share that id, while a new top-level task after idle gets a new id. A distinct second message reusing a held message's `rpcId` is not delivered twice.
 - Delegation correction continuations inherit the original logical task id. Council seats each have their own logical seat task id, and independent synthesis has its own synthesis task id. Only the direct coordinator's temporary main synthesis effort path reuses the main task id for a synthesis-specific decision.
 
@@ -790,12 +790,12 @@ When a direct caller uses `resolveDynamicEffort` without a ledger (tests or exte
 
 ### Main-session message controller
 
-**Timing capability:** `auto.mode` chooses the source; `auto.trigger` is a preference, not evidence of support. The isolated AgentLoop `0.4.0-rc.1` main-session probe found that the host captures effort in both `local` and `model` modes **before** `agent/pre-step`. An awaited selection there left the continuation and its retry unchanged. The plugin therefore uses `turn` (task entry) only. Neither `step` nor `adaptive` enables mid-turn changes or speculative judge calls. Other executors are unverified; revalidate after any host change. This probe does not establish deployment in a running GUI.
+**Timing capability:** `auto.mode` chooses the source and `auto.trigger` chooses when the main session decides. The isolated AgentLoop `0.4.0-rc.1` main-session probe found that the host captures the current step’s effort **before** `agent/pre-step`; an `agent.model.select` awaited there affects the next step and its retries, not the current step. `turn` keeps the task-entry level; `step` evaluates each later step for the next step; `adaptive` checks local phase/task signals each step and re-decides only when they change. The first step keeps its entry level, retries of the same step are not re-decided, and new decisions take effect on the next step. Using `step` with a judge model can add latency and cost. The per-step controller currently runs only for the main session; other executors are unverified. Revalidate after any host change. This probe does not establish deployment in a running GUI.
 
 The main controller wraps `agent.followup` and `agent.steer` on genuine main sessions (excluding `subagent`, `side`, `rewind`, and delegated-depth sessions), never registers `agent/request`, and never rewrites prepared or sent requests.
 
 - **Eligible input:** genuine user messages (`source.kind === 'user'`, no `source.form`) with at least one non-whitespace text block. Notices, tool output, goal/continuation forms, and image-only messages pass straight through (but remain ordered behind earlier held tasks).
-- **Ordering and latency:** wrappers return `undefined` immediately like host methods. Jobs are serialized per Agent and delivered at most once and in call order. A follow-up sent while a turn is running waits for idle; no effort selection is committed mid-turn. A `steer` to a running turn is urgent and passes through synchronously unchanged, keeping the running turn's captured route.
+- **Ordering and latency:** wrappers return `undefined` immediately like host methods. Jobs are serialized per Agent and delivered at most once and in call order. A follow-up sent while a turn is running waits for idle; no entry effort selection is committed mid-turn. A `steer` to a running turn is urgent and passes through synchronously unchanged, keeping the running turn’s captured route.
 - **Commit sequence:** resolve target effort via shared preflight, validate/commit complete selection through `selectRoute`, then invoke the original host `followup`/`steer` with original arguments. Any timeout, unsupported tier, route mismatch, or failed selection still delivers the original user message unchanged.
 - **Timeouts:** ordinary explicit/default main selection uses valid `auto.timeoutMs` (fallback 5000 ms) as outer bound. Dynamic mode gives the outer controller `normalizeAutoSettings(auto).timeoutMs + 1000 ms` so the dynamic policy's own timeout/failure fallback can settle before the outer guard steps in.
 - **Mid-judgement changes:** non-disable global configuration saves do not cancel a started decision; the captured snapshot finishes that turn and new settings apply next time. Session-menu writes increment a per-session intent version and supersede an unprepared selection, causing the same held message to be re-decided once under the newest intent (including A→B→A choices). A selection already synchronously committed or a message already delivered is never rewritten. Per-session write intents also reject superseded HTTP posts.

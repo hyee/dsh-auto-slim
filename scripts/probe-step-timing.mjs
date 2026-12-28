@@ -37,12 +37,14 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
   }
 
   async function scenario(kind, mode = 'model', trigger = 'turn') {
-    const batch = ['late', 'cancel', 'reject', 'preset'].includes(kind)
+    const chain = kind === 'chain'
+    const batch = chain || ['late', 'cancel', 'reject', 'preset'].includes(kind)
     const automatic = kind !== 'empty' && kind !== 'rewrite'
     const ctx = new Context()
     const both = Promise.withResolvers(), judging = Promise.withResolvers(), verdict = Promise.withResolvers()
     const paused = Promise.withResolvers(), resume = Promise.withResolvers(), ended = Promise.withResolvers()
     const requests = [], proposed = [], started = [], ends = [], attempts = [], stops = []
+    const suggestions = [], selections = [], failures = [], phases = []
     let tools = 0, results = 0, judges = 0, locked = false
     let unmount
     try {
@@ -55,8 +57,10 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
         isConcurrencySafe: () => true,
         output: { schema: { type: 'json' }, render: () => [{ type: 'text', text: 'ok' }] },
         async execute() {
-          if (++tools === 2) both.resolve()
+          const call = ++tools
+          if (call === 2) both.resolve()
           await both.promise
+          if (chain && (call === 1 || call === 7)) throw new Error('probe-private-failure')
           return 'ok'
         },
       }))
@@ -74,24 +78,29 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
           const main = !!request.sessionId
           assert.equal(request.provider, route.provider)
           assert.equal(request.model, route.model)
+          let text = 'ok'
           if (main) requests.push(request.reasoningEffort)
           else {
             judges++
+            const prompt = JSON.stringify([request.system, request.messages])
+            assert.doesNotMatch(prompt, /probe-private|probe_read/)
+            const context = prompt.match(/Current step: (\d+); phase: ([a-z-]+)/)
+            phases.push(context?.[2] ?? 'entry')
+            text = context?.[1] === '1' ? 'low' : context?.[2] === 'tool-failure' ? 'max' : 'high'
             judging.resolve(request.signal)
             await verdict.promise
           }
-          if (main && batch && requests.length === 1) {
+          if (main && batch && (requests.length === 1 || (chain && [3, 5, 6].includes(requests.length)))) {
             for (const index of [0, 1]) {
-              const block = { type: 'tool-call', id: 'read-' + index, name: 'probe_read', arguments: '{}' }
+              const block = { type: 'tool-call', id: `read-${requests.length}-${index}`, name: 'probe_read', arguments: '{}' }
               yield { type: 'block-start', index, blockType: block.type }
               yield { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments }
               yield { type: 'block-end', index, block }
             }
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
-          } else if (main && batch && requests.length === 2) {
+          } else if (main && batch && (requests.length === 2 || (chain && requests.length === 4))) {
             yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNKNOWN', message: 'probe retry' } } }
           } else {
-            const text = main ? 'ok' : 'high'
             yield { type: 'block-start', index: 0, blockType: 'text' }
             yield { type: 'text-delta', index: 0, text }
             yield { type: 'block-end', index: 0, block: { type: 'text', text } }
@@ -101,9 +110,13 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       }())
       const { agent } = await ctx.agents.create({ agentOptions: select(mode === 'local' ? 'high' : 'low') })
       let config = { enabled: true, mainEffort: 'dynamic', auto: { mode, trigger, taskCard: false } }
-      if (automatic) unmount = mountMainEffort(ctx, { current: () => config })
+      if (automatic) unmount = mountMainEffort(ctx, { current: () => config }, {
+        autoUsage: { noteDecision: ({ decisionStats }) => suggestions.push(decisionStats.level) },
+      })
       agent.ctx.on('session/event', (session, event) => {
         if (session !== agent.session) return
+        if (event.type === 'model/selection') selections.push(event.data.reasoningEffort)
+        if (event.type === 'tool/result' && event.data.message.isError) failures.push(event.data.step)
         if (event.type === 'step/start') started.push(event.data.step)
         if (event.type === 'step/end') ends.push(event.data.step)
         if (event.type === 'tool/result') results++
@@ -119,7 +132,7 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
         if (kind === 'empty') return { kind: 'enter', messages: [] }
         if (step === 2 && kind === 'reject') return { kind: 'reject' }
         const decision = await next()
-        if (step === 2) {
+        if (step === 2 && !chain) {
           paused.resolve(signal)
           const effort = await resume.promise
           if (!signal.aborted && kind !== 'preset') agent.model.select(select(effort))
@@ -131,7 +144,7 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       }
       agent.ctx.on('agent/request-finish', async ({ turn, step, attemptId, reason }, next) => {
         attempts.push({ turn, step, attemptId })
-        return reason.kind === 'error' && attempts.length === 2 ? { kind: 'retry' } : next()
+        return reason.kind === 'error' && (attempts.length === 2 || (chain && attempts.length === 4)) ? { kind: 'retry' } : next()
       })
       agent.ctx.on('agent/turn-stopping', () => { stops.push(started.length) })
 
@@ -142,7 +155,7 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
         if (kind === 'manual') agent.model.select(select('max'))
         verdict.resolve()
       }
-      if (batch && kind !== 'reject') {
+      if (batch && !chain && kind !== 'reject') {
         const signal = await Promise.race([paused.promise, ended.promise])
         assert.ok(signal instanceof AbortSignal)
         assert.equal(results, 2)
@@ -157,24 +170,36 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       }
       const terminal = await ended.promise
       await agent.whenIdle()
-      assert.equal(judges, automatic && mode === 'model' ? 1 : 0)
-      assert.equal(tools, batch ? 2 : 0)
+      const effort = kind === 'manual' ? 'max' : automatic && mode === 'model' ? 'high' : 'low'
+      const second = trigger === 'step' ? 'low' : effort
+      const raised = mode === 'local' ? 'high' : 'max'
+      const adjusting = chain && trigger !== 'turn'
+      const count = chain ? { turn: 1, step: 6, adaptive: 4 }[trigger] : trigger === 'step' ? 2 : Number(automatic)
+      assert.equal(judges, mode === 'model' ? count : 0, `${kind}/${mode}/${trigger} judges`)
+      assert.equal(tools, chain ? 8 : batch ? 2 : 0)
       assert.equal(results, tools)
+      assert.deepEqual(failures, chain ? [1, 4] : [])
       assert.equal(locked, kind === 'rewrite')
       assert.equal(terminal, ({ cancel: 'aborted', reject: 'blocked', rewrite: 'error' })[kind] ?? 'completed')
       const continued = kind === 'late' || kind === 'preset'
-      const effort = kind === 'manual' ? 'max' : automatic && mode === 'model' ? 'high' : 'low'
-      assert.deepEqual(proposed, batch ? [effort, effort] : [effort])
-      assert.deepEqual(started, continued ? [1, 2] : kind === 'empty' ? [] : [1])
+      const expected = chain ? [effort, second, adjusting ? raised : effort, effort, effort] : batch ? [effort, second] : [effort]
+      assert.deepEqual(proposed, expected)
+      assert.deepEqual(started, chain ? [1, 2, 3, 4, 5] : continued ? [1, 2] : kind === 'empty' ? [] : [1])
       assert.deepEqual(ends, started)
-      assert.deepEqual(stops, continued ? [2] : batch || !automatic ? [] : [1])
-      assert.deepEqual(attempts.map(a => [a.turn, a.step]), continued ? [[1, 1], [1, 2], [1, 2]] : automatic ? [[1, 1]] : [])
+      assert.deepEqual(stops, chain ? [5] : continued ? [2] : batch || !automatic ? [] : [1])
+      const steps = chain ? [1, 2, 2, 3, 3, 4, 5] : continued ? [1, 2, 2] : automatic ? [1] : []
+      assert.deepEqual(attempts.map(a => [a.turn, a.step]), steps.map(step => [1, step]))
       assert.ok(attempts.every(a => a.attemptId))
       assert.equal(new Set(attempts.map(a => a.attemptId)).size, attempts.length)
-      assert.deepEqual(requests, continued ? [effort, effort, effort] : automatic ? [effort] : [])
+      assert.deepEqual(requests, steps.map(step => expected[step - 1]))
+      if (chain) {
+        assert.equal(suggestions.length, count)
+        const firstChange = second === effort ? [] : [second]
+        assert.deepEqual(selections, adjusting ? [effort, ...firstChange, raised, effort, raised, effort] : [effort])
+      }
       const current = agent.model.current().reasoningEffort
       if (automatic) assert.equal(current, kind === 'late' ? 'max' : effort)
-      return { terminal, proposed, started, tools, results, stops, requests, current, judges,
+      return { terminal, proposed, started, tools, results, stops, requests, current, judges, selections, suggestions, phases,
         requestSteps: attempts.map(a => a.step), locked }
     } finally {
       verdict.resolve()
@@ -191,7 +216,9 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
     const step = await scenario('late', mode, 'step')
     const adaptive = await scenario('late', mode, 'adaptive')
     const preset = await scenario('preset', mode, 'adaptive')
-    observations[mode] = { turn, step, adaptive, preset }
+    const chain = {}
+    for (const trigger of ['turn', 'step', 'adaptive']) chain[trigger] = await scenario('chain', mode, trigger)
+    observations[mode] = { turn, step, adaptive, preset, chain }
   }
   const empty = await scenario('empty')
   const rewrite = await scenario('rewrite')
@@ -199,10 +226,10 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
   const rejected = await scenario('reject', 'model', 'step')
   const cancelled = await scenario('cancel', 'model', 'step')
   return {
-    version, effectiveTrigger: 'turn',
-    main: { turn: 'supported', step: 'unsupported', adaptive: 'unsupported' },
+    version, effectiveTrigger: 'next-step',
+    main: { turn: 'supported', step: 'supported', adaptive: 'supported' },
     otherExecutors: 'unverified',
-    reason: 'Selecting max in awaited pre-step left continuation and retry unchanged. Revalidate after changing host.',
+    reason: 'Pre-step changes the next step only; both the original step and the changed step retain their own effort on retry.',
     observations, empty, rewrite, manual, rejected, cancelled,
   }
 }

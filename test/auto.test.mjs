@@ -464,6 +464,20 @@ test('autoContext reaches the judge as untrusted redacted context and is absent 
   assert.equal(plain.streamCalls[0].system.includes('Feature counts:'), false)
 })
 
+test('step context accepts only bounded phase labels and uses failure-aware timeout fallback', async () => {
+  const autoContext = { step: 2, phase: 'tool-failure', previousEffort: 'low' }
+  const result = await resolveDynamicEffort(optionsFor({ task: '继续', autoContext,
+    config: { auto: { mode: 'model', timeoutMs: 100, failure: 'local' } },
+    llm: { prepareCall: () => new Promise(() => {}) },
+  }))
+  assert.equal(result.effort, 'high')
+  assert.match(result.reason, /timed out/)
+  assert.equal(localEffort('Design the architecture', autoContext), 'max')
+  const fake = createJudgeLlm()
+  await resolveDynamicEffort(optionsFor({ llm: fake.llm, autoContext: { step: 4, phase: 'PRIVATE-INJECTION' } }))
+  assert.doesNotMatch(fake.streamCalls[0].system, /PRIVATE-INJECTION|Current step:/)
+})
+
 test('judge prompts count code, stack, log and file features without leaking source text', async () => {
   const secret = 'sk-feature-secret-1234567890'
   const task = [

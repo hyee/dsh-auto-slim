@@ -16,17 +16,35 @@ test('AgentLoop captures effort before pre-step, including parallel continuation
 }, async t => {
   const result = await probeStepTiming()
   t.diagnostic(`AgentLoop ${result.version}: ${result.reason}`)
-  assert.equal(result.effectiveTrigger, 'turn')
-  assert.deepEqual(result.main, { turn: 'supported', step: 'unsupported', adaptive: 'unsupported' })
+  assert.equal(result.effectiveTrigger, 'next-step')
+  assert.deepEqual(result.main, { turn: 'supported', step: 'supported', adaptive: 'supported' })
   assert.equal(result.otherExecutors, 'unverified')
   for (const [mode, effort] of [['local', 'low'], ['model', 'high']]) {
     const { turn, step, adaptive, preset } = result.observations[mode]
     assert.deepEqual(turn.requests, [effort])
     for (const observation of [step, adaptive, preset]) {
       assert.deepEqual(observation.requestSteps, [1, 2, 2])
-      assert.deepEqual(observation.requests, [effort, effort, effort])
+      const second = observation === step ? 'low' : effort
+      assert.deepEqual(observation.requests, [effort, second, second])
       assert.equal(observation.current, observation === preset ? effort : 'max')
-      assert.equal(observation.judges, mode === 'local' ? 0 : 1)
+      assert.equal(observation.judges, mode === 'local' ? 0 : observation === step ? 2 : 1)
+    }
+    const { chain } = result.observations[mode]
+    const raised = mode === 'local' ? 'high' : 'max'
+    assert.deepEqual(chain.turn.requests, Array(7).fill(effort))
+    assert.deepEqual(chain.turn.suggestions, [effort])
+    for (const trigger of ['step', 'adaptive']) {
+      const run = chain[trigger]
+      const perStep = trigger === 'step'
+      const second = perStep ? 'low' : effort
+      assert.deepEqual(run.requestSteps, [1, 2, 2, 3, 3, 4, 5])
+      assert.deepEqual(run.requests, [effort, second, second, raised, raised, effort, effort])
+      assert.deepEqual(run.selections, [effort, ...(second === effort ? [] : [second]), raised, effort, raised, effort])
+      assert.equal(run.current, effort, 'terminal proposal must not leak into the next turn')
+      assert.deepEqual(run.suggestions, perStep ? [effort, second, raised, effort, effort, raised] : [effort, raised, effort, raised])
+      assert.deepEqual(run.phases, mode === 'local' ? [] : perStep
+        ? ['entry', 'working', 'tool-failure', 'working', 'working', 'tool-failure']
+        : ['entry', 'tool-failure', 'working', 'tool-failure'])
     }
   }
   assert.deepEqual(result.empty.requests, [])
@@ -36,7 +54,8 @@ test('AgentLoop captures effort before pre-step, including parallel continuation
   for (const stopped of [result.rejected, result.cancelled]) {
     assert.deepEqual(stopped.requests, ['high'])
     assert.equal(stopped.current, 'high')
-    assert.equal(stopped.judges, 1)
+    assert.deepEqual(stopped.selections, ['high', 'low', 'high'])
+    assert.equal(stopped.judges, 2)
   }
 })
 
