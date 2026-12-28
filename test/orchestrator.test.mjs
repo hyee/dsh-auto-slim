@@ -2932,7 +2932,7 @@ test('read policy includes slim_auto_read on every delegated read surface and re
     'document_render', 'document_convert', 'document_recalculate',
   ])
   assert.deepEqual([...COUNCIL_READ_TOOLS], [
-    'read', 'grep', 'glob', 'slim_auto_read', 'read_image', 'read_audio', 'read_video', 'skill',
+    'read', 'grep', 'glob', 'slim_auto_read', 'git', 'read_image', 'read_audio', 'read_video', 'skill',
     'document_render', 'document_convert', 'document_recalculate',
   ])
   assert.deepEqual([...LIBRARIAN_READ_TOOLS], [
