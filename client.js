@@ -192,15 +192,15 @@ window.__ModuleLoader__.load({
       slimAutoRead: ['启用 slim_auto_read', 'Enable slim_auto_read'],
       helpSlimAutoRead: ['仅适用于本地 Native。把多项搜索与定点读取合并为一次调用，不替换原生 read / grep；总开关关闭时不可用，重新开启后恢复原选择。可调整每次调用预算、对齐宿主限制与 spill。', 'Local Native only. Combines searches and targeted reads into one call without replacing native read / grep. Unavailable while the main switch is off; your choice returns when it is on again. Budgets, host-limit alignment and spill are adjustable below.'],
       helpSlimAutoReadOff: ['请先启用 slim_auto_read，再调整预算、对齐和 spill。', 'Enable slim_auto_read first to adjust budgets, alignment and spill.'],
-      slimAutoReadMaxRequests: ['每次调用最多请求数', 'Max requests per call'],
+      slimAutoReadMaxRequests: ['请求上限', 'Max requests per call'],
       helpSlimAutoReadMaxRequests: ['每次 slim_auto_read 调用最多合并的读取或检索请求数，整数 1–8，默认 4。', 'Maximum read or search requests combined into one slim_auto_read call. Whole number 1–8, default 4.'],
-      slimAutoReadMaxReadLines: ['每项读取请求最多行数', 'Max lines per read request'],
+      slimAutoReadMaxReadLines: ['单项行数', 'Max lines per read request'],
       helpSlimAutoReadMaxReadLines: ['slim_auto_read 中每项 read 请求的行数上限，整数 1–500，默认 80。', 'Line limit for each read request within slim_auto_read. Whole number 1–500, default 80.'],
-      slimAutoReadMaxOutputBytes: ['单次输出上限（字节）', 'Max output bytes per call'],
+      slimAutoReadMaxOutputBytes: ['输出字节', 'Max output bytes per call'],
       helpSlimAutoReadMaxOutputBytes: ['单次 slim_auto_read 返回内容的字节上限，整数 1024–65536，默认 8192；超出时按截断与 spill 设置处理。', 'Byte limit for one slim_auto_read result. Whole number 1024–65536, default 8192; excess output follows truncation and spill settings.'],
       slimAutoReadAlignReadLimit: ['对齐宿主 readLimit', 'Align host readLimit'],
       helpSlimAutoReadAlignReadLimit: ['默认开启。能识别宿主 read 工具的 readLimit 时，逐项收紧读取请求和补读窗口的行数；否则由宿主校验请求行数。', 'On by default. When the host read tool’s readLimit is discoverable, clamps each read request and supplemental context window to that limit. Otherwise the host validates the requested limit.'],
-      slimAutoReadSpill: ['保存完整结果到 spill', 'Save complete result to spill'],
+      slimAutoReadSpill: ['溢出存入 spill', 'Save complete result to spill'],
       helpSlimAutoReadSpill: ['默认关闭。仅当结果被截断且宿主提供 spillStore 时，把完整结果另存并返回引用；保存失败时退回内联的部分结果。', 'Off by default. Only when output is truncated and the host provides spillStore, saves the complete result and returns a reference; failures degrade to the inline partial result.'],
       slimAutoReadRequestsError: ['每次调用请求数须为 1 至 8 之间的整数。', 'Requests per call must be a whole number from 1 to 8.'],
       slimAutoReadReadLinesError: ['每项读取请求的行数须为 1 至 500 之间的整数。', 'Lines per read request must be a whole number from 1 to 500.'],
@@ -211,8 +211,8 @@ window.__ModuleLoader__.load({
       taskProvider: ['任务供应商', 'Task provider'],
       taskHint: ['请求时使用任务的供应商和模型，届时检查可用性。', 'The task provider and model are resolved and checked at request time.'],
       available: ['目录可用', 'Available in catalog'],
-      autoLocal: ['按任务选强度，不调用判断模型。短追问可沿用上一轮的档位。', 'Choose effort without a judge call. Short follow-ups can reuse the previous level.'],
-      autoModel: ['每个逻辑任务最多判断一次强度，不替换任务模型。便签更新另计。', 'At most one effort decision per task, without changing the task model. Card updates are extra.'],
+      autoLocal: ['本地规则不调用判断模型。', 'Local rules make no judge calls.'],
+      autoModel: ['每个任务最多判断一次，便签更新另计。', 'One judgement per task at most. Card updates cost extra.'],
       autoHint: ['主模型、专家和议会选择动态 Auto 时共用此设置。本地规则可让短追问沿用本会话上一轮档位；未匹配的复杂短句、疑问句或不支持的档位回退到模型默认。', 'Dynamic Auto shares these settings across the main model, specialists and council. Local rules can reuse the previous level for short follow-ups. Unmatched complex phrases, questions and unsupported levels use the model default.'],
       judgeInput: ['判断模型接收脱敏任务摘要（最多 200 字），也可能参考便签或上一轮摘要。固定其他供应商会把判断请求发给该供应商。', 'The judge receives a redacted summary of up to 200 characters and may use a card or prior summary. A fixed provider receives the judge request.'],
       judgeFallback: ['默认等待 5000 毫秒。超时、失败或跳过判断时，按下方设置改用本地规则或模型默认档。', 'The default wait is 5000 ms. A timeout, failure or skipped decision uses local rules or the model default, as selected below.'],
@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
       admissionWaitError: [`请输入 1 至 ${maxAdmissionWaitMs} 之间的整数毫秒数。`, `Enter a whole number from 1 to ${maxAdmissionWaitMs} ms.`],
       duplicateFallback: ['同一供应商、模型、强度和温度的组合已存在。', 'Duplicate provider, model, effort and temperature settings.'],
       seatCount: ['请选择 2 至 5 个席位。', 'Choose 2 to 5 seats.'], seat: ['只读席位', 'Read-only seat'],
-      councilWhen: ['仅在明确请求时召开，例如“请用议会评审这个方案”。', 'Ask explicitly, e.g. “Please run a council review of this plan.”'],
+      councilWhen: ['仅在明确请求时召开。', 'Runs on explicit request only.'],
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
       meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，或等待完成通知。必要时用 job_output 查结果，用 job_kill 取消。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or wait for the completion notice. Use job_output if needed and job_kill to cancel.'],
@@ -335,12 +335,16 @@ window.__ModuleLoader__.load({
       rateValueMissing: ['暂无命中率，不按 0 计；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'Hit rate unavailable, not counted as zero; cache read {0} / {1}, cache write {2} / {3}.'],
       rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
-      autoStatistics: ['Auto Level 统计', 'Auto Level statistics'],
+      moreHelp: ['说明', 'Help'], autoMore: ['档位、回退与请求', 'Levels, fallbacks and requests'],
+      autoScope: ['统计说明', 'How counts work'], autoDetail: ['用量明细', 'Token details'],
+      autoLimits: ['仅部分记录', 'Partial coverage'], autoLive: ['仅本次运行', 'Live only'],
+      autoStorageOff: ['历史不可用', 'History unavailable'], autoCapped: ['已截断', 'Truncated'],
+      autoStatistics: ['Auto-Level', 'Auto Level statistics'],
       autoTriggered: ['Auto 触发', 'Auto triggers'], autoApplied: ['已读到宿主配置', 'Host config observed'],
       autoFallback: ['回退', 'Fallbacks'], autoUnconfirmed: ['未确认', 'Unconfirmed'],
       autoJudgeCalls: ['判断调用（开销）', 'Judge calls (overhead)'], autoFinalEfforts: ['最终档位', 'Final effort levels'],
       autoFallbackReasons: ['回退原因', 'Fallback reasons'], autoModelDefault: ['模型默认', 'Model default'],
-      autoStatsNote: ['按逻辑任务计数（复用判断不重复计入）；“已读到宿主配置”只表示有可读的请求配置，不保证档位严格匹配；判断调用是单独开销。最终档位只采用宿主确认的实际请求，模型默认不是具体档位。', 'Counts logical tasks without recounting reused decisions. Host config observed means a readable request config existed, not a strict tier match. Judge calls are separate overhead. Final effort levels use confirmed host requests only; model default is not a specific level.'],
+      autoStatsNote: ['任务去重计数。已读到宿主配置不保证档位严格匹配。最终档位按宿主确认的请求统计，判断调用另计。', 'Reused decisions count once. Host config observed means a readable request config existed, not a strict tier match. Judge calls are separate overhead. Only confirmed requests count toward final levels.'],
       autoStatsEmpty: ['暂未观察到实际请求或回退明细。', 'No observed request or fallback details yet.'],
       autoDecisionsEmpty: ['暂无已记录的 Auto 决策。', 'No Auto decisions recorded yet.'],
       autoStatsUnknown: ['当前会话没有观察记录，Auto 计数未知，不按 0 计。', 'No observation was recorded for this session; Auto counts are unknown, not zero.'],
@@ -383,8 +387,8 @@ window.__ModuleLoader__.load({
       autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
       autoDecisionSummary: ['已保存的 Auto 决策汇总', 'Saved Auto decision summary'],
       autoDecisionSummaryCurrent: ['Auto 决策汇总', 'Auto decision summary'],
-      autoDecisionSummaryNote: ['已保存的历史仅含决策聚合：按本地规则或模型判断来源与返回档位统计次数、平均耗时和最后判定时间。不含实时请求、轮次、调用方、提示或任务明细；与实时 Auto 统计和判断调用开销分开显示，不互相计入。', 'Saved history contains decision aggregates only: counts by local or model source and returned level, average latency and last decision time. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
-      autoDecisionSummaryNoteCurrent: ['本汇总仅含决策聚合：按本地规则或模型判断来源与返回档位统计次数、平均耗时和最后判定时间。不含实时请求、轮次、调用方、提示或任务明细；与实时 Auto 统计和判断调用开销分开显示，不互相计入。', 'This summary contains decision aggregates only: counts by local or model source and returned level, average latency and last decision time. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
+      autoDecisionSummaryNote: ['只汇总已保存的判断，不含请求明细，耗时为每次判断的均值。', 'Saved history contains decision aggregates only. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
+      autoDecisionSummaryNoteCurrent: ['只汇总可用的判断，不含请求明细，耗时为每次判断的均值。', 'This summary contains decision aggregates only. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
       autoDecisionSummaryEmpty: ['暂无已保存的 Auto 决策汇总。', 'No saved Auto decision aggregates yet.'],
       autoDecisionSummaryInvalid: ['格式无效的已保存 Auto 决策汇总记录已被忽略。', 'Invalid saved Auto decision summary entries were ignored.'],
       autoDecisionSummaryInvalidCurrent: ['格式无效的 Auto 决策汇总记录已被忽略。', 'Invalid Auto decision summary entries were ignored.'],
@@ -435,14 +439,16 @@ window.__ModuleLoader__.load({
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
 .das.settings .help{min-height:0}.das.settings .help[hidden]{display:none}.das.settings .settings-help-access{align-self:center}.das.settings .settings-help-access summary{color:var(--muted)}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
-.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-settings>label){display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
-.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-settings>label) :is(input,select){margin-top:0;text-overflow:ellipsis}
+.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label){display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
+.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label) :is(input,select){margin-top:0;text-overflow:ellipsis}
 .das.settings .delegation-strategy{flex:1 1 9rem;max-width:12rem}.das.settings .preset-name{flex:1 1 9rem;max-width:20rem}
-.das.settings .effort-settings>label{width:min(100%,20rem)}
+.das.settings .effort-controls>label{width:min(100%,20rem)}
 .das :is(.council-admission-controls,.council-synthesis-controls){gap:4px 16px}.das .council-synthesis-controls{margin-top:6px}
-.das.settings .grid.council-admission-controls,.das.settings .slim-auto-read .grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:6px 14px}
-.das.settings :is(.council-admission-controls,.slim-auto-read .grid)>label:not(.check){display:grid;grid-template-columns:1fr var(--input-width,6rem);align-items:center;gap:6px;max-width:21rem}
-.das.settings .council-admission-controls{--input-width:8rem}
+.das.settings .grid.council-admission-controls{grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))}
+.das.settings .council-admission-controls>label{display:grid;grid-template-columns:1fr 7rem;align-items:center;gap:6px}
+.das.settings .slim-auto-read .grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,9.5rem),1fr))}
+.das.settings .slim-auto-read .grid label{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.das.settings .slim-auto-read .grid input{width:5.1rem;flex:none;padding-inline:6px}
 .das.settings :is(.council-admission-controls,.slim-auto-read) input[type=number]{margin-top:0}
 .das .request-fields{align-items:end;grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,1fr))}.das .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
 .das .proxy-field{font-size:12px;color:var(--muted)}.das .proxy-status{display:flex;align-items:center;min-height:34px;margin-top:4px;padding:6px 10px;border:1px solid var(--line);border-radius:9px;background:var(--base);font-size:13px}
@@ -459,17 +465,28 @@ window.__ModuleLoader__.load({
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
-.das.settings.stack{gap:9px;padding-block:6px}
+.das.settings.stack{gap:6px;padding-block:4px}
 .das.settings .panel{background:var(--dsw-alias-settings-card-fill,var(--base));background-image:none;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--line));border-radius:var(--dsw-radius-xl,16px);padding:12px 14px}
-.das.settings .panel.stack{gap:10px}
-.das.settings .stack{gap:8px}
+.das.settings .panel.stack,.das.settings .stack{gap:6px}
+.das.settings .overview-panel,.das.settings .setting-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px}
+.das.settings .preset-fields{display:contents}
+.das.settings .preset-fields>.row{flex:auto;gap:6px}
+.das.settings .preset-fields>.preset-controls{flex:1 1 16rem;max-width:19rem}
+.das.settings .preset-fields>.note{flex-basis:100%}
+.das.settings .setting-line>h3{margin:0}
+.das.settings .inline-help{margin-inline-start:auto}
+.das.settings .inline-help[open]{flex-basis:100%}
+.das.settings .inline-help>summary,.das.settings .model-check-help>summary{min-height:28px;padding-block:4px;color:var(--muted);font-size:12px}
+.das.settings .setting-line>details[open]{flex-basis:100%}
+.das.settings .setting-line>.note{flex:1 1 12rem}
+.das.settings .setting-line .switch{gap:8px}
 .das.settings .lead{background-image:none}
 .das.settings h2{font-size:16px;line-height:24px;font-weight:500}
 .das.settings h3{font-size:14px;line-height:22px;font-weight:500}
 .das.settings small,.das.settings .note,.das.settings label{font-size:12px;line-height:18px;color:var(--muted)}
 .das.settings .overview-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 10px}
-.das.settings .overview-head>div:first-child{flex:1 1 9rem}
-.das.settings .overview-head .switch{flex:none;min-height:28px;padding:2px 0 2px 4px;font-size:12px;line-height:18px;gap:8px}
+.das.settings .overview-head>div:first-child{display:flex;align-items:baseline;gap:2px 10px;flex-wrap:wrap}
+.das.settings .overview-head>div:last-child{font-size:13px;color:var(--muted)}
 .das.settings .overview-summary{display:block;margin-top:1px;color:var(--muted)}
 .das.settings .delegation-controls{gap:6px 14px;align-items:center}
 .das.settings .overview-hint{font-size:12px;line-height:18px;color:var(--muted)}
@@ -477,7 +494,21 @@ window.__ModuleLoader__.load({
 .das.settings [role=tab]{flex:1 1 auto;background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:6px 3px;color:var(--muted)}
 .das.settings [role=tab][aria-selected=true]{border-color:var(--accent);color:var(--accent);font-weight:600}
 .das.settings [role=tabpanel][hidden]{display:none}
-.das.settings .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.das.settings .grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));gap:6px 10px;align-items:end}
+.das.settings .grid :is(select,input){margin-top:2px;text-overflow:ellipsis}
+.das.settings .role .body>.setting-line{gap:4px 16px}
+.das.settings .role .role-advanced{padding:0;border:0}
+.das.settings .role-advanced[open]{order:1}
+.das.settings .council-seat-row{padding-top:0;align-items:start}
+.das.settings .council-seat>summary{display:flex;align-items:center;gap:10px;min-height:32px;padding-block:5px;white-space:nowrap}
+.das.settings .council-seat>summary .caption{margin:0;overflow:hidden;text-overflow:ellipsis}
+.das.settings .council-seat>summary .error{white-space:normal}
+.das.settings .council-settings .seat-list{gap:0}
+.das.settings .council-seat[open]{padding-bottom:6px}
+.das.settings .advanced-settings>summary>.caption{display:inline;margin-inline-start:12px}
+.das.settings .overview-summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.das.settings footer .catalog-status{display:flex;gap:6px;align-items:center}
+.das.settings footer .catalog-status:has(.note:empty) .note{display:none}
 .das.settings .preset-link{overflow-wrap:anywhere;color:var(--accent);text-align:start}
 .das.settings .effort-settings{gap:6px}
 .das.settings .auto-settings{border-top:.5px solid var(--line);padding-top:8px;margin-top:2px}
@@ -509,8 +540,8 @@ window.__ModuleLoader__.load({
 .das.settings summary .caption{display:block;margin:2px 0 0;font-size:12px;font-weight:400;line-height:18px}
 .das.settings .subsection,.das.settings .role-advanced{border-top:.5px solid var(--line);padding-top:8px}
 .das.settings .role+.role{border-top:.5px solid var(--line)}
-.das.settings .role-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;padding:2px 0}
-.das.settings .role-toggle{display:grid;grid-template-columns:minmax(4.5rem,auto) minmax(0,1fr) 8px;gap:10px;align-items:center;width:100%;min-height:38px;padding:3px 4px;border:0;border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font:inherit;text-align:start}
+.das.settings .role-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+.das.settings .role-toggle{display:grid;grid-template-columns:minmax(4.5rem,auto) minmax(0,1fr) 8px;gap:10px;align-items:center;width:100%;min-height:32px;padding:2px 4px;border:0;border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font:inherit;text-align:start}
 .das.settings .role-name{font-size:14px;line-height:22px;font-weight:500;white-space:nowrap}
 .das.settings .role-notes{display:grid;gap:1px;min-width:0}
 .das.settings .role-notes .role-route{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;color:var(--muted)}
@@ -527,13 +558,13 @@ window.__ModuleLoader__.load({
 .das.settings .preset-controls{gap:6px;align-items:center}
 .das.settings .preset-controls button{flex:none;padding-inline:8px}
 .das.settings .synthesis-mode{margin:0;padding:0;border:0;min-width:0}
-.das.settings .synthesis-mode legend{padding:0;margin-bottom:3px;font-size:12px;line-height:18px;color:var(--muted)}
+.das.settings .synthesis-mode legend{float:left;padding:7px 12px 7px 0;font-size:12px;line-height:18px;color:var(--muted)}
 .das.settings .synthesis-choices{display:flex;flex-wrap:wrap;gap:6px}
 .das.settings .choice{display:flex;align-items:center;gap:6px;min-height:32px;padding:3px 10px;border:.5px solid var(--line);border-radius:var(--dsw-radius-md,8px);background:var(--base);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer}
 .das.settings .choice:has(input:checked){border-color:var(--accent);background:var(--soft)}
 .das.settings .choice:has(input:disabled){opacity:.54;cursor:not-allowed}
 .das.settings .choice input{width:15px;height:15px}
-.das.settings .judge-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.das.settings .judge-fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,7rem),1fr))}
 .das.settings .advanced-body{gap:12px}
 .das.settings .advanced-body>.advanced-block,.das.settings .advanced-body>.settings-subsection,.das.settings .advanced-body>.panel{border-top:.5px solid var(--line);padding-top:10px}
 .das.settings .advanced-body>:first-child{border-top:0;padding-top:0}
@@ -558,9 +589,8 @@ window.__ModuleLoader__.load({
   .das.settings .model-check-table .model-check-row-head{padding-bottom:3px;font-size:13px;font-weight:500}
   .das.settings .model-check-table .model-check-row-head::before{content:none}
 }
-@container (width < 640px){
-  .das.settings .panel{padding-inline:12px}
-  .das.settings .grid,.das.settings .judge-fields{grid-template-columns:minmax(0,1fr)}
+@container (width < 430px){
+  .das.settings .panel{padding-inline:10px}
   .das.settings footer>.row{justify-content:flex-end}
   .das.settings footer .grow:empty{flex-basis:0}
   .das.settings footer .settings-help-access{margin-inline-end:auto}
@@ -585,8 +615,29 @@ window.__ModuleLoader__.load({
 .das.usage dl.stats dd small{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;letter-spacing:normal;color:var(--muted)}.das.usage .cell-muted{font-size:.86em;font-weight:500;color:var(--muted)}
 .das.usage .stats-empty{margin:0;padding:10px 12px;border-radius:12px;background:var(--dsw-alias-bg-module-platform,var(--soft));font-size:12.5px;line-height:1.5;color:var(--muted)}
 .das.usage .cell-hint{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;color:var(--muted);letter-spacing:normal;white-space:normal}
-.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(3,minmax(0,1fr))}
-.das.usage [data-aux-kind] dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+.das.usage .auto-report{font-variant-numeric:tabular-nums;padding-block:12px}
+.das.usage .auto-report section+section{border-top:1px solid var(--line);margin-top:4px;padding-top:4px}
+.das.usage .auto-report .view-head{align-items:center;padding-block:4px}
+.das.usage .auto-report section+section h3{font-size:13px}
+.das.usage .auto-report dl.stats{gap:4px 8px;align-items:baseline}
+.das.usage .auto-report dl.stats>div{background:none;padding:0;border-radius:0}
+.das.usage .auto-report dl.stats dt{font-size:12px}
+.das.usage .auto-report dl.stats dd{margin:1px 0 0;font-size:15px}
+.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,2fr) minmax(0,1fr);margin-block:4px;padding:9px 12px;background:var(--dsw-alias-bg-module-platform,var(--soft));border-radius:9px}
+.das.usage .auto-report [data-aux-kind]{display:grid;grid-template-columns:minmax(5rem,1fr) minmax(0,6fr);align-items:baseline;gap:8px;padding:5px 0}
+.das.usage .auto-report h4{margin:0;font-size:12px;font-weight:550}
+.das.usage [data-aux-kind] dl.stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+.das.usage [data-aux-kind] dl.stats>div{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 5px;padding-inline:8px;border-inline-start:1px solid var(--line)}
+.das.usage [data-aux-kind] dl.stats dd{font-size:13px}
+.das.usage .auto-report .dim-more>summary{width:100%;flex-wrap:wrap;min-height:28px;color:var(--accent)}
+.das.usage .auto-report .auto-counts{margin-inline-start:auto;color:var(--muted)}
+.das.usage .auto-report .split-grid{margin-block:5px;gap:8px}
+.das.usage .auto-report .stack{gap:4px}
+.das.usage .auto-report .note{font-size:12px;line-height:1.5}
+.das.usage .auto-report [data-decision-source] dl.metrics{grid-template-columns:minmax(0,1fr);padding:8px;gap:5px}
+.das.usage .auto-report [data-decision-level]{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.das.usage .auto-report [data-decision-level] dt{font-size:13px;font-weight:600;color:inherit}
+.das.usage .auto-report [data-decision-level] dd{font-size:12px;font-weight:400;color:var(--muted);margin:0}
 .das.usage .rate-meter{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;vertical-align:middle}
 .das.usage .rate-track{display:block;flex:none;width:64px;height:8px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 8%,transparent)}
 .das.usage .rate-fill{display:block;height:100%;border-radius:inherit;background:var(--accent)}
@@ -636,7 +687,7 @@ window.__ModuleLoader__.load({
 .das.usage .dim-table .effort-row th{padding-inline-start:34px;font-weight:500}.das.usage .dim-table .effort-row .row-title{font-weight:550}
 .das.usage .judges-panel{gap:10px}
 @container (max-width:760px){.das.usage dl.stats{grid-template-columns:repeat(4,minmax(0,1fr))}.das.usage dl.stats>[data-stat=cacheHitRate]{grid-column:span 2}}
-@container (max-width:640px){.das.usage .panel{padding:16px 14px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}.das.usage dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:640px){.das.usage .panel{padding:16px 14px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}.das.usage dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.das.usage [data-aux-kind] dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:375px){.das.usage .panel{padding:14px 12px}.das.usage .dimension-toolbar{gap:6px}.das.usage .segment{flex-basis:100%}.das.usage .dimension-search{flex-basis:100%}.das.usage .usage-refresh{flex-basis:100%;justify-content:center}.das.usage .hero{gap:10px}}
 @media(prefers-reduced-motion:no-preference){.das.usage .usage-refresh[aria-busy=true]::before{animation:das-usage-spin .9s linear infinite}.das.usage .rate-fill{transition:width .18s ease}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:transform .15s ease}@keyframes das-usage-spin{to{transform:rotate(360deg)}}}
 @media(prefers-reduced-motion:reduce){.das.usage .usage-refresh::before{animation:none;transition:none}.das.usage .rate-fill{transition:none}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:none}}
@@ -1229,6 +1280,8 @@ window.__ModuleLoader__.load({
 
     const row = (...items) => h('div', { className: 'row' }, ...items)
     const note = text => h('p', { className: 'note' }, text)
+    const helpDetails = (t, ...items) => h('details', { className: 'inline-help' },
+      h('summary', describe(items[0]), t('moreHelp')), h('div', { className: 'guide' }, items.map(note)))
     const caption = text => h('small', { className: 'caption', 'aria-hidden': true }, text)
     const button = (text, onClick, props) => h('button', { type: 'button', onClick, ...props }, text)
     const describe = text => ({ 'aria-description': text })
@@ -1263,13 +1316,12 @@ window.__ModuleLoader__.load({
 
     function Schemes({ t, config, scheme, edit, editScheme, editMany, add }) {
       const [deleting, setDeleting] = React.useState(false)
-      return h('div', { className: 'stack' },
+      return h('div', { className: 'preset-fields' },
         h('div', { className: 'row preset-controls' },
           select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false,
             { labelClass: 'preset-select', ...describe(`${t('helpScheme')} ${t('presetScope')}`) }),
           button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
-        note(t('presetScope')),
-        deleting && h('p', { className: 'error', role: 'alert' }, fill(t('deleteWarning'), title(scheme, t))),
+        deleting && h('p', { className: 'error full', role: 'alert' }, fill(t('deleteWarning'), title(scheme, t))),
         scheme.id !== 'default' && row(h('label', { className: 'preset-name' }, t('name'), h('input', {
           ...describe(t('helpName')), value: scheme.name ?? '', onChange: e => editScheme(['name'], e.target.value),
         })), deleting && button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))),
@@ -1345,10 +1397,12 @@ window.__ModuleLoader__.load({
           !fixed && effortField),
         fixed && h('div', { className: 'grid request-fields' }, effortField,
           h(RequestFields, { t, route, change: patch, context, path, disabled: disabled || !route?.provider || !route.model })),
-        problem && h('p', { className: 'error' }, t(problem)),
+        problem && h('p', { className: problem === 'catalogLoading' ? 'note' : 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
-        !fallback && !hidePrompt && h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint }))
+        !fallback && !hidePrompt && h('details', { className: 'route-prompt' },
+          h('summary', describe(t('helpPrompt')), t('prompt'), a.prompt && ` · ${a.prompt.length}`),
+          h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint })))
     }
 
     function routeSummary(t, assignment) {
@@ -1404,7 +1458,7 @@ window.__ModuleLoader__.load({
         expanded && h('div', { className: 'stack body' },
           h('p', { className: 'role-purpose' }, purpose),
           h(Route, { t, catalog, a, context: role, update, hidePrompt: true }),
-          ...roleDetails())
+          h('div', { className: 'setting-line' }, ...roleDetails()))
       )
     }
 
@@ -1422,12 +1476,15 @@ window.__ModuleLoader__.load({
       const set = (field, value) => edit(['auto', field], value)
       const cardHint = t(auto.mode === 'model' ? 'helpTaskCard' : 'helpLocalCard')
       return h('div', { className: 'panel effort-settings stack' },
-        h('h3', null, t('automation')),
-        select(t('mainEffort'), mainEffort, [
-          ['follow', t('unchanged'), t('helpHost')], ['default', t('default'), t('helpDefault')],
-          ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
-        ], value => edit(['mainEffort'], value), false, { 'data-setting': 'mainEffort', onFocus: load, ...describe(t('helpMainEffort')) }),
-        note(t('helpMainEffort')),
+        h('div', { className: 'setting-line' }, h('h3', null, t('automation')),
+          note(fill(t('triggerStatus'), t(auto.trigger))), helpDetails(t, t('helpMainEffort'), t('triggerLimit'))),
+        h('div', { className: 'grid effort-controls' },
+          select(t('mainEffort'), mainEffort, [
+            ['follow', t('unchanged'), t('helpHost')], ['default', t('default'), t('helpDefault')],
+            ['dynamic', t('dynamic'), t('helpDynamic')], ...settingLevels(t, catalog.levels),
+          ], value => edit(['mainEffort'], value), false, { 'data-setting': 'mainEffort', onFocus: load, ...describe(t('helpMainEffort')) }),
+          select(t('source'), auto.mode, [['local', t('local'), t('helpLocal')], ['model', t('judge'), t('helpAutomation')]],
+            mode => set('mode', mode), false, { 'data-setting': 'auto.mode', ...describe(t('helpSource')) })),
         catalog.status === 'ready' && !catalog.levels.length && note(t('noManual')),
         h('fieldset', { className: 'synthesis-mode' }, h('legend', null, t('trigger')),
           h('div', { className: 'synthesis-choices trigger-options' }, ['turn', 'step', 'adaptive'].map(value =>
@@ -1436,13 +1493,9 @@ window.__ModuleLoader__.load({
               'aria-label': t(value), ...describe(t(`${value}Hint`)), disabled: value === 'step',
               onChange: value === 'step' ? undefined : () => set('trigger', value),
             }), t(value))))),
-        note(t(`${auto.trigger}Hint`)),
-        h('div', { className: 'guide' }, h('strong', null, fill(t('triggerStatus'), t(auto.trigger))), note(t('triggerLimit'))),
-        select(t('source'), auto.mode, [['local', t('local'), t('helpLocal')], ['model', t('judge'), t('helpAutomation')]],
-          mode => set('mode', mode), false, { 'data-setting': 'auto.mode', ...describe(t('helpSource')) }),
-        note(t(auto.mode === 'local' ? 'autoLocal' : 'autoModel')),
+        note(`${t(`${auto.trigger}Hint`)} ${t(auto.mode === 'local' ? 'autoLocal' : 'autoModel')}`),
         h('details', { className: 'auto-settings', hidden: auto.mode !== 'model' }, h('summary', describe(t('helpAutomation')), t('judge'), ' · ', t('failure')),
-          h('div', { className: 'stack' }, note(t('autoHint')),
+          h('div', { className: 'stack' },
             auto.mode === 'model' && h(React.Fragment, null,
               h('div', { className: 'grid' },
                 select(t('judge'), fixed ? 'fixed' : legacy ? 'legacy' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
@@ -1451,9 +1504,10 @@ window.__ModuleLoader__.load({
                   !catalog.groups.length, { 'data-setting': 'auto.judgeModel.provider', ...describe(t('helpJudgeProvider')) }),
                 fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', { ...judge, model }),
                   !group, { 'data-setting': 'auto.judgeModel.model', ...describe(t('helpJudgeModel')) })),
-              h('p', { role: 'status', className: problem ? 'error' : 'note' }, !fixed ? legacy || t('taskHint') :
-                `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
-              h('div', { className: 'guide' }, note(t('judgeInput')), note(t('judgeFallback')))),
+              h('div', { className: 'setting-line' },
+                h('p', { role: 'status', className: problem && problem !== 'catalogLoading' ? 'error' : 'note' }, !fixed ? legacy || t('taskHint') :
+                  `${judge.provider || '—'} / ${judge.model || '—'} · ${t(problem || 'available')}`),
+                helpDetails(t, t('judgeInput'), t('judgeFallback'), t('autoHint')))),
             h('div', { className: auto.mode === 'model' && fixed ? 'grid request-fields judge-fields' : 'grid' },
               auto.mode === 'model' && fixed && h(RequestFields, { t, route: judge, context: t('judge'),
                 disabled: !judge.provider || !judge.model,
@@ -1463,12 +1517,12 @@ window.__ModuleLoader__.load({
                 disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set('timeoutMs', inputNumber(e.target.value)) })),
               select(t('failure'), auto.failure, [['local', t('local'), t('helpLocal')], ['default', t('default'), t('helpDefault')]],
                 failure => set('failure', failure), auto.mode !== 'model', describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')))),
-            h('div', null, h('label', { className: 'check' }, h('input', {
+            h('div', { className: 'setting-line' }, h('label', { className: 'check' }, h('input', {
               type: 'checkbox', 'aria-label': t('taskCard'), ...describe(cardHint), title: cardHint,
               checked: auto.taskCard === true, disabled: auto.mode !== 'model',
               onChange: auto.mode === 'model' ? e => set('taskCard', e.target.checked) : undefined,
             }), t('taskCard')), auto.mode === 'model'
-              ? h('div', { className: 'guide' }, note(t('taskCardNote')), note(t('cardCost')))
+              ? h(React.Fragment, null, note(t('cardCost')), helpDetails(t, t('taskCardNote')))
               : note(t('helpLocalCard'))))))
     }
 
@@ -1480,12 +1534,12 @@ window.__ModuleLoader__.load({
       const disabledHint = !enabled && t('helpCouncilOff')
       const help = (...keys) => keys.map(t).join(' ')
       return h('div', { className: 'panel council-settings' },
-        h('h3', { tabIndex: 0, ...describe(help('helpCouncil', 'meeting')) }, t('council'), ` · ${active.length}/${seats.length}`, enabled ? '' : ` · ${t('off')}`),
-        h('div', { className: 'stack' },
+        h('div', { className: 'setting-line' },
           toggle(t('councilEnable'), enabled, () => edit(['council', 'enabled'], !enabled), true, help('helpCouncilEnable', 'meetingGate')),
-          note(disabledHint || t('councilWhen')),
-          note(t('meetingBackground')),
-          h('fieldset', { className: 'stack', disabled: !enabled },
+          h('h3', { tabIndex: 0, ...describe(help('helpCouncil', 'meeting')) }, t('council'), ` · ${active.length}/${seats.length}`, enabled ? '' : ` · ${t('off')}`),
+          note(disabledHint || t('councilWhen')), helpDetails(t, t('meetingBackground'), t('meetingMode'), t('councilWaitHelp'))),
+        h('div', { className: 'stack' },
+          h('fieldset', { className: 'stack seat-list', disabled: !enabled },
             enabled && active.length < 2 && h('p', { className: 'error' }, t('seatCount')),
             seats.map(id => {
               const seat = council.seats[id]
@@ -1499,7 +1553,7 @@ window.__ModuleLoader__.load({
                   seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint })),
                 toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), false, disabledHint || help('helpSeat', 'meetingSeats')))
             }),
-            h('div', { className: 'subsection' }, note(t('meetingMode')),
+            h('div', { className: 'subsection' },
               h('div', { className: 'row council-synthesis-controls' },
                 h('fieldset', { className: 'synthesis-mode' },
                   h('legend', null, t('synthesis')),
@@ -1514,10 +1568,10 @@ window.__ModuleLoader__.load({
                       'aria-label': t('useMain'), ...describe(disabledHint || help('helpUseMain', 'meetingResult')),
                       onChange: () => edit(['council', 'useMain'], true),
                     }), t('useMain')))))),
-            useMain && h('div', { className: 'stack info' }, h('p', null, t('mainUsed')), note(t('verify'))),
+            useMain && h('div', { className: 'setting-line' }, note(t('mainUsed')), helpDetails(t, t('verify'))),
             !useMain && h('fieldset', { disabled: !enabled, 'aria-label': t('synthesizer'), className: 'stack' },
-              h('h3', { tabIndex: 0, ...describe(disabledHint || help('helpSynthesizer', 'meetingResult')) }, t('synthesizer')),
-              note(t('synthesizerLimits')),
+              h('div', { className: 'setting-line' }, h('h3', { tabIndex: 0, ...describe(disabledHint || help('helpSynthesizer', 'meetingResult')) }, t('synthesizer')),
+                helpDetails(t, t('synthesizerLimits'))),
               opaque ? button(t('resetSynthesizer'), () => edit(['council', 'synthesizer'], completeScheme({}).council.synthesizer), {
                 'data-setting': 'council.synthesizer.prompt', ...describe(t('helpIndependentSynthesis')),
               }) : h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
@@ -1532,8 +1586,7 @@ window.__ModuleLoader__.load({
                 'data-setting': 'council.maxWaitMinutes', type: 'number', min: 1, max: councilWaitMinutes, step: 1, disabled: !enabled,
                 'aria-label': t('councilWait'), ...describe(disabledHint || t('councilWaitHelp')),
                 value: council.maxWaitMinutes, onChange: e => edit(['council', 'maxWaitMinutes'], inputNumber(e.target.value)),
-              }))),
-            note(t('councilWaitHelp')))))
+              }))))))
     }
 
     function measureFooter(element) {
@@ -1576,15 +1629,15 @@ window.__ModuleLoader__.load({
           : report && fill(t('modelCheckSummary'), count('passed'), count('failed'), count('skipped'))
       const columns = ['modelCheckTarget', 'model', 'modelCheckModel', 'modelCheckLatency']
       return h('div', { className: 'advanced-block stack model-check', id: 'auto-slim-model-check', 'data-auto-slim-model-check': '', tabIndex: -1, 'aria-label': t('modelCheckTitle') },
-        row(h('h3', { className: 'grow' }, t('modelCheckTitle')),
+        h('div', { className: 'setting-line' }, h('h3', null, t('modelCheckTitle')),
+          note(t('modelCheckCostShort')),
           status && h('small', { role: 'status' }, status),
+          h('details', { className: 'model-check-help' }, h('summary', describe(t('modelCheckLatencyHint')), t('moreHelp')),
+            note(t('modelCheckHelp')), note(t('modelCheckCost'))),
           running ? button(t('modelCheckCancel'), actions.cancelModelCheck) : button(t('modelCheckStart'), () => actions.checkModels(page), {
             disabled: !page.writable || page.saving || page.conflict || !page.checkPlan,
             ...describe(t(page.checkPlan ? 'modelCheckHelp' : 'temperatureError')),
           })),
-        note(t('modelCheckCostShort')),
-        h('details', { className: 'model-check-help' }, h('summary', describe(t('modelCheckLatencyHint')), t('settingsHelp')),
-          note(t('modelCheckHelp')), note(t('modelCheckCost'))),
         report?.interrupted && note(t('modelCheckDeadline')),
         report && h('div', { className: 'model-check-table-wrap', role: 'region', tabIndex: 0, 'aria-label': t('modelCheckTitle') },
           h('table', { className: 'model-check-table', 'aria-label': t('modelCheckTitle') },
@@ -1617,22 +1670,24 @@ window.__ModuleLoader__.load({
       const slimReadDisabled = locked || !enabled || !config.slimAutoRead
       const slimReadHint = key => !enabled ? t('helpSlimAutoRead') : !config.slimAutoRead ? t('helpSlimAutoReadOff') : t(key)
       return h('div', { className: 'panel stack slim-auto-read' },
-        toggle(t('slimAutoRead'), enabled && config.slimAutoRead !== false,
-          () => edit(['slimAutoRead'], slimAutoRead => !slimAutoRead), true, t('helpSlimAutoRead'), locked || !enabled),
-        note(t('helpSlimAutoRead')),
+        h('div', { className: 'setting-line' },
+          toggle(t('slimAutoRead'), enabled && config.slimAutoRead !== false,
+            () => edit(['slimAutoRead'], slimAutoRead => !slimAutoRead), true, t('helpSlimAutoRead'), locked || !enabled),
+          ['slimAutoReadAlignReadLimit', 'slimAutoReadSpill'].map(field =>
+            h('label', { key: field, className: 'check' }, h('input', {
+              type: 'checkbox', 'aria-label': t(field), ...describe(slimReadHint(`help${field[0].toUpperCase()}${field.slice(1)}`)),
+              checked: config[field], disabled: slimReadDisabled,
+              onChange: slimReadDisabled ? undefined : e => edit([field], e.target.checked),
+            }), t(field))),
+          helpDetails(t, t('helpSlimAutoRead'))),
+        slimReadDisabled && note(slimReadHint('helpSlimAutoReadOff')),
         h('div', { className: 'grid' }, slimReadBudgets.map(([field, min, max]) =>
           h('label', { key: field }, t(field), h('input', {
             type: 'number', min, max, step: 1, 'aria-label': t(field), 'data-setting': field,
             ...describe(slimReadHint(`help${field[0].toUpperCase()}${field.slice(1)}`)),
             value: config[field], disabled: slimReadDisabled,
             onChange: slimReadDisabled ? undefined : e => edit([field], inputNumber(e.target.value)),
-          })))),
-        h('div', { className: 'grid' }, ['slimAutoReadAlignReadLimit', 'slimAutoReadSpill'].map(field =>
-          h('label', { key: field, className: 'check' }, h('input', {
-            type: 'checkbox', 'aria-label': t(field), ...describe(slimReadHint(`help${field[0].toUpperCase()}${field.slice(1)}`)),
-            checked: config[field], disabled: slimReadDisabled,
-            onChange: slimReadDisabled ? undefined : e => edit([field], e.target.checked),
-          }), t(field)))))
+          })))))
     }
     const tabs = ['general', 'specialists', 'council', 'other']
     function Delegation({ t, page, actions, hint }) {
@@ -1641,7 +1696,9 @@ window.__ModuleLoader__.load({
       const [target, setTarget] = React.useState(null)
       const bar = React.useRef(null)
       React.useEffect(actions.mount, [actions])
-      const { config, writable, catalog, issues, dirty, conflict, notice, saving } = page
+      const { config, writable, catalog, dirty, conflict, notice, saving } = page
+      const issues = page.issues.filter(item => item.reason !== 'catalogLoading')
+      const checking = issues.length !== page.issues.length
       const scheme = schemeOf(config)
       const { auto, mainEffort, council } = scheme
       const enabledCount = roles.filter(id => scheme.specialists[id].enabled).length
@@ -1667,7 +1724,7 @@ window.__ModuleLoader__.load({
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
         [issue.scheme && title(issue.scheme, t), t(issue.tab), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
       const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? 'dirty' : notice
-      const saveHint = saving ? 'saving' : !writable ? 'readonly' : conflict ? 'conflict' : issue ? 'helpSaveInvalid' : dirty ? 'helpSave' : 'helpSaveClean'
+      const saveHint = saving ? 'saving' : !writable ? 'readonly' : conflict ? 'conflict' : issue ? 'helpSaveInvalid' : checking ? 'catalogLoading' : dirty ? 'helpSave' : 'helpSaveClean'
       const mainLabel = mainEffort === 'follow' ? t('unchanged') : mainEffort === 'default' ? t('default') : mainEffort === 'dynamic' ? t('dynamic') : effortLabel(t, mainEffort, catalog.levels.find(level => level.id === mainEffort)?.name)
       const overview = config.enabled
         ? `${t(scheme.delegationStrategy)} · ${mainLabel}${mainEffort === 'dynamic' ? ` · Auto: ${t(auto.mode === 'local' ? 'local' : 'judge')}` : ''}`
@@ -1739,29 +1796,28 @@ window.__ModuleLoader__.load({
             h('div', { className: 'row delegation-controls' },
               toggle(t('first'), scheme.specialistsFirst, () => editScheme(['specialistsFirst'], enabled => !enabled), true, t('helpFirst')),
               select(t('strategy'), scheme.delegationStrategy, strategies.map(k => [k, t(k), helpFor(t, k)]),
-                value => editScheme(['delegationStrategy'], value), false, { labelClass: 'delegation-strategy', ...describe(t('helpStrategy')) })),
-            note(t(entryHint)),
-            h('details', { className: 'guide-details' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
-              h('div', { className: 'guide' }, h('small', { className: 'meta' }, `AUTO SLIM / r${page.revision}`), note(t('timing')),
-                note(t('dispatch')), note(t('manualHint')),
-                config.enabled && enabledCount > 0 && note(helpFor(t, scheme.delegationStrategy)), note(t('modelPriority')))),
-            h('h3', null, t('roles'), ` · ${counts.specialists}`),
+                value => editScheme(['delegationStrategy'], value), false, { labelClass: 'delegation-strategy', ...describe(t('helpStrategy')) }),
+              h('details', { className: 'inline-help' }, h('summary', describe(t('helpSettingsGuide')), t('settingsGuide')),
+                h('div', { className: 'guide' }, note(t(entryHint)), note(t('timing')), note(t('dispatch')), note(t('manualHint')),
+                  config.enabled && enabledCount > 0 && note(helpFor(t, scheme.delegationStrategy)), note(t('modelPriority'))))),
+            (!config.enabled || !enabledCount) && note(t(entryHint)),
             roles.map(role => h(Role, { key: `${scheme.id}:${role}`, t, catalog, role, assignment: scheme.specialists[role], editScheme,
               issue: issues.find(item => item.scheme === scheme && item.role === role), expanded: open === role, expand: () => setOpen(open === role ? null : role) })))),
         panel('council', h(Council, { key: scheme.id, t, catalog, council, edit: editScheme, editMany: editSchemeMany,
           issues: issues.filter(item => item.scheme === scheme) })),
         panel('other', h(SlimRead, { t, enabled: config.enabled, config: scheme, edit: editScheme, locked }),
           h(EffortSettings, { key: scheme.id, t, catalog, config: scheme, edit: editScheme, load: actions.ensureCatalog })),
-        row(h('p', { role: catalog.status === 'error' ? 'alert' : undefined, className: `${catalog.status === 'error' ? 'error' : 'note'} grow` },
-          catalog.status === 'error' ? t('catalogError') : catalog.status === 'loading' ? t('catalogLoading') : catalog.partial ? t('partial') : catalog.status === 'ready' && !catalog.groups.length && t('empty')),
-          button(t('refresh'), actions.load, { className: 'quiet', disabled: locked, ...describe(t('helpRefresh')) })),
         h('footer', { className: 'stack', ref: measureFooter },
           h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, hidden: !hint, 'aria-hidden': true }, hint || t('helpIdle')),
-          row(h('details', { className: 'settings-help-access' }, h('summary', describe(t('helpIdle')), t('settingsHelp')), note(t('helpIdle'))),
+          row(h('div', { className: 'row catalog-status' },
+              h('p', { role: catalog.status === 'error' ? 'alert' : undefined, className: catalog.status === 'error' ? 'error' : 'note' },
+                catalog.status === 'error' ? t('catalogError') : catalog.status === 'loading' ? t('catalogLoading') : catalog.partial ? t('partial') : catalog.status === 'ready' && !catalog.groups.length && t('empty')),
+              button(t('refresh'), actions.load, { className: 'quiet', disabled: locked, ...describe(t('helpRefresh')) })),
+            h('details', { className: 'settings-help-access' }, h('summary', describe(t('helpIdle')), t('settingsHelp')), note(t('helpIdle'))),
             h('div', { className: 'grow', role: error ? 'alert' : 'status' }, error ? h('p', { className: 'error' }, error) : status && note(t(status))),
             issue?.path && !locked && button(switchPreset ? fill(t('locatePreset'), title(issue.scheme, t)) : t('locate'), locate, describe(t('helpLocate'))),
             dirty && button(t('discard'), () => actions.discard(page, t('helpDiscard')), { disabled: saving, ...describe(t(saving ? 'saving' : 'helpDiscard')) }),
-            button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue, ...describe(t(saveHint)) }))))
+            button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue || checking, ...describe(t(saveHint)) }))))
     }
 
     function helpTarget(target) {
@@ -2453,7 +2509,6 @@ window.__ModuleLoader__.load({
       const recent = Array.isArray(data.recentRequests) ? data.recentRequests.slice(-12).reverse() : null
       const detailCollectionsKnown = finalEfforts !== null && fallbackReasons !== null && recent !== null
       const coverageNotes = [
-        since && note(fill(t('autoCoverageSince'), since)),
         data.incomplete === true && note(t('autoIncomplete')),
         storageNote && note(t(storageNote)),
         historyNote && note(t(historyNote)),
@@ -2461,19 +2516,22 @@ window.__ModuleLoader__.load({
       ].filter(Boolean)
       const termList = (items, label, value) => h('dl', { className: 'metrics' }, items.map((item, index) =>
         h('div', { key: index }, h('dt', null, label(item)), h('dd', null, count(value(item))))))
-      return h('section', { className: 'panel stack', 'aria-label': t('autoStatistics'), 'data-auto-statistics': '' },
+      const coverage = [scopes.join(' · '), since && fill(t('autoCoverageSince'), since),
+        data.storage === 'unavailable' ? t('autoStorageOff') : (data.storage === 'memory' || data.history === 'live-only') && t('autoLive'),
+        data.incomplete && t('autoLimits'), data.truncated && t('autoCapped')].filter(Boolean)
+      return h('section', { 'aria-label': t('autoStatistics'), 'data-auto-statistics': '' },
         h('div', { className: 'view-head' }, h('h3', null, t('autoStatistics')),
-          scopes.length > 0 && h('small', null, `${t('autoDecisionSource')}：${scopes.join(' · ')}`)),
+          coverage.length > 0 && h('small', null, coverage.join(' · '))),
         unknown && note(t('autoStatsUnknown')),
-        ...coverageNotes,
         h('dl', { className: 'stats' }, stats.map(([key, value]) => h('div', { className: 'stat', key, 'data-stat': key,
           ...(key === 'autoRequests' && hasRequestCounts ? { title: t('autoRequestsHint') } : {}) },
           h('dt', null, t(key)), h('dd', null, key === 'autoJudgeCalls' ? count(value) : observedCount(value),
             key === 'autoRequests' && hasRequestCounts && h('small', { 'data-request-match': '' },
             `${t('autoMatched')} ${count(requestCounts[0])} · ${t('autoMismatched')} ${count(requestCounts[1])} · ${t('autoUnverified')} ${count(requestCounts[2])}`))))),
-        note(t('autoStatsNote')),
-        note(t('autoRequestsHint')),
-        !unknown && detailCollectionsKnown && !finalEfforts.length && !fallbackReasons.length && !recent.length
+        h('details', { className: 'dim-more auto-more' },
+          h('summary', null, t(finalEfforts?.length || fallbackReasons?.length || recent?.length ? 'autoMore' : 'autoScope')),
+          ...coverageNotes, note(t('autoStatsNote')), note(t('autoRequestsHint')),
+          !unknown && detailCollectionsKnown && !finalEfforts.length && !fallbackReasons.length && !recent.length
           && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
         (finalEfforts?.length > 0 || fallbackReasons?.length > 0) && h('div', { className: 'split-grid' },
           finalEfforts?.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
@@ -2485,7 +2543,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'row-meta', 'data-phase': 'synthesis' }, t('autoSynthesis')), ' · ',
                 fill(t('autoRound'), count(item.turn), count(item.step))]
               : [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ', fill(t('autoRound'), count(item.turn), count(item.step))]),
-            h('dd', null, [effort(item), reason(item.reason)].join(' · ')))))))
+            h('dd', null, [effort(item), reason(item.reason)].join(' · '))))))))
     }
     const autoSummarySources = [['local', 'autoSummaryLocal'], ['model', 'autoSummaryModel']]
     function AutoDecisionSummary({ summary, t, storage, history, incomplete, truncated }) {
@@ -2519,16 +2577,18 @@ window.__ModuleLoader__.load({
             ? h('dl', { className: 'metrics' }, items.map(rowView))
             : h('p', { className: 'note' }, t(verifiedEmpty ? 'autoSummaryGroupEmpty' : 'autoSummaryGroupUnknown')))
       }
-      return h('section', { className: 'panel stack', 'aria-label': t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent'), 'data-auto-decision-summary': '' },
-        h('div', { className: 'view-head' }, h('h3', null, t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent'))),
-        ...warnings,
-        note(t(saved ? 'autoDecisionSummaryNote' : 'autoDecisionSummaryNoteCurrent')),
+      const title = t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent')
+      const totals = autoSummarySources.map(([source, key]) => {
+        const count = rows.reduce((sum, item) => sum + (item.source === source ? item.count : 0), 0)
+        return `${t(key)} ${usageCount(count) !== null && (count || verifiedEmpty) ? f.format(count) : '—'}`
+      })
+      return h('section', { 'aria-label': title, 'data-auto-decision-summary': '' },
+        h('details', { className: 'dim-more' },
+          h('summary', null, title, rows.length > 0 && h('span', { className: 'auto-counts' }, totals.join(' · '))),
+          rows.length > 0 && h('div', { className: 'split-grid' }, autoSummarySources.map(group)),
+          ...warnings, note(t(saved ? 'autoDecisionSummaryNote' : 'autoDecisionSummaryNoteCurrent'))),
         invalid > 0 && note(t(saved ? 'autoDecisionSummaryInvalid' : 'autoDecisionSummaryInvalidCurrent')),
-        rows.length > 0
-          ? h('div', { className: 'split-grid' }, autoSummarySources.map(group))
-          : invalid === 0 && (verifiedEmpty
-              ? h('p', { className: 'empty-note' }, t('autoDecisionSummaryEmpty'))
-              : note(t('autoDecisionSummaryLimited'))))
+        !rows.length && !invalid && note(t(verifiedEmpty ? 'autoDecisionSummaryEmpty' : 'autoDecisionSummaryLimited')))
     }
     function AutoAuxiliary({ data, decisions, t }) {
       const entries = list(data.byKind)
@@ -2548,22 +2608,24 @@ window.__ModuleLoader__.load({
       const decisionRows = rows => h('dl', { className: 'metrics' }, rows.map((item, index) => h('div', { key: index },
         h('dt', null, item.status === 'model-default' ? t('autoModelDefault') : item.effort), h('dd', null, count(item.tasks)))))
       const storageNote = data.storage === 'memory' ? 'autoMemory' : data.storage === 'unavailable' ? 'autoUnavailable' : null
-      return h('section', { className: 'panel stack', 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
+      return h('section', { 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
         h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('judgeNote'))),
-        h('div', { className: 'split-grid' }, labels.map(([kind, key]) => {
+        labels.map(([kind, key]) => {
           const row = entries.find(item => item?.kind === kind)
           const unreported = usageCount(row?.unreported)
           const pending = usageCount(row?.pending)
           const reported = usageCount(row?.calls)
           const recorded = reported === null || unreported === null || pending === null ? null : reported + unreported + pending
-          return h('div', { className: 'stack', key, 'data-aux-kind': kind },
+          return h('div', { key, 'data-aux-kind': kind },
             h('h4', null, t(key)),
             h('dl', { className: 'stats' },
               [[t('totalTokens'), reported > 0 && finiteNumber(row?.totalTokens) ? f.format(row.totalTokens) : '—'],
                 [t('autoAuxCalls'), count(recorded)], [t('unreported'), count(unreported)], [t('autoAuxPending'), count(pending)]].map(([label, value]) =>
-                h('div', { key: label }, h('dt', null, label), h('dd', null, value)))),
-            h(Metrics, { t, bucket: row }))
-        })),
+                h('div', { key: label }, h('dt', null, label), h('dd', null, value)))))
+        }),
+        h('details', { className: 'dim-more' }, h('summary', null, t('autoDetail')),
+          h('div', { className: 'split-grid' }, labels.map(([kind, key]) =>
+            h('div', { key }, h('strong', null, t(key)), h(Metrics, { t, bucket: entries.find(row => row.kind === kind) })))),
         (hasDecisionLevels || decisions == null || decisionsUnknown) && h('div', { className: 'stack', 'data-auto-decision-levels': '' },
           h('h4', null, t('autoDecisionLevels')),
           note(t('autoDecisionLevelsNote')),
@@ -2572,7 +2634,7 @@ window.__ModuleLoader__.load({
           h('h4', null, t('autoSynthesisLevels')),
           note(t('autoSynthesisLevelsNote')),
           synthesisLevels.length ? decisionRows(synthesisLevels) : decisionsEmpty),
-        data.history === 'untraceable' && note(t('autoHistory')),
+        data.history === 'untraceable' && note(t('autoHistory'))),
         storageNote && note(t(storageNote)),
         usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
     }
@@ -2582,11 +2644,12 @@ window.__ModuleLoader__.load({
         list(data.warnings).length > 0 && h('p', { className: 'info', role: 'status' }, t('usageWarnings')),
         h(Overview, { data, t }),
         h(Breakdown, { data, t }),
-        data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
-        data.auto === null && note(t('autoNoStats')),
-        decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary, storage: data.auto.storage,
-          history: data.auto.history, incomplete: data.auto.incomplete, truncated: data.auto.truncated }),
-        data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto }),
+        (data.auto || data.auto === null || data.auxiliaryCalls) && h('div', { className: 'panel auto-report' },
+          data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
+          data.auto === null && note(t('autoNoStats')),
+          decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary, storage: data.auto.storage,
+            history: data.auto.history, incomplete: data.auto.incomplete, truncated: data.auto.truncated }),
+          data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto })),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
     const StableReport = typeof React.memo === 'function'

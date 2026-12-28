@@ -609,13 +609,13 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   const host = fixture(t, config)
   const name = 'Enable slim_auto_read'
   const numericLabels = [
-    ['Max requests per call', '每次调用最多请求数'],
-    ['Max lines per read request', '每项读取请求最多行数'],
-    ['Max output bytes per call', '单次输出上限（字节）'],
+    ['Max requests per call', '请求上限'],
+    ['Max lines per read request', '单项行数'],
+    ['Max output bytes per call', '输出字节'],
   ]
   const checkLabels = [
     ['Align host readLimit', '对齐宿主 readLimit'],
-    ['Save complete result to spill', '保存完整结果到 spill'],
+    ['Save complete result to spill', '溢出存入 spill'],
   ]
   for (const [lang, label, hint] of [
     ['zh', '启用 slim_auto_read', /本地 Native.*总开关关闭时不可用.*恢复原选择/],
@@ -640,7 +640,7 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
 
   let root = host.render('zh')
   assert.match(host.find('input', '对齐宿主 readLimit')['aria-description'], /宿主.*readLimit/)
-  assert.match(host.find('input', '保存完整结果到 spill')['aria-description'], /截断.*spillStore.*部分/)
+  assert.match(host.find('input', '溢出存入 spill')['aria-description'], /截断.*spillStore.*部分/)
 
   root = host.render('en')
   const requests = host.find('input', 'Max requests per call')
@@ -945,17 +945,17 @@ test('delegation guide follows the chosen strategy and explains which entry poin
   const guide = language => textOf(findNode(host.render(language), node => node.tag === 'details' && textOf(node.children[0]) === (language === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
-  assert.match(visible('zh'), /主会话.*隐藏.*原生.*不强制/)
+  assert.match(guide('zh'), /主会话.*隐藏.*原生.*不强制/)
   assert.match(guide('zh'), /独立子任务.*并行/)
   assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
-  assert.match(visible('en'), /main session.*hide.*native.*does not force/i)
+  assert.match(guide('en'), /main session.*hide.*native.*does not force/i)
   host.change('Strategy', 'conservative')
   assert.match(guide('en'), /low-difficulty.*parent context/)
   host.change('Strategy', 'aggressive')
   assert.match(guide('en'), /delegate clear tasks in parallel/i)
   host.click('Prefer specialists')
-  assert.match(visible('en'), /native.*alongside.*slim_auto_orchestrator/i)
-  assert.match(visible('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
+  assert.match(guide('en'), /native.*alongside.*slim_auto_orchestrator/i)
+  assert.match(guide('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
   assert.equal(host.writes.length, 0)
 })
 
@@ -1127,7 +1127,8 @@ test('cross-turn task card explains extra calls, privacy, accounting and local f
   const text = textOf(host.render())
   assert.equal(textOf(host.find('aside')), card['aria-description'])
   assert.match(text, /120.*memory.*restart/i)
-  assert.match(text, /confirmations.*chat.*judge calls.*session totals/i)
+  assert.match(text, /confirmations.*chat/i)
+  assert.match(readingView(findNode(root, n => hasClass(n, 'auto-settings')).children[1]), /judge calls.*session totals/i)
   assert.match(text, /local rules.*previous.*follow-ups.*complex.*questions.*model default/i)
   root.onPointerOut({ target })
   const zh = host.render('zh')
@@ -1138,7 +1139,8 @@ test('cross-turn task card explains extra calls, privacy, accounting and local f
   const localized = textOf(host.render('zh'))
   assert.equal(textOf(host.find('aside')), field['aria-description'])
   assert.match(localized, /未取消.*额外.*一次.*判断模型/)
-  assert.match(localized, /脱敏.*120.*内存.*重启.*确认.*闲聊.*判断调用.*会话总量/)
+  assert.match(localized, /脱敏.*120.*内存.*重启.*确认.*闲聊/)
+  assert.match(localized, /判断调用.*会话总量/)
   assert.match(localized, /本地规则.*上一轮.*复杂.*疑问.*模型默认/)
   assert.equal(host.writes.length, 0)
 })
@@ -1311,16 +1313,16 @@ test('settings explain role model priorities and Fixer test ownership in both la
 test('council explains the request before opening, then separates seating, outcomes and synthesis', t => {
   const host = fixture(t)
   for (const [lang, intro, request, seats, outcomes, synthesis] of [
-    ['zh', /明确.*请用议会评审/, /slim_auto_council.*\/council.*不是.*命令/, /已启用.*2.*5.*同一.*独立.*只读/,
+    ['zh', /仅在明确请求时召开/, /slim_auto_council.*\/council.*不是.*命令/, /已启用.*2.*5.*同一.*独立.*只读/,
       /一份.*不.*共识.*没有.*失败/, /独立合成器.*主模型/],
-    ['en', /explicit.*council review/i, /slim_auto_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
+    ['en', /explicit request only/i, /slim_auto_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
       /one.*not.*consensus.*no.*fail/i, /independent synthesizer.*main model/i],
   ]) {
     const root = host.tab('council', lang)
     const council = findNode(root, node => hasClass(node, 'council-settings'))
     assert.match(readingView(root), intro)
     assert.ok(!readingView(root).includes('slim_auto_council'), 'implementation details stay in the disclosure')
-    assert.match(council.children[0]['aria-description'], request)
+    assert.match(findNode(council, node => node.tag === 'h3')['aria-description'], request)
     assert.match(host.find('button', lang === 'zh' ? '只读席位 · alpha' : 'Read-only seat · alpha')['aria-description'], seats)
     assert.match(host.find('h3', lang === 'zh' ? '独立合成模型' : 'Independent synthesizer')['aria-description'], outcomes)
     assert.match(textOf(council), synthesis)
@@ -1586,6 +1588,13 @@ test('model directory retry and host reset reject stale responses, including pen
   assert.equal(host.calls, 0)
   host.catalog = async () => ({ ok: false })
   host.render()
+  host.click('Duplicate')
+  const loading = host.render()
+  assert.equal(host.page().catalog.status, 'loading')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  assert.equal(findAllNodes(loading, node => node.role === 'alert').length, 0)
+  assert.doesNotMatch(textOf(findNode(loading, node => node.role === 'tablist')), /!\d/)
+  host.click('Discard')
   await setImmediate()
   assert.equal(host.page().catalog.status, 'error')
   const failedView = host.render()
@@ -1929,7 +1938,7 @@ test('five-role presets gain Librarian without rewriting other assignments or co
     model: 'inherit', effort: 'inherit', externalTools: ['docs', 'docs'], fallbacks: [], extra: id }]))
   const old = { id: 'default', name: 'Legacy', specialists: legacy, extra: 'preserve' }
   const host = fixture(t, { ...defaultConfig(), schemes: [old, { id: 'other', specialists: { ...legacy } }] })
-  assert.match(JSON.stringify(host.render()), /Specialists"," · 5\/6/)
+  assert.equal(textOf(findNode(host.render(), n => n.id === 'das-tab-specialists')), 'Specialists 5/6')
   assert.deepEqual(Object.keys(host.page().config.schemes[0].specialists), specialists)
   assert.equal(host.writes.length, 0)
   host.expand(specialists.indexOf('librarian'))
@@ -1977,9 +1986,9 @@ test('five-role presets gain Librarian without rewriting other assignments or co
 
 test('empty and new presets provide exactly six ordinary specialists, with independent council counts', async t => {
   const host = fixture(t, { ...defaultConfig(), activeScheme: 'gone', schemes: [] })
-  const view = JSON.stringify(host.render())
-  assert.match(view, /Specialists"," · 6\/6/)
-  assert.match(view, /Council"," · 3\/5/)
+  const view = host.render()
+  assert.equal(textOf(findNode(view, n => n.id === 'das-tab-specialists')), 'Specialists 6/6')
+  assert.equal(textOf(findNode(view, n => n.id === 'das-tab-council')), 'Council 3/5')
   host.click('New')
   host.render()
   host.click('Librarian · librarian')
@@ -2772,10 +2781,14 @@ test('usage marks unobserved Auto counters unknown when coverage is unavailable 
   assert.match(text, /The retention limit was reached; some records are not counted/)
   assert.doesNotMatch(text, /Earlier records exceeded/)
   assert.ok(text.indexOf('No observation was recorded for this session') < counters)
-  assert.ok(text.indexOf('Some Auto observations are incomplete or missing') < counters)
-  assert.ok(text.indexOf('Auto persisted history is unavailable') < counters)
-  assert.ok(text.indexOf('bounded saved window') < counters)
-  assert.ok(text.indexOf('The retention limit was reached') < counters)
+  const visible = readingView(panel)
+  for (const warning of ['Partial coverage', 'History unavailable', 'Truncated']) {
+    assert.ok(visible.includes(warning) && visible.indexOf(warning) < visible.indexOf('Auto triggers'))
+  }
+  assert.match(text, /Some Auto observations are incomplete or missing/)
+  assert.match(text, /Auto persisted history is unavailable/)
+  assert.match(text, /bounded saved window/)
+  assert.doesNotMatch(visible, /One task can produce multiple|bounded saved window/)
   assert.doesNotMatch(text, /Auto triggers0|Host config observed0|Observed requests0|Matched 0|Mismatched 0|Unverified 0/)
   assert.doesNotMatch(text, /No observed request or fallback details yet|No Auto decisions recorded yet/)
   assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
@@ -2918,7 +2931,7 @@ test('usage distinguishes omitted or unreadable Auto detail collections from exp
   assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
   assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
   assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4').map(textOf), ['Final effort levels'])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details').length, 0)
+  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
   assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-levels')).length, 0)
   assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
   assert.doesNotMatch(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))),
@@ -2941,7 +2954,7 @@ test('usage distinguishes omitted or unreadable Auto detail collections from exp
   assert.match(text, /Auto triggers1Host config observed1Unconfirmed0Fallbacks0Observed requests0Judge calls \(overhead\)4/)
   assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
   assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4'), [])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details').length, 0)
+  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
   assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
   assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
   zh = textOf(host.usage('A', 'zh'))
@@ -2961,7 +2974,7 @@ test('usage distinguishes omitted or unreadable Auto detail collections from exp
   text = textOf(panel)
   assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
   assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4'), [])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details').length, 0)
+  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
   assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
   assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels'))), /No Auto decisions recorded yet/)
   zh = textOf(host.usage('A', 'zh'))
@@ -3082,9 +3095,9 @@ test('usage renders saved Auto decision aggregates by local or model source with
   assert.match(zhText, /^Auto 决策汇总/)
   assert.match(zhText, /Auto 记录仅保存在内存中，不写入持久历史/)
   assert.match(zhText, /仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
-  assert.match(zhText, /本汇总仅含决策聚合/)
-  assert.match(zhText, /不含实时请求、轮次、调用方、提示或任务明细/)
-  assert.match(zhText, /与实时 Auto 统计和判断调用开销分开显示/)
+  assert.match(zhText, /只汇总可用的判断，不含请求明细，耗时为每次判断的均值/)
+  assert.match(readingView(zhPanel), /本地规则 4.*模型判断 6/)
+  assert.doesNotMatch(readingView(zhPanel), /只汇总|最后判定|平均耗时/)
   assert.doesNotMatch(zhText, /已保存/)
   assert.deepEqual(findAllNodes(zhPanel, n => n.tag === 'h4').map(textOf), ['本地规则', '模型判断'])
   assert.ok(zhText.includes(`模型默认次数 1 · 平均耗时 0 毫秒 · 最后判定 ${stampOf(modelTime, 'zh-CN')}`))
@@ -4667,13 +4680,13 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(cssRule(rules, '.das.settings .lead')['background-image'], 'none')
   assert.equal(cssRule(rules, '.das.settings h2')['font-size'], '16px')
   assert.equal(cssRule(rules, '.das.settings h2')['font-weight'], '500')
-  assert.equal(cssRule(rules, '.das.settings .judge-fields')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.settings .grid')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.settings .grid,.das.settings .judge-fields', 'width < 640px')['grid-template-columns'], 'minmax(0,1fr)')
+  assert.equal(cssRule(rules, '.das.settings .judge-fields')['grid-template-columns'], 'repeat(auto-fit,minmax(min(100%,7rem),1fr))')
+  assert.equal(cssRule(rules, '.das.settings .grid')['grid-template-columns'], 'repeat(auto-fit,minmax(min(100%,9rem),1fr))')
+  assert.ok(!rules.some(r => r.context.includes('width < 640px') && r.selector.includes('.das.settings .grid')))
   assert.equal(cssRule(rules, '.das.settings .preset-select')['max-width'], '12rem')
   assert.ok(!rules.some(r => r.selector.includes('.preset-select') && cssDeclarations(r.body)['flex-basis'] === '100%'))
-  assert.equal(cssRule(rules, '.das.settings .tab-count', 'width < 640px').display, 'none')
-  assert.equal(cssRule(rules, '.das.settings .trigger-options', 'width < 640px')['flex-direction'], 'column')
+  assert.equal(cssRule(rules, '.das.settings .tab-count', 'width < 430px').display, 'none')
+  assert.equal(cssRule(rules, '.das.settings .trigger-options', 'width < 430px')['flex-direction'], 'column')
   assert.equal(cssRule(rules, '.das.settings .role-toggle').width, '100%')
   assert.equal(cssRule(rules, '.das.settings .model-check-table td[data-label]::before', 'max-width:540px').content, "attr(data-label) ' · '")
   const genericButton = cssRule(rules, '.das.settings :where(button:not(.switch):not(.role-toggle))')
@@ -4768,10 +4781,10 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:760px')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
   assert.equal(cssRule(rules, '.das.usage dl.stats>[data-stat=cacheHitRate]', 'max-width:760px')['grid-column'], 'span 2')
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:640px')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats')['grid-template-columns'], 'repeat(3,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.usage [data-aux-kind] dl.stats')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats')['grid-template-columns'], 'repeat(4,minmax(0,1fr)) minmax(0,2fr) minmax(0,1fr)')
+  assert.equal(cssRule(rules, '.das.usage [data-aux-kind] dl.stats')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
   assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats', 'max-width:640px')['grid-template-columns'],
-    'repeat(2,minmax(0,1fr))')
+    'repeat(3,minmax(0,1fr))')
   const metrics = cssRule(rules, '.das.usage dl.metrics')
   assert.equal(metrics.gap, '10px 16px')
   assert.equal(metrics.padding, '12px 14px')
