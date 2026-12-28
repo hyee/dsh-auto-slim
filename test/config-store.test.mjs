@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createConfigStore, getConfigStore } from '../lib/config-snapshot.js'
 import { normalizeConfig as normalizeSlimConfig } from '../lib/normalize-config.js'
+import { createSessionSettings } from '../lib/session-settings.js'
+import { createDelegationGate } from '../lib/delegation-gate.js'
+import { roleRoutes, routingPrompt } from '../lib/roles.js'
 import { normalizeConfig } from '../upstream/config.js'
 
 function volatile(initial, onGet = () => {}) {
@@ -242,6 +245,82 @@ test('failed reads, normalization, or JSON validation keep the committed snapsho
   assert.equal(notices.length, 4)
   assert.equal(fourth.enabled, 'fourth')
   assert.equal(third.enabled, 'third')
+  store.dispose()
+})
+
+test('switching only the ID updates routing, gates and defaults without disturbing session overrides or old work', async t => {
+  const ctx = createCtx()
+  const active = volatile('a')
+  const schemes = [
+    { id: 'a', specialists: { fixer: { model: { provider: 'p', model: 'first' } } } },
+    {
+      id: 'b', specialistsFirst: false, delegationStrategy: 'aggressive', specialists: { fixer: { enabled: false } },
+      mainEffort: 'high', auto: { mode: 'local' }, slimAutoRead: false, council: { enabled: false },
+    },
+  ]
+  const store = createConfigStore(ctx, {
+    activeScheme: active.ref, schemes, auto: { mode: 'model' }, slimAutoReadMaxRequests: 7,
+    mainEffort: 'default', externalToolPolicies: { docs: 'read-only' },
+  }, normalizeSlimConfig)
+  const settings = createSessionSettings(store)
+  await settings.ready()
+  t.after(async () => { await settings.disposeSessions(); store.dispose() })
+  settings.setManual('manual')
+  settings.setSession('off', { enabled: false })
+  settings.setSession('low', { mainEffort: 'low' })
+  const session = { id: 'root' }
+  const gate = createDelegationGate({
+    effectiveConfigFor: settings.effectiveConfig, routingPrompt, surfaceOf: () => ({ toolRegistered: true }),
+  })
+  const exec = { agent: { session }, name: 'bash' }
+  const first = settings.effectiveConfig(session.id)
+  gate.observeUserMessage(session, 'fix the problem')
+  assert.equal(gate.check(exec), undefined)
+  assert.equal(first.auto.mode, 'model')
+  assert.equal(first.mainEffort, 'default')
+  assert.equal(first.slimAutoReadMaxRequests, 7)
+  assert.equal(first.slimAutoRead, true)
+  assert.equal(first.council.enabled, true)
+  assert.equal(Object.isFrozen(first.council.seats.alpha), true)
+  assert.equal(Object.hasOwn(schemes[0], 'auto'), false)
+
+  active.set('b')
+  ctx.fire('loader/volatile-update', [['activeScheme']])
+  const second = settings.effectiveConfig(session.id)
+  assert.equal(second.specialistsFirst, false)
+  assert.equal(second.auto.mode, 'local')
+  assert.equal(second.mainEffort, 'high')
+  assert.equal(second.slimAutoReadMaxRequests, 7)
+  assert.equal(second.slimAutoRead, false)
+  assert.equal(second.council.enabled, false)
+  assert.deepEqual(second.externalToolPolicies, first.externalToolPolicies)
+  assert.match(routingPrompt(second), /Delegation strategy: aggressive/)
+  gate.observeUserMessage(session, 'fix the problem')
+  assert.match(gate.check(exec), /user turn has no completed/)
+  assert.throws(() => roleRoutes(second, 'fixer'), /disabled/)
+  assert.equal(roleRoutes(first, 'fixer')[0].model, 'first')
+  assert.equal(first.council.enabled, true)
+  assert.equal(settings.effectiveConfig('manual').mainEffort, 'follow')
+  assert.equal(settings.effectiveConfig('low').mainEffort, 'low')
+  assert.equal(settings.effectiveConfig('off').enabled, false)
+  assert.equal(store.revision(), 2)
+})
+
+test('bad active budgets keep the previous revision; inactive values never replace the active budget', () => {
+  const active = volatile('default')
+  const other = { id: 'bad', slimAutoReadMaxRequests: 9 }
+  const store = createConfigStore(createCtx(), {
+    activeScheme: active.ref, schemes: [{ id: 'default', slimAutoRead: false }, other],
+  }, normalizeSlimConfig)
+  const first = store.current()
+  active.set(other.id)
+  store.invalidate()
+  assert.throws(() => store.current(), /slimAutoReadMaxRequests/)
+  assert.equal(store.revision(), 1)
+  assert.equal(first.slimAutoRead, false)
+  other.slimAutoReadMaxRequests = 8
+  assert.equal(store.current().slimAutoReadMaxRequests, 8)
+  assert.equal(store.revision(), 2)
   store.dispose()
 })
 

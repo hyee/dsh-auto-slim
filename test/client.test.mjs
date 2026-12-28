@@ -3,7 +3,21 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
-import { defaultConfig } from '../lib/normalize-config.js'
+import { defaultConfig as runtimeDefaults } from '../lib/normalize-config.js'
+
+// Legacy settings forms carried the work fields only at the top level.
+function defaultConfig() {
+  const raw = runtimeDefaults()
+  raw.schemes = raw.schemes.map(({ id, name, specialists }) => ({ id, name, specialists }))
+  return raw
+}
+const active = config => config.schemes.find(s => s.id === config.activeScheme)
+function checkSchemeSave(host, revision, expected) {
+  const write = host.writes.at(-1)
+  assert.equal(write.revision, revision)
+  assert.deepEqual(write.ops.map(op => [op.op, ...op.path]), [['set', 'schemes']])
+  for (const [field, value] of Object.entries(expected)) assert.deepEqual(write.ops[0].value[0][field], value)
+}
 
 const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 const specialists = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
@@ -56,6 +70,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
       hooks[index] = { deps, cleanup: callback() }
     },
   }
+  window.confirm ??= () => true
   window.__ModuleLoader__ = { load: entry => modules.push(entry) }
   runInNewContext(script, { window, fetch, AbortController, setTimeout, clearTimeout, ...globals })
   assert.equal(modules.length, 1)
@@ -124,6 +139,12 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
       host.render()
     },
     page: () => face.hooks.page.getSnapshot(),
+    scheme: () => active(host.page().config),
+    tab(key, language = 'en') {
+      host.render(language)
+      nodes.find(n => n.id === `das-tab-${key}`).onClick()
+      return host.render(language)
+    },
     expand(index) { nodes.filter(n => hasClass(n, 'role-toggle') && n['aria-expanded'] === false)[index].onClick() },
     find(type, label, index = 0) {
       const matches = nodes.filter(n => n.tag === type && (label == null || (n['aria-label'] || n.children[0]) === label))
@@ -216,10 +237,10 @@ test('classic module loads without DOM, only saves changed fields with revision 
   assert.equal(host.snapshot.value.specialistsFirst, true)
   host.change('Strategy', 'aggressive')
   await host.click('Save changes')
-  assert.deepEqual(host.writes, [{ ops: [
-    { op: 'set', path: ['specialistsFirst'], value: false },
-    { op: 'set', path: ['delegationStrategy'], value: 'aggressive' },
-  ], revision: 0 }])
+  assert.equal(host.writes.length, 1)
+  checkSchemeSave(host, 0, { specialistsFirst: false, delegationStrategy: 'aggressive' })
+  assert.equal(host.snapshot.value.specialistsFirst, true)
+  assert.equal(host.snapshot.value.delegationStrategy, 'balanced')
   assert.equal(host.page().notice, 'saved')
   assert.equal(host.page().dirty, false)
   assert.equal(host.calls, 0)
@@ -236,7 +257,162 @@ test('model catalog resolves both the 0.3 dot key and the 0.4 colon namespace ke
   }
 })
 
-test('model check lives in Advanced tools and tests unsaved settings', async t => {
+test('sparse presets migrate once from raw user data and switch independently of global switches', async t => {
+  const shared = { docs: 'read-only' }
+  const schemes = [{ id: 'A', future: { untouched: true }, specialists: { oracle: { enabled: false, model: { provider: 'gone', model: 'old' } } } },
+    { id: 'B', auto: { mode: 'local' }, slimAutoRead: false, council: { useMain: true, synthesizer: 'opaque' } }]
+  const config = { activeScheme: 'A', slimAutoReadMaxRequests: 7, auto: { mode: 'model', judgeModel: ' MODEL ' },
+    externalToolPolicies: shared, schemes: [{ id: 'A', auto: { mode: 'local' } }, { id: 'B' }] }
+  const host = fixture(t, config)
+  host.push({ user: { schemes }, base: { schemes: [{ id: 'default' }] } })
+  host.render()
+  assert.equal(host.scheme().auto.mode, 'model')
+  assert.equal(host.scheme().slimAutoReadMaxRequests, 7)
+  assert.equal(host.page().issues.length, 0, 'unavailable disabled routes do not block migration')
+  host.change('Active preset', 'B')
+  assert.equal(host.writes.length, 0)
+  assert.equal(host.scheme().auto.mode, 'local')
+  assert.equal(host.scheme().slimAutoReadMaxRequests, 7)
+  assert.equal(host.scheme().slimAutoRead, false)
+  assert.match(readingView(host.render()), /In use: A.*Editing: B/)
+  await host.click('Save changes')
+  assert.equal(host.writes.length, 1)
+  assert.equal(host.writes[0].revision, 0)
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['activeScheme'], ['schemes']])
+  const migrated = host.writes[0].ops[1].value
+  assert.deepEqual(migrated[1].future, schemes[0].future)
+  assert.equal(migrated[1].auto.judgeModel, ' MODEL ')
+  assert.equal(migrated[2].council.synthesizer, 'opaque')
+  const next = fixture(t, { activeScheme: 'B', schemes: migrated, externalToolPolicies: shared })
+  next.render()
+  next.change('Active preset', 'A')
+  await next.click('Save changes')
+  assert.deepEqual(next.writes[0].ops, [{ op: 'set', path: ['activeScheme'], value: 'A' }])
+  assert.equal(next.scheme().auto.mode, 'model')
+  assert.equal(next.scheme().slimAutoReadMaxRequests, 7)
+  next.render()
+  next.click('New')
+  assert.equal(next.scheme().auto.mode, 'local')
+  assert.equal(next.scheme().auto.trigger, 'adaptive')
+  assert.equal(next.scheme().slimAutoRead, true)
+  assert.equal(next.scheme().slimAutoReadMaxRequests, 4)
+  assert.deepEqual(next.snapshot.value.externalToolPolicies, shared)
+})
+
+test('unrecoverable projections and duplicate IDs show an actionable error without any replacement', async t => {
+  for (const [raw, reason] of [[{ __jsExpr: 'presets' }, 'unsafeSchemes'], [[{ id: 'A' }, { id: 'A' }], 'duplicateScheme'],
+    [[{ id: 'B' }], 'unsafeSchemes'], [[{ id: 'A', auto: { trigger: 'unknown' } }], 'invalidPreference']]) {
+    const host = fixture(t, { activeScheme: 'A', schemes: [{ id: 'A' }] })
+    host.push({ user: { schemes: raw } })
+    const view = host.render()
+    assert.equal(host.page().issues[0].reason, reason)
+    assert.match(readingView(view), /configuration|preset IDs/)
+    assert.equal(host.page().writable, false)
+    host.find('button', 'New').onClick()
+    await host.find('button', 'Save changes').onClick()
+    assert.equal(host.page().dirty, false)
+    assert.equal(host.writes.length, 0)
+  }
+})
+
+test('hidden errors select and focus the correct preset, independent fields survive switching and discard', t => {
+  const messages = []
+  const host = fixture(t, { activeScheme: 'A', schemes: [{ id: 'A', slimAutoReadMaxRequests: 7 }, { id: 'B', slimAutoRead: false }] },
+    { window: { confirm(message) { messages.push(message); return messages.length > 1 } } })
+  host.tab('other')
+  host.change('Max requests per call', '11')
+  host.change('Max lines per read request', '222')
+  host.find('input', 'Per turn').onChange()
+  host.tab('general')
+  host.change('Active preset', 'B')
+  host.tab('specialists')
+  host.change('Strategy', 'aggressive')
+  const issue = host.page().issues[0]
+  assert.deepEqual([issue.schemeId, issue.tab, issue.path], ['A', 'other', 'slimAutoReadMaxRequests'])
+  const view = host.render()
+  assert.match(textOf(findNode(view, node => node.id === 'das-tab-other')), /!1/)
+  const bar = findNode(view, node => node.role === 'tablist')
+  const calls = []
+  const field = { matches: () => false, focus() { calls.push('focus') }, scrollIntoView() { calls.push('scroll') } }
+  bar.ref.current = { closest: () => ({ querySelector: id => {
+    calls.push(id)
+    return { querySelector(selector) { calls.push(selector); return field } }
+  } }) }
+  host.click('Show issue in “A” (changes the preset to be saved)')
+  host.render()
+  assert.deepEqual(calls, ['#das-panel-other', '[data-setting="slimAutoReadMaxRequests"]', 'focus', 'scroll'])
+  assert.equal(host.scheme().slimAutoReadMaxRequests, 11)
+  assert.equal(host.scheme().auto.trigger, 'turn')
+  host.click('Enable slim_auto_read')
+  assert.equal(host.scheme().slimAutoReadMaxRequests, 7)
+  assert.equal(host.scheme().slimAutoReadMaxReadLines, 222)
+  host.tab('general')
+  host.change('Active preset', 'B')
+  assert.equal(host.scheme().delegationStrategy, 'aggressive')
+  host.click('Discard')
+  assert.equal(host.page().dirty, true)
+  assert.match(messages[0], /all unsaved changes/)
+  host.click('Discard')
+  assert.equal(host.scheme().id, 'A')
+  assert.equal(host.scheme().slimAutoReadMaxReadLines, 80)
+  assert.equal(host.scheme().auto.trigger, 'adaptive')
+  assert.equal(host.page().dirty, false)
+})
+
+test('duplicate captures unsaved settings including hidden routes; delete and new never recycle IDs', async t => {
+  const host = fixture(t, { enabled: false, activeScheme: 'preset-1', schemes: [{ id: 'preset-1', name: 'Review', auto: { trigger: 'step' },
+    council: { useMain: true, synthesizer: { model: { provider: 'private', model: 'hidden', temperature: 0 } } } }] })
+  const view = host.tab('other')
+  assert.match(readingView(view), /Preference: Per step.*This host: per turn/)
+  assert.equal(host.find('input', 'Per step').disabled, true)
+  host.find('input', 'Adaptive').onChange()
+  host.tab('specialists')
+  host.change('Strategy', 'aggressive')
+  host.tab('general')
+  const before = host.scheme()
+  host.click('Duplicate')
+  const clone = host.scheme()
+  assert.notEqual(clone.id, before.id)
+  assert.notEqual(clone.council.synthesizer.model, before.council.synthesizer.model)
+  assert.equal(clone.council.synthesizer.model.temperature, 0)
+  assert.equal(clone.delegationStrategy, 'aggressive')
+  assert.equal(clone.auto.trigger, 'adaptive')
+  host.render()
+  host.click('Delete')
+  assert.match(readingView(host.render()), /Deleting.*Review.*unsaved changes/)
+  host.click('Confirm deletion')
+  assert.equal(host.scheme().id, 'default')
+  host.render()
+  host.click('New')
+  assert.notEqual(host.scheme().id, clone.id)
+  assert.equal(host.scheme().delegationStrategy, 'balanced')
+  assert.equal(host.page().config.enabled, false)
+  host.render()
+  await host.click('Save changes')
+  assert.equal(host.writes.length, 1)
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['activeScheme'], ['schemes']])
+})
+
+test('model checks ignore responses after discard, revision conflict or connection reset', async t => {
+  for (const reason of ['discard', 'revision', 'reset']) {
+    const host = fixture(t)
+    host.render()
+    host.click('New')
+    host.render()
+    const pending = host.click('Test models')
+    host.render()
+    if (reason === 'discard') host.click('Discard')
+    else if (reason === 'revision') host.push({ revision: 1 })
+    else host.events.get('connection/reset')()
+    assert.equal(host.requests[0].init.signal.aborted, true)
+    host.requests[0].fail({ error: 'busy' })
+    await pending
+    assert.equal(host.page().modelCheck, undefined)
+    assert.equal(host.writes.length, 0)
+  }
+})
+
+test('model check lives in General and tests unsaved settings', async t => {
   const config = defaultConfig()
   config.schemes[0].specialists.explorer.fallbacks = [{ provider: 'p', model: 'b', effort: 'low', temperature: 0 }]
   config.schemes[0].specialists.oracle.enabled = false
@@ -244,11 +420,11 @@ test('model check lives in Advanced tools and tests unsaved settings', async t =
   const host = fixture(t, config)
   const view = host.render()
   const advanced = findNode(view, node => hasClass(node, 'advanced-tools') || hasClass(node, 'advanced-settings'))
-  assert.ok(advanced, 'model testing belongs to the Advanced tools disclosure')
-  assert.ok(findNode(advanced, node => hasClass(node, 'model-check')), 'model check stays available inside Advanced tools')
-  assert.ok(findNode(advanced, node => node.tag === 'button' && textOf(node) === 'Test models'),
-    'the explicit Test models action stays inside Advanced tools')
-  assert.doesNotMatch(readingView(view), /Test models|Cancel test/)
+  assert.equal(findAllNodes(advanced, node => hasClass(node, 'model-check')).length, 0)
+  const general = findNode(view, node => node.id === 'das-panel-general')
+  assert.equal(findAllNodes(view, node => hasClass(node, 'model-check')).length, 1)
+  assert.equal(findAllNodes(general, node => node.tag === 'button' && textOf(node) === 'Test models').length, 1)
+  assert.match(readingView(view), /Test models/)
   assert.equal(host.requests.length, 0)
   host.change('Decision method', 'model')
   const pending = host.click('Test models')
@@ -340,39 +516,45 @@ test('cancelling model checks aborts the request and ignores late results', asyn
   assert.equal(host.page().modelCheck.state, 'cancelled')
 })
 
-test('overview model check shortcut opens Advanced tools without starting a model check', t => {
+test('four linked tabs support roving focus and keep a single request and draft across views', async t => {
   const host = fixture(t)
   const view = host.render()
-  const visible = readingView(view)
-  assert.match(visible, /Model availability check/)
-  assert.match(visible, /Tests the current draft and may incur provider usage\./)
-  assert.doesNotMatch(visible, /Test models|Cancel test/)
-
-  const overview = findNode(view, node => hasClass(node, 'overview-panel'))
-  const shortcuts = findNode(overview, node => node.tag === 'div' && hasClass(node, 'overview-shortcuts'))
-  const shortcut = host.find('button', 'Model availability check')
-  assert.ok(findNode(shortcuts, node => node === shortcut), 'shortcut lives in the overview card')
-  assert.equal(shortcut.type, 'button')
-  assert.equal(shortcut['aria-controls'], 'auto-slim-advanced-tools')
-  assert.equal(shortcut['aria-expanded'], false)
-  assert.match(textOf(shortcuts), /Tests the current draft and may incur provider usage\./)
-
-  const advanced = findNode(view, node => node.tag === 'details' && node.id === 'auto-slim-advanced-tools')
-  assert.equal(advanced.open, false)
-  const modelCheck = findNode(advanced, node => node.id === 'auto-slim-model-check')
-  assert.ok(Object.hasOwn(modelCheck, 'data-auto-slim-model-check'))
-  assert.equal(modelCheck['data-auto-slim-model-check'], '')
-  assert.equal(modelCheck.tabIndex, -1)
+  const items = findAllNodes(view, node => node.role === 'tab')
+  const panels = findAllNodes(view, node => node.role === 'tabpanel')
+  assert.deepEqual(items.map(textOf), ['General', 'Specialists 6/6', 'Council 3/5', 'Other'])
+  assert.deepEqual(items.map(item => item.tabIndex), [0, -1, -1, -1])
+  assert.deepEqual(panels.map(panel => panel.hidden), [false, true, true, true])
+  for (const [index, item] of items.entries()) {
+    assert.equal(item['aria-controls'], panels[index].id)
+    assert.equal(panels[index]['aria-labelledby'], item.id)
+  }
+  assert.equal(findAllNodes(view, node => node.tag === 'footer').length, 1)
+  assert.equal(findAllNodes(view, node => hasClass(node, 'preset-select')).length, 1)
+  assert.equal(findAllNodes(view, node => hasClass(node, 'overview-shortcuts')).length, 0)
+  assert.match(readingView(view), /Tests the current draft and may incur provider usage/)
   assert.equal(host.requests.length, 0)
-
-  host.click('Model availability check')
-  const opened = host.render()
-  assert.equal(findNode(opened, node => node.tag === 'details' && node.id === 'auto-slim-advanced-tools').open, true)
-  assert.equal(host.find('button', 'Model availability check')['aria-expanded'], true)
-  const openedModelCheck = findNode(opened, node => node.id === 'auto-slim-model-check')
-  assert.equal(openedModelCheck['data-auto-slim-model-check'], '')
-  assert.equal(openedModelCheck.tabIndex, -1)
-  assert.equal(host.requests.length, 0, 'revealing the model check never starts a check')
+  host.click('New')
+  host.render()
+  const initial = host.page().config
+  const pending = host.click('Test models')
+  let at = 0
+  const parentElement = { children: items.map((_, i) => ({ focus() { at = i } })) }
+  for (const [key, expected] of [['ArrowLeft', 3], ['ArrowRight', 0], ['End', 3], ['Home', 0], ['ArrowRight', 1]]) {
+    items[at].onKeyDown({ key, preventDefault() {}, currentTarget: { parentElement } })
+    const tree = host.render()
+    assert.equal(at, expected)
+    assert.equal(findAllNodes(tree, node => node.role === 'tab')[at]['aria-selected'], true)
+    assert.match(readingView(tree), /Testing models/)
+    assert.equal(host.page().config, initial)
+    assert.equal(host.requests.length, 1)
+    assert.equal(host.requests[0].init.signal.aborted, false)
+  }
+  host.tab('general')
+  host.change('Active preset', 'default')
+  assert.equal(host.requests[0].init.signal.aborted, true)
+  host.requests[0].fail({ error: 'busy' })
+  await pending
+  assert.equal(host.page().modelCheck, undefined)
   assert.equal(host.writes.length, 0)
 })
 
@@ -380,24 +562,23 @@ test('settings put core controls first and keep diagnostics, policies and role d
   const host = fixture(t)
   const root = host.render('en')
   const visible = readingView(root)
-  const order = ['Slim Delegation', 'Active preset', 'Council', 'Advanced tools'].map(text => visible.indexOf(text))
+  const order = ['Slim Delegation', 'Enable delegation', 'Active preset', 'Model availability check', 'Advanced tools'].map(text => visible.indexOf(text))
   assert.ok(order.every(index => index >= 0))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
   assert.match(visible, /Balanced · Dynamic Auto · Auto: Local rules/)
-  assert.doesNotMatch(visible, /Test models|Paste redacted|Service IDs|Fallbacks and retries|Additional instructions/)
+  assert.doesNotMatch(visible, /Paste redacted|Service IDs|Fallbacks and retries|Additional instructions/)
 
   const advanced = findNode(root, node => hasClass(node, 'advanced-settings'))
-  assert.match(textOf(advanced.children[0]), /Trusted read-only services 0 · Model availability check · Preview legacy settings/)
-  assert.ok(findNode(advanced, node => hasClass(node, 'model-check')))
+  assert.match(textOf(advanced.children[0]), /Trusted read-only services 0 · Preview legacy settings/)
+  assert.ok(!advanced.open)
   assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
     && /Trusted read-only services/.test(textOf(node.children[0]))))
   assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
     && /Preview legacy settings/.test(textOf(node.children[0]))))
 
-  const overview = findNode(root, node => hasClass(node, 'overview-panel'))
-  assert.match(textOf(findNode(overview, node => hasClass(node, 'delegation-controls'))), /Prefer specialists.*Strategy/)
-  assert.ok(findNode(overview, node => hasClass(node, 'effort-settings')))
-  assert.equal(textOf(findNode(overview, node => hasClass(node, 'overview-summary'))),
+  assert.match(readingView(host.tab('specialists')), /Prefer specialists.*Strategy/)
+  assert.match(readingView(host.tab('other')), /Main model effort/)
+  assert.equal(textOf(findNode(root, node => hasClass(node, 'overview-summary'))),
     'Balanced · Dynamic Auto · Auto: Local rules')
   host.change('Main model effort', 'follow')
   assert.equal(textOf(findNode(host.render('en'), node => hasClass(node, 'overview-summary'))),
@@ -412,7 +593,7 @@ test('settings put core controls first and keep diagnostics, policies and role d
     ['Fallbacks and retries · 0/3', 'Additional instructions', 'External tools'])
   assert.match(readingView(role), /Fast reading, code search and long context/)
 
-  const choices = descendants(opened).filter(node => node.tag === 'input' && node.type === 'radio')
+  const choices = descendants(opened).filter(node => node.tag === 'input' && node.name === 'das-council-synthesis')
   assert.deepEqual(choices.map(node => node['aria-label']), ['Independent synthesizer', 'Synthesize with the main model'])
   assert.ok(choices.every(node => node.name === 'das-council-synthesis'))
   assert.equal(choices[1].checked, false)
@@ -481,10 +662,10 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.equal(spill.checked, false)
   assert.match(spill['aria-description'], /truncated.*spillStore.*inline partial/i)
 
-  const overview = findNode(root, node => hasClass(node, 'overview-panel'))
+  const overview = findNode(host.tab('other'), node => node.id === 'das-panel-other')
   const control = host.find('button', name)
   const block = findNode(overview, node => hasClass(node, 'slim-auto-read'))
-  assert.ok(overview.children.includes(block), 'block sits directly in the visible overview, not in a collapsed details')
+  assert.ok(overview.children.includes(block), 'block sits directly on Other, not in a collapsed details')
   assert.ok(descendants(block).includes(control))
   for (const [enLabel] of [...numericLabels, ...checkLabels]) {
     assert.ok(descendants(block).includes(host.find('input', enLabel)))
@@ -518,7 +699,7 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.equal(suspended.disabled, true)
   assert.equal(suspended.onClick, undefined)
   assert.equal(suspended['aria-checked'], false, 'main switch off shows the effective off state')
-  assert.equal(host.page().config.slimAutoRead, true, 'the preferred value stays in the draft')
+  assert.equal(host.scheme().slimAutoRead, true, 'the preferred value stays in the draft')
   for (const input of subcontrols()) {
     assert.equal(input.disabled, true)
     assert.equal(input.onChange, undefined)
@@ -526,9 +707,13 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.deepEqual(subcontrols().map(input => input.type === 'checkbox' ? input.checked : input.value),
     [4, 80, 8192, true, false], 'stored budgets and flags remain visible while master is off')
   await host.click('Save changes')
-  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['enabled'], value: false }], revision: 0 }])
+  assert.equal(host.writes.length, 1)
+  assert.equal(host.writes[0].revision, 0)
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['enabled'], ['schemes']])
+  assert.equal(host.writes[0].ops[0].value, false)
+  assert.equal(host.writes[0].ops[1].value[0].slimAutoRead, true)
   root = host.render('en')
-  assert.equal(host.page().config.slimAutoRead, true)
+  assert.equal(host.scheme().slimAutoRead, true)
   assert.equal(host.snapshot.value.slimAutoRead, undefined)
   host.click('Enable delegation')
   root = host.render('en')
@@ -551,12 +736,12 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.deepEqual(subcontrols().map(input => input.type === 'checkbox' ? input.checked : input.value),
     [4, 80, 8192, true, false], 'stored budgets and flags remain visible while slim_auto_read is off')
   await host.click('Save changes')
-  assert.deepEqual(host.writes[2], { ops: [{ op: 'set', path: ['slimAutoRead'], value: false }], revision: 2 })
+  checkSchemeSave(host, 2, { slimAutoRead: false })
   root = host.render('en')
   host.click('Enable delegation')
   root = host.render('en')
   assert.equal(host.find('button', name)['aria-checked'], false)
-  assert.equal(host.page().config.slimAutoRead, false)
+  assert.equal(host.scheme().slimAutoRead, false)
   host.click('Enable delegation')
   root = host.render('en')
   assert.equal(host.find('button', name)['aria-checked'], false)
@@ -564,55 +749,35 @@ test('slim_auto_read has a visible dedicated block, bilingual controls and prese
   assert.ok(subcontrols().every(input => input.disabled), 'stored slimAutoRead=false still disables subcontrols')
 })
 
-test('slim_auto_read budgets, alignment and spill update the draft and save expected top-level ops', async t => {
+test('slim_auto_read budgets, alignment and spill update only the active preset', async t => {
   const host = fixture(t, configWithSlimRead())
-  host.render('en')
-  const page = () => host.page()
-  assert.deepEqual({
-    maxRequests: page().config.slimAutoReadMaxRequests,
-    maxReadLines: page().config.slimAutoReadMaxReadLines,
-    maxOutputBytes: page().config.slimAutoReadMaxOutputBytes,
-    align: page().config.slimAutoReadAlignReadLimit,
-    spill: page().config.slimAutoReadSpill,
-  }, { maxRequests: 4, maxReadLines: 80, maxOutputBytes: 8192, align: true, spill: false })
-  assert.equal(page().dirty, false)
-
-  host.change('Max requests per call', '6')
-  assert.equal(page().config.slimAutoReadMaxRequests, 6)
-  assert.equal(page().dirty, true)
-  await host.click('Save changes')
-  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxRequests'], value: 6 }], revision: 0 })
-  host.render('en')
-
-  host.change('Max lines per read request', '120')
-  assert.equal(page().config.slimAutoReadMaxReadLines, 120)
-  await host.click('Save changes')
-  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxReadLines'], value: 120 }], revision: 1 })
-  host.render('en')
-
-  host.change('Max output bytes per call', '16384')
-  assert.equal(page().config.slimAutoReadMaxOutputBytes, 16384)
-  await host.click('Save changes')
-  assert.deepEqual(host.writes.at(-1), { ops: [{ op: 'set', path: ['slimAutoReadMaxOutputBytes'], value: 16384 }], revision: 2 })
-  host.render('en')
-
+  host.tab('other')
+  const expected = { ...slimAutoReadDefaults }
+  assert.equal(host.page().dirty, false)
+  for (const [revision, [label, field, value]] of [
+    ['Max requests per call', 'slimAutoReadMaxRequests', 6],
+    ['Max lines per read request', 'slimAutoReadMaxReadLines', 120],
+    ['Max output bytes per call', 'slimAutoReadMaxOutputBytes', 16384],
+  ].entries()) {
+    assert.equal(host.scheme()[field], expected[field])
+    host.change(label, String(value))
+    assert.equal(host.scheme()[field], value)
+    assert.equal(host.page().dirty, true)
+    await host.click('Save changes')
+    expected[field] = value
+    checkSchemeSave(host, revision, expected)
+    host.render()
+  }
   host.find('input', 'Align host readLimit').onChange({ target: { checked: false } })
-  host.render('en')
-  assert.equal(page().config.slimAutoReadAlignReadLimit, false)
+  host.render()
+  assert.equal(host.scheme().slimAutoReadAlignReadLimit, false)
   host.find('input', 'Save complete result to spill').onChange({ target: { checked: true } })
-  host.render('en')
-  assert.equal(page().config.slimAutoReadSpill, true)
+  host.render()
+  assert.equal(host.scheme().slimAutoReadSpill, true)
   await host.click('Save changes')
-  assert.deepEqual(host.writes.at(-1), { ops: [
-    { op: 'set', path: ['slimAutoReadAlignReadLimit'], value: false },
-    { op: 'set', path: ['slimAutoReadSpill'], value: true },
-  ], revision: 3 })
-  host.render('en')
-  assert.equal(host.snapshot.value.slimAutoReadMaxRequests, 6)
-  assert.equal(host.snapshot.value.slimAutoReadMaxReadLines, 120)
-  assert.equal(host.snapshot.value.slimAutoReadMaxOutputBytes, 16384)
-  assert.equal(host.snapshot.value.slimAutoReadAlignReadLimit, false)
-  assert.equal(host.snapshot.value.slimAutoReadSpill, true)
+  checkSchemeSave(host, 3, { ...expected, slimAutoReadAlignReadLimit: false, slimAutoReadSpill: true })
+  host.render()
+  for (const [field, value] of Object.entries(slimAutoReadDefaults)) assert.equal(host.snapshot.value[field], value)
   assert.equal(host.find('input', 'Max requests per call').value, 6)
   assert.equal(host.find('input', 'Max lines per read request').value, 120)
   assert.equal(host.find('input', 'Max output bytes per call').value, 16384)
@@ -662,16 +827,18 @@ test('switching slim_auto_read or the master off restores invalid budget drafts 
     assert.equal(requests.value, 6)
     assert.equal(host.find('input', 'Max lines per read request').value, 120)
     await host.click('Save changes')
-    assert.deepEqual(host.writes, [{ ops: [
-      { op: 'set', path: [field], value: false },
-      { op: 'set', path: ['slimAutoReadMaxReadLines'], value: 120 },
-    ], revision: 0 }])
-    assert.equal(host.snapshot.value.slimAutoReadMaxRequests, 6)
+    assert.equal(host.writes.length, 1)
+    assert.equal(host.writes[0].revision, 0)
+    assert.deepEqual(host.writes[0].ops.map(op => op.path), field === 'enabled' ? [['enabled'], ['schemes']] : [['schemes']])
+    assert.equal(field === 'enabled' ? host.snapshot.value.enabled : host.scheme().slimAutoRead, false)
+    assert.equal(host.scheme().slimAutoReadMaxRequests, 6)
+    assert.equal(host.scheme().slimAutoReadMaxReadLines, 120)
   }
 })
 
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
   const seed = defaultConfig()
+  delete seed.schemes[0].specialists.explorer.prompt
   const freeze = value => {
     if (value && typeof value === 'object') {
       Object.freeze(value)
@@ -707,8 +874,8 @@ test('200 prompt edits share untouched branches and do no whole-draft JSON work'
   assert.deepEqual(counts, { wholeStringify: 0, wholeParse: 0 })
   assert.notEqual(active, original)
   assert.equal(edited.schemes[1], base.schemes[1])
-  assert.equal(edited.auto, base.auto)
-  assert.equal(edited.council, base.council)
+  assert.equal(active.auto, original.auto)
+  assert.equal(active.council, original.council)
   assert.equal(active.specialists.oracle, original.specialists.oracle)
   assert.equal(active.specialists.explorer.fallbacks, original.specialists.explorer.fallbacks)
   assert.equal(original.specialists.explorer.prompt, '', 'projected default remains untouched')
@@ -728,7 +895,7 @@ test('reverting one field preserves other pending edits and fully reverting clea
   host.click('Enable delegation')
   host.render()
   await host.click('Save changes')
-  assert.deepEqual(host.writes, [{ ops: [{ op: 'set', path: ['delegationStrategy'], value: 'aggressive' }], revision: 0 }])
+  checkSchemeSave(host, 0, { delegationStrategy: 'aggressive' })
   host.render()
   host.expand(0)
   host.render()
@@ -774,7 +941,7 @@ test('settings describe delegation choices in both languages without changing co
 
 test('delegation guide follows the chosen strategy and explains which entry points the switches affect', t => {
   const host = fixture(t)
-  const visible = language => readingView(host.render(language))
+  const visible = language => readingView(host.tab('specialists', language))
   const guide = language => textOf(findNode(host.render(language), node => node.tag === 'details' && textOf(node.children[0]) === (language === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
@@ -800,7 +967,7 @@ test('disabled delegation never promises an active specialist dispatcher; previe
   const closed = readingView(closedNode)
   assert.match(closed, /总开关已关闭.*已开始/)
   assert.equal(textOf(findNode(closedNode, node => hasClass(node, 'overview-summary'))), '已停用')
-  assert.match(closed, /高级与工具.*可信只读服务 0.*模型可用性测试.*旧配置导入预览/)
+  assert.match(closed, /模型可用性测试.*高级工具.*可信只读服务 0.*旧配置导入预览/)
   assert.match(textOf(closedNode), /MCP.*旧配置导入预览.*不写入/)
   assert.doesNotMatch(closed, /主会话隐藏原生/)
   host.render()
@@ -809,7 +976,7 @@ test('disabled delegation never promises an active specialist dispatcher; previe
     host.render()
     host.click(`${role[0].toUpperCase()}${role.slice(1)} · ${role}`)
   }
-  const noRole = readingView(host.render())
+  const noRole = readingView(host.tab('specialists'))
   assert.match(noRole, /No specialists.*council/i)
   assert.doesNotMatch(noRole, /hide native delegation/)
   assert.equal(host.writes.length, 0)
@@ -877,7 +1044,7 @@ test('settings explain main effort, judge scope and failure choices; session con
   assert.match(help('Model'), /judge/i)
   assert.match(help('If judging fails'), /local.*default/i)
   const zhAutoView = host.render('zh')
-  assert.match(help('判断方式'), /本地.*最多.*一次/)
+  assert.match(help('判断来源'), /本地.*最多.*一次/)
   assert.match(help('判断超时（毫秒）'), /不.*任务/)
   assert.match(findNode(zhAutoView, node => hasClass(node, 'auto-settings')).children[0]['aria-description'], /只.*强度.*不.*任务模型/)
   host.menu('S')
@@ -890,7 +1057,7 @@ test('settings explain main effort, judge scope and failure choices; session con
 
 test('Auto helps users choose local rules or a judge and separates selection calls from card updates', t => {
   const host = fixture(t)
-  const root = host.render('zh')
+  const root = host.tab('other', 'zh')
   const closed = readingView(root)
   const guide = textOf(findNode(root, node => node.tag === 'details' && textOf(node.children[0]) === '说明与模型选择'))
   assert.match(guide, /手动.*重新.*Auto/)
@@ -911,11 +1078,11 @@ test('Auto helps users choose local rules or a judge and separates selection cal
 })
 
 test('cross-turn task card defaults off, edits only in judge mode and preserves the saved value under local rules', async t => {
-  const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 3200, failure: 'default' }
+  const auto = { trigger: 'adaptive', mode: 'local', judgeModel: 'model', timeoutMs: 3200, failure: 'default' }
   const host = fixture(t, { ...defaultConfig(), auto })
   const card = () => host.find('input', 'Cross-turn task card')
   host.render()
-  assert.equal(host.page().config.auto.taskCard, false)
+  assert.equal(host.scheme().auto.taskCard, false)
   assert.equal(card().type, 'checkbox')
   assert.equal(card().checked, false)
   assert.equal(card().disabled, true)
@@ -927,21 +1094,21 @@ test('cross-turn task card defaults off, edits only in judge mode and preserves 
   card().onChange({ target: { checked: true } })
   host.render()
   await host.click('Save changes')
-  assert.deepEqual(host.writes[0].ops, [{ op: 'set', path: ['auto'], value: { ...auto, mode: 'model', taskCard: true } }])
+  checkSchemeSave(host, 0, { auto: { ...auto, mode: 'model', taskCard: true } })
   host.render()
   host.change('Decision method', 'local')
   assert.equal(card().disabled, true)
   assert.equal(card().checked, true)
   assert.equal(card().onChange, undefined)
   await host.click('Save changes')
-  assert.deepEqual(host.snapshot.value.auto, { ...auto, taskCard: true })
+  assert.deepEqual(active(host.snapshot.value).auto, { ...auto, taskCard: true })
   host.render()
   host.change('Decision method', 'model')
   assert.equal(card().checked, true)
   card().onChange({ target: { checked: false } })
   host.render()
   await host.click('Save changes')
-  assert.deepEqual(host.snapshot.value.auto, { ...auto, mode: 'model', taskCard: false })
+  assert.deepEqual(active(host.snapshot.value).auto, { ...auto, mode: 'model', taskCard: false })
   assert.equal(host.requests.length, 0)
 })
 
@@ -1081,7 +1248,7 @@ test('settings explain every specialist, role-level access, prompts and each fal
   assert.match(host.find('textarea', 'librarian · Additional instructions')['aria-description'], /8000.*permissions/i)
   assert.match(help('External tools'), /services.*list/i)
   host.change('External tools', 'selected')
-  assert.match(help('Service IDs, one per line'), /empty.*disable/i)
+  assert.match(host.find('label', 'Service IDs, one per line', 1).children[1]['aria-description'], /empty.*disable/i)
   host.click('Add fallback · 0/3')
   host.render()
   host.click('Add fallback · 1/3')
@@ -1149,7 +1316,7 @@ test('council explains the request before opening, then separates seating, outco
     ['en', /explicit.*council review/i, /slim_auto_council.*\/council.*not.*command/i, /enabled.*2.*5.*same.*independent.*read-only/i,
       /one.*not.*consensus.*no.*fail/i, /independent synthesizer.*main model/i],
   ]) {
-    const root = host.render(lang)
+    const root = host.tab('council', lang)
     const council = findNode(root, node => hasClass(node, 'council-settings'))
     assert.match(readingView(root), intro)
     assert.ok(!readingView(root).includes('slim_auto_council'), 'implementation details stay in the disclosure')
@@ -1158,7 +1325,7 @@ test('council explains the request before opening, then separates seating, outco
     assert.match(host.find('h3', lang === 'zh' ? '独立合成模型' : 'Independent synthesizer')['aria-description'], outcomes)
     assert.match(textOf(council), synthesis)
   }
-  assert.equal(host.calls, 0)
+  assert.equal(host.calls, 1)
   assert.equal(host.writes.length, 0)
 })
 
@@ -1209,7 +1376,7 @@ test('council clarifies independent permissions, startup failures and which sett
 test('settings describe read-only council seats and explain why independent controls are hidden', t => {
   const host = fixture(t)
   host.render()
-  assert.match(host.find('summary', 'Council')['aria-description'], /explicit.*start/i)
+  assert.match(host.find('h3', 'Council')['aria-description'], /explicit.*start/i)
   assert.match(host.find('button', 'Enable council')['aria-description'], /next meeting/i)
   for (const id of ['alpha', 'beta', 'gamma', 'delta', 'epsilon']) {
     assert.match(host.find('button', `Read-only seat · ${id}`)['aria-description'], /read-only.*2.*5/i)
@@ -1362,7 +1529,7 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.change('Reasoning effort', 'low')
   host.change('External tools', 'selected')
-  host.change('Service IDs, one per line', 'docs\ndocs\n')
+  host.change('Service IDs, one per line', 'docs\ndocs\n', 1)
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
     host.render()
@@ -1484,12 +1651,12 @@ test('legacy judge strings keep their runtime meaning and are not rewritten by u
     } else assert.equal(selected, 'model')
     host.change('Timeout (ms)', '6000')
     await host.click('Save changes')
-    assert.equal(host.snapshot.value.auto.judgeModel, judgeModel)
+    assert.equal(active(host.snapshot.value).auto.judgeModel, judgeModel)
     if (judgeModel.includes('/')) {
       host.render()
       host.change('Temperature', '0')
       await host.click('Save changes')
-      assert.deepEqual(host.snapshot.value.auto.judgeModel, { provider: 'p', model: 'org/a', temperature: 0 })
+      assert.deepEqual(active(host.snapshot.value).auto.judgeModel, { provider: 'p', model: 'org/a', temperature: 0 })
     }
   }
   const invalid = fixture(t, { ...defaultConfig(), auto: { mode: 'model', judgeModel: 'p/' } })
@@ -1509,7 +1676,7 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   assert.equal(main().children.find(o => o.value === 'auto').children[0], 'Model native · auto')
   host.change('Main model effort', 'dynamic')
   host.change('Decision method', 'model')
-  assert.equal(host.page().config.auto.judgeModel, 'model')
+  assert.equal(host.scheme().auto.judgeModel, 'model')
   host.change('Judge model', 'fixed')
   assert.equal(host.page().issues[0].reason, 'incomplete')
   host.change('Provider', 'p')
@@ -1532,23 +1699,23 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   }
   host.change('Timeout (ms)', '60000')
   await host.click('Save changes')
-  assert.equal(host.page().config.mainEffort, 'dynamic')
+  assert.equal(host.scheme().mainEffort, 'dynamic')
   assert.ok(host.writes[0].ops.every(op => op.path[0] !== 'mainEffort'), 'implicit defaults should not create overrides')
-  assert.deepEqual(host.snapshot.value.auto, { mode: 'model', judgeModel: { provider: 'p', model: 'a', temperature: 0 }, timeoutMs: 60000, failure: 'default' })
+  assert.deepEqual(active(host.snapshot.value).auto, { trigger: 'adaptive', mode: 'model', judgeModel: { provider: 'p', model: 'a', temperature: 0 }, timeoutMs: 60000, failure: 'default', taskCard: false })
   host.render()
   host.change('Main model effort', 'auto')
   host.expand(0)
   host.render()
   host.change('Reasoning effort', 'dynamic')
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.mainEffort, 'auto')
+  assert.equal(active(host.snapshot.value).mainEffort, 'auto')
   assert.equal(host.snapshot.value.schemes[0].specialists.explorer.effort, 'dynamic')
 })
 
 test('council accepts 2–5 active seats and checks each selected model and effort', async t => {
   const host = fixture(t)
   host.render()
-  const count = () => Object.values(host.page().config.council.seats).filter(s => s.enabled).length
+  const count = () => Object.values(host.scheme().council.seats).filter(s => s.enabled).length
   assert.equal(count(), 3)
   assert.equal(host.find('input', 'Synthesize with the main model').checked, false)
   host.click('Read-only seat · gamma')
@@ -1574,17 +1741,17 @@ test('council accepts 2–5 active seats and checks each selected model and effo
   assert.equal(host.page().issues[0].reason, 'unsupported')
   host.choose('delta · Reasoning effort', 'dynamic')
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.council.seats.delta.effort, 'dynamic')
-  assert.equal(host.snapshot.value.council.seats.epsilon.enabled, true)
+  assert.equal(active(host.snapshot.value).council.seats.delta.effort, 'dynamic')
+  assert.equal(active(host.snapshot.value).council.seats.epsilon.enabled, true)
 })
 
 test('council admissionWaitMs defaults cleanly, rejects invalid values and saves valid ms', async t => {
   const host = fixture(t)
   const view = host.render()
-  assert.equal(host.page().config.council.admissionWaitMs, 30000)
+  assert.equal(host.scheme().council.admissionWaitMs, 30000)
   const input = host.find('input', 'Seat wait limit (ms)')
-  const [enable, label] = host.group('council-admission-controls')
-  assert.equal(enable, host.find('button', 'Enable council'))
+  const [label] = host.group('council-admission-controls')
+  assert.equal(host.find('button', 'Enable council')['aria-checked'], true)
   assert.equal(textOf(label.children[0]), 'Seat wait limit (ms)')
   assert.equal(label.children[1], input)
   const control = { getAttribute: key => input[key], matches: selector => selector === ':focus-visible' }
@@ -1613,7 +1780,7 @@ test('council admissionWaitMs defaults cleanly, rejects invalid values and saves
   changeWait('45000')
   assert.equal(host.page().issues.length, 0)
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.council.admissionWaitMs, 45000)
+  assert.equal(active(host.snapshot.value).council.admissionWaitMs, 45000)
   host.render('zh')
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /1–2147483647.*30000/)
   host.click('启用议会')
@@ -1643,10 +1810,11 @@ test('background main synthesis preserves unused settings without validating or 
   host.useMain(true)
   assert.throws(() => host.find('fieldset', 'Independent synthesizer'), /missing fieldset/)
   assert.throws(() => host.find('textarea', 'Independent synthesizer · Additional instructions'), /missing textarea/)
-  const [mode, wait] = host.group('council-synthesis-controls')
+  const [mode] = host.group('council-synthesis-controls')
+  const [, wait] = host.group('council-admission-controls')
   assert.equal(mode.tag, 'fieldset')
   assert.equal(findNode(mode, node => node.tag === 'input' && node['aria-label'] === 'Synthesize with the main model').checked, true)
-  assert.equal(wait.className, 'council-wait')
+  assert.equal(wait.tag, 'label')
   assert.equal(wait.children[0].tag, 'span')
   assert.equal(textOf(wait.children[0]), 'Maximum wait (min)')
   assert.equal(wait.children[1], host.find('input', 'Maximum wait (min)'))
@@ -1665,10 +1833,10 @@ test('background main synthesis preserves unused settings without validating or 
   host.click('Read-only seat · delta')
   host.render()
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.council.useMain, true)
-  assert.equal(host.snapshot.value.council.mainEffort, mainEffort)
-  assert.equal(host.snapshot.value.council.maxWaitMinutes, 90)
-  assert.deepEqual(host.snapshot.value.council.synthesizer, synthesizer)
+  assert.equal(active(host.snapshot.value).council.useMain, true)
+  assert.equal(active(host.snapshot.value).council.mainEffort, mainEffort)
+  assert.equal(active(host.snapshot.value).council.maxWaitMinutes, 90)
+  assert.deepEqual(active(host.snapshot.value).council.synthesizer, synthesizer)
   host.render()
   host.useMain(false)
   assert.equal(host.find('select', 'Independent synthesizer · Model').value, 'removed')
@@ -1676,17 +1844,17 @@ test('background main synthesis preserves unused settings without validating or 
   host.choose('Independent synthesizer · Model', 'a')
   changeWait('91')
   await host.click('Save changes')
-  assert.equal(host.snapshot.value.council.useMain, false)
-  assert.equal(host.snapshot.value.council.mainEffort, mainEffort)
-  assert.equal(host.snapshot.value.council.maxWaitMinutes, 91)
-  assert.equal(host.snapshot.value.council.synthesizer.effort, 'high')
-  assert.equal(host.snapshot.value.council.synthesizer.model.model, 'a')
+  assert.equal(active(host.snapshot.value).council.useMain, false)
+  assert.equal(active(host.snapshot.value).council.mainEffort, mainEffort)
+  assert.equal(active(host.snapshot.value).council.maxWaitMinutes, 91)
+  assert.equal(active(host.snapshot.value).council.synthesizer.effort, 'high')
+  assert.equal(active(host.snapshot.value).council.synthesizer.model.model, 'a')
 })
 
 test('inherited models offer real manual levels for each role, seat and synthesizer; fixed routes narrow the list', async t => {
   const host = fixture(t)
   host.render()
-  findNode(host.render(), node => hasClass(node, 'council-settings')).onToggle({ currentTarget: { open: true } })
+  host.tab('council')
   await setImmediate()
   assert.equal(host.calls, 1)
   const choices = id => host.find('select', `${id} · Reasoning effort`).children.map(o => o.value)
@@ -1715,11 +1883,11 @@ test('inherited models offer real manual levels for each role, seat and synthesi
     assert.equal(a.effort, 'high')
     assert.equal(a.prompt, `${id}\nReview the evidence.`)
   }
-  for (const [id, seat] of Object.entries(saved.council.seats)) {
+  for (const [id, seat] of Object.entries(active(saved).council.seats)) {
     assert.equal(seat.effort, 'low')
     assert.equal(seat.prompt, `Guidance: ${id}`)
   }
-  assert.equal(saved.council.synthesizer.prompt, 'Guidance: Independent synthesizer')
+  assert.equal(active(saved).council.synthesizer.prompt, 'Guidance: Independent synthesizer')
   host.render()
   host.choose('librarian · Routing', 'fixed')
   host.choose('librarian · Provider', 'p')
@@ -1774,7 +1942,7 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   host.choose('librarian · Reasoning effort', 'low')
   host.prompt('librarian', 'Cite official manuals.')
   host.change('External tools', 'selected')
-  host.change('Service IDs, one per line', 'docs\narchive')
+  host.change('Service IDs, one per line', 'docs\narchive', 1)
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
     host.render()
@@ -1863,7 +2031,7 @@ test('model menu only changes the addressed session, leaves defaults and unsaved
   await manual
   assert.equal(host.menu(id, true).value, 'high')
   assert.equal(host.page().dirty, true)
-  assert.equal(host.page().config.specialistsFirst, false)
+  assert.equal(host.scheme().specialistsFirst, false)
   assert.equal(host.snapshot.value.specialistsFirst, true)
   assert.equal(host.writes.length, 0)
   assert.equal(host.calls, 0)
@@ -4500,7 +4668,12 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(cssRule(rules, '.das.settings h2')['font-size'], '16px')
   assert.equal(cssRule(rules, '.das.settings h2')['font-weight'], '500')
   assert.equal(cssRule(rules, '.das.settings .judge-fields')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.settings .grid,.das.settings .judge-fields', 'max-width:480px')['grid-template-columns'], 'minmax(0,1fr)')
+  assert.equal(cssRule(rules, '.das.settings .grid')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
+  assert.equal(cssRule(rules, '.das.settings .grid,.das.settings .judge-fields', 'width < 640px')['grid-template-columns'], 'minmax(0,1fr)')
+  assert.equal(cssRule(rules, '.das.settings .preset-select')['max-width'], '12rem')
+  assert.ok(!rules.some(r => r.selector.includes('.preset-select') && cssDeclarations(r.body)['flex-basis'] === '100%'))
+  assert.equal(cssRule(rules, '.das.settings .tab-count', 'width < 640px').display, 'none')
+  assert.equal(cssRule(rules, '.das.settings .trigger-options', 'width < 640px')['flex-direction'], 'column')
   assert.equal(cssRule(rules, '.das.settings .role-toggle').width, '100%')
   assert.equal(cssRule(rules, '.das.settings .model-check-table td[data-label]::before', 'max-width:540px').content, "attr(data-label) ' · '")
   const genericButton = cssRule(rules, '.das.settings :where(button:not(.switch):not(.role-toggle))')

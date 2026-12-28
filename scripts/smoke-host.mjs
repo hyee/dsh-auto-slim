@@ -123,6 +123,7 @@ function childEnvironment(sandbox) {
     DSH_TELEMETRY_DISABLED: '1',
     DSH_SLIM_SMOKE_CHILD: '1',
     DSH_SLIM_SMOKE_RESULT: sandbox.resultPath,
+    DSH_SLIM_SMOKE_RESTART: sandbox.restart ? '1' : '0',
     DSH_SLIM_SMOKE_PROFILE: PROFILE,
     DSH_SLIM_SMOKE_PACKAGE: PACKAGE_NAME,
   }
@@ -195,6 +196,13 @@ async function runParent(options) {
     child = await runHostChild(hostRoot, sandbox)
     if (existsSync(sandbox.resultPath)) {
       result = JSON.parse(readFileSync(sandbox.resultPath, 'utf8'))
+    }
+    if (child.code === 0 && !child.timedOut && result?.pass) {
+      const restart = { ...sandbox, resultPath: join(sandbox.root, 'restart.json'), restart: true }
+      const next = await runHostChild(hostRoot, restart)
+      if (next.stderr) process.stderr.write(next.stderr)
+      result.restart = existsSync(restart.resultPath) ? JSON.parse(readFileSync(restart.resultPath, 'utf8')) : null
+      result.pass = next.code === 0 && !next.timedOut && result.restart?.pass === true
     }
   } catch (error) {
     failure = error
@@ -388,8 +396,13 @@ async function runChild(hostRoot) {
     const booted = await runProfile({ environment, profile, patchFiles: [], args: [] })
     shutdown = booted.shutdown
     const loaded = inspectLoaded(booted.ctx, packageName)
+    const { probeConfig, probePresets } = await import('./probe-config.mjs')
+    if (process.env.DSH_SLIM_SMOKE_RESTART === '1') {
+      writeResult(resultPath, await probePresets(booted.ctx, true))
+      await shutdown.shutdown(0)
+      return
+    }
     const evidenceProbe = await probeEvidence(booted.ctx, scopeTarget)
-    const { probeConfig } = await import('./probe-config.mjs')
     const configProbe = await probeConfig(booted.ctx, hostRequire)
     const { probeSpawn } = await import('./probe-spawn.mjs')
     const spawnProbe = await probeSpawn(booted.ctx, hostRequire)
@@ -425,6 +438,14 @@ async function runChild(hostRoot) {
       pass: loaded.pass && evidenceProbe.pass && configProbe.pass && spawnProbe.pass
         && autoProbe.pass && councilProbe.pass && ptcProbe.pass && collaborationProbe.pass
         && delegationEntryProbe.pass && fileConflictProbe.pass && routeProbe?.pass === true && ledgerProbe.pass,
+    }
+    if (result.pass) {
+      try {
+        result.presets = await probePresets(booted.ctx, false)
+      } catch (error) {
+        result.presets = { pass: false, error: String(error.stack ?? error) }
+        result.pass = false
+      }
     }
   } catch (error) {
     result = failedResult(error)

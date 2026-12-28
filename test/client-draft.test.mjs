@@ -31,13 +31,14 @@ test('draft field batches preserve wire order, untouched legacy assignments and 
   const base = freeze(draftOf(stored))
   assert.deepEqual(operations(base, base, new Set(), stored), [])
   const { value, dirty } = updateDraft(base, base, new Set(), [
-    [['auto', 'timeoutMs'], 5000],
+    [['schemes', 0, 'auto', 'timeoutMs'], 5000],
     [['externalToolPolicies'], [' new ', 'new', '']],
     [['schemes', 0, 'specialists', 'explorer', 'prompt'], 'edited'],
   ])
   assert.deepEqual(operations(base, value, dirty, stored), [
     { op: 'set', path: ['schemes'], value: [{
-      id: 'default', futureKey: ['scheme-extra'],
+      ...base.schemes[0],
+      auto: { trigger: 'adaptive', taskCard: false, mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', extra: { future: true } },
       specialists: {
         ...base.schemes[0].specialists,
         explorer: {
@@ -46,12 +47,11 @@ test('draft field batches preserve wire order, untouched legacy assignments and 
         oracle: stored.schemes[0].specialists.oracle,
       },
     }] },
-    { op: 'set', path: ['externalToolPolicies'], value: { new: 'read-only' } },
-    { op: 'set', path: ['auto'], value: { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', extra: { future: true } } },
+    { op: 'set', path: ['externalToolPolicies'], value: { ignored: 'not-read-only', new: 'read-only' } },
   ])
-  assert.equal(value.council, base.council)
+  assert.equal(value.schemes[0].council, base.schemes[0].council)
   assert.deepEqual(value.schemes[0].specialists.explorer.externalTools, [' docs ', 'docs', ''])
-  assert.equal(value.auto.taskCard, false)
+  assert.equal(value.schemes[0].auto.taskCard, false)
 })
 
 test('fallback edits copy their path and independent reverts collapse to the base branches', () => {
@@ -65,18 +65,18 @@ test('fallback edits copy their path and independent reverts collapse to the bas
   const initial = base.schemes[0].specialists.explorer.fallbacks
   const first = updateDraft(base, base, new Set(), [
     [route, item => ({ ...item, model: 'changed' })],
-    [['council', 'seats', 'alpha', 'prompt'], 'council edit'],
+    [['schemes', 0, 'council', 'seats', 'alpha', 'prompt'], 'council edit'],
   ])
   const modified = first.value.schemes[0].specialists.explorer.fallbacks
   assert.equal(modified[0].model, 'changed')
   assert.notEqual(modified[0], initial[0])
   assert.equal(modified[1], initial[1])
   assert.equal(initial[0].model, 'a')
-  assert.equal(first.value.council.seats.beta, base.council.seats.beta)
+  assert.equal(first.value.schemes[0].council.seats.beta, base.schemes[0].council.seats.beta)
   const restored = updateDraft(base, first.value, first.dirty, [[route, item => ({ ...item, model: 'a' })]])
-  assert.equal(restored.value.schemes, base.schemes)
-  assert.deepEqual([...restored.dirty], ['council'])
-  const clean = updateDraft(base, restored.value, restored.dirty, [[['council', 'seats', 'alpha', 'prompt'], '']])
+  assert.equal(restored.value.schemes[0].specialists, base.schemes[0].specialists)
+  assert.deepEqual([...restored.dirty], ['schemes'])
+  const clean = updateDraft(base, restored.value, restored.dirty, [[['schemes', 0, 'council', 'seats', 'alpha', 'prompt'], '']])
   assert.equal(clean.value, base)
   assert.equal(clean.dirty.size, 0)
 })
@@ -102,9 +102,9 @@ test('save rejects non-JSON values only in emitted fields', () => {
   Object.defineProperty(accessor, 'get', { enumerable: true, get() { assert.fail('accessor must not run') } })
   const arrayWithExtras = Object.assign([1], { extra: true })
   for (const bad of [undefined, NaN, Infinity, 2n, new Date(0), cycle, sparse, accessor, arrayWithExtras]) {
-    const value = { ...base, auto: { ...base.auto, future: bad } }
-    assert.throws(() => operations(base, value, new Set(['auto']), {}), /plain JSON/)
-    assert.deepEqual(operations(base, { ...value, enabled: false }, new Set(['enabled']), {}), [
+    const value = { ...base, schemes: [{ ...base.schemes[0], future: bad }] }
+    assert.throws(() => operations(base, value, new Set(['schemes']), base), /plain JSON/)
+    assert.deepEqual(operations(base, { ...value, enabled: false }, new Set(['enabled']), base), [
       { op: 'set', path: ['enabled'], value: false },
     ])
   }

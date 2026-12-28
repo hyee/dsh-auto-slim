@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { withActiveSettings } from './probe-config.mjs'
 import { createModelCheckHandler, MODEL_CHECK_PATH } from '../lib/model-check.js'
 
 const HOST_VERSION = '0.3.0-rc.4'
@@ -409,15 +410,14 @@ export async function probeAuto(ctx, hostRequire) {
     const setAuto = async (judgeModel) => {
       const before = calls.length
       await entry.update({
-        config: {
-          ...store.current(),
+        config: withActiveSettings(store.current(), {
           auto: {
             mode: 'model',
             judgeModel: { provider: MOCK_PROVIDER, model: judgeModel },
             timeoutMs: 5000,
             failure: 'local',
           },
-        },
+        }),
       })
       expect(calls.length === before, 'Auto config update triggered an LLM call')
       assertNoRemount()
@@ -758,10 +758,9 @@ export async function probeAuto(ctx, hostRequire) {
       const b04ConfigBeforeTune = structuredClone(store.current())
       const b04CallsBeforeTune = calls.length
       await withTimeout(Promise.resolve().then(() => entry.update({
-        config: {
-          ...store.current(),
-          auto: { ...store.current().auto, timeoutMs: 7000 },
-        },
+        config: withActiveSettings(b04ConfigBeforeTune, {
+          auto: { ...b04ConfigBeforeTune.auto, timeoutMs: 7000 },
+        }),
       })), TURN_TIMEOUT_MS, 'B04 Auto timeout update')
       expect(calls.length === b04CallsBeforeTune, 'B04 Auto timeout update triggered an LLM call')
       assertNoRemount()

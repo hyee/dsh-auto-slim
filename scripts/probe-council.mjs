@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { withActiveSettings } from './probe-config.mjs'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'council-probe'
@@ -510,8 +511,7 @@ export async function probeCouncil(ctx, hostRequire) {
       const seats = current.council?.seats ?? {}
       configChanged = true
       await entry.update({
-        config: {
-          ...current,
+        config: withActiveSettings(current, {
           ...(options.mainEffort === undefined ? {} : { mainEffort: options.mainEffort }),
           council: {
             ...(current.council ?? {}),
@@ -527,7 +527,7 @@ export async function probeCouncil(ctx, hostRequire) {
               epsilon: { ...(seats.epsilon ?? {}), enabled: false },
             },
           },
-        },
+        }),
       })
       expect(calls.length === before, 'council config update triggered an LLM call')
       assertNoRemount()

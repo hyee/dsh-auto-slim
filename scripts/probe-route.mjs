@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
+import { withActiveSettings } from './probe-config.mjs'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'probe-local'
@@ -254,7 +255,7 @@ export async function probeRoute(ctx, hostRequire) {
     configGuard.initialMainEffort = initialMainEffort ?? null
     configGuard.forcedMainEffort = 'follow'
     const pluginFiberUid = pluginEntry.fiber?.uid
-    await pluginEntry.update({ config: { ...configStore.current(), mainEffort: 'follow' } })
+    await pluginEntry.update({ config: withActiveSettings(configStore.current(), { mainEffort: 'follow' }) })
     configChanged = true
     check(configStore.current().mainEffort === 'follow',
       `probe-route: expected mainEffort follow, got ${JSON.stringify(configStore.current().mainEffort)}`)
@@ -599,7 +600,7 @@ export async function probeRoute(ctx, hostRequire) {
     }
     if (configChanged && configStore !== undefined) {
       try {
-        await pluginEntry.update({ config: { ...configStore.current(), mainEffort: initialMainEffort } })
+        await pluginEntry.update({ config: withActiveSettings(configStore.current(), { mainEffort: initialMainEffort }) })
         configGuard.restoredMainEffort = configStore.current().mainEffort ?? null
         configGuard.restored = configGuard.restoredMainEffort === initialMainEffort
         check(configGuard.restored,

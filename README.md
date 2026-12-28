@@ -33,7 +33,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
 
 ### 测试配置的模型
 
-在 **设置 → Slim委派 → 高级与工具 → 模型可用性测试** 点击 **测试模型**。它检查当前页面的配置（包括未保存改动），列出主模型、当前方案已启用的专家和已填写的备选模型、启用的议会席位和合成模型各自的结果。继承项用 DSH 默认模型测试，不读取当前会话。
+在 **设置 → Slim委派 → 通用 → 模型可用性测试** 点击 **测试模型**。测试使用当前草稿：主模型、已启用的专家、已填完整的备选（含停用专家的备选）、已启用议会的启用席位，以及独立合成模式下的合成器。继承项用 DSH 默认模型，不读取当前会话。切换标签不打断测试；编辑草稿或切换方案后不沿用旧结果。
 
 结果表有四列：测试项、模型、响应、平均延迟。测试只验证模型响应与延迟，不再显示或探测 Auto Level 选档，也不调用判断模型。平均延迟为同一配置最多两次成功的模型响应耗时，仅平均成功样本；单次成功时显示单次值及样本数。测试可能产生供应商用量，但不发送会话内容、不保存配置，也不计入会话统计；可取消。
 
@@ -43,7 +43,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
 
 | 位置 | 作用 |
 | --- | --- |
-| **设置 → Slim委派 / Slim Delegation** | 全局默认：总开关、专家优先、策略、主强度与 Auto、角色方案、议会；常显的独立 `slim_auto_read` 区块以“启用 slim_auto_read”开关、三项数值输入（每次调用最多请求数、每项读取请求最多行数、单次输出上限字节）和两个复选框（尽力对齐宿主 `readLimit`、保存完整结果到 spill）配置工具。可信只读 MCP、模型检测与旧配置预览收在“高级与工具”。点“保存更改”后下次相关操作生效，不改已发请求或进行中会议；并发修订冲突拒绝覆盖。底部固定栏提供中英双语悬停/聚焦帮助。 |
+| **设置 → Slim委派 / Slim Delegation** | **通用**：总开关、当前方案、模型测试，高级工具保留可信只读 MCP 和旧配置本地预览。**专家**：专家优先、委派策略与六个角色。**议会**：席位、合成方式和等待时间。**其他**：`slim_auto_read` 和 Auto-Level。四页共用底栏，保存时如有版本冲突不会覆盖。 |
 | **模型菜单 → Auto Slim** | 仅当前会话的开关 `enabled` 与思考等级 `mainEffort`，不写全局配置。开启开关即设为动态 Auto；有 `storageDomain` 时持久化，否则仅进程内存。 |
 | **会话历史** | 在宿主会话历史中查看代理间消息、委派工具结果和后台任务结算通知。 |
 | **会话 `Token 用量` / `Tokens` 标签页** | Token 总览与分组、议会下钻、Auto Level 统计、Auto Token 开销。打开/切会话读一次，之后仅手动刷新。 |
@@ -69,9 +69,9 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 | `slim_auto_council` | 召开议会评审。 | 仅在用户明确要求时召开；原生和 PTC 均返回后台任务 ID。 |
 | `slim_auto_feedback` | 普通插件专家在运行中向其父会话反馈。 | `kind` 为 `blocker`、`decision_needed` 或 `evidence`；根会话不暴露此工具，议席不可用。 |
 
-`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），设 `slimAutoRead: false` 或用设置页开关可撤下；设置页专属区块始终可见，总开关关闭时工具偏好显示为关闭/禁用但保留已存偏好，`slimAutoRead` 关闭时三项预算输入、对齐与 spill 复选框禁用且偏好同样保留；结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
+`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），在活动方案中设 `slimAutoRead: false` 或用「其他」页的开关可撤下；总开关关闭时工具偏好显示为关闭/禁用但保留已存偏好，`slimAutoRead` 关闭时三项预算输入、对齐与 spill 复选框禁用且偏好同样保留；结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
 
-`slim_auto_read` 的顶层 volatile 配置默认与范围：`slimAutoReadMaxRequests` 默认 `4`（整数 1–8，每次调用最多请求数）；`slimAutoReadMaxReadLines` 默认 `80`（整数 1–500，单次 `read` 的 `limit` 上限，省略 `limit` 时默认 `min(40, 该值)`）；`slimAutoReadMaxOutputBytes` 默认 `8192`（整数 1024–65536，外层结果的 UTF-8 字节上限，默认预算下部分结果标题仍写 8 KiB）。`slimAutoReadAlignReadLimit` 默认 `true`：尽力从宿主 `read` 工具可见的 `limit` 参数说明解析 `Defaults to <N>`，找到时把主读取与补读上下文收紧到 `min(请求值, 宿主 readLimit)`（只收紧不放宽）；发现失败或缺少该描述时不改写请求、交由宿主校验；关闭时按配置值原样发送；不依据运行时错误文本重试。`slimAutoReadSpill` 默认 `false`：仅当开启、宿主 `spillStore` 可用、会话/调用 ID 有效且内联输出确因输出预算被截断时，经宿主 `spillStore.saveText` 以工具来源 `slim_auto_read` 保存完整可见报告（仅可见原始结果与补读上下文，绝不含隐藏 canonical 尾部），随后在内联文本追加有界定位/取回提示，总字节数仍不超过 `slimAutoReadMaxOutputBytes`；未开启、输出未超预算或服务不可用时不会保存，存储、会话 ID 或调用 ID 缺失或保存失败静默退回普通内联部分结果，绝不使工具失败。不新增 spill 后端。
+`slim_auto_read` 在每套方案中的默认值与范围：`slimAutoReadMaxRequests` 默认 `4`（整数 1–8，每次调用最多请求数）；`slimAutoReadMaxReadLines` 默认 `80`（整数 1–500，单次 `read` 的 `limit` 上限，省略 `limit` 时默认 `min(40, 该值)`）；`slimAutoReadMaxOutputBytes` 默认 `8192`（整数 1024–65536，外层结果的 UTF-8 字节上限，默认预算下部分结果标题仍写 8 KiB）。`slimAutoReadAlignReadLimit` 默认 `true`：尽力从宿主 `read` 工具可见的 `limit` 参数说明解析 `Defaults to <N>`，找到时把主读取与补读上下文收紧到 `min(请求值, 宿主 readLimit)`（只收紧不放宽）；发现失败或缺少该描述时不改写请求、交由宿主校验；关闭时按配置值原样发送；不依据运行时错误文本重试。`slimAutoReadSpill` 默认 `false`：仅当开启、宿主 `spillStore` 可用、会话/调用 ID 有效且内联输出确因输出预算被截断时，经宿主 `spillStore.saveText` 以工具来源 `slim_auto_read` 保存完整可见报告（仅可见原始结果与补读上下文，绝不含隐藏 canonical 尾部），随后在内联文本追加有界定位/取回提示，总字节数仍不超过 `slimAutoReadMaxOutputBytes`；未开启、输出未超预算或服务不可用时不会保存，存储、会话 ID 或调用 ID 缺失或保存失败静默退回普通内联部分结果，绝不使工具失败。不新增 spill 后端。
 
 ## Slim：专家委派指南
 
@@ -112,7 +112,10 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 - **模型**：`inherit`（派发瞬间的主模型）或固定 `{ provider, model }`。
 - **强度独立设置**（模型 `inherit` 时也能改）：`default`（模型默认）、`inherit`（读父会话已解析请求头的有效档位，父当前模型须与请求头一致且子模型支持，否则回子模型默认）、`dynamic`（动态 Auto）、原生 `auto`（仅模型提供时）或目录手动档位。手动档严格复核、不支持即报错不偷降。注意普通角色默认 `default`，议会默认 `inherit`。
 - **备选**：最多 3 条（连主选最多 4 个候选），每条有独立 `effort`，可配在 `inherit` 主模型上；完全相同的供应商/模型/强度去重，同模型不同强度算不同备选，空白项解析时跳过。
-- **方案（Scheme）**：打包六名普通专家设置，可新建/复制/重命名/切换/删除非默认方案；默认方案 `default` 不可删。切换方案只影响之后的新委派，不改议会和运行中任务。
+- **全局方案**：在「通用」新建、复制或切换方案，`default` 不可删除。新建使用出厂值，复制包含当前未保存的修改。切换会保留各方案的草稿；「保存更改」一次提交所有方案及当前选择，「放弃草稿」撤销全部未保存修改。
+- **共享与生效范围**：总开关、可信只读 MCP 清单由所有方案共享。专家与委派策略、议会、读取预算、主模型强度和 Auto 随方案切换；已发请求和进行中的会议不改派，也不会重置会话覆盖或手动接管。
+- **兼容旧配置**：升级前请备份配置。旧专家方案缺少的字段先继承旧顶层值，再用出厂值。仅打开页面不写入；首次保存实际变更时补齐所有方案，之后只写方案内的工作配置。回退插件时同时恢复备份，旧版本不会读取新增的方案字段。
+- **Auto-Level**：判断来源 `auto.mode` 默认为本地规则；判断策略 `auto.trigger` 默认为智能动态（`adaptive`）。当前实际只在每轮入口判断（`turn`），可选择每轮判断以明确保留原节奏。不会逐步判断或额外调用判断模型。
 
 **备选安全条件**：预检失败、证明未启动且释放认领的启动拒绝、只读角色启动后的已核实非取消失败可切换。`fixer`/`designer` 启动后失败还须真实 `start`+`end` 证据且只调用过 `read`/`glob`/`grep`（有写、Shell、MCP 或未知工具即不重派）。取消/`aborted`、状态未核实、台账拒绝/写盘失败、后台模式已确认运行之后都不切换。此外，若已核实的当前子轮由适配器报告 **`AMBIGUOUS_DELIVERY`**（供应商是否已收到请求不确定），**只读和写角色都禁止自动换备选或重放**，返回 `CHILD_ERROR` + `causeCode: 'AMBIGUOUS_DELIVERY'` 与固定核对指引（不回传供应商原始错误，后台结算通知同样只带固定原因与指引）。容量满或失败不转移归属，只有用户明确取消或改派才释放。
 
@@ -146,7 +149,7 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 - **后台评审（原生与 PTC）**：两种入口都返回所属会话的 `jobId`，**不是评审结果**。可继续已授权且不依赖评审的工作，否则等待完成通知；必要时用 `job_output` 取结果，不轮询、不重复开会。等待超时或中途引导（steer）只会结束本次等待，不会取消议会；要取消请用 `job_kill`。销毁所属会话或停止宿主也会取消任务。
 - **整场超时**：「最大等待（分钟）」即 `council.maxWaitMinutes`，默认 **99999 分钟**，可设为 1–99999 的整数，已保存的值不变。它不受外层 `run_code` 或 `job_output` 的等待期限限制；到期只停止议会，不中止主会话或其他工作。
 - **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；**只读工具限于宿主提供的 `read`/`glob`/`grep`/`read_image`/`read_audio`（仅宿主存在时可用 `read_video`）、经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有的只读批量包装器 `slim_auto_read`**（仅接受插件自有定义，含 origin 派生副本）；只读角色禁止其它 skill；无 MCP/Shell/写入/消息/委派/`slim_auto_feedback`。
-- **模型**：独立于普通方案且无 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
+- **模型**：每套方案单独配置议会，席位和独立合成器没有 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
 - **入场与重试**：`admissionWaitMs` 默认 **30,000 ms**（1–2,147,483,647），整场共享一个事件驱动截止；超时只停未入场的等待、不停运行中席位，但未入场即启动失败。每席最多 **2 次尝试（一次重试）**，仅可重试预检失败、证明未启动的拒绝或已核实非取消失败，沿用同一路由；取消、入场失败、未核实或台账拒绝不重试。
 - **严格出结论门槛**：任一席位未启动/未入场、台账拒绝、终态未核实，整场**不合成也不给 `ready_for_main`**（不做部分拼接）。全部选定席实际启动且终态核实（含明确失败）后，须有 **≥1** 份非空有效完成意见：1 份标 `singleOpinion`（非共识），0 份失败；取消整场为 `aborted`。
 

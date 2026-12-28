@@ -695,13 +695,15 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(fields.delegationStrategy.defaultValue, 'balanced')
   assert.deepEqual(fields.delegationStrategy.payload.map(node => node.payload), ['conservative', 'balanced', 'aggressive'])
   assert.equal(fields.activeScheme.defaultValue, 'default')
-  assert.deepEqual(fields.schemes.defaultValue, defaultConfig().schemes)
+  const { id, name, specialists } = defaultConfig().schemes[0]
+  assert.deepEqual(fields.schemes.defaultValue, [{ id, name, specialists }], 'schema must leave inherited work fields absent')
   const defaultSpecialists = fields.schemes.defaultValue[0].specialists
   assert.equal(Object.hasOwn(defaultSpecialists, 'librarian'), true)
   assert.deepEqual(defaultSpecialists.librarian, {
     enabled: true,
     model: 'inherit',
     effort: 'default',
+    prompt: '',
     fallbacks: [],
     externalTools: 'all',
   })
@@ -712,6 +714,7 @@ test('host entry exports Config, required inject services and the index runtime 
 
   assert.equal(fields.auto.kind, 'object')
   assert.deepEqual(fields.auto.defaultValue, {
+    trigger: 'adaptive',
     mode: 'local',
     judgeModel: 'model',
     timeoutMs: 5000,
@@ -1114,7 +1117,7 @@ test('slim_auto_read defaults on and requires both global enabled and slimAutoRe
   resetStubState()
   const hostEntry = await loadHostEntry()
   for (const [label, config, expected, savedPreference] of [
-    ['default on', {}, 1, undefined],
+    ['default on', {}, 1, true],
     ['explicit off', { enabled: true, slimAutoRead: false }, 0, false],
     ['master off with preference on', { enabled: false, slimAutoRead: true }, 0, true],
   ]) {
@@ -1123,12 +1126,12 @@ test('slim_auto_read defaults on and requires both global enabled and slimAutoRe
     const store = hostEntry.getConfigStore(host.ctx)
     const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
     assert.equal(typeof getSlimAutoReadTool, 'function', label)
-    assert.equal(store.revision(), 0, `${label}: setup leaves the config store lazy`)
+    assert.equal(store.revision(), 1, `${label}: setup reads the effective snapshot`)
     assert.equal(host.activeTools().length, expected, label)
     assert.equal(host.toolRegistrations.length, expected, label)
     for (const tool of host.activeTools()) assert.equal(tool.args[0].name, 'slim_auto_read', label)
     assert.equal(getSlimAutoReadTool(), host.toolRegistrations[0], `${label}: getter returns the exact registered definition`)
-    assert.equal(store.revision(), 0, `${label}: registration does not commit the config store`)
+    assert.equal(store.revision(), 1, `${label}: registration reuses that snapshot`)
     assert.equal(store.current().slimAutoRead, savedPreference, label)
     await dispose()
     assert.equal(host.activeTools().length, 0, label)
@@ -1174,7 +1177,7 @@ test('slim_auto_read follows the viewing session and its parent without touching
   assert.equal(isEnabled(a), false)
 })
 
-test('slim_auto_read live-toggles from volatile settings without duplicate registration or config commits', async () => {
+test('slim_auto_read commits one snapshot per volatile update without duplicate registrations', async () => {
   resetStubState()
   const hostEntry = await loadHostEntry()
   const host = createEntryContext()
@@ -1189,8 +1192,13 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   const store = hostEntry.getConfigStore(host.ctx)
   const getSlimAutoReadTool = stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool
   assert.equal(typeof getSlimAutoReadTool, 'function')
-  const fire = paths => host.fire('loader/volatile-update', paths)
-  assert.equal(store.revision(), 0, 'initial sync must not commit the config store')
+  let revision = 1
+  const fire = paths => {
+    host.fire('loader/volatile-update', paths)
+    assert.equal(store.revision(), ++revision)
+    assert.deepEqual([enabledReads, slimReads], [revision, revision], 'one read per snapshot')
+  }
+  assert.equal(store.revision(), revision)
   assert.equal(host.activeTools().length, 1)
   assert.equal(host.toolRegistrations.length, 1)
   assert.equal(host.toolRegistrations[0].args[0].name, 'slim_auto_read')
@@ -1198,7 +1206,6 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   assert.deepEqual([enabledReads, slimReads], [1, 1])
 
   fire([['delegationStrategy']])
-  assert.deepEqual([enabledReads, slimReads], [1, 1], 'unrelated paths do not read tool settings')
   assert.equal(host.activeTools().length, 1)
 
   slimAutoRead = false
@@ -1206,8 +1213,6 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   assert.equal(host.activeTools().length, 0)
   assert.equal(host.toolDisposals.length, 1)
   assert.equal(getSlimAutoReadTool(), undefined, 'disabling slim_auto_read clears the owned handle')
-  assert.equal(store.revision(), 0)
-  assert.deepEqual([enabledReads, slimReads], [2, 2])
 
   slimAutoRead = true
   fire()
@@ -1216,19 +1221,16 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   assert.notEqual(host.toolRegistrations[1], host.toolRegistrations[0])
   assert.equal(host.toolRegistrations[1].args[0].name, 'slim_auto_read')
   assert.equal(getSlimAutoReadTool(), host.toolRegistrations[1], 'a fresh registration replaces the cleared handle')
-  assert.equal(store.revision(), 0)
 
   enabled = false
   fire([['enabled']])
   assert.equal(host.activeTools().length, 0)
   assert.equal(host.toolDisposals.length, 2)
   assert.equal(getSlimAutoReadTool(), undefined, 'disabling the plugin clears the owned handle')
-  assert.deepEqual([enabledReads, slimReads], [4, 4])
   fire([['slimAutoRead']])
   assert.equal(host.toolRegistrations.length, 2)
   assert.equal(host.toolDisposals.length, 2)
   assert.equal(getSlimAutoReadTool(), undefined)
-  assert.equal(store.revision(), 0)
 
   enabled = true
   fire([['enabled']])
@@ -1243,7 +1245,6 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   assert.equal(host.activeTools().length, 0)
   assert.equal(host.toolDisposals.length, 3)
   assert.equal(getSlimAutoReadTool(), undefined)
-  assert.equal(store.revision(), 0, 'toggles must not commit the config store')
 
   await dispose()
   assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
@@ -1251,12 +1252,53 @@ test('slim_auto_read live-toggles from volatile settings without duplicate regis
   const readsAtDispose = [enabledReads, slimReads]
   enabled = true
   slimAutoRead = true
-  fire()
+  host.fire('loader/volatile-update')
   assert.equal(host.activeTools().length, 0)
   assert.equal(host.toolRegistrations.length, 3)
   assert.equal(getSlimAutoReadTool(), undefined)
-  assert.equal(store.revision(), 0)
+  assert.equal(store.revision(), revision)
   assert.deepEqual([enabledReads, slimReads], readsAtDispose)
+})
+
+test('scheme-only updates change budgets in place and never revive withdrawn handles', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  let active = 'a'
+  const schemes = [{ id: 'a' }, { id: 'b', slimAutoRead: false }]
+  t.after(await hostEntry.apply(host.ctx, {
+    slimAutoReadMaxRequests: 7,
+    activeScheme: { get: () => active }, schemes: { get: () => schemes },
+  }))
+  const original = stubState.calls.createSlimAutoReadTool
+  const update = path => host.fire('loader/volatile-update', [path])
+  assert.equal(original.getOptions().maxRequests, 7)
+  schemes[1].slimAutoReadMaxRequests = 5
+  update(['schemes', 1, 'slimAutoReadMaxRequests'])
+  assert.equal(original.getOptions().maxRequests, 7)
+  schemes[0].slimAutoReadMaxRequests = 3
+  update(['schemes', 0, 'slimAutoReadMaxRequests'])
+  assert.equal(original.getOptions().maxRequests, 3)
+  assert.equal(host.toolRegistrations.length, 1)
+  active = 'b'
+  update(['activeScheme'])
+  assert.equal(host.activeTools().length, 0)
+  assert.equal(original.isEnabled(), false)
+  const store = hostEntry.getConfigStore(host.ctx)
+  const revision = store.revision()
+  active = 'a'
+  schemes[0].slimAutoReadMaxRequests = 9
+  update(['activeScheme'])
+  assert.equal(store.revision(), revision)
+  assert.equal(host.evidence.at(-1).record.type, 'config.invalid')
+  assert.equal(host.activeTools().length, 0)
+  schemes[0].slimAutoReadMaxRequests = 4
+  update(['schemes'])
+  assert.equal(store.revision(), revision + 1)
+  assert.equal(host.activeTools().length, 1)
+  assert.equal(host.toolRegistrations.length, 2)
+  assert.equal(original.isEnabled(), false)
+  assert.equal(stubState.calls.createSlimAutoReadTool.isEnabled(), true)
 })
 
 test('slim_auto_read reads volatile budget settings live through getOptions and resolves the optional spillStore', async () => {
@@ -1465,7 +1507,7 @@ test('host diagnostics publish whitelisted events and report only real config re
   const store = hostEntry.getConfigStore(host.ctx)
   const recordEvent = stubState.calls.createTaskLedger.options.recordEvent
   assert.equal(typeof recordEvent, 'function')
-  assert.deepEqual(host.evidence, [])
+  assert.equal(host.evidence.length, 1, 'startup publishes the first effective snapshot')
 
   assert.equal(store.current().enabled, false)
   assert.equal(store.revision(), 1)
@@ -1624,7 +1666,7 @@ test('a rejected promise returned by ctx.emit is handled, not left as an unhandl
     host.setEvidenceRejects(true)
     recordEvent({ type: 'attempt.terminal', taskId: 'task-reject' })
     await new Promise(resolve => setImmediate(resolve))
-    assert.equal(host.evidence.length, 1)
+    assert.deepEqual(host.evidence.map(e => e.record.type), ['config.committed', 'attempt.terminal'])
     assert.deepEqual(unhandled, [])
   } finally {
     process.off('unhandledRejection', onUnhandled)
@@ -1633,7 +1675,8 @@ test('a rejected promise returned by ctx.emit is handled, not left as an unhandl
 
   recordEvent({ type: 'task.recorded', taskId: 'task-recovered' })
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(host.evidence.length, 2)
+  assert.equal(host.evidence.length, 3)
+  assert.equal(host.evidence.at(-1).record.type, 'task.recorded')
   await dispose()
 })
 

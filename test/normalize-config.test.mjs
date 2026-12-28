@@ -19,17 +19,38 @@ const DEFAULT_ASSIGNMENT = {
   enabled: true,
   model: 'inherit',
   effort: 'default',
+  prompt: '',
   fallbacks: [],
   externalTools: 'all',
+}
+const MEMBER = { model: 'inherit', effort: 'inherit', prompt: '' }
+const DEFAULT_WORK = {
+  specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic',
+  slimAutoRead: true, slimAutoReadMaxRequests: 4, slimAutoReadMaxReadLines: 80,
+  slimAutoReadMaxOutputBytes: 8192, slimAutoReadAlignReadLimit: true, slimAutoReadSpill: false,
+  auto: { trigger: 'adaptive', mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false },
+  council: {
+    enabled: true, useMain: false, mainEffort: 'inherit', admissionWaitMs: 30000, maxWaitMinutes: 99999,
+    seats: {
+      alpha: { enabled: true, ...MEMBER }, beta: { enabled: true, ...MEMBER }, gamma: { enabled: true, ...MEMBER },
+      delta: { enabled: false, ...MEMBER }, epsilon: { enabled: false, ...MEMBER },
+    },
+    synthesizer: MEMBER,
+  },
 }
 
 function oldRoleParityView(config, { fillMissingOldRoles = false } = {}) {
   const view = clone(config)
+  for (const key of Object.keys(DEFAULT_WORK)) {
+    if (key !== 'specialistsFirst' && key !== 'delegationStrategy') delete view[key]
+    for (const scheme of view.schemes) delete scheme[key]
+  }
   for (const scheme of view.schemes) {
     delete scheme.specialists.librarian
     if (fillMissingOldRoles) {
       for (const role of UPSTREAM_ROLE_IDS) {
-        if (!(role in scheme.specialists)) scheme.specialists[role] = clone(DEFAULT_ASSIGNMENT)
+        scheme.specialists[role] ??= clone(DEFAULT_ASSIGNMENT)
+        scheme.specialists[role].prompt ??= ''
       }
     }
   }
@@ -146,43 +167,86 @@ function parityFixtures() {
   ]
 }
 
-test('empty or non-object input yields the upstream schema with documented defaults', () => {
+test('empty or non-object input yields a complete default scheme and its projected work fields', () => {
   assert.deepEqual(AGENT_IDS, ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian'])
-  const expectedSpecialists = {}
-  for (const agent of AGENT_IDS) {
-    expectedSpecialists[agent] = {
-      enabled: true,
-      model: 'inherit',
-      effort: 'default',
-      fallbacks: [],
-      externalTools: 'all',
-    }
-  }
+  const specialists = Object.fromEntries(AGENT_IDS.map(id => [id, DEFAULT_ASSIGNMENT]))
   const expected = {
     enabled: true,
-    specialistsFirst: true,
-    delegationStrategy: 'balanced',
+    ...DEFAULT_WORK,
     activeScheme: 'default',
-    schemes: [{ id: 'default', name: '', specialists: expectedSpecialists }],
+    schemes: [{ id: 'default', name: '', specialists, ...DEFAULT_WORK }],
     externalToolPolicies: {},
   }
   for (const input of [undefined, null, 'garbage', 42, [], [1, 2]]) {
     const config = normalizeConfig(input)
     assert.deepEqual(config, expected, String(input))
-    assert.deepEqual(Object.keys(config).sort(), [
-      'activeScheme',
-      'delegationStrategy',
-      'enabled',
-      'externalToolPolicies',
-      'schemes',
-      'specialistsFirst',
-    ])
     assert.equal(activeSchemeOf(config), config.schemes[0])
   }
   assert.deepEqual(defaultConfig(), expected)
   assert.notEqual(defaultConfig(), defaultConfig())
   assert.deepEqual(defaultConfig().schemes[0].specialists.librarian, DEFAULT_ASSIGNMENT)
   assert.equal(MAX_FALLBACKS, 3)
+})
+
+test('sparse schemes inherit each member but never splice routes or project private extensions', () => {
+  const legacyRoute = { provider: 'before', model: 'old', temperature: 1.5 }
+  const scheme = {
+    id: 'review', enabled: true, activeScheme: 'foreign', schemes: [], externalToolPolicies: { other: 'read-only' },
+    specialists: { oracle: { externalTools: [], fallbacks: [] } },
+    auto: { trigger: 'step', judgeModel: { provider: 'new', model: 'judge', temperature: 0 }, taskCard: false },
+    council: {
+      seats: { alpha: { model: { provider: 'new', model: 'seat' } }, beta: { enabled: false } },
+      synthesizer: { model: { provider: 'new', model: 'synth', temperature: null } },
+    },
+  }
+  const config = normalizeConfig({
+    enabled: false, activeScheme: 'review', schemes: [scheme, { id: 'review', slimAutoRead: false }],
+    externalToolPolicies: { docs: 'read-only' },
+    auto: { mode: 'model', judgeModel: legacyRoute, taskCard: true },
+    council: {
+      maxWaitMinutes: 20, seats: { alpha: { model: legacyRoute, prompt: 'keep' } },
+      synthesizer: { model: legacyRoute, effort: 'high' },
+    },
+  })
+  assert.equal(config.enabled, false)
+  assert.equal(config.activeScheme, 'review')
+  assert.deepEqual(config.externalToolPolicies, { docs: 'read-only' })
+  assert.deepEqual(config.schemes.map(s => s.id), ['default', 'review'])
+  assert.equal(activeSchemeOf(config), scheme)
+  assert.equal(config.slimAutoRead, true)
+  assert.deepEqual(scheme.specialists.oracle.externalTools, [])
+  assert.deepEqual(scheme.specialists.oracle.fallbacks, [])
+  assert.deepEqual(config.auto, { ...DEFAULT_WORK.auto, mode: 'model', trigger: 'step', judgeModel: { provider: 'new', model: 'judge', temperature: 0 } })
+  assert.equal(config.council.maxWaitMinutes, 20)
+  assert.equal(config.council.seats.beta.enabled, false)
+  assert.equal(config.council.seats.alpha.prompt, 'keep')
+  assert.deepEqual(config.council.seats.alpha.model, { provider: 'new', model: 'seat' })
+  assert.equal(config.council.synthesizer.effort, 'high')
+  assert.deepEqual(config.council.synthesizer.model, { provider: 'new', model: 'synth', temperature: null })
+  assert.deepEqual(config.schemes[0].council.seats.alpha.model, legacyRoute)
+  assert.equal(config.schemes[0].auto.taskCard, true)
+})
+
+test('invalid preferences use safe defaults; opaque hidden synthesis and legacy judge strings survive', () => {
+  const config = normalizeConfig({
+    delegationStrategy: 'aggressive', auto: { trigger: 'turn', mode: 'model', judgeModel: 'org/legacy' },
+    council: { useMain: true, synthesizer: 'legacy' },
+    schemes: [{ id: 'default', delegationStrategy: 'unknown', auto: { trigger: 'unknown', mode: 'unknown', failure: 'unknown' } }],
+  })
+  assert.equal(config.delegationStrategy, 'balanced')
+  assert.deepEqual(config.auto, { ...DEFAULT_WORK.auto, judgeModel: 'org/legacy' })
+  assert.equal(config.council.synthesizer, 'legacy')
+})
+
+test('the effective synthesis mode decides whether stale independent settings matter', () => {
+  const stale = { model: { provider: 'new' } }
+  const config = council => normalizeConfig({
+    council, schemes: [{ id: 'default', council: { synthesizer: stale } }],
+  })
+  assert.deepEqual(config({ useMain: true }).council.synthesizer.model, stale.model)
+  assert.deepEqual(config({ enabled: false }).council.synthesizer.model, stale.model)
+  assert.throws(() => config({ useMain: false }), /council\.synthesizer/)
+  assert.throws(() => config({ synthesizer: { model: { provider: 'p', model: 'old' } } }), /council\.synthesizer/)
 })
 
 test('old five roles and remaining values match upstream after dropping librarian', () => {
@@ -411,7 +475,8 @@ test('preserves non-upstream config and unwired upstream fields in place', () =>
   const config = normalizeConfig(raw)
 
   assert.equal(config, raw)
-  assert.equal(config.auto, autoRef)
+  assert.equal(config.auto, scheme.auto)
+  assert.equal(config.auto.judgeModel, autoRef.judgeModel)
   assert.equal(config.token, tokenRef)
   assert.equal(config.schemes.length, 2)
   assert.equal(config.schemes[0].id, 'default')
@@ -424,7 +489,7 @@ test('preserves non-upstream config and unwired upstream fields in place', () =>
   assert.equal(explorer.externalTools, tools)
   assert.equal(specialists.understudy, understudy)
   assert.equal(specialists.face, 'not-an-object')
-  assert.deepEqual(config.auto, { judgeModel: { provider: 'p', model: 'judge' }, timeoutMs: 1500 })
+  assert.deepEqual(config.auto, { ...DEFAULT_WORK.auto, judgeModel: { provider: 'p', model: 'judge' }, timeoutMs: 1500 })
   assert.deepEqual(config.token, { filter: ['explorer'], showCacheHit: true })
   assert.deepEqual(explorer.futureRoleOption, { mode: 'x' })
   assert.deepEqual(explorer.fallbacks[0], { provider: 'p', model: 'm', effort: 'high', note: 'primary backup' })
@@ -505,7 +570,8 @@ test('normalizes in place without JSON cloning, reuses valid nodes, and is idemp
   assert.equal(parseCalls, 0)
   assert.equal(again, config)
   assert.equal(config, raw)
-  assert.equal(config.auto, nodes.auto)
+  assert.equal(config.auto, nodes.scheme.auto)
+  assert.deepEqual(config.auto, { ...DEFAULT_WORK.auto, ...nodes.auto })
   assert.equal(config.schemes, nodes.schemes)
   assert.equal(config.schemes[1], nodes.scheme)
   assert.equal(config.schemes[1].extra, nodes.extra)
@@ -583,12 +649,12 @@ test('council admission wait defaults to 30000 ms without disturbing legacy coun
     },
     token: { keep: true },
   }
-  const council = raw.council
-  const seats = council.seats
+  const legacy = raw.council
   const config = normalizeConfig(raw)
+  const { council } = config
   assert.equal(config, raw)
-  assert.equal(config.council, council)
-  assert.equal(council.seats, seats)
+  assert.equal(council, activeSchemeOf(config).council)
+  assert.equal(council.seats.alpha.model, legacy.seats.alpha.model)
   assert.equal(council.admissionWaitMs, 30000)
   assert.equal(council.enabled, true)
   assert.equal(council.useMain, false)
@@ -607,20 +673,18 @@ test('council admission wait treats missing or nullish values as the 30000 ms de
   for (const value of [undefined, null]) {
     const council = { enabled: true }
     if (value !== undefined) council.admissionWaitMs = value
-    normalizeConfig({ council })
-    assert.equal(council.admissionWaitMs, 30000, String(value))
+    assert.equal(normalizeConfig({ council }).council.admissionWaitMs, 30000, String(value))
   }
 })
 
-test('council admission wait keeps valid explicit values and leaves an absent council absent', () => {
+test('council admission wait keeps valid values and defaults missing councils', () => {
   for (const wait of [1, 30000, 600000, 2147483647]) {
     const council = { enabled: true, admissionWaitMs: wait }
     const config = normalizeConfig({ council })
-    assert.equal(config.council, council)
+    assert.equal(config.council, activeSchemeOf(config).council)
     assert.equal(config.council.admissionWaitMs, wait)
   }
-  const legacy = normalizeConfig({ enabled: true })
-  assert.equal('council' in legacy, false)
+  assert.deepEqual(normalizeConfig({ enabled: true }).council, DEFAULT_WORK.council)
 })
 
 test('invalid explicit council admission wait is rejected before mutating any stored config', () => {

@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { withActiveSettings } from './probe-config.mjs'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'delegation-entry-probe'
@@ -2688,8 +2689,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       await writeFile(join(process.cwd(), fixtureDir, 'present.txt'),
         'delegation-entry workspace status fixture ' + id + '\n')
       const initialConfig = JSON.parse(JSON.stringify(configStore.current()))
-      const aggressiveConfig = JSON.parse(JSON.stringify(initialConfig))
-      aggressiveConfig.delegationStrategy = 'aggressive'
+      const aggressiveConfig = withActiveSettings(initialConfig, { delegationStrategy: 'aggressive' })
       let configChanged = false
       let handle
       const state = {

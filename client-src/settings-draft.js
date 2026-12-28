@@ -4,34 +4,85 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
   const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
   const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 
-  function draftOf(raw) {
-    const schemes = copyJson(list(raw.schemes))
-    if (!schemes.some(s => s.id === 'default')) schemes.unshift({ id: 'default', name: '', specialists: {} })
-    for (const s of schemes) {
-      s.specialists ??= {}
-      for (const role of roles) s.specialists[role] = { ...fresh(), ...s.specialists[role] }
+  const work = {
+    specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic', slimAutoRead: true,
+    slimAutoReadMaxRequests: 4, slimAutoReadMaxReadLines: 80, slimAutoReadMaxOutputBytes: 8192,
+    slimAutoReadAlignReadLimit: true, slimAutoReadSpill: false,
+  }
+  const autoDefaults = { trigger: 'adaptive', mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false }
+  const councilDefaults = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, maxWaitMinutes: councilWaitMinutes, useMain: false, mainEffort: 'inherit' }
+  const seatDefaults = { model: 'inherit', effort: 'inherit', prompt: '' }
+  const record = v => isContainer(v) && !Array.isArray(v)
+  // The host parses value and base; only user preserves original overrides inside the volatile array.
+  const storedSchemes = (raw, host) => Object.hasOwn(host?.user ?? {}, 'schemes') ? host.user.schemes
+    : host?.base?.schemes ?? raw.schemes ?? []
+
+  function completeScheme(source, raw = {}) {
+    const scheme = { ...source, specialists: { ...source.specialists } }
+    for (const [key, fallback] of Object.entries(work)) scheme[key] = source[key] ?? raw[key] ?? fallback
+    if (!strategies.includes(scheme.delegationStrategy)) scheme.delegationStrategy = work.delegationStrategy
+    for (const role of roles) {
+      const a = scheme.specialists[role] = { ...fresh(), ...scheme.specialists[role] }
+      a.fallbacks = list(a.fallbacks).map(route => ({ effort: 'default', ...route }))
     }
-    const auto = { mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false, ...copyJson(raw.auto ?? {}) }
-    const council = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, maxWaitMinutes: councilWaitMinutes, useMain: false, mainEffort: 'inherit', ...copyJson(raw.council ?? {}) }
-    council.seats ??= {}
+    const auto = scheme.auto = { ...autoDefaults, ...raw.auto, ...source.auto }
+    if (!['turn', 'step', 'adaptive'].includes(auto.trigger)) auto.trigger = autoDefaults.trigger
+    if (!['model', 'local'].includes(auto.mode)) auto.mode = autoDefaults.mode
+    if (!['local', 'default'].includes(auto.failure)) auto.failure = autoDefaults.failure
+    const legacy = raw.council, own = source.council
+    const council = scheme.council = { ...councilDefaults, ...legacy, ...own }
+    council.seats = { ...legacy?.seats, ...own?.seats }
     for (const [i, id] of seats.entries()) {
-      council.seats[id] = { enabled: i < 3, model: 'inherit', effort: 'inherit', prompt: '', ...council.seats[id] }
+      council.seats[id] = { enabled: i < 3, ...seatDefaults, ...legacy?.seats?.[id], ...own?.seats?.[id] }
     }
-    council.synthesizer = { model: 'inherit', effort: 'inherit', prompt: '', ...council.synthesizer }
+    if (council.synthesizer === undefined || record(council.synthesizer)) {
+      council.synthesizer = { ...seatDefaults, ...(record(legacy?.synthesizer) && legacy.synthesizer), ...own?.synthesizer }
+    }
+    return copyJson(scheme)
+  }
+
+  function draftOf(raw, host) {
+    const schemes = list(storedSchemes(raw, host)).filter(record).map(s => completeScheme(s, raw))
+    if (!schemes.some(s => s.id === 'default')) schemes.unshift(completeScheme({ id: 'default', name: '' }, raw))
     return {
-      enabled: raw.enabled !== false, specialistsFirst: raw.specialistsFirst !== false,
-      slimAutoRead: raw.slimAutoRead !== false,
-      slimAutoReadMaxRequests: raw.slimAutoReadMaxRequests ?? 4,
-      slimAutoReadMaxReadLines: raw.slimAutoReadMaxReadLines ?? 80,
-      slimAutoReadMaxOutputBytes: raw.slimAutoReadMaxOutputBytes ?? 8192,
-      slimAutoReadAlignReadLimit: raw.slimAutoReadAlignReadLimit !== false,
-      slimAutoReadSpill: raw.slimAutoReadSpill === true,
-      delegationStrategy: strategies.includes(raw.delegationStrategy) ? raw.delegationStrategy : 'balanced',
+      enabled: raw.enabled !== false,
       activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
       externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
-      mainEffort: raw.mainEffort ?? 'dynamic', auto, council,
     }
   }
+
+  function projectionIssue(raw, host) {
+    const schemes = storedSchemes(raw, host)
+    if (!Array.isArray(schemes) || (raw.schemes !== undefined && !Array.isArray(raw.schemes))) return 'unsafeSchemes'
+    const expression = v => isContainer(v) && (Object.hasOwn(v, '__jsExpr') || Object.values(v).some(expression))
+    if (expression(schemes)) return 'unsafeSchemes'
+    const seen = new Set()
+    for (const s of schemes) {
+      if (!record(s) || typeof s.id !== 'string' || !s.id.trim()) return 'unsafeSchemes'
+      if (seen.has(s.id)) return 'duplicateScheme'
+      seen.add(s.id)
+      if (s.name !== undefined && typeof s.name !== 'string') return 'unsafeSchemes'
+      if ([s.auto, s.specialists, s.council, s.council?.seats].some(v => v !== undefined && !record(v))) return 'unsafeSchemes'
+      if (roles.some(id => {
+        const a = s.specialists?.[id]
+        return a !== undefined && (!record(a) || a.fallbacks !== undefined && (!Array.isArray(a.fallbacks) || !a.fallbacks.every(record)) ||
+          a.externalTools !== undefined && a.externalTools !== 'all' && (!Array.isArray(a.externalTools) || a.externalTools.some(v => typeof v !== 'string')))
+      })) return 'unsafeSchemes'
+      if (seats.some(id => s.council?.seats?.[id] !== undefined && !record(s.council.seats[id]))) return 'unsafeSchemes'
+    }
+    if (raw.schemes && (raw.schemes.length !== seen.size || raw.schemes.some(s => !seen.has(s?.id)))) return 'unsafeSchemes'
+    for (const s of [raw, ...schemes]) {
+      if (s.delegationStrategy !== undefined && !strategies.includes(s.delegationStrategy) ||
+        s.auto?.trigger !== undefined && !['turn', 'step', 'adaptive'].includes(s.auto.trigger) ||
+        s.auto?.mode !== undefined && !['model', 'local'].includes(s.auto.mode) ||
+        s.auto?.failure !== undefined && !['local', 'default'].includes(s.auto.failure)) return 'invalidPreference'
+    }
+  }
+
+  const missing = (value, defaults) => Object.keys(defaults).some(key => value?.[key] === undefined)
+  const incomplete = s => missing(s, work) || missing(s.auto, autoDefaults) || missing(s.council, councilDefaults) ||
+    seats.some(id => missing(s.council?.seats?.[id], seatDefaults) || s.council?.seats?.[id]?.enabled === undefined) ||
+    (record(s.council?.synthesizer) ? missing(s.council.synthesizer, seatDefaults) : s.council?.synthesizer === undefined)
 
   function isContainer(value) {
     if (value === null || typeof value !== 'object') return false
@@ -122,22 +173,26 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     })
   }
 
-  function operations(base, draft, dirty, stored) {
+  function operations(base, draft, dirty, stored, host) {
+    if (!dirty.size) return []
+    const issue = projectionIssue(stored, host)
+    if (issue) throw new TypeError(issue)
+    const schemes = storedSchemes(stored, host)
+    const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
     const changes = []
     for (const field of Object.keys(base)) {
-      if (!dirty.has(field)) continue
+      if (!dirty.has(field) && !(field === 'schemes' && migrate)) continue
       let value = draft[field]
-      if (field === 'auto' && stored.auto?.taskCard === undefined && value.taskCard === false) {
-        const { taskCard, ...withoutTaskCard } = value
-        value = withoutTaskCard
+      if (field === 'externalToolPolicies') {
+        const retained = Object.entries(stored.externalToolPolicies ?? {}).filter(([, policy]) => policy !== 'read-only')
+        value = Object.fromEntries([...retained, ...cleanIds(value).map(id => [id, 'read-only'])])
       }
-      if (field === 'externalToolPolicies') value = Object.fromEntries(cleanIds(value).map(id => [id, 'read-only']))
-      if (field === 'schemes') value = schemesForSave(base, value, stored)
+      if (field === 'schemes') value = schemesForSave(base, value, { schemes })
       assertJson(value)
       changes.push({ op: 'set', path: [field], value })
     }
     return changes
   }
 
-  return { fresh, cleanIds, draftOf, updateDraft, operations }
+  return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, operations }
 }

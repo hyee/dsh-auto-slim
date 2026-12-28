@@ -1,4 +1,14 @@
 import assert from 'node:assert/strict'
+import createSettingsDraft from '../client-src/settings-draft.js'
+import { AGENT_IDS, DELEGATION_STRATEGIES, DEFAULT_ADMISSION_WAIT_MS, activeSchemeOf } from '../lib/normalize-config.js'
+
+// Projected top-level fields are read-only compatibility values, not settings to edit.
+export function withActiveSettings(snapshot, changes) {
+  const config = structuredClone(snapshot)
+  Object.assign(activeSchemeOf(config), changes)
+  return config
+}
+
 const HOST_VERSION = '0.3.0-rc.4'
 const ENTRY_ID = 'auto-slim'
 const ACTIVE = 2
@@ -24,6 +34,69 @@ function readSettingsState(ctx, entry) {
 }
 function settingsFacts(state) {
   return { enabled: state.value.enabled, slimAutoRead: state.value.slimAutoRead, tool: state.tool !== undefined }
+}
+
+// Runs last, in the smoke profile only. Read the same redacted form the Web client receives.
+export async function probePresets(ctx, restarted) {
+  const getEntry = () => [...ctx.loader.entries()].find(row => row.options.id === ENTRY_ID)
+  let loadedFiber
+  const { draftOf, updateDraft, operations } = createSettingsDraft({
+    roles: AGENT_IDS, strategies: DELEGATION_STRATEGIES, defaultAdmissionWaitMs: DEFAULT_ADMISSION_WAIT_MS,
+    seats: ['alpha', 'beta', 'gamma', 'delta', 'epsilon'],
+  })
+  const form = () => ctx.settings.describe({ redactSecrets: true }).find(row => row.ns === ENTRY_ID)
+  const set = (key, value) => ({ op: 'set', path: [key], value })
+  const check = id => {
+    const snapshot = form()
+    const draft = draftOf(snapshot.value, snapshot)
+    const entry = getEntry()
+    loadedFiber ??= entry.fiber.uid
+    assert.equal(entry.fiber.uid, loadedFiber, `preset switch to ${id} remounted the plugin`)
+    const config = entry.moduleNamespace.getConfigStore(entry.fiber.ctx).current()
+    assert.equal(config.activeScheme, id)
+    assert.equal(draft.activeScheme, id)
+    for (const schemes of [draft.schemes, config.schemes]) {
+      const a = schemes.find(s => s.id === 'a'), b = schemes.find(s => s.id === 'b')
+      assert.deepEqual([a.auto.mode, a.auto.trigger, a.slimAutoReadMaxRequests, a.slimAutoRead], ['model', 'adaptive', 7, true])
+      assert.deepEqual([b.auto.mode, b.auto.trigger, b.slimAutoReadMaxRequests, b.slimAutoRead], ['local', 'adaptive', 7, false])
+      assert.deepEqual(b.council.seats.alpha.model, { provider: 'second', model: 'new' })
+      assert.equal(b.council.seats.alpha.prompt, 'carry')
+    }
+    assert.equal(config.auto.mode, id === 'a' ? 'model' : 'local')
+    assert.equal(config.slimAutoReadMaxRequests, 7)
+    assert.equal(Boolean(entry.fiber.ctx.tools.get(TOOL_NAME)), id === 'a')
+    return { snapshot, draft }
+  }
+  if (!restarted) {
+    await ctx.settings.mutate(ENTRY_ID, [
+      set('activeScheme', 'a'), set('slimAutoReadMaxRequests', 7), set('auto', { mode: 'model' }),
+      set('council', { seats: { alpha: { model: { provider: 'first', model: 'old', temperature: 0 }, prompt: 'carry' } } }),
+      set('schemes', [
+        { id: 'a', name: 'A', specialists: {}, extension: ['preserve'] },
+        { id: 'b', name: 'B', auto: { mode: 'local' }, slimAutoRead: false,
+          council: { seats: { alpha: { model: { provider: 'second', model: 'new' } } } } },
+      ]),
+    ], form().revision)
+    const { snapshot, draft } = check('a')
+    assert.deepEqual(operations(draft, draft, new Set(), snapshot.value, snapshot), [])
+    const { value, dirty } = updateDraft(draft, draft, new Set(), [[['activeScheme'], 'b']])
+    const ops = operations(draft, value, dirty, snapshot.value, snapshot)
+    assert.deepEqual(ops.map(op => op.path), [['activeScheme'], ['schemes']])
+    await ctx.settings.mutate(ENTRY_ID, ops, snapshot.revision)
+    check('b')
+    await ctx.settings.mutate(ENTRY_ID, ['slimAutoReadMaxRequests', 'auto', 'council'].map(field => ({ op: 'unset', path: [field] })), form().revision)
+  }
+  const { snapshot, draft } = check('b')
+  assert.equal(snapshot.value.slimAutoReadMaxRequests, 4)
+  assert.deepEqual(snapshot.user.schemes.find(s => s.id === 'a').extension, ['preserve'])
+  if (restarted) {
+    const { value, dirty } = updateDraft(draft, draft, new Set(), [[['activeScheme'], 'a']])
+    const ops = operations(draft, value, dirty, snapshot.value, snapshot)
+    assert.deepEqual(ops, [set('activeScheme', 'a')])
+    await ctx.settings.mutate(ENTRY_ID, ops, snapshot.revision)
+    check('a')
+  }
+  return { pass: true, restarted }
 }
 
 export async function probeConfig(ctx, hostRequire) {
@@ -65,25 +138,24 @@ export async function probeConfig(ctx, hostRequire) {
       assert.equal(notices[index]?.revision, revision, `notification ${index} revision mismatch`)
     }
 
-    assert.equal(store.revision(), 0, 'initial revision must be 0 before current()')
+    assert.equal(store.revision(), 1, 'tool registration reads the first snapshot before subscribing')
     const initial = assertSnapshot(store.current(), 'balanced')
     initialStrategy = initial.delegationStrategy
     assert.strictEqual(store.current(), initial)
     assert.strictEqual(store.current(), initial)
-    assertState(1, 1)
-    assertNotification(0, initial, 1)
+    assertState(1, 0)
     report.initial = { delegationStrategy: initial.delegationStrategy, frozen: true, sameObject: true, revision: store.revision(), notifications: notices.length }
 
     changed = true
     await entry.update({ config: { delegationStrategy: 'aggressive' } })
     assertNoRemount()
-    assertState(1, 1)
+    assertState(2, 1)
     const aggressive = assertSnapshot(store.current(), 'aggressive')
     assert.notStrictEqual(aggressive, initial)
     assert.equal(initial.delegationStrategy, 'balanced')
-    assertState(2, 2)
-    assertNotification(1, aggressive, 2)
-    report.aggressive = { delegationStrategy: aggressive.delegationStrategy, remounted: false, lazy: true, revision: store.revision(), notifications: notices.length }
+    assertState(2, 1)
+    assertNotification(0, aggressive, 2)
+    report.aggressive = { delegationStrategy: aggressive.delegationStrategy, remounted: false, lazy: false, revision: store.revision(), notifications: notices.length }
 
     let invalidThrew = null
     try {
@@ -95,19 +167,19 @@ export async function probeConfig(ctx, hostRequire) {
     const afterInvalid = store.current()
     assert.strictEqual(afterInvalid, aggressive, 'invalid update changed the effective snapshot')
     assertSnapshot(afterInvalid, 'aggressive')
-    assertState(2, 2)
+    assertState(2, 1)
     report.invalid = { delegationStrategy: afterInvalid.delegationStrategy, sameObject: true, revision: store.revision(), notifications: notices.length, threw: invalidThrew }
 
     await entry.update({ config: { delegationStrategy: initialStrategy } })
     assertNoRemount()
-    assertState(2, 2)
+    assertState(3, 2)
     const restored = assertSnapshot(store.current(), initialStrategy)
     changed = false
     assert.notStrictEqual(restored, aggressive)
     assert.equal(aggressive.delegationStrategy, 'aggressive')
-    assertState(3, 3)
-    assertNotification(2, restored, 3)
-    report.restore = { delegationStrategy: restored.delegationStrategy, remounted: false, lazy: true, revision: store.revision(), notifications: notices.length }
+    assertState(3, 2)
+    assertNotification(1, restored, 3)
+    report.restore = { delegationStrategy: restored.delegationStrategy, remounted: false, lazy: false, revision: store.revision(), notifications: notices.length }
 
     const settings = ctx.settings
     const tools = entry.fiber.ctx.tools
