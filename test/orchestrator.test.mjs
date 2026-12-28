@@ -3125,7 +3125,9 @@ test('slim_auto_read is visible and authorized for every role on Native and PTC 
 test('all roles keep host-visible media and office tools with role-specific skill and foreign-definition rules', () => {
   const documents = ['document_render', 'document_convert', 'document_recalculate']
   const policyTools = [...new Set([...TRUSTED_READ_TOOLS, ...COUNCIL_READ_TOOLS, ...LIBRARIAN_READ_TOOLS])]
-  const extraTools = ['bash', 'write', 'subagent', 'slim_auto_orchestrator', 'video_read']
+  const fuzzyReadTools = ['read_fixture', 'fixture_read', 'prefixread_page', 'x_reader', 'video_read']
+  const rejectedReadTools = ['reader_tool', 'Read_fixture', 'fixture_Read', 'mcp__docs__read_page', 'terminal_read']
+  const extraTools = ['bash', 'write', 'subagent', 'slim_auto_orchestrator', ...fuzzyReadTools, ...rejectedReadTools]
   const activeHostTools = [...policyTools, ...extraTools].filter(name => !documents.includes(name))
   const hostDefinitions = Object.fromEntries([...policyTools, ...extraTools].map(name => [name, { name }]))
   const ownedSlim = hostDefinitions[SLIM_AUTO_READ_TOOL_NAME]
@@ -3157,8 +3159,9 @@ test('all roles keep host-visible media and office tools with role-specific skil
       h.emit('agent/created', { agent: child.agent })
       const writer = role === 'designer' || role === 'fixer'
       const unknown = role === 'some-future-role'
-      const policy = unknown || writer ? [] : role === 'council' ? COUNCIL_READ_TOOLS
+      const basePolicy = role === 'council' ? COUNCIL_READ_TOOLS
         : role === 'librarian' ? LIBRARIAN_READ_TOOLS : TRUSTED_READ_TOOLS
+      const policy = unknown || writer ? [] : [...basePolicy, ...fuzzyReadTools]
       const feedback = reportRoles.has(role) ? [REPORT_TO_PARENT_TOOL_NAME] : []
       const before = writer
         ? activeHostTools.filter(name => !CHILD_DENY_TOOLS.includes(name))
@@ -3184,15 +3187,33 @@ test('all roles keep host-visible media and office tools with role-specific skil
       assert.deepEqual(sorted(visible(child, extra)), sorted([...after, ...feedback]), `${id}: activated visibility`)
       if (unknown) {
         for (const doc of documents) assert.equal(typeof call(child, doc, {}), 'string', id)
+        for (const name of [...fuzzyReadTools, ...rejectedReadTools]) {
+          assert.equal(typeof call(child, name, {}), 'string', `${id}: unknown keeps denying ${name}`)
+        }
       } else if (writer) {
         for (const doc of documents) assert.equal(call(child, doc, {}), undefined, `${id}: writer ${doc}`)
+        for (const name of [...fuzzyReadTools, ...rejectedReadTools]) {
+          assert.equal(call(child, name, {}), undefined, `${id}: writer keeps ${name}`)
+        }
       } else {
         for (const name of policy) {
           assert.equal(call(child, name, name === 'skill' ? { name: 'office' } : {}), undefined, `${id}: ${name}`)
         }
-        assert.equal(typeof call(child, 'video_read', {}), 'string', `${id}: non-exact video tool`)
-        for (const doc of documents) {
-          assert.equal(typeof call(child, doc, {}, { name: doc }), 'string', `${id}: foreign ${doc}`)
+        for (const name of [...documents, ...fuzzyReadTools]) {
+          assert.equal(typeof call(child, name, {}, { name }), 'string', `${id}: foreign ${name}`)
+        }
+        for (const name of rejectedReadTools) {
+          assert.equal(typeof call(child, name, {}), 'string', `${id}: rejected ${name}`)
+        }
+        if (role === 'council') {
+          const name = 'x_reader'
+          const root = child.state.liveRoot
+          child.state.globalRegistrations.delete(name)
+          assert.equal(root.get(name, child.agent), undefined, `${id}: withdrawn reader hidden`)
+          assert.equal(typeof call(child, name, {}, hostDefinitions[name]), 'string', `${id}: withdrawn reader denied`)
+          child.state.globalRegistrations.set(name, hostDefinitions[name])
+          assert.equal(root.get(name, child.agent), hostDefinitions[name], `${id}: restored reader visible`)
+          assert.equal(call(child, name, {}, hostDefinitions[name]), undefined, `${id}: restored reader allowed`)
         }
       }
     }
