@@ -182,6 +182,489 @@ test('an official origin-projected definition is accepted only when the current 
   assert.equal(fixture.calls[0].toolStep, projectedStep)
   assert.match(fixture.output(result), /No matches found/)
 })
+function nativeRows(path, rows, options) {
+  return ok(readEnvelope(path, rows, options), readValue(path, rows, options))
+}
+
+test('supplement proof rejects rewritten envelopes, absent proof, drift, missing hits and host errors', async () => {
+  const path = 'change.txt'
+  const matches = [{ path, lineNumber: 5, line: 'original hit' }]
+  const rows = [{ number: 4, text: 'neighbor' }, { number: 5, text: 'original hit' }]
+  const options = { offset: 4 }
+  const text = readEnvelope(path, rows, options)
+  for (const [supplement, diagnostic] of [
+    [ok(text.replace('neighbor', 'rewritten'), readValue(path, rows, options)), /not verified/i],
+    [ok(text), /not verified/i],
+    [nativeRows(path, rows, { offset: 3 }), /not verified/i],
+    [nativeRows(path, [...rows, { number: 6, text: 'extra' }, { number: 7, text: 'extra' }], options), /not verified/i],
+    [nativeRows(path, [rows[0], { number: 5, text: 'drift' }], options), /changed/i],
+    [nativeRows(path, [rows[0]], options), /changed/i],
+    [fail('POLICY_DENIED', 'PolicyError', 'denied'), /POLICY_DENIED/],
+    [undefined, /MISSING_RESULT/],
+  ]) {
+    const fixture = createFixture((input, batch) => resultMap(input, [batch ? supplement : ok(grepEnvelope(matches), { matches })]))
+    const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'hit', context_lines: 1 }] }, fixture.exec())
+    const output = fixture.output(result)
+    assert.match(output, /Line 5: original hit/)
+    assert.match(output, diagnostic)
+    assert.doesNotMatch(output, /neighbor|rewritten|drift|extra/)
+    assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
+  }
+})
+
+test('supplement proof compares only a proven public preview prefix and never expands the hit', async () => {
+  const path = 'preview.txt'
+  const matches = [{ path, lineNumber: 1, line: 'visible:HIDDEN' }]
+  for (const [text, complete] of [['visible:OTHER', true], ['wrong:OTHER', false]]) {
+    const fixture = createFixture((input, batch) => resultMap(input, [batch
+      ? nativeRows(path, [{ number: 1, text }, { number: 2, text: 'next row' }])
+      : ok(grepEnvelope(matches, () => 'visible: (line truncated)'), { matches })]))
+    const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'visible', context_lines: 1 }] }, fixture.exec())
+    assert.ok(fixture.output(result).includes('Line 1: visible: (line truncated)'))
+    assert.doesNotMatch(result.text, /HIDDEN|OTHER/)
+    assert.equal(result.text.includes('next row'), complete)
+    assert.equal(result.summary.complete, complete)
+    assert.equal(result.summary.partial, !complete)
+  }
+})
+
+test('centered context honors host readLimit without paging, including file start and EOF', async () => {
+  for (const [hit, totalLines, offset, missing] of [[100, 120, 98, 92], [1, 40, 1, 6], [100, 100, 98, 92], [2, 3, 1, null]]) {
+    const path = 'center.txt'
+    const matches = [{ path, lineNumber: hit, line: 'needle' }]
+    const fixture = createFixture((input, batch) => {
+      if (!batch) return resultMap(input, [ok(grepEnvelope(matches), { matches })])
+      assert.deepEqual(input.calls.map(decodeArgs), [{ file_path: path, offset, limit: 5 }])
+      const rows = Array.from({ length: Math.min(5, totalLines - offset + 1) }, (_, i) => ({
+        number: offset + i, text: offset + i === hit ? 'needle' : `around ${offset + i}`,
+      }))
+      return resultMap(input, [nativeRows(path, rows, { offset, totalLines })])
+    }, { hostTools: { get: () => hostReadDefinition(5) } })
+    const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'needle', context_lines: 8 }] }, fixture.exec())
+    assert.equal(fixture.calls.length, 2)
+    const output = fixture.output(result)
+    assert.ok(output.includes(`Line ${hit}: needle`))
+    assert.ok(output.includes(`around ${hit === 1 ? 5 : offset}`))
+    assert.equal(result.summary.partial, missing !== null)
+    assert.equal(result.summary.complete, missing === null)
+    if (missing !== null) assert.match(output, new RegExp(`partial context.*offset=${missing}\\b`))
+  }
+})
+
+function searchHit(path, lineNumber, line = `source ${lineNumber}`) {
+  return { path, lineNumber, line }
+}
+
+function grepResult(matches) {
+  return ok(grepEnvelope(matches), { matches })
+}
+
+function sourceRead(call, text = number => `source ${number}`) {
+  const { file_path, offset, limit } = decodeArgs(call)
+  const rows = Array.from({ length: limit }, (_, i) => ({ number: offset + i, text: text(offset + i) }))
+  return nativeRows(file_path, rows, { offset, totalLines: 200 })
+}
+
+test('batch reuse shares an exact window once across searches and reports a shared denial', async () => {
+  const path = 'shared.txt'
+  for (const denied of [false, true]) {
+    const fixture = createFixture((input, batch) => {
+      if (!batch) {
+        assert.deepEqual(input.calls.map(decodeArgs), [{ pattern: 'source' }, { pattern: '25' }])
+        return resultMap(input, input.calls.map(() => grepResult([searchHit(path, 25)])))
+      }
+      assert.deepEqual(input.calls.map(decodeArgs), [{ file_path: path, offset: 24, limit: 3 }])
+      return resultMap(input, [denied ? fail('POLICY_DENIED', 'PolicyError', 'blocked') : sourceRead(input.calls[0])])
+    })
+    const requests = ['source', '25'].map(pattern => ({ mode: 'search', pattern, context_lines: 1 }))
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result)
+    assert.equal(fixture.calls.length, 2)
+    assert.match(output, /searches 1, 2/)
+    assert.match(output, /Line 25: source 25/)
+    assert.ok(output.includes('[2/2] search pattern="25"'))
+    assert.equal(output.split('24: source 24').length - 1, denied ? 0 : 1)
+    assert.equal(output.includes('POLICY_DENIED'), denied)
+    assert.deepEqual(result.summary, { requestCount: 2, errorCount: 0, unverifiedCount: 0, partial: denied, complete: !denied })
+  }
+})
+
+test('batch reuse requires a complete visible primary range, exact identity and matching hit', async () => {
+  const path = 'dir/sample.txt'
+  for (const scenario of ['covered', 'eof', 'different', 'drift', 'unverified', 'capped', 'short']) {
+    const request = { mode: 'read', path: scenario === 'different' ? 'other/sample.txt' : path, offset: 3, limit: scenario === 'short' ? 3 : 7 }
+    const fixture = createFixture((input, batch) => {
+      if (batch) return resultMap(input, [sourceRead(input.calls[0])])
+      assert.deepEqual(input.calls.map(call => call.name), ['grep', 'read'])
+      let read = sourceRead(input.calls[1], n => n === 5 && scenario === 'drift' ? 'other' : `source ${n}`)
+      if (scenario === 'unverified') read = ok(read.content[0].text)
+      if (scenario === 'eof' || scenario === 'capped') {
+        const capped = scenario === 'capped'
+        read = nativeRows(path, read.value.lines.slice(0, capped ? 5 : 3), { offset: 3, capped, totalLines: capped ? 50 : 5 })
+      }
+      return resultMap(input, [grepResult([searchHit(path, 5)]), read])
+    })
+    const requests = [{ mode: 'search', pattern: 'source', context_lines: 2 }, request]
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const covered = scenario === 'covered' || scenario === 'eof'
+    assert.equal(fixture.calls.length, covered ? 1 : 2, scenario)
+    assert.ok(fixture.output(result).includes('4: source 4'))
+    if (covered) {
+      assert.equal(result.summary.complete, true)
+      assert.equal(result.text.split('4: source 4').length - 1, 1)
+    }
+  }
+})
+
+test('a neighboring hit from another search has a visible target even when one window is omitted', async () => {
+  const path = 'adjacent.txt'
+  const matches = [searchHit(path, 6, 'six:HIDDEN')]
+  const preview = ok(grepEnvelope(matches, () => 'six: (line truncated)'), { matches })
+  for (const [context, omit] of [[0, false], [1, false], [1, true]]) {
+    const fixture = createFixture((input, batch) => resultMap(input, batch ? input.calls.map(call =>
+      sourceRead(call, n => n === 6 ? 'six:OTHER' : n === 7 && omit ? '长🙂'.repeat(500) : `source ${n}`))
+      : [grepResult([searchHit(path, 5)]), preview]), { getOptions: () => ({ maxOutputBytes: 1400 }) })
+    const requests = [{ mode: 'search', pattern: '5', context_lines: 1 }, { mode: 'search', pattern: 'six', context_lines: context }]
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result, 1400)
+    assert.match(output, /4: source 4\n> Line 5: source 5\n6: \[see search 2\]/)
+    assert.match(output, /\[2\/2\] search[^]*Line 6: six: \(line truncated\)/)
+    assert.equal(output.split('six: (line truncated)').length - 1, 1)
+    assert.doesNotMatch(output, /HIDDEN|OTHER|长/)
+    if (omit) assert.match(output, /offset=7\b/)
+    assert.equal(result.summary.complete, !omit)
+  }
+})
+
+test('a reused primary window cannot expand its neighbor from a zero-context search', async () => {
+  const path = 'neighbor.txt'
+  const matches = [searchHit(path, 6, 'six:HIDDEN')]
+  const fixture = createFixture(input => resultMap(input, [
+    sourceRead(input.calls[0], n => n === 6 ? 'six:OTHER' : `source ${n}`),
+    grepResult([searchHit(path, 5)]), ok(grepEnvelope(matches, () => 'six: (line truncated)'), { matches }),
+  ]))
+  const requests = [{ mode: 'read', path, offset: 4, limit: 3 },
+    { mode: 'search', pattern: '5', context_lines: 1 }, { mode: 'search', pattern: 'six' }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.equal(fixture.calls.length, 1)
+  assert.doesNotMatch(fixture.output(result), /HIDDEN|OTHER/)
+  assert.match(result.text, /> Line 5: source 5\n6: \[see search 3\]/)
+  assert.equal(result.text.split('six: (line truncated)').length - 1, 1)
+})
+
+test('primary reuse keeps different public versions of a hit with their own searches in either order', async () => {
+  const path = 'variants.txt'
+  const matches = [searchHit(path, 5, 'prefix:extended:public')]
+  const short = 'prefix: (line truncated)'
+  const long = 'prefix:extended: (line truncated)'
+  for (const variants of [[short, long, matches[0].line], [matches[0].line, long, short], [short, long]]) {
+    const fixture = createFixture(input => resultMap(input, [
+      sourceRead(input.calls[0], n => n === 5 ? matches[0].line : `source ${n}`),
+      ...variants.map(text => ok(grepEnvelope(matches, () => text), { matches })),
+    ]))
+    const requests = [{ mode: 'read', path, offset: 4, limit: 3 },
+      ...variants.map(() => ({ mode: 'search', pattern: 'prefix', context_lines: 1 }))]
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const [, read, ...searches] = fixture.output(result).split(/\n\n(?=\[\d+\/)/)
+    assert.equal(fixture.calls.length, 1)
+    assert.match(read, /> Line 5: prefix: \(line truncated\)/)
+    for (const [i, text] of variants.entries()) {
+      assert.ok(searches[i].endsWith(text === short ? 'Line 5 [read 1]' : `Line 5: ${text}`))
+    }
+    assert.equal(result.summary.complete, true)
+  }
+})
+
+test('sharing a supplement does not replace a distinct primary grep row with another preview', async () => {
+  const path = 'variants.txt'
+  const matches = [searchHit(path, 5, 'prefix:public')]
+  const preview = ok(grepEnvelope(matches, () => 'prefix: (line truncated)'), { matches })
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0], n => n === 5 ? matches[0].line : `source ${n}`)] : [preview, grepResult(matches)]))
+  const requests = ['prefix', 'public'].map(pattern => ({ mode: 'search', pattern, context_lines: 1 }))
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.equal(fixture.calls[1].calls.length, 1)
+  assert.match(fixture.output(result), /> Line 5: prefix: \(line truncated\) \[search 1\][^]*\[2\/2\] search[^]*Line 5: prefix:public/)
+})
+
+test('an unrelated context request cannot rewrite an independent read for a zero-context preview', async () => {
+  const path = 'independent.txt'
+  const matches = [searchHit(path, 1, 'prefix:HIDDEN')]
+  const read = nativeRows(path, [{ number: 1, text: 'prefix:independent' }])
+  const fixture = createFixture(input => resultMap(input, [read,
+    ok(grepEnvelope(matches, () => 'prefix: (line truncated)'), { matches }), grepResult([])]))
+  const requests = [{ mode: 'read', path }, { mode: 'search', pattern: 'prefix' }, { mode: 'search', pattern: 'missing', context_lines: 1 }]
+  const output = fixture.output(await fixture.tool.execute({ requests }, fixture.exec()))
+  assert.ok(output.includes(read.content[0].text))
+  assert.doesNotMatch(output, /HIDDEN/)
+})
+
+test('supplements reject conflicting file identities but allow canonical absolute paths and Windows spelling', async () => {
+  for (const [path, actual, same] of [
+    ['/a/name.txt', '/b/name.txt', false],
+    ['C:\\a\\name.txt', 'D:/a/name.txt', false],
+    ['C:\\a\\name.txt', 'c:/A/name.txt', true],
+    ['src/name.txt', '/work/src/name.txt', true],
+    ['src/name.txt', '/b/other.txt', false],
+    ['src/name.txt', '/work/other-src/name.txt', false],
+    ['src/name.txt', '/work/SRC/name.txt', false],
+    ['./src/name.txt', '/work/src/name.txt', true],
+    ['src\\Name.txt', 'C:/work/SRC/name.txt', true],
+    ['src/name.txt', 'C:\\work\\other\\name.txt', false],
+  ]) {
+    const read = nativeRows(actual, [{ number: 1, text: 'neighbor' }, { number: 2, text: 'source 2' }])
+    const fixture = createFixture((input, batch) => resultMap(input, [batch ? read : grepResult([searchHit(path, 2)])]))
+    const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'source', context_lines: 1 }] }, fixture.exec())
+    const output = fixture.output(result)
+    assert.equal(output.includes('neighbor'), same, path)
+    assert.match(output, /Line 2: source 2/)
+    if (!same) {
+      assert.ok(!output.includes(actual))
+      assert.match(output, /context omitted.*offset=1\b/)
+    }
+    assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: !same, complete: same })
+  }
+})
+
+test('a different absolute read result cannot satisfy a primary context reuse request', async () => {
+  const path = '/a/name.txt'
+  const fixture = createFixture((input, batch) => resultMap(input, batch ? [sourceRead(input.calls[0])] : [
+    nativeRows('/b/name.txt', [{ number: 1, text: 'other' }, { number: 2, text: 'source 2' }]), grepResult([searchHit(path, 2)]),
+  ]))
+  const requests = [{ mode: 'read', path }, { mode: 'search', pattern: 'source', context_lines: 1 }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.equal(fixture.calls.length, 2)
+  assert.match(fixture.output(result), /1: source 1\n> Line 2: source 2/)
+  assert.doesNotMatch(result.text, /\[read 1\]/)
+})
+
+test('a relative primary with conflicting path segments is displayed but not reused for context', async () => {
+  const path = 'src/name.txt'
+  const read = nativeRows('/b/other.txt', [{ number: 1, text: 'other' }, { number: 2, text: 'source 2' }])
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0])] : [read, grepResult([searchHit(path, 2)])]))
+  const requests = [{ mode: 'read', path }, { mode: 'search', pattern: 'source', context_lines: 1 }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.equal(fixture.calls.length, 2)
+  assert.ok(fixture.output(result).includes(read.content[0].text))
+  assert.match(result.text, /1: source 1\n> Line 2: source 2/)
+  assert.doesNotMatch(result.text, /\[read 1\]/)
+})
+
+test('a changed neighboring search hit invalidates the window rather than producing a stale reference', async () => {
+  const path = 'adjacent.txt'
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0], n => n === 6 ? 'changed neighbor' : `source ${n}`)]
+    : [5, 6].map(n => grepResult([searchHit(path, n)]))))
+  const requests = [{ mode: 'search', pattern: '5', context_lines: 1 }, { mode: 'search', pattern: '6' }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.match(fixture.output(result), /context omitted.*offset=4\b/)
+  assert.match(result.text, /Line 5: source 5[^]*Line 6: source 6/)
+  assert.doesNotMatch(result.text, /see search|changed neighbor|4: source 4/)
+  assert.equal(result.summary.partial, true)
+})
+
+test('disjoint windows split a long merged range without re-reading any line', async () => {
+  for (const numbers of [[10, 20, 30, 40], [10, 20, 30, 32, 33, 34]]) {
+    const hits = numbers.map(n => searchHit('long.txt', n))
+    const fixture = createFixture((input, batch) => resultMap(input, batch ? input.calls.map(call => sourceRead(call)) : [grepResult(hits)]))
+    const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'source', context_lines: 8 }] }, fixture.exec())
+    const ranges = fixture.calls[1].calls.map(decodeArgs)
+    assert.equal(ranges.length, 2)
+    assert.ok(ranges.every(r => r.limit <= 40 && numbers.some(n => n >= r.offset && n < r.offset + r.limit)))
+    const readLines = ranges.flatMap(r => Array.from({ length: r.limit }, (_, i) => r.offset + i))
+    assert.deepEqual(readLines, Array.from({ length: numbers.at(-1) + 7 }, (_, i) => i + 2))
+    const output = fixture.output(result)
+    for (const n of readLines) assert.equal(output.split(`: source ${n}\n`).length - 1 + Number(output.endsWith(`: source ${n}`)), 1)
+    assert.equal(result.summary.complete, true)
+  }
+})
+
+test('rotation gives distinct searches and files a chance before any second file window', async () => {
+  const groups = ['one', 'two'].map(name => [
+    ...[5, 25, 45, 65].map(n => searchHit(`${name}.txt`, n)), searchHit(`${name}-other.txt`, 80),
+  ])
+  const fixture = createFixture((input, batch) => resultMap(input, batch ? input.calls.map(call => sourceRead(call)) : groups.map(grepResult)))
+  const requests = ['one', 'two'].map(pattern => ({ mode: 'search', pattern, context_lines: 1 }))
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  assert.deepEqual(fixture.calls[1].calls.map(call => decodeArgs(call).file_path), ['one.txt', 'two.txt', 'one-other.txt', 'two-other.txt'])
+  const output = fixture.output(result)
+  assert.equal(output.split('omitted 3 planned windows').length - 1, 2)
+  assert.equal(output.split('offset=24').length - 1, 2)
+  assert.equal(output.split('Line 65: source 65').length - 1, 2)
+  assert.equal(result.summary.partial, true)
+})
+
+test('small budget selects the largest safe number of windows, reserving Unicode errors and all hits', async () => {
+  const path = '目录/🌱.txt'
+  const hits = [5, 25, 45, 65].map(n => searchHit(path, n))
+  let maxOutputBytes = 1024
+  const fixture = createFixture(input => resultMap(input, input.calls.map(call => call.name === 'grep' ? grepResult(hits)
+    : fail('POLICY_DENIED', 'PolicyError', '实测🙂'.repeat(200)))), { getOptions: () => ({ maxOutputBytes }) })
+  const requests = [{ mode: 'search', pattern: '源🌱', context_lines: 1 }]
+  for (const [bytes, count, offset] of [[1024, 1, 24], [1400, 2, 44], [1880, 3, 64], [2300, 4, null]]) {
+    maxOutputBytes = bytes
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result, bytes)
+    assert.equal(fixture.calls.at(-1).calls[0].name, 'read')
+    assert.equal(fixture.calls.at(-1).calls.length, count)
+    assert.equal(output.split('POLICY_DENIED').length - 1, count)
+    assert.ok(output.includes(grepEnvelope(hits)))
+    if (offset) assert.ok(output.includes(`offset=${offset}`))
+    assert.ok(!output.includes('\uFFFD'))
+    assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
+  }
+})
+
+test('a 1 KiB budget keeps all primary hits when only the window omission warning overflows', async () => {
+  const requests = [{ mode: 'search', pattern: 'source', context_lines: 1 }]
+  const title = '[1/1] search pattern="source" context_lines=1'
+  const header = 'slim_auto_read partial results (1 KiB UTF-8 cap)'
+  for (const spare of [0, 50]) {
+    const hits = [5, 25, 45, 65].map(n => searchHit('file.txt', n))
+    const size = () => utf8(`${header}\n\n${title}\n${grepEnvelope(hits)}`)
+    hits[0].line += 'x'.repeat(1024 - size() - spare)
+    assert.equal(size(), 1024 - spare)
+    const fixture = createFixture(input => resultMap(input, [grepResult(hits)]), { getOptions: () => ({ maxOutputBytes: 1024 }) })
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    assert.equal(fixture.calls.length, 1)
+    assert.ok(fixture.output(result, 1024).includes(grepEnvelope(hits)))
+    assert.match(result.text, /^slim_auto_read partial/)
+    assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
+  }
+})
+
+test('source order interleaves verified context, original grep hits and omitted windows without duplicating rows', async () => {
+  const hits = [5, 3, 20].map(n => searchHit('a.txt', n))
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0]), fail('DENIED', 'PolicyError', 'blocked')] : [grepResult(hits)]))
+  const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'source', context_lines: 1 }] }, fixture.exec())
+  const output = fixture.output(result)
+  const rows = output.split('\n').filter(row => row.includes(': source '))
+  assert.deepEqual(rows, ['2: source 2', '> Line 3: source 3', '4: source 4', '> Line 5: source 5', '6: source 6', 'Line 20: source 20'])
+  assert.ok(output.includes('DENIED'))
+  assert.equal(result.summary.partial, true)
+})
+
+test('context fallback keeps shared grep previews inline and in spill without dangling references or hidden tails', async () => {
+  const path = '文件/长🙂.txt'
+  const hits = [searchHit(path, 2, 'preview:HIDDEN')]
+  const preview = grepEnvelope(hits, () => 'preview: (line truncated)')
+  const saved = []
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0], n => n === 2 ? 'preview:OTHER' : `row ${n} ${'长🙂'.repeat(500)}`)]
+    : input.calls.map(() => ok(preview, { matches: hits }))), {
+    getOptions: () => ({ maxOutputBytes: 1100, spill: true }),
+    getSpillStore: () => ({ saveText({ content }) {
+      saved.push(content)
+      return { locator: 'spill://s/结果', retrievalHint: '提示🙂'.repeat(100) }
+    } }),
+  })
+  fixture.agent.session = { header: { id: 'test' } }
+  const requests = ['one', 'two'].map(pattern => ({ mode: 'search', pattern, context_lines: 1 }))
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  const output = fixture.output(result, 1100)
+  assert.equal(fixture.calls[1].calls.length, 1)
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].split('row 1 ').length - 1, 1)
+  assert.equal(saved[0].split('Line 2: preview: (line truncated)').length - 1, 1)
+  assert.equal(output.split('Line 2: preview: (line truncated)').length - 1, 2)
+  assert.ok(output.includes('offset=1'))
+  assert.ok(output.includes('spill://s/结果'))
+  assert.doesNotMatch(output, /row 1 |Context "|see request/i)
+  assert.doesNotMatch(output + saved[0], /HIDDEN|OTHER|\uFFFD/)
+  assert.equal(result.summary.complete, false)
+  assert.equal(result.summary.partial, true)
+})
+
+test('context fallback tries later small windows and points at the first missing source row', async () => {
+  const path = '文件🙂.txt'
+  const hits = [10, 35].map(n => searchHit(path, n))
+  const fixture = createFixture((input, batch) => resultMap(input, batch ? input.calls.map(call =>
+    sourceRead(call, n => n === 9 ? '过长'.repeat(600) : `source ${n}`)) : [grepResult(hits)]), {
+    getOptions: () => ({ maxOutputBytes: 1450 }),
+  })
+  const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'source', context_lines: 1 }] }, fixture.exec())
+  const output = fixture.output(result, 1450)
+  assert.match(output, /offset=9\b/)
+  assert.doesNotMatch(output, /过长/)
+  assert.match(output, /Line 10: source 10/)
+  assert.match(output, /34: source 34\n> Line 35: source 35\n36: source 36/)
+  assert.equal(result.summary.partial, true)
+})
+
+test('batch reuse marks the hit inside a covered primary read without expanding the public preview', async () => {
+  const path = 'primary.txt'
+  const hits = [searchHit(path, 5, 'prefix:HIDDEN')]
+  const preview = grepEnvelope(hits, () => 'prefix: (line truncated)')
+  const fixture = createFixture(input => resultMap(input, [
+    sourceRead(input.calls[0], n => n === 5 ? 'prefix:OTHER' : `source ${n}`), ok(preview, { matches: hits }),
+  ]))
+  const requests = [{ mode: 'read', path, offset: 3, limit: 5 }, { mode: 'search', pattern: 'prefix', context_lines: 2 }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  const output = fixture.output(result)
+  assert.equal(fixture.calls.length, 1)
+  assert.doesNotMatch(output, /HIDDEN|OTHER/)
+  assert.equal(output.split('Line 5: prefix: (line truncated)').length - 1, 1)
+  assert.match(output, /4: source 4\n> Line 5: prefix: \(line truncated\)\n6: source 6/)
+  assert.equal(result.summary.complete, true)
+})
+
+test('context fallback preserves covered primary hits when spill space is tight', async () => {
+  const hits = [searchHit('primary.txt', 5), searchHit('large.txt', 8)]
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0], n => n === 8 ? 'source 8' : '长🙂'.repeat(500))]
+    : [sourceRead(input.calls[0], n => n === 5 ? 'source 5' : 'a'.repeat(80)), grepResult(hits)]), {
+    getOptions: () => ({ maxOutputBytes: 1150, spill: true }),
+    getSpillStore: () => ({ saveText: () => ({ locator: 'spill://file', retrievalHint: '提示🙂'.repeat(100) }) }),
+  })
+  fixture.agent.session = { header: { id: 'tight' } }
+  const requests = [{ mode: 'read', path: 'primary.txt', offset: 3, limit: 5 }, { mode: 'search', pattern: 'source', context_lines: 1 }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  const output = fixture.output(result, 1150)
+  assert.deepEqual(fixture.calls[1].calls.map(decodeArgs), [{ file_path: 'large.txt', offset: 7, limit: 3 }])
+  assert.ok(output.includes('4: ' + 'a'.repeat(80)))
+  assert.match(output, /Line 5: source 5/)
+  assert.match(output, /Line 8: source 8/)
+  assert.match(output, /offset=7\b/)
+  assert.match(output, /spill:\/\/file/)
+  assert.equal(result.summary.partial, true)
+})
+
+test('centered context rejects EOF that contradicts a later hit outside the clamped read', async () => {
+  const path = 'shortened.txt'
+  const hits = [searchHit(path, 1), searchHit(path, 7)]
+  const fixture = createFixture((input, batch) => {
+    if (!batch) return resultMap(input, [grepResult(hits)])
+    assert.deepEqual(input.calls.map(decodeArgs), [{ file_path: path, offset: 1, limit: 5 }])
+    return resultMap(input, [nativeRows(path, [{ number: 1, text: 'source 1' }, { number: 2, text: 'new neighbor' }])])
+  }, { hostTools: { get: () => hostReadDefinition(5) } })
+  const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'source', context_lines: 8 }] }, fixture.exec())
+  const output = fixture.output(result)
+  assert.ok(output.includes(grepEnvelope(hits)))
+  assert.doesNotMatch(output, /new neighbor/)
+  assert.match(output, /changed/)
+  assert.equal(result.summary.partial, true)
+  assert.equal(result.summary.complete, false)
+})
+
+test('batch reuse excludes a capped primary read without exposing a preview tail', async () => {
+  const path = 'capped.txt'
+  const hits = [searchHit(path, 1, 'prefix:HIDDEN')]
+  const fixture = createFixture((input, batch) => resultMap(input, batch
+    ? [sourceRead(input.calls[0], n => n === 1 ? 'prefix:OTHER' : 'next line')]
+    : [nativeRows(path, [{ number: 1, text: 'prefix:OTHER' }], { capped: true, totalLines: 10 }),
+      ok(grepEnvelope(hits, () => 'prefix: (line truncated)'), { matches: hits })]))
+  const requests = [{ mode: 'read', path, limit: 5 }, { mode: 'search', pattern: 'prefix', context_lines: 1 }]
+  const result = await fixture.tool.execute({ requests }, fixture.exec())
+  const output = fixture.output(result)
+  assert.equal(fixture.calls.length, 2)
+  assert.doesNotMatch(output, /HIDDEN|OTHER/)
+  assert.match(output, /next line/)
+  assert.match(output, /Output capped/)
+  assert.equal(result.summary.partial, true)
+})
+
 
 test('mixed batch preserves native args, forwards host context, merges context windows, and filters duplicate hits', async () => {
   const matches = [
@@ -240,7 +723,7 @@ test('mixed batch preserves native args, forwards host context, merges context w
         callId: input.calls[0].id,
         result: ok(
           readEnvelope('C:/abs/src/a.js', contextRows, { offset: 1, totalLines: 20 }),
-          { lines: [{ number: 1, text: 'CANONICAL_SECRET_CONTEXT' }] },
+          readValue('C:/abs/src/a.js', contextRows, { offset: 1, totalLines: 20 }),
         ),
       }],
       additionalContexts: [supplementalContext],
@@ -305,9 +788,9 @@ test('context planning merges adjacent/overlapping windows, orders files and win
   }
   const plannedRanges = [
     ['z.txt', 9, 13],
-    ['z.txt', 29, 31],
     ['a.txt', 4, 6],
     ['b.txt', 19, 21],
+    ['c.txt', 6, 8],
   ]
   const fixture = createFixture((input, callIndex) => {
     if (callIndex === 0) {
@@ -323,7 +806,7 @@ test('context planning merges adjacent/overlapping windows, orders files and win
         assert.equal(args.file_path, expected[0])
         assert.equal(args.offset, expected[1])
         assert.equal(args.limit, expected[2] - expected[1] + 1)
-        if (index === 2) {
+        if (args.file_path === 'a.txt') {
           return { callId: call.id, result: fail('POLICY_DENIED', 'PolicyError', 'Error: context blocked by policy') }
         }
         const rows = []
@@ -333,7 +816,7 @@ test('context planning merges adjacent/overlapping windows, orders files and win
         }
         return {
           callId: call.id,
-          result: ok(readEnvelope(`C:/work/${args.file_path}`, rows, { offset: args.offset, totalLines: 100 })),
+          result: nativeRows(`C:/work/${args.file_path}`, rows, { offset: args.offset, totalLines: 100 }),
         }
       }),
       additionalContexts: [],
@@ -354,8 +837,8 @@ test('context planning merges adjacent/overlapping windows, orders files and win
   assert.ok(output.includes('HIT a 5'))
   const labels = [
     'Context "z.txt" lines 9-13',
-    'Context "z.txt" lines 29-31',
     'Context "b.txt" lines 19-21',
+    'Context "c.txt" lines 6-8',
   ]
   let previous = -1
   for (const label of labels) {
@@ -364,7 +847,9 @@ test('context planning merges adjacent/overlapping windows, orders files and win
     previous = position
   }
   assert.equal(output.includes('Context "a.txt"'), false)
-  assert.equal(output.includes('Context "c.txt"'), false)
+  assert.equal(output.includes('Context "z.txt" lines 29-31'), false)
+  assert.ok(output.includes('HIT z 30'))
+  assert.ok(output.includes('offset=29'))
   assert.ok(output.includes('CTX z.txt 11'))
   assert.ok(output.includes('CTX z.txt 10') === false)
   assert.ok(output.includes('CTX z.txt 12') === false)
@@ -458,6 +943,23 @@ test('redacted, unknown, partial, and unverified grep formats never use canonica
     assert.equal(output.split('the visible output could not be verified against host results').length - 1, 1, `${item.name}: one unverified warning`)
     assert.equal(output.split('WARNING:').length - 1, 1, `${item.name}: one combined warning`)
     assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 1, partial: true, complete: false })
+  }
+})
+
+test('native grep recovery keeps the whole locator or gives a real narrower search instead', async () => {
+  const matches = [searchHit('big.txt', 1, 'x'.repeat(4000)), searchHit('big.txt', 2)]
+  for (const [length, fits] of [[70, true], [200, false]]) {
+    const locator = `spill://native/${'目录🙂'.repeat(length)}/end.txt`
+    const hint = `(Full grep result stored at: ${locator}. Read the spill file.)`
+    const text = `Found 1 of 2 matches\n\nbig.txt\nLine 1: ${matches[0].line}\n\n${hint}`
+    const fixture = createFixture(input => resultMap(input, [ok(text, { matches })]), { getOptions: () => ({ maxOutputBytes: 1500 }) })
+    const requests = [{ mode: 'search', pattern: 'x', context_lines: 1 }]
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result, 1500)
+    assert.equal(output.includes(hint), fits)
+    assert.ok(!output.replace(hint, '').includes('spill://native'))
+    assert.match(output, /native grep with a narrower|native grep using a narrower/)
+    assert.equal(fixture.calls.length, 1)
   }
 })
 
@@ -710,7 +1212,7 @@ test('when supplemental reads are allowed, the full primary grep result is reser
   const grepText = grepEnvelope(matches)
   const contextRows = Array.from({ length: 32 }, (_, index) => ({
     number: index + 1,
-    text: `ctx ${index + 1} ${'文'.repeat(280)}`,
+    text: matches[index]?.line ?? `ctx ${index + 1} ${'文'.repeat(280)}`,
   }))
   const fixture = createFixture((input, callIndex) => {
     if (callIndex === 0) return resultMap(input, [ok(grepText, { matches })])
@@ -718,7 +1220,7 @@ test('when supplemental reads are allowed, the full primary grep result is reser
     assert.equal(input.calls.length, 1)
     assert.equal(input.calls[0].name, 'read')
     assert.deepEqual(decodeArgs(input.calls[0]), { file_path: 'g.txt', offset: 1, limit: 32 })
-    return resultMap(input, [ok(readEnvelope('C:/work/g.txt', contextRows, { offset: 1, totalLines: 100 }))])
+    return resultMap(input, [nativeRows('C:/work/g.txt', contextRows, { offset: 1, totalLines: 100 })])
   })
   const result = await fixture.tool.execute({
     requests: [{ mode: 'search', pattern: 'HIT', context_lines: 8 }],
@@ -730,6 +1232,7 @@ test('when supplemental reads are allowed, the full primary grep result is reser
   for (const match of matches) assert.ok(output.includes(`Line ${match.lineNumber}: ${match.line}`))
   assert.ok(output.includes('contextual reads were omitted to stay within the output budget'))
   assert.equal(output.includes('Context "g.txt"'), false)
+  assert.match(output, /offset=25\b/)
   assert.equal(output.includes('ctx 1 '), false)
   assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
 })
@@ -1695,6 +2198,42 @@ test('spill save failures, invalid refs, and missing prerequisites degrade to th
   assert.equal(output.includes('slim_auto_read full result saved'), false)
 })
 
+test('a spill locator must not displace required diagnostic codes in a compact batch', async () => {
+  const code = 'FS_FAILED_' + 'X'.repeat(18)
+  const errors = Array.from({ length: 8 }, () => fail(code, 'FsError', '长'.repeat(500)))
+  const locator = `spill://result/${'x'.repeat(590)}/end.txt`
+  const fixture = createFixture(input => resultMap(input, errors), {
+    getOptions: () => ({ maxRequests: 8, maxOutputBytes: 1024, spill: true }),
+    getSpillStore: () => ({ saveText: () => ({ locator, retrievalHint: 'Read this result.' }) }),
+  })
+  fixture.agent.session = { header: { id: 'errors' } }
+  const requests = errors.map(() => ({ mode: 'read', path: 'long'.repeat(40) }))
+  const output = fixture.output(await fixture.tool.execute({ requests }, fixture.exec()), 1024)
+  assert.equal(output.split(code).length - 1, 8)
+  assert.doesNotMatch(output, /spill:\/\/result/)
+})
+
+test('a long spill locator is exact or absent without losing the first omitted line', async () => {
+  const path = 'large.txt'
+  const rows = [{ number: 1, text: 'first' }, { number: 2, text: '长🙂'.repeat(500) }]
+  const requests = [{ mode: 'read', path }]
+  for (const [length, fits] of [[90, true], [260, false]]) {
+    const locator = `spill://result/${'目录🙂'.repeat(length)}/end.txt`
+    const fixture = createFixture(input => resultMap(input, [nativeRows(path, rows)]), {
+      getOptions: () => ({ maxOutputBytes: 1500, spill: true }),
+      getSpillStore: () => ({ saveText: () => ({ locator, retrievalHint: `Read ${locator} ${'说明'.repeat(100)}` }) }),
+    })
+    fixture.agent.session = { header: { id: 'long' } }
+    const result = await fixture.tool.execute({ requests }, fixture.exec())
+    const output = fixture.output(result, 1500)
+    assert.equal(output.includes(locator), fits)
+    assert.doesNotMatch(output.replaceAll(locator, ''), /spill:\/\/result|\uFFFD/)
+    assert.match(output, /1: first[^]*native read offset=2\b/)
+    assert.equal(output.includes('full result saved'), fits)
+    assert.equal(result.summary.partial, true)
+  }
+})
+
 test('spill locator notice stays intact and output remains within non-KiB budgets at Unicode boundaries', async () => {
   const rows = Array.from({ length: 40 }, (_, index) => ({
     number: index + 1,
@@ -1726,6 +2265,9 @@ test('spill locator notice stays intact and output remains within non-KiB budget
   assert.match(output, /^slim_auto_read partial results \(1500-byte UTF-8 cap\)/)
   assert.ok(output.includes(locator), 'locator notice stays intact inside the bounded hint')
   assert.ok(output.includes('说明'), 'retrieval hint is included as far as the notice budget allows')
+  const shown = [...output.matchAll(/^(\d+): (.*)$/gm)]
+  for (const [, number, text] of shown) assert.equal(text, rows[Number(number) - 1].text)
+  assert.ok(output.includes(`native read offset=${shown.length + 1}`))
   assert.equal(output.includes('\uFFFD'), false)
   assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
 })
