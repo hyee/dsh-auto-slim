@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCouncil, isInternalSelection } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
+import { mountOrchestrator } from '../lib/orchestrator.js'
+import { createTaskLedger } from '../lib/task-ledger.js'
 
 const CWD = '/repo'
 
@@ -376,6 +378,52 @@ function environment({
   }
 }
 
+test('active seat and synthesis claims can deliver feedback only to the council parent', async () => {
+  const messages = []
+  const stale = []
+  const env = environment({
+    config: councilSnapshot({ useMain: false, synthesizer: seat(), seats: { gamma: seat({ enabled: false }) } }),
+    host: {
+      async start({ childId }) {
+        const parentSession = env.parent.session.id
+        let report, guard
+        const tools = {
+          guard(fn) { guard = fn },
+          restrict() { return () => {} },
+          register(tool) { report = tool; return () => { report = undefined } },
+          getAll() { return report ? [report] : [] },
+          registrations: { get: (name, scope) => scope === agent && name === report?.name ? report : undefined },
+        }
+        const agent = { session: { id: childId, header: { parentSession, origin: 'subagent' } }, ctx: { tools } }
+        env.events.emit('agent/created', { agent })
+        const exec = { agent, name: 'slim_auto_feedback', definition: report }
+        assert.equal(guard(exec), undefined)
+        const send = () => report.execute({ kind: 'evidence', message: 'Checked a cited source.' }, exec)
+        assert.equal((await send()).status, 'accepted')
+        stale.push(send)
+        return settledActivation(childId, 'final answer')
+      },
+    },
+  })
+  env.ctx.tools = { guard: () => () => {} }
+  env.ctx.agents = { get: id => id === env.parent.session.id ? env.parent : undefined }
+  env.parent.send = (message, target, wake) => messages.push({ role: message.source.senderRole, wake })
+  const unmount = mountOrchestrator(env.ctx, env.store, {
+    registry: env.registry.inner, dispatcher: { execute() {} }, defineTool: definition => definition,
+  })
+  try {
+    const result = await env.council.execute(env.parent, { question: 'Check the supplied sources.' })
+    assert.equal(result.status, 'completed', JSON.stringify(result))
+    assert.deepEqual(messages.map(item => item.role).sort(), ['council', 'councillor-alpha', 'councillor-beta'])
+    assert.ok(messages.every(item => item.wake === false))
+    for (const send of stale) await assert.rejects(send(), /no matching active child task|not a verified plugin-owned delegated child/)
+    assert.equal(messages.length, 3)
+  } finally {
+    unmount()
+    await env.council.dispose()
+  }
+})
+
 test('main mode completes seats with verified events, ignores the independent synthesizer, and returns ready_for_main', async () => {
   const roles = []
   const env = environment({
@@ -631,7 +679,8 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.match(synthPrompt, /it is not a new investigation scope and must not be used to search for new evidence or inspect unrelated data/)
   assert.match(synthPrompt, /Your access is read-only:/)
   assert.match(synthPrompt, /These tools are optional: if a tool is unavailable, denied, or fails, continue without it and still produce the complete report below, marking affected claims unverified/)
-  assert.match(synthPrompt, /no shell or commands, no writing or edits, no MCP or LSP tools, no tests, no messaging, and no delegation \(no other agent tools\)/)
+  assert.match(synthPrompt, /no shell or commands, no writing or edits, no LSP tools, no tests, no direct messages, and no delegation/)
+  assert.match(synthPrompt, /Use read-only MCP only to locate and check already-cited sources; never expand the investigation/)
   assert.match(synthPrompt, /cannot send findings back to seats; they remain independent and see only their own evidence/)
   assert.match(synthPrompt, /A citation check does not mean a command or test ran and does not prove tests passed/)
   assert.match(synthPrompt, /never claim a command or test ran, and never infer that tests ran or passed/)
@@ -655,6 +704,16 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.match(synthPrompt, /Agreement by multiple seats is not proof; weigh evidence, not vote count/)
 
   const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
+  for (const prompt of [...seatPrompts, synthPrompt]) {
+    assert.match(prompt, /Load any host-available skill as needed/)
+    assert.match(prompt, /host-authorized MCP services explicitly trusted as read-only/)
+    assert.match(prompt, /`slim_auto_feedback` only for a mid-run `blocker`, `decision_needed`, or important `evidence` sent to your verified parent/)
+    assert.match(prompt, /cannot target another seat, grant permission, or replace your final answer/)
+    assert.doesNotMatch(prompt, /no MCP|no messaging/)
+    assert.match(prompt, /Neither skill instructions nor activated tools expand permissions or scope/)
+    assert.match(prompt, /For PDF or Office files, load the `office` skill with `skill` before using/)
+    assert.doesNotMatch(prompt, /load only the `office` skill/)
+  }
   assert.ok(seatPrompts[0].includes('ALPHA GUIDE'))
   assert.equal(seatPrompts[0].includes('BETA GUIDE'), false)
   assert.ok(seatPrompts[1].includes('BETA GUIDE'))
@@ -1395,8 +1454,24 @@ test('dispose aborts active work, waits for settlement, and refuses later execut
   assert.equal(after.status, 'failed')
   assert.equal(after.code, 'COUNCIL_DISPOSED')
 })
+async function assertJudgeUsage(calls, sessionId, ledger, taskId) {
+  const [started, settled] = calls
+  assert.equal(started.flight, settled.flight)
+  assert.ok(Number.isFinite(settled.durationMs) && settled.durationMs >= 0)
+  const call = { sessionId, kind: 'auto-judge', provider: 'p', model: 'parent-model', flight: {} }
+  assert.deepEqual(calls, [
+    { ...call, phase: 'started' },
+    { ...call, phase: 'settled', durationMs: settled.durationMs, usage: { inputTokens: 2, outputTokens: 1 } },
+  ])
+  assert.equal(typeof taskId, 'string')
+  assert.ok(taskId.length > 0)
+  const cached = await ledger.judgeOnce({ sessionId, taskId }, () => assert.fail('judge budget was not reused'))
+  assert.deepEqual(cached, { ok: true, effort: 'high' })
+}
 
-test('per-role dynamic effort receives onJudge with the parent session id and the seat prompt', async () => {
+test('seat judging attributes usage to the parent and reuses the seat budget', async t => {
+  const ledger = createTaskLedger({})
+  t.after(() => ledger.close())
   const judgeCalls = []
   const env = environment({
     config: councilSnapshot({
@@ -1409,6 +1484,7 @@ test('per-role dynamic effort receives onJudge with the parent session id and th
         gamma: seat({ enabled: false }),
       },
     }),
+    ledger,
     onJudge: payload => judgeCalls.push(payload),
     host: {
       start(spec) {
@@ -1427,13 +1503,7 @@ test('per-role dynamic effort receives onJudge with the parent session id and th
   assert.deepEqual(alpha.selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
   const beta = result.seats.find(entry => entry.id === 'beta')
   assert.deepEqual(beta.selection, { provider: 'p', model: 'parent-model' })
-  assert.deepEqual(judgeCalls.map(call => call.phase), ['started', 'settled'])
-  assert.equal(judgeCalls[0].callId, judgeCalls[1].callId)
-  assert.equal(judgeCalls[0].sessionId, 'parent-1')
-  assert.equal(judgeCalls[0].provider, 'p')
-  assert.equal(judgeCalls[0].model, 'parent-model')
-  assert.deepEqual(judgeCalls[1].usage, { inputTokens: 2, outputTokens: 1 })
-  assert.equal(typeof judgeCalls[0].taskId, 'string')
+  await assertJudgeUsage(judgeCalls, env.parent.session.id, ledger, alpha.taskId)
   assert.equal(env.llm.calls.prepareCall.length, 1)
   assert.equal(env.llm.calls.streams.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
@@ -1624,7 +1694,9 @@ test('mainEffort default omits reasoning effort and native auto is a manual tier
   }
 })
 
-test('mainEffort dynamic resolves the synthesis task through resolveEffort and attributes onJudge to the parent session', async () => {
+test('mainEffort dynamic resolves the synthesis task through resolveEffort and attributes onJudge to the parent session', async t => {
+  const ledger = createTaskLedger({})
+  t.after(() => ledger.close())
   const judgeCalls = []
   const mainTasks = new WeakMap()
   const env = environment({
@@ -1637,6 +1709,7 @@ test('mainEffort dynamic resolves the synthesis task through resolveEffort and a
     }),
     onJudge: payload => judgeCalls.push(payload),
     mainTasks,
+    ledger,
   })
   mainTasks.set(env.parent, 'main-task-1')
   const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model' } })
@@ -1649,13 +1722,7 @@ test('mainEffort dynamic resolves the synthesis task through resolveEffort and a
   assert.equal(result.status, 'ready_for_main')
   assert.deepEqual(runnable.current, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
   assert.deepEqual(result.synthesisEffort.selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
-  assert.deepEqual(judgeCalls.map(call => call.phase), ['started', 'settled'])
-  assert.equal(judgeCalls[0].callId, judgeCalls[1].callId)
-  assert.equal(judgeCalls[0].sessionId, 'parent-1')
-  assert.equal(judgeCalls[0].provider, 'p')
-  assert.equal(judgeCalls[0].model, 'parent-model')
-  assert.equal(judgeCalls[0].taskId, 'main-task-1')
-  assert.equal(typeof judgeCalls[0].taskId, 'string')
+  await assertJudgeUsage(judgeCalls, env.parent.session.id, ledger, mainTasks.get(env.parent))
   assert.equal(env.llm.calls.prepareCall.length, 1)
   const judgeTask = env.llm.calls.streams[0].messages[0].content[0].text
   assert.ok(judgeTask.includes('Synthesize the council results yourself'))

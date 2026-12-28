@@ -271,6 +271,10 @@ test('complete personas keep scoped communication in the required runtime contex
   for (const [mode, names, advice] of [
     ['parent', { self: 'lead' }, 'the native slim_auto_orchestrator tool'],
     ['ordinary', { parent: 'lead', self: 'fixer' }, 'use slim_auto_feedback only when appropriate'],
+    ...['explorer', 'librarian', 'oracle', 'observer'].map(self => [
+      'ordinary', { parent: 'lead', self }, 'use slim_auto_feedback only when appropriate',
+    ]),
+    ['council', { parent: 'lead', self: 'council' }, 'Feedback goes only to your verified root parent session'],
     ['council', { parent: 'lead', self: 'seat' }, 'Your final response is the seat or synthesis result'],
   ]) {
     const agent = host.createAgent({ label: mode, names })
@@ -522,8 +526,7 @@ test('ordinary and council modes use fixed static text and preserve native ident
   assert.ok(ordinaryGuidance.includes('grants no permission'))
   assert.ok(ordinaryGuidance.includes('Do not use send_message for parent feedback, your final result, or to contact another Auto Slim child, including a sibling.'))
   assert.ok(ordinaryGuidance.includes('coordinate scope and dependencies using slim_auto_feedback with kind decision_needed'))
-  assert.ok(ordinaryGuidance.includes('If send_message is available, it is only for other host-native or unowned agents'))
-  assert.ok(ordinaryGuidance.includes('If list_agents is available, use list_agents({})'))
+  assert.doesNotMatch(ordinaryGuidance, /If send_message is available|list_agents|todo_write|checklist/i)
   assert.ok(!ordinaryGuidance.includes('When you finish, use send_message'))
   assert.ok(!ordinaryGuidance.includes('To message other agents, use send_message'))
   assert.ok(!ordinaryGuidance.includes(namesOne.parent))
@@ -542,10 +545,17 @@ test('ordinary and council modes use fixed static text and preserve native ident
   const councilText = host.assemble(council).contexts.find(entry => entry.name === 'subagent:identity').text
   const councilGuidance = guidanceOf(councilText, councilNames)
   assert.ok(councilGuidance.includes('Your final response is the seat or synthesis result collected by the host; return it normally and do not also send it with send_message.'))
-  assert.ok(councilGuidance.includes('Do not use send_message or slim_auto_feedback for parent feedback, progress, or your final result'))
+  assert.ok(councilGuidance.includes('use slim_auto_feedback only when appropriate for a real blocker, decision_needed, or important new evidence'))
+  assert.ok(councilGuidance.includes('there is no target argument'))
+  assert.ok(councilGuidance.includes('Acceptance only means queued, not read or complete'))
+  assert.ok(councilGuidance.includes('does not replace your final response'))
+  assert.ok(councilGuidance.includes('Feedback goes only to your verified root parent session'))
+  assert.ok(councilGuidance.includes('Do not use send_message or contact other seats'))
+  assert.doesNotMatch(councilGuidance, /list_agents|todo_write|checklist/i)
+  assert.ok(councilGuidance.includes('Do not send results through feedback'))
   assert.ok(councilGuidance.includes('follow your council prompt and return your result in your final response'))
   assert.ok(!councilGuidance.includes('When you finish, use send_message'))
-  assert.ok(!councilGuidance.includes('use slim_auto_feedback only'))
+  assert.ok(!councilGuidance.includes('To message other agents, use send_message'))
   assert.ok(!councilGuidance.includes(councilNames.parent))
   assert.ok(!councilGuidance.includes(councilNames.self))
   const councilDefinition = host.definitionsFor(council)[0]

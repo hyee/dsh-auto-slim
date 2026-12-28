@@ -2,14 +2,21 @@ import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
-// rc.4 dsh-base registers read_image and skill, but no read_audio/read_video; only real host tools are expected.
+// rc.4 dsh-base registers read_image and skill, but no read_audio/read_video.
 const READ_TOOLS = ['glob', 'grep', 'read', 'read_image', 'skill', 'slim_auto_read']
 const FEEDBACK_TOOL = 'slim_auto_feedback'
-const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL].sort()
+const RESEARCH_TOOLS = ['web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search']
+const MCP_TOOL = 'mcp__ptcdocs__lookup'
+const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL, MCP_TOOL].sort()
+const LIBRARIAN_TOOLS = [...ORDINARY_READONLY_TOOLS, ...RESEARCH_TOOLS].sort()
+const PROBE_SKILL = 'auto-slim-ptc-probe'
+const PROBE_SKILL_ARGS = JSON.stringify({ name: PROBE_SKILL })
+const PROBE_CONTENT = 'PTC_PROBE_SKILL_LOADED'
 const DOCUMENT_TOOLS = ['document_render', 'document_convert', 'document_recalculate']
 const OFFICE_LOADED_TOOLS = [...ORDINARY_READONLY_TOOLS, ...DOCUMENT_TOOLS].sort()
 const OFFICE_SKILL_ARGS = JSON.stringify({ name: 'office' })
@@ -77,11 +84,16 @@ function createMockAdapter(LlmAdapter, calls, state, targetFile, marker) {
         throw new Error(`ptc probe mock adapter received non-local provider "${String(options?.provider)}"`)
       }
       if (isParent) throw new Error('the direct orchestrator probe must not invoke the parent model')
-      if (state.councilSessions.has(options?.sessionId)) {
-        await state.councilGate.promise
+      const librarian = state.librarianId !== undefined && options?.sessionId === state.librarianId
+      if (librarian || state.councilSessions.has(options?.sessionId)) {
+        if (!librarian) {
+          call.seat = messageText.includes('(role: `councillor-')
+          await state.councilGate.promise
+        }
+        const text = librarian ? CHILD_TEXT : COUNCIL_AUX_TEXT
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: COUNCIL_AUX_TEXT }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: COUNCIL_AUX_TEXT } }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
         yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } }
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
@@ -91,7 +103,6 @@ function createMockAdapter(LlmAdapter, calls, state, targetFile, marker) {
       }
       state.childRequests += 1
       if (state.childRequests === 1) {
-        state.skillCallIssued = true
         state.childId = options?.sessionId ?? null
         state.firstTools = tools
         state.firstMessageHasMarker = messageText.includes(marker)
@@ -99,15 +110,22 @@ function createMockAdapter(LlmAdapter, calls, state, targetFile, marker) {
           state.toolRegistrations?.get(name, state.childAgent) !== undefined)
         state.globalDocumentToolsAtFirstRequest = DOCUMENT_TOOLS.filter(name =>
           state.toolRegistrations?.get(name) !== undefined)
+      } else if (state.childRequests === 2) {
+        state.afterProbeTools = tools
+        state.probeResultSeen = messageText.includes('<skill_content') && messageText.includes(PROBE_CONTENT)
+        state.skillCallIssued = true
+      }
+      if (state.childRequests <= 2) {
+        const args = state.childRequests === 1 ? PROBE_SKILL_ARGS : OFFICE_SKILL_ARGS
         const id = `ptc-probe-skill-${randomUUID()}`
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index: 0, id, name: 'skill', argumentsDelta: OFFICE_SKILL_ARGS }
-        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'skill', arguments: OFFICE_SKILL_ARGS } }
+        yield { type: 'tool-call-delta', index: 0, id, name: 'skill', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'skill', arguments: args } }
         yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
-      if (state.childRequests === 2) {
+      if (state.childRequests === 3) {
         state.afterSkillTools = tools
         state.skillResultSeenBeforeRead = messageText.includes('<skill_content') && messageText.includes('Office tasks')
         state.childDocumentToolsAfterOffice = DOCUMENT_TOOLS.filter(name =>
@@ -136,7 +154,7 @@ function createMockAdapter(LlmAdapter, calls, state, targetFile, marker) {
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }
-      if (state.childRequests !== 3) {
+      if (state.childRequests !== 4) {
         throw new Error(`ptc probe received unexpected child request ${state.childRequests}`)
       }
       state.finalTools = tools
@@ -163,6 +181,7 @@ export async function probePtc(ctx, hostRequire) {
   const calls = []
   const state = {
     parentSessionId: undefined, childId: undefined, mounted: false, ptcBefore: [], firstTools: [],
+    librarianId: undefined, afterProbeTools: [], probeResultSeen: false,
     afterSkillTools: [], finalTools: [], childRequests: 0, skillCallIssued: false, readCallIssued: false,
     skillResultSeenBeforeRead: false, documentGuard: null, childAgent: undefined, firstMessageHasMarker: null,
     toolCallIssued: false, secondRequestSeesTarget: false, councilSessions: new Set(), councilGate: undefined,
@@ -187,6 +206,10 @@ export async function probePtc(ctx, hostRequire) {
   let offCreated
   let offGuard
   let disposeAdapter
+  let disposeProbeSkill
+  let restoreConfig
+  let probingLibrarian = false
+  let librarianTools = []
   let skillOfficeFiber
   let documentToolFiber
   let batch
@@ -199,7 +222,7 @@ export async function probePtc(ctx, hostRequire) {
     const { PtcToolRegistry } = await import(
       pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href
     )
-    const { createScope, bindScopeParent } = await import(
+    const { createScope, bindScopeParent, scopeParentOf } = await import(
       pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-scope')).href
     )
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
@@ -242,6 +265,30 @@ export async function probePtc(ctx, hostRequire) {
       },
     })
 
+    const entry = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
+    if (!entry) throw new Error('auto-slim entry unavailable for isolated MCP policy')
+    const initialConfig = structuredClone(entry.options.config)
+    restoreConfig = async () => {
+      await entry.update({ config: structuredClone(initialConfig) })
+      expect(isDeepStrictEqual(entry.options.config, initialConfig), 'PTC probe did not restore the original config')
+    }
+    await entry.update({ config: {
+      ...initialConfig, externalToolPolicies: { ...initialConfig?.externalToolPolicies, ptcdocs: 'read-only' },
+    } })
+    const { defineTool } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href)
+    const fixtures = [
+      ...RESEARCH_TOOLS, MCP_TOOL, 'mcp__untrusted__lookup', 'mcp__ptcdocs__extra__lookup', 'web_crawl',
+      'schedule_probe_read', 'todo_write', 'present', 'get_goal', 'list_agents', 'plugin_manager', 'dsh_market_pro',
+    ]
+    for (const name of fixtures) {
+      if (ctx.tools.registrations.get(name, sharedKey) !== undefined) continue
+      probeScope.ctx.tools.register(defineTool({
+        name, host: 'independent', description: 'Local visibility fixture; never execute.', parameters: {},
+        output: { schema: { type: 'json' }, render: () => [] },
+        async execute() { throw new Error(`unexpected PTC fixture invocation: ${name}`) },
+      }))
+    }
+
     offGuard = ctx.on('llm/stream', (options, next) => {
       const provider = typeof options?.provider === 'string' ? options.provider : ''
       const hasPurpose = typeof options?.purpose === 'string' && options.purpose.length > 0
@@ -271,6 +318,10 @@ export async function probePtc(ctx, hostRequire) {
 
     // The skill provider stays global, while document tools mount in the existing PTC probe scope,
     // matching the host preset-layer composition where global and parent queries stay empty.
+    disposeProbeSkill = ctx.skills.register({
+      name: PROBE_SKILL, source: 'runtime', description: 'Inert PTC probe skill.', content: PROBE_CONTENT,
+    })
+    if (typeof disposeProbeSkill !== 'function') throw new Error('probe skill registration returned no disposer')
     const skillOffice = await import(pathToFileURL(hostRequire.resolve(OFFICE_SKILL_PLUGIN)).href)
     const toolDocument = await import(pathToFileURL(hostRequire.resolve(DOCUMENT_TOOL_PLUGIN)).href)
     skillOfficeFiber = ctx.plugin(skillOffice, { pythonEnvironment: 'user' })
@@ -287,35 +338,38 @@ export async function probePtc(ctx, hostRequire) {
       const candidate = payload?.agent
       if (candidate === null || typeof candidate !== 'object') return
       if (candidate.session?.header?.parentSession !== parentSessionId) return
+      bindScopeParent(candidate, sharedKey)
+      const visible = candidate.ctx.tools.getAll(candidate).map(tool => tool.name)
+      const inherited = program.bindings(candidate).map(tool => tool.name)
+      expect(fixtures.every(name => inherited.includes(name)), `missing PTC fixtures: ${JSON.stringify(inherited)}`)
+      if (probingLibrarian) {
+        state.librarianId = candidate.session.id
+        expect(visible.length === 1 && visible[0] === 'run_code', 'librarian did not start on the PTC root')
+        return
+      }
       child = candidate
       state.childAgent = candidate
       state.childId = candidate.session.id
-      bindScopeParent(candidate, sharedKey)
       state.mounted = true
-      state.ptcBefore = candidate.ctx.tools.getAll(candidate).map(tool => tool.name)
+      state.ptcBefore = visible
     }, { prepend: true })
 
     const parentTools = parent.ctx.tools
     const orchestratorTool = parentTools?.get('slim_auto_orchestrator', parent) ?? parentTools?.get('slim_auto_orchestrator')
     expect(orchestratorTool !== undefined && typeof parentTools?.execute === 'function',
       'orchestrator tool is not mounted on the parent tools root')
-    if (orchestratorTool !== undefined) {
-      const controller = new AbortController()
-      batch = await withTimeout(parentTools.execute({
-        calls: [{
-          type: 'tool-call',
-          id: `ptc-probe-${randomUUID()}`,
-          name: 'slim_auto_orchestrator',
-          arguments: JSON.stringify({
-            role: 'explorer',
-            prompt: 'Read ptc-probe-target.txt once and reply with the probe completion text.',
-            description: 'ptc-compat-probe',
-          }),
-        }],
-        signal: controller.signal,
-        agent: parent,
-      }), RUN_TIMEOUT_MS, 'ptc probe orchestrator execution')
-    }
+    const runChild = role => withTimeout(parentTools.execute({
+      calls: [{
+        type: 'tool-call', id: `ptc-probe-${randomUUID()}`, name: 'slim_auto_orchestrator',
+        arguments: JSON.stringify({
+          role, description: `ptc-compat-probe-${role}`,
+          prompt: role === 'explorer' ? 'Read ptc-probe-target.txt once and reply with the probe completion text.' : 'Report the probe completion text.',
+        }),
+      }],
+      signal: new AbortController().signal,
+      agent: parent,
+    }), RUN_TIMEOUT_MS, `ptc probe ${role} orchestrator execution`)
+    if (orchestratorTool !== undefined) batch = await runChild('explorer')
 
     const toolResult = batch?.results?.[0]?.result
     const value = toolResult?.value
@@ -326,23 +380,23 @@ export async function probePtc(ctx, hostRequire) {
     expect(serialized.includes(CHILD_TEXT), 'child completion text did not reach the orchestrator result')
     expect(state.mounted && state.ptcBefore.length === 1 && state.ptcBefore[0] === 'run_code',
       `PTC root was not visible before the plugin listener: ${JSON.stringify(state.ptcBefore)}`)
-    expect(state.firstTools.length === ORDINARY_READONLY_TOOLS.length
-      && [...state.firstTools].sort().join(',') === ORDINARY_READONLY_TOOLS.join(','),
-    `child model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(ORDINARY_READONLY_TOOLS)}`)
-    expect(state.firstTools.includes(FEEDBACK_TOOL),
-      `child model tools ${JSON.stringify(state.firstTools)} did not expose the ordinary-role feedback tool ${FEEDBACK_TOOL}`)
+    expect(isDeepStrictEqual([...state.firstTools].sort(), ORDINARY_READONLY_TOOLS),
+      `explorer model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(ORDINARY_READONLY_TOOLS)}`)
+    expect(state.firstTools.includes(FEEDBACK_TOOL), 'explorer did not see its parent feedback tool')
     expect(!state.firstTools.includes('run_code'), 'child model still saw the raw run_code transport')
-    expect(state.childRequests === 3,
-      `child model requests ${state.childRequests}, expected 3 for office skill, read and final answer`)
+    expect(state.childRequests === 4,
+      `child model requests ${state.childRequests}, expected 4 for probe skill, office skill, read and final answer`)
+    expect(state.probeResultSeen && isDeepStrictEqual([...state.afterProbeTools].sort(), ORDINARY_READONLY_TOOLS),
+      `non-office skill result missing or tool access changed: ${JSON.stringify(state.afterProbeTools)}`)
     expect(state.skillCallIssued && state.readCallIssued && state.toolCallIssued,
       'child model did not issue the office skill call followed by the read tool call')
     expect(!state.firstTools.some(name => DOCUMENT_TOOLS.includes(name)),
       `Office document tools were visible before the office skill load: ${JSON.stringify(state.firstTools)}`)
     expect(state.skillResultSeenBeforeRead,
       'the real office skill result did not reach the child model before its next tool call')
-    expect([...state.afterSkillTools].sort().join(',') === OFFICE_LOADED_TOOLS.join(','),
+    expect(isDeepStrictEqual([...state.afterSkillTools].sort(), OFFICE_LOADED_TOOLS),
       `child model tools after loading office ${JSON.stringify(state.afterSkillTools)} were not exactly ${JSON.stringify(OFFICE_LOADED_TOOLS)}`)
-    expect([...state.finalTools].sort().join(',') === OFFICE_LOADED_TOOLS.join(','),
+    expect(isDeepStrictEqual([...state.finalTools].sort(), OFFICE_LOADED_TOOLS),
       `child model tools after the read ${JSON.stringify(state.finalTools)} were not exactly ${JSON.stringify(OFFICE_LOADED_TOOLS)}`)
     expect(state.documentGuard !== null
       && DOCUMENT_TOOLS.every(name => state.documentGuard[name] === null),
@@ -376,24 +430,39 @@ export async function probePtc(ctx, hostRequire) {
     expect(readResults.length >= 1, 'child session has no successful read result carrying the target marker')
     const firstReadCall = events.find(event => event.type === 'tool/call' && event.data?.name === 'read')
     expect(firstReadCall !== undefined, 'child session has no native read tool/call event')
-    const skillCallEvent = events.find(event => event.type === 'tool/call' && event.data?.name === 'skill')
-    expect(skillCallEvent !== undefined && skillCallEvent.data?.arguments === OFFICE_SKILL_ARGS,
-      `child session has no native office skill tool/call event: ${JSON.stringify(skillCallEvent?.data ?? null)}`)
-    const skillCallId = skillCallEvent?.data?.callId
-    const skillResultEvent = events.find(event => event.type === 'tool/result'
-      && event.data?.message?.toolCallId === skillCallId)
-    const skillResultSerialized = JSON.stringify(skillResultEvent ?? null)
-    expect(skillCallId !== undefined && skillResultEvent !== undefined
-      && skillResultEvent.data?.message?.isError !== true
-      && skillResultSerialized.includes('skill_content') && skillResultSerialized.includes('Office tasks'),
-    `child session has no successful real office skill result: ${skillResultSerialized.slice(0, 800)}`)
+    const skillCalls = events.filter(event => event.type === 'tool/call' && event.data?.name === 'skill')
+    for (const [index, args, content] of [[0, PROBE_SKILL_ARGS, PROBE_CONTENT], [1, OFFICE_SKILL_ARGS, 'Office tasks']]) {
+      const call = skillCalls[index]?.data
+      expect(call?.arguments === args, `expected native skill call ${args}, got ${JSON.stringify(call ?? null)}`)
+      const result = events.find(event => event.type === 'tool/result' && event.data?.message?.toolCallId === call?.callId)
+      const text = JSON.stringify(result ?? null)
+      expect(call?.callId !== undefined && result !== undefined && result.data.message.isError !== true
+        && text.includes('skill_content') && text.includes(content),
+      `child session has no successful real skill result for ${args}: ${text.slice(0, 800)}`)
+    }
+
+    if (orchestratorTool !== undefined) {
+      probingLibrarian = true
+      const result = (await runChild('librarian'))?.results?.[0]?.result
+      const requests = calls.filter(call => call.sessionId === state.librarianId)
+      librarianTools = requests[0]?.tools ?? []
+      expect(result?.isError !== true && result?.value?.status === 'completed' && requests.length === 1
+        && state.librarianId !== state.childId && JSON.stringify(result).includes(CHILD_TEXT),
+      'expected one separate completed PTC librarian child')
+      expect(isDeepStrictEqual([...librarianTools].sort(), LIBRARIAN_TOOLS),
+        `librarian tools ${JSON.stringify(librarianTools)} were not exactly ${JSON.stringify(LIBRARIAN_TOOLS)}`)
+    }
 
     guardSessionId = `ptc-probe-council-${randomUUID()}`
     offGuardAgentCreated = ctx.on('agent/created', ({ agent }) => {
       const sessionId = agent?.session?.id
       if (typeof sessionId !== 'string') return
       if (sessionId === guardSessionId) bindScopeParent(agent, sharedKey)
-      else if (agent.session.header?.parentSession === guardSessionId) state.councilSessions.add(sessionId)
+      else if (agent.session.header?.parentSession === guardSessionId) {
+        if (scopeParentOf(agent) === undefined) bindScopeParent(agent, sharedKey)
+        expect(scopeParentOf(agent) === sharedKey, 'council child did not inherit the shared PTC scope')
+        state.councilSessions.add(sessionId)
+      }
     }, { prepend: true })
     guardAgentHandle = await withTimeout(agents.create({
       sessionId: guardSessionId,
@@ -501,6 +570,13 @@ export async function probePtc(ctx, hostRequire) {
       terminal = await withTimeout(waiting, RUN_TIMEOUT_MS + 1000, 'ptc probe council settlement')
       expect(terminal?.status === 'completed', `PTC council execution: council job ended ${JSON.stringify(terminal?.status)} detail=${JSON.stringify(terminal?.detail ?? null)}`)
     }
+    const seats = calls.filter(call => call.seat)
+    expect(seats.length > 0 && seats.every(call => isDeepStrictEqual([...call.tools].sort(), [...state.firstTools].sort())),
+      `ordinary seat tools ${JSON.stringify(seats.map(call => call.tools))} differ from explorer ${JSON.stringify(state.firstTools)}`)
+    for (const call of calls.filter(call => state.councilSessions.has(call.sessionId) && !call.seat)) {
+      expect(isDeepStrictEqual([...call.tools].sort(), ORDINARY_READONLY_TOOLS),
+        `unexpected independent synthesizer tools: ${JSON.stringify(call.tools)}`)
+    }
     const finalEvents = guardAgent.session.snapshotEvents()
     const registeredAfter = finalEvents.filter(event => event.type === 'job/registered' && event.data?.kind === 'council')
     const settledAfter = finalEvents.filter(event => event.type === 'job/settled' && event.data?.jobId === jobId)
@@ -566,7 +642,10 @@ export async function probePtc(ctx, hostRequire) {
         failures.push(`probe-ptc shared scope dispose: ${errorMessage(error)}`)
       }
     }
-    for (const [name, dispose] of [['guard', offGuard], ['adapter', disposeAdapter]]) {
+    if (restoreConfig) {
+      try { await restoreConfig() } catch (error) { failures.push(`probe-ptc config restore: ${errorMessage(error)}`) }
+    }
+    for (const [name, dispose] of [['probe-skill', disposeProbeSkill], ['guard', offGuard], ['adapter', disposeAdapter]]) {
       if (typeof dispose !== 'function') continue
       try { dispose() } catch (error) { failures.push(`probe-ptc ${name} cleanup: ${errorMessage(error)}`) }
     }
@@ -580,6 +659,10 @@ export async function probePtc(ctx, hostRequire) {
     hostPtcEntryVisibleBeforePlugin: state.ptcBefore,
     childModelTools: state.firstTools,
     childRequests: state.childRequests,
+    probeSkill: { name: PROBE_SKILL, resultSeen: state.probeResultSeen, modelToolsAfterSkill: state.afterProbeTools },
+    librarianTools,
+    librarianOnly: librarianTools.filter(name => !state.firstTools.includes(name)),
+    ordinarySeatTools: calls.filter(call => call.seat).map(call => call.tools),
     officeSkill: {
       expectedAfterSkill: OFFICE_LOADED_TOOLS,
       modelToolsAfterSkill: state.afterSkillTools,

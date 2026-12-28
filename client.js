@@ -70,7 +70,7 @@ window.__ModuleLoader__.load({
       helpLocate: ['展开有问题的设置并聚焦，切换方案不会立即保存。', 'Open and focus the setting with the issue. Switching presets will not save changes.'],
       trigger: ['判断策略', 'Decision timing'], turn: ['每轮判断', 'Per turn'], step: ['每步判断', 'Per step'], adaptive: ['智能动态', 'Adaptive'],
       triggerStatus: ['保存：{0} · 本机实际：每轮判断', 'Preference: {0} · This host: per turn'],
-      triggerLimit: ['本机暂不支持逐步调档，每个任务只在首步判断。选择「每轮判断」可保持旧节奏。', 'This host cannot adjust effort between steps. It decides only at task entry. Choose Per turn to keep the old cadence.'],
+      triggerLimit: ['受测宿主仅在每轮开始时判断，按 turn 执行。每步判断和智能动态尚未在此宿主验证，暂不可选；已保存的原偏好会保留并显示。', 'The tested host decides only once per turn and runs with turn. Per-step and Adaptive have not been verified on this host and cannot be selected; a saved preference is kept and shown.'],
       turnHint: ['每轮按任务选档，后续步骤沿用。', 'Decide once at task entry and keep the level for subsequent steps.'],
       stepHint: ['每步重新判断；使用判断模型可能增加等待时间和 Token 开销。', 'Decide at each step. A judge may increase latency and token costs.'],
       adaptiveHint: ['支持时每步先看本地信号，有变化再调档。', 'Where supported, check local signals each step and adjust only when needed.'],
@@ -79,7 +79,7 @@ window.__ModuleLoader__.load({
       helpCancel: ['取消删除并保留当前方案。', 'Cancel deletion and keep this preset.'],
       helpRefresh: ['重新读取可用的供应商、模型和强度档位，不保存或清空草稿。', 'Refresh providers, models and effort levels without saving or clearing the draft.'],
       helpPolicy: ['只读专家使用 MCP 服务须同时满足此处可信、角色允许和宿主授权。不授予网页访问权。', 'For read-only roles, MCP requires trust, role approval and host permission. This does not enable web access.'],
-      policyScope: ['只读专家使用 MCP 前，服务需在此登记并获角色允许。', 'Read-only specialists need both a trusted MCP service and role approval.'],
+      policyScope: ['只读专家使用 MCP 前，服务需在此登记并获角色允许；议员席位与独立合成器无单独选择器，按此全局登记与宿主授权使用只读 MCP。', 'Read-only specialists need a trusted MCP service and role approval; council seats and the independent synthesizer have no separate selector and use this global trust list with host permission.'],
       previewScope: ['仅在本页统计脱敏 JSON，不写入当前设置。', 'Summarize redacted JSON locally without changing settings.'],
       helpTrusted: ['每行只填一个已核实为只读的服务 ID。这不是角色的服务允许列表。', 'Enter one verified read-only service ID per line. This is separate from the role’s allow list.'],
       helpPreview: ['预览旧方案数、固定模型角色数、备选数及开关。不会读取旧文件、写入配置或合并草稿。', 'Preview counts and switches. This does not import settings, open old files or update your draft.'],
@@ -90,20 +90,20 @@ window.__ModuleLoader__.load({
       helpSaveInvalid: ['请先解决标出的设置问题，再保存草稿。', 'Resolve the reported setting issue before saving the draft.'],
       helpDiscard: ['放弃所有方案及共享设置的未保存更改，恢复主机上的最新设置。', 'Discard all unsaved changes across presets and shared settings and return to the latest host settings.'],
       dispatch: ['启用角色不会自动派发任务。主会话（Orchestrator）负责综合推理、任务规划与指令遵循，模型能力优先；编排器再按任务、策略、权限及角色能力/成本优先级选择专家。', 'Enabling a role does not start it. The main session (Orchestrator) handles integrated reasoning, task planning and instruction following; prioritize model capability. The orchestrator then chooses specialists by task, strategy, permissions and each role’s capability/cost priority.'],
-      roleExplorer: ['快速阅读、代码检索与长上下文：定位代码、查找定义与调用关系；速度与成本优先', 'Fast reading, code search and long context: locate code, definitions and callers; speed and cost first'],
+      roleExplorer: ['快速阅读、代码检索与长上下文：定位代码、查找定义与调用关系；只读权限同议员席位；速度与成本优先', 'Fast reading, code search and long context: locate code, definitions and callers; same read-only permissions as a councillor seat; speed and cost first'],
       roleOracle: ['深度推理、架构分析与复杂代码理解：分析架构取舍、风险与反复失败的原因；能力优先', 'Deep reasoning, architecture analysis and complex code understanding: assess architecture, risks and repeated failures; capability first'],
       roleDesigner: ['前端开发、视觉审美与交互设计：设计界面、改进交互并验证显示效果；能力优先', 'Frontend development, visual taste and interaction design: design interfaces and verify interactions; capability first'],
       roleFixer: ['代码生成、准确执行与工具调用：落实明确改动，并承担测试编写与执行；性价比优先，失败再升级', 'Code generation, accurate execution and tool use: implement defined changes and own tests (write and run them); cost-performance first, escalate after failure'],
       roleObserver: ['多模态视觉理解与 OCR：解读截图、图表与 PDF 等视觉资料；视觉能力优先', 'Multimodal visual understanding and OCR: interpret screenshots, charts and PDFs; visual capability first'],
-      roleLibrarian: ['工具调用、联网研究与资料归纳：查官方文档、核对版本并提供引用；性价比优先', 'Tool use, web research and source synthesis: check official docs and versions, with citations; cost-performance first'],
-      helpExplorer: ['例如“谁调用了保存函数？”只读查找相关文件、定义和调用链，不改代码。适合快速阅读、代码检索与长上下文任务；模型选择速度与成本优先。', 'Who calls save()? Trace code across files and report locations without editing. Best for fast reading, code search and long context; choose models for speed and cost first.'],
+      roleLibrarian: ['工具调用、联网研究与资料归纳：查官方文档、核对版本并提供引用；在议员席位只读权限上增加五项检索工具；性价比优先', 'Tool use, web research and source synthesis: check official docs and versions, with citations; councillor read-only permissions plus five search tools; cost-performance first'],
+      helpExplorer: ['例如“谁调用了保存函数？”只读查找相关文件、定义和调用链，不改代码。权限同议员席位：可按既有政策使用只读 MCP、加载宿主可用的任意技能（加载技能不授予额外工具或权限），可用 slim_auto_feedback 向核实父会话反馈。适合快速阅读、代码检索与长上下文任务；模型选择速度与成本优先。', 'Who calls save()? Trace code across files and report locations without editing. Same permissions as a councillor seat: read-only MCP under existing policy, any skill available to the host (skills grant no extra tools or permissions), and slim_auto_feedback to the verified parent session. Best for fast reading, code search and long context; choose models for speed and cost first.'],
       helpOracle: ['多次修复无效或方案难选时，只读分析根因与风险，给出建议，不直接改动。适合深度推理、架构分析与复杂代码理解；模型能力优先。', 'Read-only advice on risks, e.g. why a fix keeps failing or how to choose between designs. Best for deep reasoning, architecture analysis and complex code understanding; capability first.'],
       helpDesigner: ['例如“修复手机端按钮重叠”。调整界面并验证窄屏布局、键盘操作等交互。适合前端开发、视觉审美与交互设计；模型能力优先。', 'Fix overlapping buttons, for example. Refine the design and verify layout and keyboard behavior. Best for frontend development, visual taste and interaction design; capability first.'],
       helpFixer: ['例如“补齐空值处理和回归用例”。按明确范围实现改动，并承担测试工作：编写或补充回归测试、运行指派的测试并报告精确命令与结果；失败先按范围修复，无法解决再升级。模型选择性价比优先。', 'Implement a scoped fix, such as handling empty input, and own the test work: write or extend regression tests, run assigned tests and report exact commands and results; fix within scope first and escalate when unresolved. Choose cost-effective models first.'],
       helpObserver: ['例如“图表中哪段异常？”需宿主和工具能读取该材料；这是视觉解读，不是常规代码审查。适合多模态视觉理解与 OCR；模型视觉能力优先。', 'Spot a spike in a chart if the host and tools can read it. Visual analysis, not routine code review. Best for multimodal visual understanding and OCR; prioritize visual capability.'],
-      helpLibrarian: ['只读检索官方资料，例如“哪个版本新增了这个 API？”给出可核对的来源。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Read-only documentation lookup: which version added this API? Cite verifiable sources. Best for tool use, web research and source synthesis; cost-performance first.'],
+      helpLibrarian: ['只读检索官方资料，例如“哪个版本新增了这个 API？”给出可核对的来源。与议员席位相同的只读权限，另加五项检索工具；可按既有政策使用只读 MCP、加载宿主可用的任意技能、用 slim_auto_feedback 向核实父会话反馈。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Read-only documentation lookup: which version added this API? Cite verifiable sources. Same read-only access as a councillor seat plus five search tools; read-only MCP under existing policy, any skill available to the host, and slim_auto_feedback to the verified parent session. Best for tool use, web research and source synthesis; cost-performance first.'],
       helpRole: ['只决定当前方案能否选用这位专家。关闭保留设置，开启不保证每次调用。', 'Make this role eligible in the current preset. Disabling keeps its settings; enabling does not force a call.'],
-      roleRead: ['只读：可查文件，不可写入、执行命令或再委派。', 'Read only: inspect files, but no edits, shell commands or further delegation.'],
+      roleRead: ['只读：可查文件、按既有政策使用只读 MCP、可加载宿主可用的任意技能（加载技能不授予额外工具或权限）；可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈，反馈不是结果，不代替最终答复。不可写入、运行 Shell 或 run_code，也不得发送普通消息、横向联系其他代理或再委派。', 'Read only: inspect files, use read-only MCP under existing policy, and load any skill available to the host (loading a skill grants no extra tools or permissions); use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session. Reports are not results and never replace the final answer. No writes, shell commands or run_code, ordinary messages, lateral contact with other agents, or further delegation.'],
       roleWrite: ['可在宿主授权内写文件、运行命令，不能再委派。', 'Can write files and run commands if the host allows, but cannot delegate further.'],
       fixerTests: ['Fixer 同时承担测试工作：编写或补充回归测试、运行相关测试/检查，并报告精确命令、结果与跳过项；失败先按范围修复，无法解决再升级。', 'Fixer also owns testing: write or extend regression tests, run the relevant tests/checks, and report exact commands, results and skips; fix within scope first, escalate when unresolved.'],
       continueRoute: ['续派须沿用原供应商和模型。更换其中之一，请新建委派。', 'Continue with the same provider and model. Start a new delegation to switch either.'],
@@ -137,7 +137,7 @@ window.__ModuleLoader__.load({
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。主模型沿用合成时的推理强度。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. The main model uses its current effort at synthesis.'],
       helpIndependentSynthesis: ['默认方式。由独立合成器汇总全部席位意见，不调用主模型；切换到主模型合成时会保留此处的设置。', 'Default. The independent synthesizer combines the seat replies without calling the main model; main-model synthesis keeps these settings.'],
-      helpSynthesizer: ['独立合成器可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，或先加载 office 技能再读取 PDF、Office 文件。以上操作仅用于查找并核对已引用来源，不扩大调查范围。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, or load the office skill first to read PDF and Office files. These actions are limited to finding and checking already-cited sources, with no expanded investigation. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
+      helpSynthesizer: ['独立合成器可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
       councilWaitHelp: ['整场议会的等待上限（1–99999 分钟，默认 99999），从下一场起生效。到期只停止议会，不中止主会话。', 'Overall council wait limit (1–99999 minutes, default 99999), applied from the next review. Expiry stops only the council, not the main session.'],
       councilWaitError: ['最大等待时间须为 1 至 99999 之间的整数分钟。', 'Enter a whole number from 1 to 99999 minutes.'],
@@ -149,7 +149,7 @@ window.__ModuleLoader__.load({
       roles: ['专家角色', 'Specialists'], explorer: ['探索', 'Explorer'], oracle: ['顾问', 'Oracle'],
       designer: ['设计', 'Designer'], fixer: ['实现', 'Fixer'], observer: ['观察', 'Observer'],
       librarian: ['文献检索', 'Librarian'],
-      librarianHelp: ['查阅官方文档，核对 API 版本，查找源码示例并引用出处。网页检索须由宿主提供。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Check official documentation, verify API versions, find source code examples and cite sources. Web search requires host support. Best for tool use, web research and source synthesis; cost-performance first.'],
+      librarianHelp: ['查阅官方文档，核对 API 版本，查找源码示例并引用出处。与议员席位相同的只读权限，并可在宿主提供时使用 web_search、web_fetch、exa_search、exa_fetch、platform_search 五项检索工具；可按既有政策使用只读 MCP、加载宿主可用的任意技能（加载技能不授予额外工具或权限），可用 slim_auto_feedback 向核实父会话报告阻塞、决策或证据。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Check official documentation, verify API versions, find source code examples and cite sources. Same read-only access as a councillor seat, plus the five search tools web_search, web_fetch, exa_search, exa_fetch and platform_search when the host provides them; read-only MCP under existing policy, any skill available to the host (skills grant no extra tools or permissions), and slim_auto_feedback to report blockers, decisions or evidence to the verified parent session. Best for tool use, web research and source synthesis; cost-performance first.'],
       off: ['已停用', 'Disabled'], follow: ['跟随主模型', 'Follow parent'], fixed: ['固定模型', 'Fixed model'],
       route: ['模型来源', 'Routing'], provider: ['供应商', 'Provider'], model: ['模型', 'Model'],
       choose: ['请选择', 'Select…'], effort: ['推理强度', 'Reasoning effort'], default: ['模型默认', 'Model default'],
@@ -158,7 +158,7 @@ window.__ModuleLoader__.load({
       tools: ['外部工具范围', 'External tools'], all: ['全部可用服务', 'All eligible services'],
       selected: ['仅限列表（留空即禁用）', 'Allow list (empty disables all)'],
       ids: ['服务 ID，每行一个', 'Service IDs, one per line'], policy: ['可信只读服务', 'Trusted read-only services'],
-      policyHelp: ['只登记已核实只读的 MCP 服务。留空时只读专家无法使用 MCP，即使角色选择了“全部可用服务”。', 'List only verified read-only MCP services. An empty trust list blocks MCP for read-only roles, even with “All eligible services”.'],
+      policyHelp: ['只登记已核实只读的 MCP 服务。留空时所有只读角色（含议员席位与独立合成器）都无法使用 MCP，即使角色选择了“全部可用服务”。', 'List only verified read-only MCP services. An empty trust list blocks MCP for every read-only role, including council seats and the independent synthesizer, even with “All eligible services”.'],
       refresh: ['刷新模型目录', 'Refresh models'], catalogLoading: ['正在读取模型目录…', 'Loading models…'],
       partial: ['部分供应商未能加载。', 'Some providers could not be loaded.'],
       catalogError: ['无法读取模型目录，请重试。', 'Could not load models. Please retry.'],
@@ -226,11 +226,11 @@ window.__ModuleLoader__.load({
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
       meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，或等待完成通知。必要时用 job_output 查结果，用 job_kill 取消。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or wait for the completion notice. Use job_output if needed and job_kill to cancel.'],
-      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件，不使用 MCP。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and no MCP.'],
+      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件；无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools; seats have no separate external-tool selector and use read-only MCP under the global “Trusted read-only services” and host permission, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，或先加载 office 技能再读取 PDF、Office 文件。以上操作仅用于查找并核对已引用来源，不扩大调查范围。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, or load the office skill first to read PDF and Office files. These actions are limited to finding and checking already-cited sources, with no expanded investigation. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
-      synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。合成器不能运行 Shell 命令或测试、写入文件、使用 MCP 或 LSP，也不能调用代理工具（包括发送消息和再委派）。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. The synthesizer cannot run shell commands or tests, write files, use MCP or LSP, or call agent tools (including messaging and delegation). A citation check does not show that a command or test ran.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
+      synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。加载技能不授予额外工具或权限。合成器不能运行 Shell 命令或测试、写入文件、使用 LSP、发送普通消息、调用代理工具或再委派；slim_auto_feedback 仅用于向核实父会话反馈，不得横向联系其他席位。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. Loading a skill grants no extra tools or permissions. The synthesizer cannot run shell commands or tests, write files, use LSP, send ordinary messages, call agent tools or delegate; slim_auto_feedback is only for reporting to the verified parent session, never for lateral contact with other seats. A citation check does not show that a command or test ran.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
       mainUsed: ['主模型沿用合成时的推理强度，不调用独立合成器。以前保存的议会专用强度会保留，但不影响后台议会。', 'The main model uses its current effort at synthesis, without calling the independent synthesizer. A previously saved main synthesis effort is retained but has no effect on background reviews.'],
       verify: ['所有选定席位结束或明确失败后，角色可用且权限允许时，可委派 fixer、oracle 或 designer 辅助验证或审查；fixer 也可承担测试复现与验证。主模型仍须审查证据，逐项核验分歧与共识并裁决。', 'After all selected seats finish or explicitly fail, fixer, oracle or designer may help verify or review the findings if the role is available and permissions allow; fixer can also reproduce and verify with tests. The main model must review the evidence, check both disagreements and consensus, and decide.'],
@@ -252,8 +252,8 @@ window.__ModuleLoader__.load({
       temperatureDefault: ['供应商默认', 'Provider default'],
       temperatureHelp: ['留空使用供应商默认值。模型是否接受温度取决于供应商，可用下方模型测试确认。', 'Leave blank for the provider default. Use the model test to check whether the provider accepts this temperature.'],
       temperatureError: ['温度须介于 0 和 2 之间。', 'Temperature must be between 0 and 2.'],
-      requestProxy: ['代理', 'Proxy'], proxyHost: ['跟随宿主', 'Managed by the host'],
-      proxyHostHelp: ['DSH 仅支持宿主级 HTTP/HTTPS 代理，不支持按模型设置代理或 SOCKS5。', 'DSH supports HTTP/HTTPS proxies at host level only, not per model or via SOCKS5.'],
+      requestProxy: ['代理', 'Proxy'], proxyHost: ['跟随宿主网络策略', 'Host network policy'],
+      proxyHostHelp: ['尚未在受测宿主上验证按成员选择网络出口；此处跟随宿主网络策略，不意味着直连。不同 DSH 版本的代理能力可能不同。', 'Per-member network routing has not been verified on the tested host. This follows the host network policy, which does not mean a direct connection. Proxy capabilities may vary across DSH versions.'],
       modelCheckTitle: ['模型可用性测试', 'Model availability check'],
       modelCheckStart: ['测试模型', 'Test models'], modelCheckCancel: ['取消测试', 'Cancel test'],
       modelCheckHelp: ['测试主模型、当前方案启用的专家、已配置的备选模型，以及启用的议会席位与合成器。包含未保存改动，不写入设置。', 'Checks the main model, enabled specialists, configured fallbacks in the active preset, and enabled council routes. Includes unsaved edits without saving them.'],
@@ -298,9 +298,13 @@ window.__ModuleLoader__.load({
       usageOnDemand: ['打开此页或切换会话时读取一次；之后只有点击“刷新用量”才会重新统计，不会自动更新。', 'Loaded once when this view opens or the session changes. After that, usage is recounted only when you click Refresh usage — never automatically.'],
       lastGenerated: ['上次生成 {0}', 'Last generated {0}'],
       usageUpdated: ['已刷新', 'Refreshed'], usageUnchanged: ['已刷新，数据没有变化', 'Refreshed · no changes'],
+      usageDeleted: ['会话已删除，已清除此页缓存。', 'This session was deleted; cached data on this page was cleared.'],
+      usageCleared: ['用量记录已清空，已清除此页缓存；刷新可读取清空后的用量。', 'Usage was cleared; cached data on this page was removed. Refresh to load usage recorded after the clear.'],
+      usageNoImmediateDelete: ['宿主不支持即时清理用量统计；已删除或清空会话的记录可能保留到过期或容量回收。', 'The host does not support immediate cleanup of usage statistics; records for deleted or cleared sessions may remain until expiry or capacity eviction.'],
       localeTag: ['zh-CN', 'en-US'],
       overview: ['用量总览', 'Usage overview'],
-      totals: ['总用量', 'Total tokens'], rootTotals: ['主会话', 'Main session'], subagentTotals: ['子代理', 'Subagents'],
+      totals: ['执行 Token', 'Execution tokens'], rootTotals: ['主会话', 'Main session'], subagentTotals: ['子代理', 'Subagents'],
+      executionNote: ['仅统计执行 Token；Auto 辅助开销另计，不含在内。', 'Execution tokens only. Auto overhead is counted separately and is not included.'],
       totalTokens: ['总 Token', 'Total tokens'], inputTokens: ['未缓存输入', 'Uncached input'], outputTokens: ['输出', 'Output'],
       calls: ['已上报调用', 'Reported calls'], callsShort: ['调用', 'Calls'],
       reasoningTokens: ['推理', 'Reasoning'], reasoningIncluded: ['已含于输出', 'Included in output'],
@@ -335,69 +339,53 @@ window.__ModuleLoader__.load({
       rateValueMissing: ['暂无命中率，不按 0 计；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'Hit rate unavailable, not counted as zero; cache read {0} / {1}, cache write {2} / {3}.'],
       rateValueNoPrompt: ['没有输入 Token，无法计算命中率；缓存读 {0} / {1}，缓存写 {2} / {3}。', 'No input tokens, so the hit rate cannot be calculated; cache read {0} / {1}, cache write {2} / {3}.'],
       judges: ['独立判断调用', 'Separate judge calls'], judgeNote: ['单独列出，不计入会话总用量。', 'Listed separately; not included in session totals.'],
-      moreHelp: ['说明', 'Help'], autoMore: ['档位、回退与请求', 'Levels, fallbacks and requests'],
-      autoScope: ['统计说明', 'How counts work'], autoDetail: ['用量明细', 'Token details'],
-      autoLimits: ['仅部分记录', 'Partial coverage'], autoLive: ['仅本次运行', 'Live only'],
-      autoStorageOff: ['历史不可用', 'History unavailable'], autoCapped: ['已截断', 'Truncated'],
-      autoStatistics: ['Auto-Level', 'Auto Level statistics'],
-      autoTriggered: ['Auto 触发', 'Auto triggers'], autoApplied: ['已读到宿主配置', 'Host config observed'],
-      autoFallback: ['回退', 'Fallbacks'], autoUnconfirmed: ['未确认', 'Unconfirmed'],
-      autoJudgeCalls: ['判断调用（开销）', 'Judge calls (overhead)'], autoFinalEfforts: ['最终档位', 'Final effort levels'],
-      autoFallbackReasons: ['回退原因', 'Fallback reasons'], autoModelDefault: ['模型默认', 'Model default'],
-      autoStatsNote: ['任务去重计数。已读到宿主配置不保证档位严格匹配。最终档位按宿主确认的请求统计，判断调用另计。', 'Reused decisions count once. Host config observed means a readable request config existed, not a strict tier match. Judge calls are separate overhead. Only confirmed requests count toward final levels.'],
-      autoStatsEmpty: ['暂未观察到实际请求或回退明细。', 'No observed request or fallback details yet.'],
-      autoDecisionsEmpty: ['暂无已记录的 Auto 决策。', 'No Auto decisions recorded yet.'],
-      autoStatsUnknown: ['当前会话没有观察记录，Auto 计数未知，不按 0 计。', 'No observation was recorded for this session; Auto counts are unknown, not zero.'],
-      autoRecent: ['最近 Auto 请求', 'Recent Auto requests'], autoRound: ['轮次 {0} · 步骤 {1}', 'Turn {0} · Step {1}'],
-      autoRequests: ['实际请求', 'Observed requests'], autoDecisionSource: ['覆盖范围', 'Coverage'],
-      autoMain: ['主会话', 'Main session'], autoDelegation: ['普通委派', 'Delegation'], autoCouncil: ['议会', 'Council'],
+      moreHelp: ['说明', 'Help'], autoDetail: ['用量明细', 'Token details'],
+      autoModelDefault: ['模型默认', 'Model default'],
       autoBounded: ['仅当前运行：只显示本插件挂载期间观察到的 Auto 记录；不补算更早历史。', 'Live-only: shows only Auto observations from this plugin mount; earlier history is not reconstructed.'],
-      autoRetained: ['保留的历史仅覆盖有界的已保存窗口；突发崩溃可能丢失尾部，无法承诺完整。', 'Retained history covers only a bounded saved window; an abrupt crash may drop the latest tail, so completeness is not guaranteed.'],
       autoIncomplete: ['部分 Auto 观察不完整或缺失，以下仅为已记录部分，不代表完整计数。', 'Some Auto observations are incomplete or missing; the figures below cover recorded data only, not complete counts.'],
-      autoCoverageSince: ['覆盖自 {0}', 'Coverage since {0}'],
       autoReportMemory: ['Auto 记录仅保存在内存中，不写入持久历史；仅显示当前进程的记录。', 'Auto records are memory-only and not persisted; only this process’s records are shown.'],
       autoReportUnavailable: ['Auto 持久历史不可用，无法确认记录完整性；以下仅为已观察部分。', 'Auto persisted history is unavailable, so completeness cannot be confirmed; the figures below are only what was observed.'],
-      autoMatched: ['匹配', 'Matched'], autoMismatched: ['不一致', 'Mismatched'], autoUnverified: ['未核实', 'Unverified'],
-      autoRequestsHint: ['一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较：匹配、不一致或未核实。', 'One task can produce multiple observed request starts (stream starts); each request is compared with Auto’s choice, the tier Auto selected: matched, mismatched or unverified.'],
       autoTruncated: ['已达到保留上限；部分记录未计入。', 'The retention limit was reached; some records are not counted.'],
-      autoReasonOther: ['其他 / 未记录', 'Other / not recorded'],
-      autoReasonLocal: ['本地规则', 'Local rules'], autoReasonJudge: ['模型判断', 'Model judgement'],
-      autoReasonReuse: ['复用判断', 'Reused judgement'], autoReasonUnsupported: ['档位不受支持', 'Unsupported level'],
-      autoReasonTimeout: ['判断超时', 'Judgement timed out'], autoReasonFailed: ['判断失败', 'Judgement failed'],
-      autoReasonPending: ['判断结果未确认', 'Judgement not confirmed'],
-      autoReasonDefault: ['使用模型默认', 'Model default selected'],
-      autoReasonFollowup: ['追问沿用前一轮', 'Follow-up reused the previous level'],
-      autoReasonNoLevels: ['目标未声明档位', 'Target declares no levels'],
-      autoReasonUnclassified: ['本地规则未分类', 'No matching local rule'],
-      autoReasonJudgeSkipped: ['未发出模型判断', 'Judge call skipped'],
-      autoReasonJudgeUnusable: ['判断结果不可用', 'Unusable judgement'],
-      autoReasonStorage: ['判断账本不可用', 'Judgement ledger unavailable'],
-      autoReasonBudget: ['判断预算不可用', 'Judgement budget unavailable'],
-      autoReasonSelection: ['无法应用选档', 'Could not apply selection'],
-      autoReasonMismatch: ['宿主档位与选档不一致', 'Host level differed from selection'],
-      autoReasonNoEvidence: ['没有可信请求档位', 'No trustworthy request level'],
-      autoNoStats: ['无法读取 Auto Level 统计。', 'Auto Level statistics are unavailable.'],
-      autoAuxiliary: ['Auto Token 开销', 'Auto token overhead'],
-      autoDecisionLevels: ['按 Auto 决策返回档位', 'By Auto decision level'],
-      autoDecisionLevelsNote: ['按任务计数，不按请求次数；不代表宿主最终使用的档位。覆盖范围以 Auto 统计所示为准。', 'Counts tasks, not requests or the levels actually used. Coverage follows the Auto statistics.'],
-      autoSynthesisLevels: ['按主模型合成决策返回档位', 'By synthesis decision level'],
-      autoSynthesisLevelsNote: ['主模型合成决策单独按任务计数，与普通 Auto 决策分列；不代表请求最终档位。覆盖范围同 Auto 统计。', 'Main-synthesis decisions are counted separately from regular Auto decisions, by task and not by final request tier. Coverage follows Auto statistics.'],
-      autoSynthesis: ['合成', 'Synthesis'],
+      autoNoStats: ['无法读取 Auto-Level 建议汇总。', 'Auto-Level suggestion summary is unavailable.'],
+      autoAuxiliary: ['Auto 辅助开销', 'Auto overhead'],
       autoJudge: ['选档判断', 'Effort judgement'], autoTaskCard: ['任务便签', 'Task card'],
-      autoAuxCalls: ['已记录调用', 'Recorded calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
-      autoDecisionSummary: ['已保存的 Auto 决策汇总', 'Saved Auto decision summary'],
-      autoDecisionSummaryCurrent: ['Auto 决策汇总', 'Auto decision summary'],
-      autoDecisionSummaryNote: ['只汇总已保存的判断，不含请求明细，耗时为每次判断的均值。', 'Saved history contains decision aggregates only. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
-      autoDecisionSummaryNoteCurrent: ['只汇总可用的判断，不含请求明细，耗时为每次判断的均值。', 'This summary contains decision aggregates only. It has no live request, turn, caller, prompt or task detail, and stays separate from live Auto statistics and judge-call overhead.'],
-      autoDecisionSummaryEmpty: ['暂无已保存的 Auto 决策汇总。', 'No saved Auto decision aggregates yet.'],
-      autoDecisionSummaryInvalid: ['格式无效的已保存 Auto 决策汇总记录已被忽略。', 'Invalid saved Auto decision summary entries were ignored.'],
-      autoDecisionSummaryInvalidCurrent: ['格式无效的 Auto 决策汇总记录已被忽略。', 'Invalid Auto decision summary entries were ignored.'],
-      autoDecisionSummaryLimited: ['未显示决策聚合；受覆盖范围限制，不能据此确认没有记录。', 'No decision aggregates are shown; coverage limitations mean this is not a confirmed zero.'],
-      autoSummaryLocal: ['本地规则', 'Local rules'], autoSummaryModel: ['模型判断', 'Model judgement'],
-      autoSummaryCount: ['次数', 'Count'], autoSummaryAvg: ['平均耗时', 'Average latency'],
-      autoSummaryLastAt: ['最后判定', 'Last decision'], autoSummaryMs: ['{0} 毫秒', '{0} ms'],
-      autoSummaryGroupEmpty: ['暂无记录', 'No saved decisions'],
-      autoSummaryGroupUnknown: ['此来源未显示有效决策。', 'No valid decisions shown for this source.'],
+      autoAuxCalls: ['调用次数', 'Calls'], autoAuxPending: ['用量待确认', 'Usage pending'],
+      autoSummaryTitle: ['Auto-Level 建议汇总', 'Auto-Level summary'],
+      autoSummaryScope: ['当前会话树 · 保留期内可用数据', 'Current session tree · data retained within limits'],
+      autoSummaryScopeLegacy: ['旧版报表口径 · 非完整会话树，历史计数口径不同', 'Legacy report scope · not a complete session tree; historical counts differ'],
+      autoSummaryTotal: ['建议', 'Suggestions'], autoSummaryLocal: ['本地规则', 'Local rules'], autoSummaryModel: ['判断模型', 'Model judgement'],
+      autoSummarySource: ['来源', 'Source'], autoSummaryLevel: ['建议档位', 'Suggested level'],
+      autoSummaryCount: ['次数', 'Count'], autoSummaryLastAt: ['最后建议时间（本地）', 'Last suggested (local)'],
+      autoSummaryNote: ['建议档位不代表执行模型的实际请求档位。', 'Suggested levels are not the levels actually requested by the execution model.'],
+      autoSummaryUnknown: ['当前没有可用的建议汇总，无法确认建议次数。', 'No suggestion summary is available, so suggestion counts are unknown.'],
+      autoSummaryEmpty: ['保留期内没有 Auto-Level 建议记录。', 'No Auto-Level suggestions were recorded in the retained data.'],
+      autoSummaryPartial: ['部分保留：以下计数可能不完整。', 'Partially retained: the counts below may be incomplete.'],
+      autoSummaryPartialBadge: ['部分', 'Partial'],
+      autoAuxCategory: ['类别', 'Category'],
+      autoSummaryInvalid: ['部分汇总记录格式无效，已忽略；计数不完整。', 'Some summary entries were invalid and were ignored; counts are incomplete.'],
+      autoSummaryLimited: ['受覆盖范围限制，无法确认是否存在建议记录。', 'Coverage limits mean it cannot be confirmed whether suggestions were recorded.'],
+      autoSummaryLegacyCounts: ['历史计数沿用旧口径，可能包含沿用与缓存复用，不能与新的建议次数直接比较。', 'Historical counts follow the older method and may include reused or cached decisions; they are not directly comparable with current suggestion counts.'],
+      autoSummaryLegacyBadge: ['旧口径', 'Legacy counts'],
+      autoAuxExcluded: ['未计入执行 Token', 'Not included in execution tokens'],
+      autoAuxTokens: ['已上报 Token', 'Reported tokens'], autoAuxAverage: ['平均耗时', 'Average duration'], autoAuxTiming: ['计时样本', 'Timing samples'],
+      autoAuxPartial: ['部分已上报', 'Partially reported'],
+      autoAuxCallsHint: ['含已上报、未上报与待确认调用。', 'Includes reported, unreported and pending calls.'],
+      autoAuxTimingHint: ['有效计时次数 / 已记录调用次数（已上报 + 未上报 + 待确认）。', 'Valid timing samples / recorded calls (reported + unreported + pending).'],
+      autoRootAverage: ['本会话选档模型平均耗时', "This session's effort judgement average"],
+      autoRootScope: ['仅当前会话', 'Current session only'],
+      autoTreeTitle: ['类别（含子会话）', 'Category (including subagents)'], autoMergedTitle: ['按类别', 'By category'],
+      autoLegacyTreeTitle: ['类别（旧版含子会话）', 'Category (legacy; includes subagents)'],
+      autoMs: ['{0} ms', '{0} ms'],
+      autoTimingFull: ['{0}（{1} 次计时）', '{0} ({1} timed)'],
+      autoTimingPartial: ['{0} · {1}/{2} 次有计时', '{0} · {1}/{2} timed'],
+      autoTimingNone: ['无有效计时样本', 'No valid timing samples'],
+      autoTimingUnknown: ['旧记录没有计时数据', 'No timing data in older records'],
+      autoTimingInvalid: ['计时数据无效，已忽略', 'Timing data is invalid and was ignored'],
+      autoAuxLegacyRoot: ['旧版报表的类别合计含已发现的子会话，无法单列本会话，也可能未包含全部子会话；历史计数口径与当前不同。', 'Legacy category totals include discovered subagents, cannot isolate this session, and may not include every subagent; historical counts differ from current totals.'],
+      autoAuxNotRecorded: ['未记录', 'Not recorded'],
+      autoUnreconciled: ['未核对记录 {0} 条，未计入。', '{0} records were not reconciled and are not included.'],
+      autoAuxIncomplete: ['部分辅助开销记录不完整或缺失；以下仅为已记录部分，不代表完整计数。', 'Some auxiliary overhead records are incomplete or missing; figures below cover recorded data only, not complete counts.'],
+      autoAuxTruncated: ['辅助开销历史已达到保留上限；部分记录未计入。', 'Auxiliary overhead history reached its retention limit; some records are not counted.'],
       autoHistory: ['旧版或升级前缺失的历史不可追溯，不按零计。', 'Missing history from before this tracking was available cannot be reconstructed and is not counted as zero.'],
       autoMemory: ['持久化不可用；仅显示当前插件进程中的记录。', 'Persistent storage is unavailable; showing this plugin process’s records only.'],
       autoUnavailable: ['无法确认持久化记录是否完整。', 'The completeness of persisted records could not be confirmed.'],
@@ -616,28 +604,32 @@ window.__ModuleLoader__.load({
 .das.usage .stats-empty{margin:0;padding:10px 12px;border-radius:12px;background:var(--dsw-alias-bg-module-platform,var(--soft));font-size:12.5px;line-height:1.5;color:var(--muted)}
 .das.usage .cell-hint{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;color:var(--muted);letter-spacing:normal;white-space:normal}
 .das.usage .auto-report{font-variant-numeric:tabular-nums;padding-block:12px}
-.das.usage .auto-report section+section{border-top:1px solid var(--line);margin-top:4px;padding-top:4px}
+.das.usage .auto-report section+section{border-top:1px solid var(--line);margin-top:4px;padding-top:8px}
 .das.usage .auto-report .view-head{align-items:center;padding-block:4px}
 .das.usage .auto-report section+section h3{font-size:13px}
-.das.usage .auto-report dl.stats{gap:4px 8px;align-items:baseline}
-.das.usage .auto-report dl.stats>div{background:none;padding:0;border-radius:0}
-.das.usage .auto-report dl.stats dt{font-size:12px}
-.das.usage .auto-report dl.stats dd{margin:1px 0 0;font-size:15px}
-.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,2fr) minmax(0,1fr);margin-block:4px;padding:9px 12px;background:var(--dsw-alias-bg-module-platform,var(--soft));border-radius:9px}
-.das.usage .auto-report [data-aux-kind]{display:grid;grid-template-columns:minmax(5rem,1fr) minmax(0,6fr);align-items:baseline;gap:8px;padding:5px 0}
-.das.usage .auto-report h4{margin:0;font-size:12px;font-weight:550}
-.das.usage [data-aux-kind] dl.stats{grid-template-columns:repeat(4,minmax(0,1fr))}
-.das.usage [data-aux-kind] dl.stats>div{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 5px;padding-inline:8px;border-inline-start:1px solid var(--line)}
-.das.usage [data-aux-kind] dl.stats dd{font-size:13px}
+.das.usage .auto-report h4{margin:0 0 6px;font-size:12px;font-weight:550}
 .das.usage .auto-report .dim-more>summary{width:100%;flex-wrap:wrap;min-height:28px;color:var(--accent)}
-.das.usage .auto-report .auto-counts{margin-inline-start:auto;color:var(--muted)}
 .das.usage .auto-report .split-grid{margin-block:5px;gap:8px}
 .das.usage .auto-report .stack{gap:4px}
 .das.usage .auto-report .note{font-size:12px;line-height:1.5}
-.das.usage .auto-report [data-decision-source] dl.metrics{grid-template-columns:minmax(0,1fr);padding:8px;gap:5px}
-.das.usage .auto-report [data-decision-level]{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.das.usage .auto-report [data-decision-level] dt{font-size:13px;font-weight:600;color:inherit}
-.das.usage .auto-report [data-decision-level] dd{font-size:12px;font-weight:400;color:var(--muted);margin:0}
+.das.usage .auto-summary-totals{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:8px 12px;border-radius:10px;background:var(--dsw-alias-bg-module-platform,var(--soft))}
+.das.usage .auto-total{display:inline-flex;align-items:baseline;gap:6px;font-size:12px;color:var(--muted)}
+.das.usage .auto-total strong{font-size:16px;font-weight:650;color:var(--dsw-alias-label-primary,CanvasText);font-variant-numeric:tabular-nums}
+.das.usage .auto-badge{display:inline-block;margin-inline-start:6px;padding:0 5px;border-radius:6px;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 8%,transparent);font-size:10px;color:var(--muted)}
+.das.usage .auto-table{width:100%;border-collapse:collapse;font-size:13px;line-height:1.5}
+.das.usage .auto-table th,.das.usage .auto-table td{padding:7px 10px;text-align:start;vertical-align:middle}
+.das.usage .auto-table thead th{font-size:11px;font-weight:550;line-height:1.35;color:var(--muted);letter-spacing:.01em;white-space:nowrap;border-bottom:1px solid var(--line)}
+.das.usage .auto-table tbody tr+tr>*{border-top:1px solid var(--line)}
+.das.usage .auto-table tbody th{font-weight:600}
+.das.usage .auto-table .num{text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
+.das.usage .auto-table .cell-hint{display:block;margin-top:2px;font-size:10.5px;font-weight:450;line-height:1.35;color:var(--muted);white-space:normal}
+.das.usage .auto-table time{font-variant-numeric:tabular-nums}
+.das.usage .auto-root-metric{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+.das.usage .auto-root-label{display:inline-flex;align-items:baseline;gap:6px;font-size:12px;color:var(--muted)}
+.das.usage .auto-root-label small{font-size:10.5px}
+.das.usage .auto-root-metric strong{font-size:17px;font-weight:650;font-variant-numeric:tabular-nums}
+.das.usage .auto-timing-hint{font-size:11px;color:var(--muted)}
+.das.usage .auto-subhead{display:flex;align-items:baseline;gap:8px}
 .das.usage .rate-meter{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;vertical-align:middle}
 .das.usage .rate-track{display:block;flex:none;width:64px;height:8px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 8%,transparent)}
 .das.usage .rate-fill{display:block;height:100%;border-radius:inherit;background:var(--accent)}
@@ -687,7 +679,7 @@ window.__ModuleLoader__.load({
 .das.usage .dim-table .effort-row th{padding-inline-start:34px;font-weight:500}.das.usage .dim-table .effort-row .row-title{font-weight:550}
 .das.usage .judges-panel{gap:10px}
 @container (max-width:760px){.das.usage dl.stats{grid-template-columns:repeat(4,minmax(0,1fr))}.das.usage dl.stats>[data-stat=cacheHitRate]{grid-column:span 2}}
-@container (max-width:640px){.das.usage .panel{padding:16px 14px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}.das.usage dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.das.usage [data-auto-statistics] dl.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.das.usage [data-aux-kind] dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:640px){.das.usage .panel{padding:16px 14px}.das.usage .hero{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.das.usage .hero>div:first-child{grid-column:1/-1}.das.usage .split-grid{grid-template-columns:minmax(0,1fr)}.das.usage dl.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:375px){.das.usage .panel{padding:14px 12px}.das.usage .dimension-toolbar{gap:6px}.das.usage .segment{flex-basis:100%}.das.usage .dimension-search{flex-basis:100%}.das.usage .usage-refresh{flex-basis:100%;justify-content:center}.das.usage .hero{gap:10px}}
 @media(prefers-reduced-motion:no-preference){.das.usage .usage-refresh[aria-busy=true]::before{animation:das-usage-spin .9s linear infinite}.das.usage .rate-fill{transition:width .18s ease}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:transform .15s ease}@keyframes das-usage-spin{to{transform:rotate(360deg)}}}
 @media(prefers-reduced-motion:reduce){.das.usage .usage-refresh::before{animation:none;transition:none}.das.usage .rate-fill{transition:none}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:none}}
@@ -1337,7 +1329,7 @@ window.__ModuleLoader__.load({
     const assignmentPath = context => roles.includes(context) ? `specialists.${context}` : seats.includes(context) ? `council.seats.${context}` : 'council.synthesizer'
     function Prompt({ t, context, value, update, disabled, disabledHint }) {
       const text = typeof value === 'string' ? value : ''
-      return h('label', null, h('span', { className: 'row' }, h('span', { className: 'grow' }, t('prompt')), h('small', null, `${text.length}/${maxPrompt}`)),
+      return h('label', null, h('span', { className: 'row' }, h('span', { className: 'grow' }), h('small', null, `${text.length}/${maxPrompt}`)),
         h('textarea', {
           'data-setting': `${assignmentPath(context)}.prompt`,
           ...describe(disabledHint || t('helpPrompt')), className: 'prompt', 'aria-label': `${context} · ${t('prompt')}`, rows: 3, maxLength: maxPrompt,
@@ -1438,9 +1430,9 @@ window.__ModuleLoader__.load({
         h('details', { className: 'role-advanced' },
         h('summary', describe(t('helpTools')), t('tools')),
         h('div', { className: 'stack' },
-          select(t('tools'), all ? 'all' : 'selected', [['all', t('all'), t(write ? 'helpWriteTools' : 'helpAll')],
+          select('', all ? 'all' : 'selected', [['all', t('all'), t(write ? 'helpWriteTools' : 'helpAll')],
             ['selected', t('selected'), t(write ? 'helpWriteTools' : 'helpSelected')]],
-            mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, describe(t(write ? 'helpWriteTools' : 'helpTools'))),
+            mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, { 'aria-label': t('tools'), ...describe(t(write ? 'helpWriteTools' : 'helpTools')) }),
           note(t(write ? 'toolsWrite' : 'toolsRead')),
           !all && ids(t, a.externalTools, value => update(['externalTools'], value), t(write ? 'helpWriteTools' : 'helpIds'))))]
       return h('div', { className: `role${a.enabled ? '' : ' is-off'}${expanded ? ' is-open' : ''}` },
@@ -1490,16 +1482,16 @@ window.__ModuleLoader__.load({
           h('div', { className: 'synthesis-choices trigger-options' }, ['turn', 'step', 'adaptive'].map(value =>
             h('label', { className: 'choice', key: value }, h('input', {
               type: 'radio', name: 'das-auto-trigger', value, checked: auto.trigger === value,
-              'aria-label': t(value), ...describe(t(`${value}Hint`)), disabled: value === 'step',
-              onChange: value === 'step' ? undefined : () => set('trigger', value),
+              'aria-label': t(value), ...describe(t(`${value}Hint`)), disabled: value !== 'turn',
+              onChange: value === 'turn' ? () => set('trigger', value) : undefined,
             }), t(value))))),
         note(`${t(`${auto.trigger}Hint`)} ${t(auto.mode === 'local' ? 'autoLocal' : 'autoModel')}`),
         h('details', { className: 'auto-settings', hidden: auto.mode !== 'model' }, h('summary', describe(t('helpAutomation')), t('judge'), ' · ', t('failure')),
           h('div', { className: 'stack' },
             auto.mode === 'model' && h(React.Fragment, null,
               h('div', { className: 'grid' },
-                select(t('judge'), fixed ? 'fixed' : legacy ? 'legacy' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
-                  value => set('judgeModel', value === 'model' ? 'model' : { provider: '', model: '' }), false, { retained: legacy, ...describe(t('helpJudge')) }),
+                select('', fixed ? 'fixed' : legacy ? 'legacy' : 'model', [['model', t('taskModel'), t('taskHint')], ['fixed', t('fixed'), t('helpJudgeFixed')]],
+                  value => set('judgeModel', value === 'model' ? 'model' : { provider: '', model: '' }), false, { retained: legacy, 'aria-label': t('judge'), ...describe(t('helpJudge')) }),
                 fixed && select(t('provider'), judge.provider, options(t, catalog.groups), provider => set('judgeModel', { provider, model: '' }),
                   !catalog.groups.length, { 'data-setting': 'auto.judgeModel.provider', ...describe(t('helpJudgeProvider')) }),
                 fixed && select(t('model'), judge.model, options(t, group?.models), model => set('judgeModel', { ...judge, model }),
@@ -1515,8 +1507,8 @@ window.__ModuleLoader__.load({
               h('label', null, t('timeout'), h('input', { 'data-setting': 'auto.timeoutMs', type: 'number', min: 100, max: 60000, step: 1,
                 ...describe(t(auto.mode === 'model' ? 'helpTimeout' : 'helpLocalTimeout')),
                 disabled: auto.mode !== 'model', value: auto.timeoutMs, onChange: e => set('timeoutMs', inputNumber(e.target.value)) })),
-              select(t('failure'), auto.failure, [['local', t('local'), t('helpLocal')], ['default', t('default'), t('helpDefault')]],
-                failure => set('failure', failure), auto.mode !== 'model', describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')))),
+              select('', auto.failure, [['local', t('local'), t('helpLocal')], ['default', t('default'), t('helpDefault')]],
+                failure => set('failure', failure), auto.mode !== 'model', { 'aria-label': t('failure'), ...describe(t(auto.mode === 'model' ? 'helpFailure' : 'helpLocalFailure')) })),
             h('div', { className: 'setting-line' }, h('label', { className: 'check' }, h('input', {
               type: 'checkbox', 'aria-label': t('taskCard'), ...describe(cardHint), title: cardHint,
               checked: auto.taskCard === true, disabled: auto.mode !== 'model',
@@ -2015,12 +2007,16 @@ window.__ModuleLoader__.load({
       let entry = formatters.get(tag)
       if (!entry) {
         const options = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }
+        const shortOptions = { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+        const zonedOptions = { ...options, timeZoneName: 'short' }
         try {
           entry = {
             number: new Intl.NumberFormat(tag),
             duration: new Intl.NumberFormat(tag, { maximumFractionDigits: 1 }),
             percent: new Intl.NumberFormat(tag, { style: 'percent', maximumFractionDigits: 1 }),
             date: new Intl.DateTimeFormat(tag, options),
+            shortDate: new Intl.DateTimeFormat(tag, shortOptions),
+            zonedDate: new Intl.DateTimeFormat(tag, zonedOptions),
           }
         } catch {
           entry = {
@@ -2028,13 +2024,18 @@ window.__ModuleLoader__.load({
             duration: new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }),
             percent: new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 }),
             date: new Intl.DateTimeFormat('en-US', options),
+            shortDate: new Intl.DateTimeFormat('en-US', shortOptions),
+            zonedDate: new Intl.DateTimeFormat('en-US', zonedOptions),
           }
         }
         formatters.set(tag, entry)
       }
       return entry
     }
-    const formatTime = (ms, t) => finiteNumber(ms) && ms > 0 && ms <= 8640000000000000 ? formatsFor(t).date.format(new Date(ms)) : '—'
+    const validTime = ms => finiteNumber(ms) && ms > 0 && ms <= 8640000000000000
+    const formatTime = (ms, t) => validTime(ms) ? formatsFor(t).date.format(new Date(ms)) : '—'
+    const formatShortTime = (ms, t) => validTime(ms) ? formatsFor(t).shortDate.format(new Date(ms)) : '—'
+    const formatZonedTime = (ms, t) => validTime(ms) ? formatsFor(t).zonedDate.format(new Date(ms)) : ''
 
     function promptInfo(bucket) {
       const keys = ['inputTokens', 'cacheRead', 'cacheWrite']
@@ -2377,6 +2378,7 @@ window.__ModuleLoader__.load({
       const subTokens = callsOf(data.subagentTotals) > 0 && finiteNumber(data.subagentTotals.totalTokens) ? Math.max(0, data.subagentTotals.totalTokens) : 0
       return h('section', { className: 'panel stack lead overview', 'aria-label': t('overview') },
         h('div', { className: 'hero' }, hero(data.totals, 'totals'), hero(data.rootTotals, 'rootTotals'), hero(data.subagentTotals, 'subagentTotals')),
+        h('p', { className: 'note execution-note', 'data-execution-note': '' }, t('executionNote')),
         rootTokens + subTokens > 0 && h('div', { className: 'meter', 'aria-hidden': true },
           rootTokens > 0 && h('span', { style: { flex: rootTokens } }), subTokens > 0 && h('span', { style: { flex: subTokens } })),
         h(KeyStats, { t, bucket: data.totals }),
@@ -2439,217 +2441,281 @@ window.__ModuleLoader__.load({
         h(DimensionTable, { t, group: 'judges', source: 'judges', label: t('judges'), models, topKey: null, query: '', toggled: {}, onToggle: () => {} }))
     }
     const usageCount = count => Number.isSafeInteger(count) && count >= 0 ? count : null
-    const autoStatsUnknown = data => {
-      if (!data || (data.storage !== 'unavailable' && data.incomplete !== true)) return false
-      if (typeof data.coverageSince === 'string' && data.coverageSince.length > 0) return false
-      if ([data.logicalTasks, data.applied, data.unconfirmed, data.fallbacks, data.requests,
-        data.matchedRequests, data.mismatchedRequests, data.unverifiedRequests].some(value => usageCount(value) > 0)) return false
-      return !['byEffort', 'byFallback', 'byDecisionEffort', 'bySynthesisEffort', 'recentRequests']
-        .some(key => Array.isArray(data[key]) && data[key].length > 0)
-    }
     const autoSummaryTimeLimit = 8640000000000000
-    function projectAutoDecisionSummary(value) {
-      if (!Array.isArray(value)) return null
+    const autoSummarySources = [['local', 'autoSummaryLocal'], ['model', 'autoSummaryModel']]
+    const autoKindLabels = [['auto-judge', 'autoJudge'], ['task-card', 'autoTaskCard']]
+    const usageBucketFields = ['calls', 'inputTokens', 'cacheRead', 'cacheWrite', 'outputTokens', 'totalTokens',
+      'promptTokens', 'reasoningTokens', 'cacheReadReportedCalls', 'cacheWriteReportedCalls',
+      'cacheHitRateReportedCalls', 'reasoningReportedCalls', 'cacheHitRate', 'cacheHitRateComplete', 'reasoningComplete']
+    const usageRangeFields = ['sessionCount', 'subagentCount', 'activeSessionCount', 'idleSessionCount',
+      'excludedNonSubagentCount', 'assistantWithoutUsage', 'unattributedUsageCalls', 'invalidUsageCalls']
+    function projectDecisionSummary(value) {
+      if (!Array.isArray(value)) return { known: false, rows: [], invalid: 0 }
       const rows = []
       let invalid = 0
       for (const item of value) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) { invalid += 1; continue }
-        const { source, level, count, totalMs, lastAt } = item
+        const { source, level, count, lastAt } = item
         if ((source !== 'local' && source !== 'model')
           || !(level === null || (typeof level === 'string' && level.length > 0))
           || !Number.isSafeInteger(count) || count <= 0
-          || !(totalMs === undefined || (Number.isSafeInteger(totalMs) && totalMs >= 0))
           || !Number.isSafeInteger(lastAt) || lastAt <= 0 || lastAt > autoSummaryTimeLimit) {
           invalid += 1
           continue
         }
-        rows.push(totalMs === undefined
-          ? { source, level, count, lastAt }
-          : { source, level, count, totalMs, lastAt })
+        rows.push({ source, level, count, lastAt })
       }
-      return { rows, invalid }
+      rows.sort((left, right) => right.lastAt - left.lastAt)
+      return { known: true, rows, invalid }
     }
-    const autoScopeLabels = new Map([['main', 'autoMain'], ['delegation', 'autoDelegation'], ['council', 'autoCouncil']])
-    const autoReasonLabels = new Map([
-      ['local', 'autoReasonLocal'], ['judge', 'autoReasonJudge'],
-      ['follow-up-reused', 'autoReasonFollowup'], ['judge-follow-up-reused', 'autoReasonFollowup'],
-      ['follow-up-default', 'autoReasonDefault'], ['local-no-efforts', 'autoReasonNoLevels'],
-      ['local-unclassified', 'autoReasonUnclassified'], ['local-unsupported', 'autoReasonUnsupported'],
-      ['target-rejected', 'autoReasonUnsupported'], ['judge-incompatible', 'autoReasonUnsupported'],
-      ['judge-failure:timeout', 'autoReasonTimeout'], ['judge-failure:judge-pending', 'autoReasonPending'],
-      ['judge-failure:persistence', 'autoReasonStorage'], ['judge-failure:storage-unavailable', 'autoReasonStorage'],
-      ['judge-failure:budget-used', 'autoReasonBudget'], ['judge-failure:budget-capacity', 'autoReasonBudget'],
-      ['judge-failure:request-failed', 'autoReasonFailed'], ['judge-failure:judge-failed', 'autoReasonFailed'],
-      ['decision-failed', 'autoReasonFailed'], ['selection-failed', 'autoReasonSelection'],
-      ['selection-mismatch', 'autoReasonMismatch'], ['request-config-unavailable', 'autoReasonNoEvidence'],
-    ])
-    function AutoStatistics({ data, auxiliary, t }) {
-      const f = formatsFor(t).number
-      const count = value => usageCount(value) === null ? '—' : f.format(value)
-      const unknown = autoStatsUnknown(data)
-      const observedCount = value => unknown ? '—' : count(value)
-      const effort = item => item?.status === 'model-default' ? t('autoModelDefault')
-        : item?.status === 'explicit' && typeof item.effort === 'string' && item.effort ? item.effort : t('autoUnconfirmed')
-      const reason = value => t(autoReasonLabels.get(value) ?? (typeof value === 'string' && value.startsWith('judge-failure:') ? 'autoReasonJudgeUnusable'
-        : typeof value === 'string' && value.startsWith('judge-skip:') ? 'autoReasonJudgeSkipped' : 'autoReasonOther'))
-      const scopes = list(data.coverage).map(scope => autoScopeLabels.get(scope)).filter(Boolean).map(t)
-      const judge = list(auxiliary?.byKind).find(row => row?.kind === 'auto-judge')
-      const judgeCounts = [judge?.calls, judge?.unreported, judge?.pending].map(usageCount)
-      const judgeCalls = judgeCounts.every(value => value !== null) ? judgeCounts.reduce((total, value) => total + value, 0) : null
-      const stats = [['autoTriggered', data.logicalTasks], ['autoApplied', data.applied],
-        ['autoUnconfirmed', data.unconfirmed], ['autoFallback', data.fallbacks], ['autoRequests', data.requests], ['autoJudgeCalls', judgeCalls]]
-      const requestCounts = [data.matchedRequests, data.mismatchedRequests, data.unverifiedRequests].map(usageCount)
-      const hasRequestCounts = !unknown && requestCounts.every(value => value !== null)
-      const sinceValue = typeof data.coverageSince === 'string' ? Date.parse(data.coverageSince) : NaN
-      const since = Number.isFinite(sinceValue) ? formatTime(sinceValue, t) : null
-      const storageNote = data.storage === 'memory' ? 'autoReportMemory' : data.storage === 'unavailable' ? 'autoReportUnavailable' : null
-      const historyNote = data.history === 'live-only' ? 'autoBounded' : data.history === 'retained' ? 'autoRetained' : null
-      const finalEfforts = Array.isArray(data.byEffort) ? data.byEffort : null
-      const fallbackReasons = Array.isArray(data.byFallback) ? data.byFallback : null
-      const recent = Array.isArray(data.recentRequests) ? data.recentRequests.slice(-12).reverse() : null
-      const detailCollectionsKnown = finalEfforts !== null && fallbackReasons !== null && recent !== null
-      const coverageNotes = [
-        data.incomplete === true && note(t('autoIncomplete')),
-        storageNote && note(t(storageNote)),
-        historyNote && note(t(historyNote)),
-        data.truncated === true && note(t('autoTruncated')),
-      ].filter(Boolean)
-      const termList = (items, label, value) => h('dl', { className: 'metrics' }, items.map((item, index) =>
-        h('div', { key: index }, h('dt', null, label(item)), h('dd', null, count(value(item))))))
-      const coverage = [scopes.join(' · '), since && fill(t('autoCoverageSince'), since),
-        data.storage === 'unavailable' ? t('autoStorageOff') : (data.storage === 'memory' || data.history === 'live-only') && t('autoLive'),
-        data.incomplete && t('autoLimits'), data.truncated && t('autoCapped')].filter(Boolean)
-      return h('section', { 'aria-label': t('autoStatistics'), 'data-auto-statistics': '' },
-        h('div', { className: 'view-head' }, h('h3', null, t('autoStatistics')),
-          coverage.length > 0 && h('small', null, coverage.join(' · '))),
-        unknown && note(t('autoStatsUnknown')),
-        h('dl', { className: 'stats' }, stats.map(([key, value]) => h('div', { className: 'stat', key, 'data-stat': key,
-          ...(key === 'autoRequests' && hasRequestCounts ? { title: t('autoRequestsHint') } : {}) },
-          h('dt', null, t(key)), h('dd', null, key === 'autoJudgeCalls' ? count(value) : observedCount(value),
-            key === 'autoRequests' && hasRequestCounts && h('small', { 'data-request-match': '' },
-            `${t('autoMatched')} ${count(requestCounts[0])} · ${t('autoMismatched')} ${count(requestCounts[1])} · ${t('autoUnverified')} ${count(requestCounts[2])}`))))),
-        h('details', { className: 'dim-more auto-more' },
-          h('summary', null, t(finalEfforts?.length || fallbackReasons?.length || recent?.length ? 'autoMore' : 'autoScope')),
-          ...coverageNotes, note(t('autoStatsNote')), note(t('autoRequestsHint')),
-          !unknown && detailCollectionsKnown && !finalEfforts.length && !fallbackReasons.length && !recent.length
-          && h('p', { className: 'empty-note' }, t('autoStatsEmpty')),
-        (finalEfforts?.length > 0 || fallbackReasons?.length > 0) && h('div', { className: 'split-grid' },
-          finalEfforts?.length > 0 && h('div', null, h('h4', null, t('autoFinalEfforts')), termList(finalEfforts, effort, item => item.requests)),
-          fallbackReasons?.length > 0 && h('div', null, h('h4', null, t('autoFallbackReasons')), termList(fallbackReasons, item => reason(item.reason), item => item.tasks))),
-        recent?.length > 0 && h('details', { className: 'dim-more' }, h('summary', null, t('autoRecent')),
-          h('dl', { className: 'metrics' }, recent.map((item, index) => h('div', { key: index },
-            h('dt', null, item.phase === 'synthesis'
-              ? [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ',
-                h('span', { className: 'row-meta', 'data-phase': 'synthesis' }, t('autoSynthesis')), ' · ',
-                fill(t('autoRound'), count(item.turn), count(item.step))]
-              : [t(autoScopeLabels.get(item.scope) ?? 'autoReasonOther'), ' · ', fill(t('autoRound'), count(item.turn), count(item.step))]),
-            h('dd', null, [effort(item), reason(item.reason)].join(' · '))))))))
+    function projectUsageAuto(value) {
+      if (value === null || value === undefined) return value
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+      return {
+        summary: projectDecisionSummary(value.decisionSummary),
+        storage: typeof value.storage === 'string' ? value.storage : undefined,
+        history: typeof value.history === 'string' ? value.history : undefined,
+        incomplete: value.incomplete === true,
+        truncated: value.truncated === true,
+        legacyCounts: value.legacyCounts === true,
+      }
     }
-    const autoSummarySources = [['local', 'autoSummaryLocal'], ['model', 'autoSummaryModel']]
-    function AutoDecisionSummary({ summary, t, storage, history, incomplete, truncated }) {
+    function projectAuxiliaryRow(row) {
+      const projected = { kind: row.kind }
+      if (typeof row.label === 'string') projected.label = row.label
+      for (const key of usageBucketFields) {
+        const value = row[key]
+        if (typeof value === 'number' || typeof value === 'boolean' || value === null) projected[key] = value
+      }
+      for (const key of ['unreported', 'pending', 'totalDurationMs', 'timedCalls']) {
+        if (row[key] !== undefined) projected[key] = row[key]
+      }
+      return projected
+    }
+    function projectUsageAuxiliary(value) {
+      const projected = {
+        byKind: value.byKind.map(projectAuxiliaryRow),
+        history: typeof value.history === 'string' ? value.history : undefined,
+        storage: typeof value.storage === 'string' ? value.storage : undefined,
+      }
+      if (Array.isArray(value.rootByKind)) projected.rootByKind = value.rootByKind.map(projectAuxiliaryRow)
+      const unreconciled = usageCount(value.unreconciled)
+      if (unreconciled !== null) projected.unreconciled = unreconciled
+      projected.incomplete = value.incomplete === true
+      projected.truncated = value.truncated === true
+      return projected
+    }
+    function projectUsageReport(value) {
+      if (!validUsageReport(value)) return null
+      const report = {
+        totals: value.totals, rootTotals: value.rootTotals, subagentTotals: value.subagentTotals,
+        byModel: value.byModel, byEffort: value.byEffort, byAgent: value.byAgent, judges: value.judges,
+        unavailable: list(value.unavailable).map(item => ({ reason: typeof item?.reason === 'string' ? item.reason : '' })).filter(item => item.reason),
+        warnings: list(value.warnings).map(() => true),
+      }
+      if (typeof value.schemaVersion === 'number') report.schemaVersion = value.schemaVersion
+      if (typeof value.sessionId === 'string') report.sessionId = value.sessionId
+      if (finiteNumber(value.generatedAt)) report.generatedAt = value.generatedAt
+      if (typeof value.dataVersion === 'string' && value.dataVersion) report.dataVersion = value.dataVersion
+      if (Array.isArray(value.byAgentType)) report.byAgentType = value.byAgentType
+      if (Array.isArray(value.council)) report.council = value.council
+      if (typeof value.immediateDeletionSupported === 'boolean') report.immediateDeletionSupported = value.immediateDeletionSupported
+      if (value.range && typeof value.range === 'object' && !Array.isArray(value.range)) {
+        report.range = {}
+        for (const key of usageRangeFields) if (usageCount(value.range[key]) !== null) report.range[key] = value.range[key]
+      }
+      if (value.auto !== undefined) report.auto = projectUsageAuto(value.auto)
+      if (value.auxiliaryCalls !== undefined) report.auxiliaryCalls = projectUsageAuxiliary(value.auxiliaryCalls)
+      return report
+    }
+    function AutoDecisionSummary({ auto, t, legacy }) {
       const f = formatsFor(t).number
-      const duration = formatsFor(t).duration
-      const ms = value => fill(t('autoSummaryMs'), duration.format(value))
-      const { rows, invalid } = summary
-      incomplete = incomplete === true
-      truncated = truncated === true
-      const saved = storage !== 'memory' && storage !== 'unavailable' && history !== 'live-only'
+      const { known, rows, invalid } = auto.summary
+      const incomplete = auto.incomplete === true
+      const truncated = auto.truncated === true
+      const legacyCounts = legacy === true || auto.legacyCounts === true
+      const saved = auto.storage !== 'memory' && auto.storage !== 'unavailable' && auto.history !== 'live-only'
       const limited = !saved || incomplete || truncated
-      const verifiedEmpty = invalid === 0 && !limited
-      const warnings = [
-        incomplete && note(t('autoIncomplete')),
-        storage === 'memory' ? note(t('autoReportMemory')) : storage === 'unavailable' ? note(t('autoReportUnavailable')) : null,
-        history === 'live-only' && note(t('autoBounded')),
-        truncated && note(t('autoTruncated')),
-      ].filter(Boolean)
-      const rowView = (item, index) => h('div', { key: index, 'data-decision-level': item.level === null ? '' : item.level,
-        ...(item.level === null ? { 'data-decision-default': '' } : {}) },
-        h('dt', null, item.level === null ? t('autoModelDefault') : item.level),
-        h('dd', null,
-          h('span', { 'data-summary-count': '' }, `${t('autoSummaryCount')} ${f.format(item.count)}`), ' · ',
-          h('span', { 'data-summary-average': '' }, `${t('autoSummaryAvg')} ${item.totalMs === undefined ? '—' : ms(item.totalMs / item.count)}`), ' · ',
-          h('span', { 'data-summary-last': '' }, `${t('autoSummaryLastAt')} ${formatTime(item.lastAt, t)}`)))
-      const group = ([source, key]) => {
-        const items = rows.filter(item => item.source === source)
-        return h('div', { key: source, className: 'stack', 'data-decision-source': source },
-          h('h4', null, t(key)),
-          items.length > 0
-            ? h('dl', { className: 'metrics' }, items.map(rowView))
-            : h('p', { className: 'note' }, t(verifiedEmpty ? 'autoSummaryGroupEmpty' : 'autoSummaryGroupUnknown')))
+      const partial = invalid > 0 || limited
+      const verifiedEmpty = known && invalid === 0 && !limited && rows.length === 0
+      const totalOf = source => {
+        if (!known) return null
+        if (rows.length === 0) return verifiedEmpty ? 0 : null
+        const matched = rows.filter(item => item.source === source)
+        if (matched.length > 0) return matched.reduce((sum, item) => sum + item.count, 0)
+        return partial ? null : 0
       }
-      const title = t(saved ? 'autoDecisionSummary' : 'autoDecisionSummaryCurrent')
-      const totals = autoSummarySources.map(([source, key]) => {
-        const count = rows.reduce((sum, item) => sum + (item.source === source ? item.count : 0), 0)
-        return `${t(key)} ${usageCount(count) !== null && (count || verifiedEmpty) ? f.format(count) : '—'}`
-      })
-      return h('section', { 'aria-label': title, 'data-auto-decision-summary': '' },
-        h('details', { className: 'dim-more' },
-          h('summary', null, title, rows.length > 0 && h('span', { className: 'auto-counts' }, totals.join(' · '))),
-          rows.length > 0 && h('div', { className: 'split-grid' }, autoSummarySources.map(group)),
-          ...warnings, note(t(saved ? 'autoDecisionSummaryNote' : 'autoDecisionSummaryNoteCurrent'))),
-        invalid > 0 && note(t(saved ? 'autoDecisionSummaryInvalid' : 'autoDecisionSummaryInvalidCurrent')),
-        !rows.length && !invalid && note(t(verifiedEmpty ? 'autoDecisionSummaryEmpty' : 'autoDecisionSummaryLimited')))
+      const totalCount = rows.length > 0 ? rows.reduce((sum, item) => sum + item.count, 0) : verifiedEmpty ? 0 : null
+      const show = value => value === null ? '—' : f.format(value)
+      const rowView = item => h('tr', {
+        key: `${item.source}:${item.level === null ? 'default' : item.level}`,
+        'data-decision-source': item.source,
+        'data-decision-level': item.level === null ? '' : item.level,
+        ...(item.level === null ? { 'data-decision-default': '' } : {}),
+      },
+        h('td', null, t(item.source === 'local' ? 'autoSummaryLocal' : 'autoSummaryModel')),
+        h('td', null, item.level === null ? t('autoModelDefault') : item.level),
+        h('td', { className: 'num', 'data-summary-count': '' }, f.format(item.count)),
+        h('td', { 'data-summary-last': '' }, h('time', {
+          dateTime: new Date(item.lastAt).toISOString(),
+          title: formatZonedTime(item.lastAt, t),
+          'aria-label': formatZonedTime(item.lastAt, t),
+        }, formatShortTime(item.lastAt, t))))
+      return h('section', { 'aria-label': t('autoSummaryTitle'), 'data-auto-decision-summary': '', ...(legacy === true ? { 'data-legacy-report': '' } : {}) },
+        h('div', { className: 'view-head' },
+          h('h3', null, t('autoSummaryTitle')),
+          h('small', null, t(legacy === true ? 'autoSummaryScopeLegacy' : 'autoSummaryScope'),
+            legacyCounts && h('span', { className: 'auto-badge', 'data-legacy-counts': '' }, t('autoSummaryLegacyBadge')))),
+        h('div', { className: 'auto-summary-totals', 'data-summary-total': '' },
+          h('span', { className: 'auto-total' }, h('small', null, t('autoSummaryTotal')), h('strong', null, show(totalCount))),
+          autoSummarySources.map(([source, key]) => h('span', { key: source, className: 'auto-total', 'data-summary-source': source },
+            h('small', null, t(key)), h('strong', null, show(totalOf(source))))),
+          partial && known && h('span', { className: 'auto-badge', 'data-summary-partial': '' }, t('autoSummaryPartialBadge'))),
+        rows.length > 0 && h('div', { className: 'table-scroll', tabIndex: 0, role: 'region', 'aria-label': t('autoSummaryTitle') },
+          h('table', { className: 'auto-table', 'data-auto-summary-table': '' },
+            h('thead', null, h('tr', null,
+              h('th', { scope: 'col' }, t('autoSummarySource')),
+              h('th', { scope: 'col' }, t('autoSummaryLevel')),
+              h('th', { scope: 'col', className: 'num' }, t('autoSummaryCount')),
+              h('th', { scope: 'col' }, t('autoSummaryLastAt')))),
+            h('tbody', null, rows.map(rowView)))),
+        incomplete && note(t('autoIncomplete')),
+        auto.storage === 'memory' ? note(t('autoReportMemory')) : auto.storage === 'unavailable' ? note(t('autoReportUnavailable')) : null,
+        auto.history === 'live-only' && note(t('autoBounded')),
+        truncated && note(t('autoTruncated')),
+        legacyCounts && note(t('autoSummaryLegacyCounts')),
+        invalid > 0 && note(t('autoSummaryInvalid')),
+        limited && rows.length > 0 && note(t('autoSummaryPartial')),
+        !known && note(t('autoSummaryUnknown')),
+        known && rows.length === 0 && invalid === 0 && (verifiedEmpty
+          ? h('p', { className: 'note', 'data-summary-empty': '' }, t('autoSummaryEmpty'))
+          : note(t('autoSummaryLimited'))),
+        h('p', { className: 'note' }, t('autoSummaryNote')))
     }
-    function AutoAuxiliary({ data, decisions, t }) {
-      const entries = list(data.byKind)
+    function auxTiming(row) {
+      if (!row) return { state: 'absent' }
+      if (row.totalDurationMs === undefined && row.timedCalls === undefined) return { state: 'legacy' }
+      const calls = usageCount(row.calls)
+      const unreported = usageCount(row.unreported)
+      const pending = usageCount(row.pending)
+      const timed = row.timedCalls
+      const total = row.totalDurationMs
+      if (calls === null || unreported === null || pending === null || !Number.isSafeInteger(timed) || timed < 0
+        || !finiteNumber(total) || total < 0 || timed > calls + unreported) return { state: 'invalid' }
+      const settled = calls + unreported
+      const recorded = settled + pending
+      return {
+        state: timed === 0 ? 'none' : timed < recorded ? 'partial' : 'full',
+        timed, settled, recorded, total, average: timed > 0 ? total / timed : null,
+      }
+    }
+    function timingView(timing, t) {
+      const f = formatsFor(t)
+      const ms = value => fill(t('autoMs'), f.duration.format(value))
+      if (timing.state === 'full' || timing.state === 'partial') {
+        return {
+          state: timing.state,
+          average: ms(timing.average),
+          samples: `${f.number.format(timing.timed)} / ${f.number.format(timing.recorded)}`,
+          root: timing.state === 'full'
+            ? fill(t('autoTimingFull'), ms(timing.average), f.number.format(timing.timed))
+            : fill(t('autoTimingPartial'), ms(timing.average), f.number.format(timing.timed), f.number.format(timing.recorded)),
+          hint: null,
+        }
+      }
+      if (timing.state === 'none') {
+        return {
+          state: 'none', average: '—',
+          samples: `${f.number.format(timing.timed)} / ${f.number.format(timing.recorded)}`,
+          root: '—', hint: t('autoTimingNone'),
+        }
+      }
+      return {
+        state: timing.state, average: '—', samples: '—', root: '—',
+        hint: t(timing.state === 'legacy' ? 'autoTimingUnknown' : timing.state === 'invalid' ? 'autoTimingInvalid' : 'autoAuxNotRecorded'),
+      }
+    }
+    function AutoAuxiliary({ data, t, hasSubagents }) {
       const f = formatsFor(t).number
       const count = value => usageCount(value) === null ? '—' : f.format(value)
-      const labels = [['auto-judge', 'autoJudge'], ['task-card', 'autoTaskCard']]
-      const eligibleDecision = item => usageCount(item?.tasks) > 0
-        && (item.status === 'model-default' || (item.status === 'explicit' && typeof item.effort === 'string' && item.effort.length > 0))
-      const decisionLevels = list(decisions?.byDecisionEffort).filter(eligibleDecision)
-      const synthesisLevels = list(decisions?.bySynthesisEffort).filter(eligibleDecision)
-      const hasDecisionLevels = Array.isArray(decisions?.byDecisionEffort)
-      const hasSynthesisLevels = Array.isArray(decisions?.bySynthesisEffort)
-      const decisionsUnknown = autoStatsUnknown(decisions)
-      const decisionsEmpty = decisions == null ? note(t('autoNoStats'))
-        : decisionsUnknown ? note(t('autoStatsUnknown'))
-          : h('p', { className: 'empty-note' }, t('autoDecisionsEmpty'))
-      const decisionRows = rows => h('dl', { className: 'metrics' }, rows.map((item, index) => h('div', { key: index },
-        h('dt', null, item.status === 'model-default' ? t('autoModelDefault') : item.effort), h('dd', null, count(item.tasks)))))
-      const storageNote = data.storage === 'memory' ? 'autoMemory' : data.storage === 'unavailable' ? 'autoUnavailable' : null
+      const rootRows = Array.isArray(data.rootByKind) ? data.rootByKind : null
+      const treeRows = list(data.byKind)
+      const rowOf = (rows, kind) => rows.find(item => item?.kind === kind) || null
+      const differs = rootRows !== null && autoKindLabels.some(([kind]) =>
+        JSON.stringify(rowOf(rootRows, kind)) !== JSON.stringify(rowOf(treeRows, kind)))
+      const hasTree = rootRows !== null && (hasSubagents || differs)
+      const shownRows = hasTree ? treeRows : (rootRows ?? treeRows)
+      const rootView = timingView(auxTiming(rowOf(rootRows ?? [], 'auto-judge')), t)
+      const unreconciled = usageCount(data.unreconciled) ?? 0
+      const tableTitle = t(rootRows === null ? 'autoLegacyTreeTitle' : hasTree ? 'autoTreeTitle' : 'autoMergedTitle')
+      const rows = autoKindLabels.map(([kind, key]) => {
+        const row = rowOf(shownRows, kind)
+        const timing = timingView(auxTiming(row), t)
+        const reported = usageCount(row?.calls)
+        const unreported = usageCount(row?.unreported)
+        const pending = usageCount(row?.pending)
+        const recorded = reported === null || unreported === null || pending === null ? null : reported + unreported + pending
+        const hasTokens = !!row && finiteNumber(row.totalTokens)
+        const showTokens = hasTokens && (reported > 0 || (reported === 0 && unreported === 0 && pending === 0))
+        const partialTokens = showTokens && (unreported > 0 || pending > 0)
+        const meta = [
+          unreported > 0 && `${t('unreported')} ${f.format(unreported)}`,
+          pending > 0 && `${t('autoAuxPending')} ${f.format(pending)}`,
+        ].filter(Boolean)
+        return h('tr', { key: kind, 'data-aux-kind': kind, 'data-timing-state': timing.state },
+          h('th', { scope: 'row' }, t(key)),
+          h('td', { 'data-aux-calls': '', title: t('autoAuxCallsHint') }, count(recorded),
+            meta.length > 0 && h('small', { className: 'cell-hint' }, meta.join(' · '))),
+          h('td', { 'data-aux-tokens': '' }, showTokens ? f.format(row.totalTokens) : '—',
+            partialTokens && h('small', { className: 'cell-hint', 'data-aux-tokens-partial': '' }, t('autoAuxPartial'))),
+          h('td', { 'data-aux-average': '' }, timing.average,
+            timing.hint && h('small', { className: 'cell-hint' }, timing.hint)),
+          h('td', { 'data-aux-timing': '', title: t('autoAuxTimingHint') }, timing.samples))
+      })
+      const invalidTiming = autoKindLabels.some(([kind]) => auxTiming(rowOf(shownRows, kind)).state === 'invalid')
       return h('section', { 'aria-label': t('autoAuxiliary'), 'data-auto-auxiliary': '' },
-        h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('judgeNote'))),
-        labels.map(([kind, key]) => {
-          const row = entries.find(item => item?.kind === kind)
-          const unreported = usageCount(row?.unreported)
-          const pending = usageCount(row?.pending)
-          const reported = usageCount(row?.calls)
-          const recorded = reported === null || unreported === null || pending === null ? null : reported + unreported + pending
-          return h('div', { key, 'data-aux-kind': kind },
-            h('h4', null, t(key)),
-            h('dl', { className: 'stats' },
-              [[t('totalTokens'), reported > 0 && finiteNumber(row?.totalTokens) ? f.format(row.totalTokens) : '—'],
-                [t('autoAuxCalls'), count(recorded)], [t('unreported'), count(unreported)], [t('autoAuxPending'), count(pending)]].map(([label, value]) =>
-                h('div', { key: label }, h('dt', null, label), h('dd', null, value)))))
-        }),
+        h('div', { className: 'view-head' }, h('h3', null, t('autoAuxiliary')), h('small', null, t('autoAuxExcluded'))),
+        hasTree && h('div', { className: 'auto-root-metric', 'data-aux-root': '', 'data-timing-state': rootView.state },
+          h('span', { className: 'auto-root-label' }, t('autoRootAverage'), h('small', null, t('autoRootScope'))),
+          h('strong', { 'data-aux-root-average': '' }, rootView.root),
+          rootView.hint && h('small', { className: 'auto-timing-hint' }, rootView.hint)),
+        h('div', { className: 'auto-subhead' }, h('h4', null, tableTitle)),
+        h('div', { className: 'table-scroll', tabIndex: 0, role: 'region', 'aria-label': tableTitle },
+          h('table', { className: 'auto-table', 'data-auto-aux-table': '' },
+            h('thead', null, h('tr', null,
+              h('th', { scope: 'col' }, t('autoAuxCategory')),
+              h('th', { scope: 'col', className: 'num', title: t('autoAuxCallsHint') }, t('autoAuxCalls')),
+              h('th', { scope: 'col', className: 'num' }, t('autoAuxTokens')),
+              h('th', { scope: 'col', className: 'num' }, t('autoAuxAverage')),
+              h('th', { scope: 'col', className: 'num', title: t('autoAuxTimingHint') }, t('autoAuxTiming')))),
+            h('tbody', null, rows))),
+        rootRows === null && h('p', { className: 'note', 'data-aux-legacy-root': '' }, t('autoAuxLegacyRoot')),
+        data.incomplete === true && note(t('autoAuxIncomplete')),
+        data.truncated === true && note(t('autoAuxTruncated')),
+        data.history === 'untraceable' && note(t('autoHistory')),
+        data.storage === 'memory' && note(t('autoMemory')),
+        data.storage === 'unavailable' && note(t('autoUnavailable')),
+        unreconciled > 0 && note(fill(t('autoUnreconciled'), f.format(unreconciled))),
+        invalidTiming && note(t('autoTimingInvalid')),
         h('details', { className: 'dim-more' }, h('summary', null, t('autoDetail')),
-          h('div', { className: 'split-grid' }, labels.map(([kind, key]) =>
-            h('div', { key }, h('strong', null, t(key)), h(Metrics, { t, bucket: entries.find(row => row.kind === kind) })))),
-        (hasDecisionLevels || decisions == null || decisionsUnknown) && h('div', { className: 'stack', 'data-auto-decision-levels': '' },
-          h('h4', null, t('autoDecisionLevels')),
-          note(t('autoDecisionLevelsNote')),
-          decisionLevels.length ? decisionRows(decisionLevels) : decisionsEmpty),
-        hasSynthesisLevels && h('div', { className: 'stack', 'data-auto-synthesis-levels': '' },
-          h('h4', null, t('autoSynthesisLevels')),
-          note(t('autoSynthesisLevelsNote')),
-          synthesisLevels.length ? decisionRows(synthesisLevels) : decisionsEmpty),
-        data.history === 'untraceable' && note(t('autoHistory'))),
-        storageNote && note(t(storageNote)),
-        usageCount(data.unreconciled) > 0 && note(`${t('autoUnavailable')} ${t('autoUnconfirmed')}: ${count(data.unreconciled)}`))
+          h('div', { className: 'split-grid' }, autoKindLabels.map(([kind, key]) => {
+            const row = rowOf(treeRows, kind)
+            return h('div', { key }, h('strong', null, t(key)),
+              row ? h(Metrics, { t, bucket: row }) : note(t('autoAuxNotRecorded')))
+          }))))
     }
     function ReportView({ data, t }) {
-      const decisionSummary = data.auto ? projectAutoDecisionSummary(data.auto.decisionSummary) : null
+      const legacy = data.schemaVersion !== 3
       return h(React.Fragment, null,
         list(data.warnings).length > 0 && h('p', { className: 'info', role: 'status' }, t('usageWarnings')),
+        data.immediateDeletionSupported === false && h('p', { className: 'note', 'data-no-immediate-delete': '' }, t('usageNoImmediateDelete')),
         h(Overview, { data, t }),
         h(Breakdown, { data, t }),
-        (data.auto || data.auto === null || data.auxiliaryCalls) && h('div', { className: 'panel auto-report' },
-          data.auto && h(AutoStatistics, { t, data: data.auto, auxiliary: data.auxiliaryCalls }),
+        (data.auto !== undefined || data.auxiliaryCalls) && h('div', { className: 'panel auto-report' },
           data.auto === null && note(t('autoNoStats')),
-          decisionSummary && h(AutoDecisionSummary, { t, summary: decisionSummary, storage: data.auto.storage,
-            history: data.auto.history, incomplete: data.auto.incomplete, truncated: data.auto.truncated }),
-          data.auxiliaryCalls && h(AutoAuxiliary, { t, data: data.auxiliaryCalls, decisions: data.auto })),
+          data.auto && h(AutoDecisionSummary, { auto: data.auto, t, legacy }),
+          data.auxiliaryCalls && h(AutoAuxiliary, { data: data.auxiliaryCalls, t,
+            hasSubagents: usageCount(data.range?.subagentCount) > 0 })),
         data.judges.length > 0 && h(JudgeTable, { t, judges: data.judges }))
     }
     const StableReport = typeof React.memo === 'function'
@@ -2658,16 +2724,17 @@ window.__ModuleLoader__.load({
     const validUsageRow = row => !!row && typeof row === 'object' && !Array.isArray(row) && typeof row.label === 'string' &&
       (row.efforts === undefined || (Array.isArray(row.efforts) && row.efforts.every(effort =>
         !!effort && typeof effort === 'object' && !Array.isArray(effort) && typeof effort.label === 'string')))
+    const validAuxRow = row => !!row && typeof row === 'object' && !Array.isArray(row) && typeof row.kind === 'string' && row.kind.length > 0
     function validUsageReport(value) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+      if (value.schemaVersion !== undefined && value.schemaVersion !== 2 && value.schemaVersion !== 3) return false
       if (!['totals', 'rootTotals', 'subagentTotals'].every(key => finiteNumber(value[key]?.totalTokens))) return false
       if (![...breakdowns, 'judges'].every(key => Array.isArray(value[key]) && value[key].every(validUsageRow))) return false
       if (value.byAgentType !== undefined && (!Array.isArray(value.byAgentType) || !value.byAgentType.every(validUsageRow))) return false
       if (value.council !== undefined && (!Array.isArray(value.council) || !value.council.every(validUsageRow))) return false
-      if (value.auto !== undefined && value.auto !== null && (!Array.isArray(value.auto?.byEffort) || !value.auto.byEffort.every(item => item && typeof item.status === 'string')
-        || (value.auto.recentRequests !== undefined && (!Array.isArray(value.auto.recentRequests) || !value.auto.recentRequests.every(item => item && typeof item.status === 'string')))
-        || (value.auto.byFallback !== undefined && (!Array.isArray(value.auto.byFallback) || !value.auto.byFallback.every(item => item && typeof item.reason === 'string'))))) return false
-      if (value.auxiliaryCalls !== undefined && (!Array.isArray(value.auxiliaryCalls?.byKind) || !value.auxiliaryCalls.byKind.every(validUsageRow))) return false
+      if (value.auxiliaryCalls !== undefined && (!value.auxiliaryCalls || typeof value.auxiliaryCalls !== 'object' || Array.isArray(value.auxiliaryCalls)
+        || !Array.isArray(value.auxiliaryCalls.byKind) || !value.auxiliaryCalls.byKind.every(validAuxRow)
+        || (value.auxiliaryCalls.rootByKind !== undefined && (!Array.isArray(value.auxiliaryCalls.rootByKind) || !value.auxiliaryCalls.rootByKind.every(validAuxRow))))) return false
       return value.sessionId === undefined || typeof value.sessionId === 'string'
     }
     function UsageView({ sessionId, usePage, t }) {
@@ -2712,7 +2779,7 @@ window.__ModuleLoader__.load({
         const same = previous.id === sessionId && previous.epoch === epoch
         const keep = refresh && same && previous.data ? previous.data : null
         commit({
-          id: sessionId, epoch, data: keep, pending: true, failed: false, outcome: null,
+          id: sessionId, epoch, data: keep, pending: true, failed: false, outcome: null, cleared: null,
           generatedAt: keep ? previous.generatedAt : undefined,
           receivedAt: keep ? previous.receivedAt : undefined,
           dataVersion: keep ? previous.dataVersion : undefined,
@@ -2725,29 +2792,50 @@ window.__ModuleLoader__.load({
           entry.timer = timer
           const response = await fetch(url, { method: 'GET', signal: controller.signal, mode: 'same-origin', cache: 'no-store' })
           if (!isCurrent(entry)) return
+          if (response.status === 410) {
+            let payload = null
+            try { payload = await response.json() } catch { }
+            if (!isCurrent(entry)) return
+            const cleared = payload && (payload.error === 'session_deleted' || payload.error === 'usage_cleared') ? payload.error : null
+            if (cleared) {
+              if (timer !== null) clearTimeout(timer)
+              entry.timer = null
+              active.current = null
+              sequence.current += 1
+              const base = stateRef.current
+              if (base.id !== sessionId || base.epoch !== epoch) return
+              commit({
+                id: sessionId, epoch, data: null, pending: false, failed: false, outcome: null, cleared,
+                generatedAt: undefined, receivedAt: undefined, dataVersion: undefined,
+              })
+              return
+            }
+            throw new Error('http')
+          }
           if (!response.ok) throw new Error('http')
           const value = await response.json()
           if (!isCurrent(entry)) return
-          if (!validUsageReport(value)) throw new Error('invalid')
-          if (typeof value.sessionId === 'string' && value.sessionId !== sessionId) throw new Error('wrong-session')
+          const report = projectUsageReport(value)
+          if (!report) throw new Error('invalid')
+          if (typeof report.sessionId === 'string' && report.sessionId !== sessionId) throw new Error('wrong-session')
           const base = stateRef.current
           if (base.id !== sessionId || base.epoch !== epoch) return
-          const version = typeof value.dataVersion === 'string' && value.dataVersion ? value.dataVersion : null
-          const generatedAt = finiteNumber(value.generatedAt) && value.generatedAt > 0 ? value.generatedAt : Date.now()
+          const version = typeof report.dataVersion === 'string' && report.dataVersion ? report.dataVersion : null
+          const generatedAt = finiteNumber(report.generatedAt) && report.generatedAt > 0 ? report.generatedAt : Date.now()
           const receivedAt = Date.now()
           const sameVersion = version !== null && !!base.data && base.dataVersion === version &&
-            typeof value.sessionId === 'string' && value.sessionId === base.id
+            typeof report.sessionId === 'string' && report.sessionId === base.id
           active.current = null
           if (timer !== null) clearTimeout(timer)
           entry.timer = null
           if (sameVersion) {
             commit({
-              ...base, pending: false, failed: false, generatedAt, receivedAt,
+              ...base, pending: false, failed: false, cleared: null, generatedAt, receivedAt,
               outcome: refresh ? 'unchanged' : base.outcome ?? null,
             })
           } else {
             commit({
-              ...base, data: value, pending: false, failed: false, generatedAt, receivedAt,
+              ...base, data: report, pending: false, failed: false, cleared: null, generatedAt, receivedAt,
               dataVersion: version, outcome: refresh ? 'updated' : null,
             })
           }
@@ -2771,7 +2859,8 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, epoch])
       const current = state.id === sessionId && state.epoch === epoch
-      const data = current ? state.data : null
+      const cleared = current ? state.cleared : null
+      const data = current && !cleared ? state.data : null
       const pending = !current || !!state.pending
       const failed = current && !!state.failed
       const time = data ? formatTime(state.generatedAt, t) : null
@@ -2791,6 +2880,8 @@ window.__ModuleLoader__.load({
           })),
         failed && h('p', { role: 'alert', className: 'error usage-alert' },
           data ? fill(t('staleAt'), time ?? '—') : t('usageFailed')),
+        cleared && h('p', { role: 'status', className: 'info usage-cleared', 'data-cleared': cleared },
+          t(cleared === 'session_deleted' ? 'usageDeleted' : 'usageCleared')),
         data && h(StableReport, { data, t, locale: t('localeTag') }))
     }
     return {

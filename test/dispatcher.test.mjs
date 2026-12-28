@@ -13019,7 +13019,7 @@ test('P3: continuation records preflight, requested and returned order and emits
   await env.dispatcher.dispose()
 })
 
-test('dynamic delegation binds actual child stream requests to the parent logical task', async t => {
+test('a dynamic delegation reports one parent suggestion, never child stream requests', async t => {
   let env
   let tracker
   let session
@@ -13027,9 +13027,7 @@ test('dynamic delegation binds actual child stream requests to the parent logica
     agent: { session }, frame: { type: 'start', attemptId, turn: 1, step },
   })
   const autoUsage = {
-    trigger: info => tracker.trigger(info),
     noteDecision: info => tracker.noteDecision(info),
-    bindSession: (sessionId, info) => tracker.bindSession(sessionId, info),
   }
   env = environment({
     config: makeConfig({ explorer: assignment({ effort: 'dynamic' }) }),
@@ -13049,10 +13047,9 @@ test('dynamic delegation binds actual child stream requests to the parent logica
   assert.equal(result.status, 'completed')
   start('late-after-settlement', 3)
   const usage = tracker.report(env.parent.session.id)
-  assert.deepEqual([usage.logicalTasks, usage.applied, usage.requests], [1, 1, 2])
-  assert.deepEqual(usage.recentRequests.map(row => [row.scope, row.taskId, row.effort, row.reason]), [
-    ['delegation', result.taskId, 'low', 'local'], ['delegation', result.taskId, 'low', 'local'],
-  ])
+  assert.deepEqual(usage.decisionSummary.map(({ source, level, count }) => [source, level, count]), [['local', 'low', 1]])
+  assert.deepEqual(tracker.report(session.id).decisionSummary, [])
+  assert.equal('recentRequests' in usage, false)
 })
 
 test('dynamic delegation forwards completion decisionStats and omits them from bindings and failures', async t => {
@@ -13084,19 +13081,16 @@ test('dynamic delegation forwards completion decisionStats and omits them from b
     const finishedAt = Date.now()
 
     assert.equal(result.status, 'completed')
-    assert.equal(triggers.length, 1)
+    assert.equal(triggers.length, 0)
     assert.equal(notes.length, 1)
     const stats = notes[0].decisionStats
-    assert.equal(notes[0].reason, 'local')
-    assert.equal(notes[0].selection.reasoningEffort, 'low')
-    assert.deepEqual(Object.keys(stats).sort(), ['at', 'durationMs', 'level', 'source'])
+    assert.deepEqual(Object.keys(notes[0]).sort(), ['decisionStats', 'sessionId'])
+    assert.equal(notes[0].sessionId, env.parent.session.id)
+    assert.deepEqual(Object.keys(stats).sort(), ['at', 'level', 'source'])
     assert.equal(stats.source, 'local')
     assert.equal(stats.level, 'low')
-    assert.equal(Number.isSafeInteger(stats.durationMs) && stats.durationMs >= 0, true)
     assert.equal(Number.isSafeInteger(stats.at) && stats.at >= startedAt && stats.at <= finishedAt, true)
-    assert.equal(bindings.length, 1)
-    assert.equal(Object.hasOwn(bindings[0].info, 'decisionStats'), false)
-    assert.equal(bindings[0].info.reason, 'local')
+    assert.equal(bindings.length, 0)
   }
   {
     const notes = []
@@ -13115,10 +13109,8 @@ test('dynamic delegation forwards completion decisionStats and omits them from b
     try {
       const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Fix a typo in app.js' })
       assert.equal(result.status, 'failed')
-      assert.equal(triggers.length, 1)
-      assert.equal(notes.length, 1)
-      assert.equal(notes[0].reason, 'decision-failed')
-      assert.equal(Object.hasOwn(notes[0], 'decisionStats'), false)
+      assert.deepEqual(triggers, [])
+      assert.deepEqual(notes, [])
     } finally {
       await env.dispatcher.dispose()
     }
@@ -15245,4 +15237,23 @@ test('a caller abort preserves a verified host error as failed without cancellat
   const inspected = await ledger.real.inspectTask(result.taskId)
   assert.equal(inspected.task.attempts.at(-1).verifiedFailure, true)
   assert.equal(env.host.starts.length, 1, 'no fallback is started after a cancelled caller')
+})
+
+test('continuation keeps the task id but two independent local judgements stay on the parent', async t => {
+  const autoUsage = createAutoDecisionTracker({})
+  t.after(autoUsage.dispose)
+  const env = environment({ config: makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'dynamic' }) }),
+    dispatcherOptions: { autoUsage } })
+  t.after(() => env.dispatcher.dispose())
+  env.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } })
+  const task = { role: 'fixer', scope: ['src'] }
+  const first = await env.dispatcher.execute(env.parent, { ...task, prompt: 'Small single-file fix in src/probe-inside-target.js. Reply with ok.' })
+  assert.equal(first.status, 'completed')
+  const second = await env.dispatcher.execute(env.parent, { ...task, childId: first.childId,
+    prompt: 'Refactor across multiple files in src to update the probe flow. Reply with ok.' })
+  assert.equal(second.status, 'accepted')
+  assert.equal(second.taskId, first.taskId)
+  assert.deepEqual(autoUsage.report(env.parent.session.id).decisionSummary.map(({ source, level, count }) => [source, level, count]),
+    [['local', 'high', 1], ['local', 'low', 1]])
+  assert.deepEqual(autoUsage.report(first.childId).decisionSummary, [])
 })

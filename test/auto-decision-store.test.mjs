@@ -22,19 +22,20 @@ test("aggregate records keep only sorted bounded numeric buckets and reject unsa
   }
   const parsed = parseAggregateRecord(raw)
   assert.deepEqual(parsed, {
-    schema: 1,
+    schema: 2, legacyCounts: true,
     buckets: [
-      bucket("local", null, 1, 5, 100),
-      bucket("local", "high", 3, 30, 300),
-      bucket("model", "high", 2, 20, 200),
+      { source: "local", level: null, count: 1, lastAt: 100 },
+      { source: "local", level: "high", count: 3, lastAt: 300 },
+      { source: "model", level: "high", count: 2, lastAt: 200 },
     ],
   })
-  assert.deepEqual(Object.keys(parsed), ["schema", "buckets"])
+  assert.deepEqual(Object.keys(parsed), ["schema", "buckets", "legacyCounts"])
   assert.equal(JSON.stringify(parsed).includes("must-not-survive"), false)
   assert.deepEqual(AUTO_DECISION_VALUE_SCHEMA.parse(parsed), parsed)
 
   const rejects = [
-    { schema: 2, buckets: [] },
+    { schema: 3, buckets: [] },
+    { schema: 2, buckets: [{ source: "local", count: 1, lastAt: 2 }] },
     { schema: 1, buckets: "x" },
     { schema: 1, buckets: [bucket("other", "high", 1, 1, 1)] },
     { schema: 1, buckets: [bucket("local", "", 1, 1, 1)] },
@@ -58,9 +59,9 @@ test("aggregate records keep only sorted bounded numeric buckets and reject unsa
 
 test("decision stats validation accepts only safe local/model samples", () => {
   assert.deepEqual(parseDecisionStats({ source: "local", level: null, durationMs: 0, at: 1 }),
-    { source: "local", level: null, durationMs: 0, at: 1 })
+    { source: "local", level: null, at: 1 })
   assert.deepEqual(parseDecisionStats({ source: "model", level: "high", durationMs: 12, at: 1700000000000, extra: true }),
-    { source: "model", level: "high", durationMs: 12, at: 1700000000000 })
+    { source: "model", level: "high", at: 1700000000000 })
   for (const invalid of [
     null, undefined, "stats", [],
     { source: "other", level: "high", durationMs: 1, at: 1 },
@@ -68,26 +69,26 @@ test("decision stats validation accepts only safe local/model samples", () => {
     { source: "local", level: 7, durationMs: 1, at: 1 },
     { source: "local", level: "bad\u0000level", durationMs: 1, at: 1 },
     { source: "local", level: "x".repeat(AUTO_DECISION_LIMITS.levelChars + 1), durationMs: 1, at: 1 },
-    { source: "local", level: "high", durationMs: -1, at: 1 },
-    { source: "local", level: "high", durationMs: 1.5, at: 1 },
+    { source: "local", at: 1 },
+    { source: "local", level: undefined, at: 1 },
     { source: "local", level: "high", durationMs: 1, at: -1 },
     { source: "local", level: "high", durationMs: 1, at: 0 },
     { source: "local", level: "high", durationMs: 1, at: 8_640_000_000_000_001 },
     { source: "local", level: "high", durationMs: 1, at: 1.5 },
-    { source: "local", level: "high", durationMs: Number.MAX_SAFE_INTEGER + 1, at: 1 },
+    { source: "local", level: "high", at: Number.MAX_SAFE_INTEGER + 1 },
   ]) assert.equal(parseDecisionStats(invalid), undefined)
 })
 
 test("the marker is only dirty/overflow and malformed markers fail safe", () => {
   assert.deepEqual(parseAutoDecisionMarker({ schema: 1, dirty: false, overflow: false, future: true }),
-    { schema: 1, dirty: false, overflow: false })
+    { schema: 2, dirty: false, overflow: false })
   assert.deepEqual(parseAutoDecisionMarker({ schema: 1, dirty: true, overflow: true }),
-    { schema: 1, dirty: true, overflow: true })
+    { schema: 2, dirty: true, overflow: true })
   assert.deepEqual(parseAutoDecisionMarker({ schema: 1, dirty: true, overflow: false, gaps: [keyA] }),
-    { schema: 1, dirty: true, overflow: false })
+    { schema: 2, dirty: true, overflow: false })
   for (const malformed of [null, undefined, [], "marker", {}, { schema: 1, dirty: false },
-    { schema: 1, dirty: false, overflow: "no" }, { schema: 2, dirty: false, overflow: false }]) {
-    assert.deepEqual(parseAutoDecisionMarker(malformed), { schema: 1, dirty: true, overflow: true })
+    { schema: 1, dirty: false, overflow: "no" }, { schema: 3, dirty: false, overflow: false }]) {
+    assert.deepEqual(parseAutoDecisionMarker(malformed), { schema: 2, dirty: true, overflow: true })
   }
 })
 
@@ -96,13 +97,14 @@ test("the new aggregate domain has its own name, version, schema and marker glob
   assert.equal(AUTO_DECISION_LEGACY_DOMAIN, "dsh_auto_slim_auto_decisions")
   assert.equal(AUTO_DECISION_DOMAIN_SPEC.name, AUTO_DECISION_DOMAIN)
   assert.equal(AUTO_DECISION_DOMAIN_SPEC.version, AUTO_DECISION_SCHEMA)
-  assert.equal(AUTO_DECISION_DOMAIN_SPEC.version, 1)
+  assert.equal(AUTO_DECISION_DOMAIN_SPEC.version, 2)
+  assert.deepEqual(AUTO_DECISION_DOMAIN_SPEC.compatibleVersions, [1])
   assert.equal(AUTO_DECISION_DOMAIN_SPEC.layout, "per-record")
   assert.deepEqual(Object.keys(AUTO_DECISION_DOMAIN_SPEC.tables), ["owners"])
   assert.deepEqual(AUTO_DECISION_DOMAIN_SPEC.global.initial,
-    { schema: 1, dirty: true, overflow: true, uninitialized: true })
+    { schema: 2, dirty: true, overflow: true, uninitialized: true })
   assert.deepEqual(parseAutoDecisionMarker(AUTO_DECISION_DOMAIN_SPEC.global.initial),
-    { schema: 1, dirty: true, overflow: true, uninitialized: true })
+    { schema: 2, dirty: true, overflow: true, uninitialized: true })
   assert.equal(AUTO_DECISION_DOMAIN_SPEC.global.schema.safeParse(null).success, false)
   assert.equal(AUTO_DECISION_DOMAIN_SPEC.global.schema.parse({ schema: 99, dirty: false, overflow: false }).overflow, true)
   assert.equal(AUTO_DECISION_LIMITS.aggregates, 1024)
@@ -149,18 +151,18 @@ test("aggregate persistence reads keyed entries, passes marker state, and never 
     },
     snapshot(sessionKey) {
       if (sessionKey !== key) return undefined
-      return { schema: 1, buckets: [bucket("local", null, 1, 4, 1000)] }
+      return { schema: 2, buckets: [{ source: "local", level: null, count: 1, lastAt: 1000 }] }
     },
   })
   await persistence.ready()
   assert.deepEqual(contexts[0].context, { dirty: true, overflow: true })
-  assert.deepEqual(contexts[0].entries, [{ key, record: { schema: 1, buckets: [bucket("model", "low", 3, 9, 900)] } }])
+  assert.deepEqual(contexts[0].entries, [{ key, record: { schema: 2, buckets: [{ source: "model", level: "low", count: 3, lastAt: 900 }], legacyCounts: true } }])
   assert.equal(persistence.status(), "persistent")
   assert.equal(persistence.canEvict(key), true)
   persistence.schedule(key)
   await persistence.flush()
   assert.deepEqual(state.puts, [key])
-  assert.deepEqual(state.records.get(key), { schema: 1, buckets: [bucket("local", null, 1, 4, 1000)] })
+  assert.deepEqual(state.records.get(key), { schema: 2, buckets: [{ source: "local", level: null, count: 1, lastAt: 1000 }] })
   persistence.schedule(key)
   assert.equal(await persistence.dispose(), true)
   assert.equal(state.global.dirty, false)
@@ -228,7 +230,7 @@ test("a failed aggregate write retries at its first deadline despite unrelated o
     } },
     limits: { flushDelayMs: 1000, retryBackoffMs: 0, writeTimeoutMs: 50, disposeTimeoutMs: 500 },
     hydrate() { return [] },
-    snapshot() { return { schema: 1, buckets: [bucket("local", "low", 1, 2, 100)] } },
+    snapshot() { return { schema: 2, buckets: [{ source: "local", level: "low", count: 1, lastAt: 100 }] } },
   })
   const settle = () => new Promise(resolve => setImmediate(resolve))
   await persistence.ready()
@@ -257,6 +259,31 @@ test("a failed aggregate write retries at its first deadline despite unrelated o
   t.mock.timers.tick(1)
   await settle()
   assert.equal(putsOf(key), AUTO_DECISION_LIMITS.writeAttempts + 1)
-  assert.deepEqual(state.records.get(key), { schema: 1, buckets: [bucket("local", "low", 1, 2, 100)] })
+  assert.deepEqual(state.records.get(key), { schema: 2, buckets: [{ source: "local", level: "low", count: 1, lastAt: 100 }] })
   assert.equal(state.global.dirty, true, "the dirty marker is left for explicit finalization")
+})
+
+test('per-record stores silently hiding v1 rows or the marker cannot accept a v2 write', async () => {
+  for (const hidden of ['owners', 'marker']) {
+    const row = { schema: 1, buckets: [bucket('local', 'high', 1, 50, 100)] }
+    const marker = { schema: 1, dirty: false, overflow: false }
+    const opened = [], mutations = []
+    const storageDomain = { async open(spec) {
+      opened.push(spec.version)
+      const records = new Map(spec.version === 2 && hidden === 'owners' ? [] : [[keyA, row]])
+      return {
+        global: { get: () => spec.version === 2 && hidden === 'marker' ? spec.global.initial : marker, set: v => mutations.push(v) },
+        table: () => ({ entries: () => records.entries(), get: id => records.get(id),
+          put: id => mutations.push(id), delete: id => mutations.push(id) }),
+        close() {},
+      }
+    } }
+    const persistence = createAutoDecisionPersistence({ storageDomain, snapshot: () => ({ schema: 2, buckets: [] }) })
+    persistence.schedule(keyA)
+    await persistence.flush()
+    assert.deepEqual(opened, [1, 2])
+    assert.equal(persistence.status(), 'unavailable')
+    assert.equal(await persistence.dispose(), false)
+    assert.deepEqual(mutations, [])
+  }
 })

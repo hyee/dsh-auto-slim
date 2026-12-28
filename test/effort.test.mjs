@@ -1169,7 +1169,7 @@ function timedLlm(fake, clock, {
   }
 }
 
-test('dynamic decisionStats measures only post-discovery selection with a monotonic clock', async () => {
+test('dynamic decisionStats contains the final source, effort and wall clock only', async () => {
   const clock = createClock(1000)
   const fake = createDynamicLlm({ replies: ['high'] })
   const llm = timedLlm(fake, clock, { catalog: 100, modelInfo: 200, judge: 300, validate: 400 })
@@ -1188,10 +1188,9 @@ test('dynamic decisionStats measures only post-discovery selection with a monoto
   assert.deepEqual(result.decisionStats, {
     source: 'model',
     level: 'high',
-    durationMs: 700,
     at: 1790000000123,
   })
-  assert.deepEqual(Object.keys(result.decisionStats).sort(), ['at', 'durationMs', 'level', 'source'])
+  assert.deepEqual(Object.keys(result.decisionStats).sort(), ['at', 'level', 'source'])
   assert.equal(clock.reads, 2)
   assert.equal(fake.prepareCalls.length, 1)
 })
@@ -1209,7 +1208,7 @@ test('dynamic decisionStats classifies local, default, and reused-judge decision
   assert.equal(local.decisionStats.source, 'local')
   assert.equal(local.decisionStats.level, 'low')
   assert.equal(local.decisionStats.level, local.selection.reasoningEffort)
-  assert.equal(Number.isSafeInteger(local.decisionStats.durationMs) && local.decisionStats.durationMs >= 0, true)
+  assert.equal('durationMs' in local.decisionStats, false)
   assert.equal(Number.isSafeInteger(local.decisionStats.at) && local.decisionStats.at > 0, true)
 
   const untimedClock = createClock(1000)
@@ -1256,11 +1255,10 @@ test('dynamic decisionStats classifies local, default, and reused-judge decision
   })
   assert.equal(reused.reasonCode, 'judge-follow-up-reused')
   assert.deepEqual(reused.selection, { provider: P, model: M, reasoningEffort: 'max' })
-  assert.equal(reused.decisionStats.source, 'model')
-  assert.equal(reused.decisionStats.level, 'max')
+  assert.equal('decisionStats' in reused, false)
 })
 
-test('dynamic decisionStats marks target-rejected fallbacks local and includes failed validation time', async () => {
+test('target rejection records only the validated local fallback or explicit default', async () => {
   const clock = createClock(0, 1790000000456)
   const fake = createDynamicLlm({ replies: ['high'] })
   const llm = timedLlm(fake, clock, {
@@ -1286,7 +1284,6 @@ test('dynamic decisionStats marks target-rejected fallbacks local and includes f
   assert.deepEqual(localFallback.decisionStats, {
     source: 'local',
     level: 'low',
-    durationMs: 400,
     at: 1790000000456,
   })
   assert.equal(clock.reads, 2)
@@ -1316,13 +1313,12 @@ test('dynamic decisionStats marks target-rejected fallbacks local and includes f
   assert.deepEqual(defaultFallback.decisionStats, {
     source: 'local',
     level: null,
-    durationMs: 45,
     at: 1790000000789,
   })
   assert.equal(defaultClock.reads, 2)
 })
 
-test('dynamic decision failures that return no decision emit no timing samples', async () => {
+test('failed validation still times a real stream, not an aborted preflight', async () => {
   const catalogClock = createClock()
   const catalogLlm = timedLlm(createDynamicLlm(), catalogClock, { catalog: 100, modelInfo: 200 })
   catalogLlm.isModelInCatalog = async () => false
@@ -1358,7 +1354,7 @@ test('dynamic decision failures that return no decision emit no timing samples',
       includeDecisionCode: true,
     }), error => error?.code === 'UNSUPPORTED_REASONING_EFFORT')
   })
-  assert.equal(failedClock.reads, 1)
+  assert.equal(failedClock.reads, 2)
   assert.equal(failedClock.wallReads, 0)
 
   const abortedClock = createClock(0, 1790000001000)
@@ -1381,6 +1377,23 @@ test('dynamic decision failures that return no decision emit no timing samples',
       includeDecisionCode: true,
     }), error => error?.message === 'cancelled during judge')
   })
-  assert.equal(abortedClock.reads, 1)
+  assert.equal(abortedClock.reads, 0)
   assert.equal(abortedClock.wallReads, 0)
+})
+
+test('only fresh decisions count: identical local requests, one shared stream, cache and restored ledger', async () => {
+  const fake = createDynamicLlm({ replies: ['high'] })
+  const options = { llm: fake.llm, route: routeOf(M, 'dynamic'), sessionId: 'parent', taskId: 'same',
+    task: 'Fix a typo in README.md', config: { auto: { mode: 'model' } }, includeDecisionCode: true }
+  const pair = await Promise.all([resolveEffort(options), resolveEffort(options)])
+  assert.equal(pair.filter(r => r.decisionStats).length, 1)
+  assert.equal((await resolveEffort(options)).decisionStats, undefined)
+  assert.equal(fake.prepareCalls.length, 1)
+  for (const cached of [{ ok: true, effort: 'low' }, { ok: false, reason: 'judge-pending' }]) {
+    assert.equal((await resolveEffort({ ...options, ledger: { judgeOnce: () => cached } })).decisionStats, undefined)
+  }
+  const local = { ...options, config: { auto: { mode: 'local' } } }
+  assert.equal((await resolveEffort({ ...local, task: '继续', autoContext: { previousEffort: 'high' } })).decisionStats, undefined)
+  assert.equal((await resolveEffort({ ...local, task: '' })).decisionStats, undefined)
+  for (let i = 0; i < 100; i++) assert.equal((await resolveEffort(local)).decisionStats.source, 'local')
 })

@@ -3,21 +3,10 @@ import test from "node:test"
 import { createAutoDecisionTracker } from "../lib/auto-decision-tracker.js"
 import { AUTO_DECISION_LIMITS, storageKeyOf } from "../lib/auto-decision-store.js"
 
-function hostFixture(t, coverage, options = {}) {
-  let listener
-  const tracker = createAutoDecisionTracker({
-    on(name, fn) {
-      assert.equal(name, "agent/assistant-stream")
-      listener = fn
-      return () => { listener = undefined }
-    },
-  }, { ...options, coverage })
+function hostFixture(t, _coverage, options = {}) {
+  const tracker = createAutoDecisionTracker({ on: () => assert.fail("no stream subscription") }, options)
   t.after(tracker.dispose)
-  return { tracker, emit: payload => listener?.(payload) }
-}
-
-function startFrame(attemptId = "1", turn = 1, step = 1) {
-  return { type: "start", attemptId, turn, step }
+  return { tracker }
 }
 
 function sleep(ms) {
@@ -86,143 +75,22 @@ function persistentDomain({ withDelete = true, withMarker = true, state } = {}) 
   } }
 }
 
-test("Auto collects true attempts including header reuse, but counts each task once", t => {
-  const { tracker, emit } = hostFixture(t, ["main", "delegation"])
-  const sessionId = "root"
-  const explicit = { provider: "provider", model: "model", reasoningEffort: "high" }
-  let header = { config: explicit }
-  const agent = { session: { id: sessionId, requestHeader: () => header } }
-  const role = { scope: "main", taskId: "one", sessionId }
-  tracker.trigger(role)
-  tracker.trigger(role)
-  const release = tracker.bindSession(sessionId, { ...role, reason: "local", selection: explicit })
-  const send = (attemptId, turn = 1, step = 1, type = "start") => emit({ agent, frame: { type, attemptId, turn, step } })
-  send("anything", 1, 1, "chunk")
-  assert.equal(tracker.report(sessionId).requests, 0, "a header and non-start frame prove no new request")
-  send("attempt-1")
-  send("attempt-1")
-  send("attempt-2")
-  send("attempt-3", 1, 2)
-  release()
-  send("unbound", 2)
-  const first = tracker.report(sessionId)
-  assert.equal(first.logicalTasks, 1)
-  assert.equal(first.applied, 1)
-  assert.equal(first.unconfirmed, 0)
-  assert.equal(first.requests, 3)
-  assert.deepEqual(first.byEffort, [{ status: "explicit", effort: "high", requests: 3, byReason: [{ reason: "local", requests: 3 }] }])
-  assert.deepEqual(first.recentRequests.map(row => row.attemptId), ["attempt-1", "attempt-2", "attempt-3"])
-  assert.deepEqual(first.decisionSummary, [])
-  assert.deepEqual(tracker.report(sessionId), first, "no clocks or transient metadata change an unchanged report")
-
-  const child = { session: { id: "child", requestHeader: () => header } }
-  const childInfo = { scope: "delegation", taskId: "second", sessionId, reason: "judge-failure:timeout" }
-  const stopChild = tracker.bindSession("child", childInfo)
-  header = { config: { ...explicit, reasoningEffort: "low" }, adapterDefaults: { reasoningEffort: true } }
-  emit({ agent: child, frame: { type: "start", attemptId: "child:1", turn: 1, step: 1 } })
-  header = { config: { ...explicit, reasoningEffort: "high" }, adapterDefaults: { reasoningEffort: true } }
-  emit({ agent: child, frame: { type: "start", attemptId: "child:2", turn: 1, step: 1 } })
-  stopChild()
-  tracker.noteDecision({ ...childInfo, reason: "target-rejected" })
-  tracker.noteDecision({ ...childInfo, reason: "target-rejected" })
-  tracker.trigger({ ...role, taskId: "blocked-before-stream" })
-  tracker.bindSession(sessionId, { ...role, taskId: "unknown-config", reason: "sk-private-error-text" })
-  header = undefined
-  send("no-config", 3)
-  const report = tracker.report(sessionId)
-  assert.deepEqual([report.logicalTasks, report.applied, report.unconfirmed, report.requests, report.fallbacks], [4, 2, 2, 6, 1])
-  assert.deepEqual(report.byFallback, [{ reason: "judge-failure:timeout", tasks: 1 }, { reason: "target-rejected", tasks: 1 }])
-  assert.deepEqual(report.byEffort.map(({ status, effort, requests }) => [status, effort, requests]), [
-    ["explicit", "high", 3], ["model-default", undefined, 2], ["unconfirmed", undefined, 1],
-  ])
-  assert.deepEqual(report.recentRequests.slice(-3).map(row => [row.scope, row.adapterEffort, row.reason]), [
-    ["delegation", "low", "judge-failure:timeout"], ["delegation", "high", "judge-failure:timeout"],
-    ["main", undefined, "request-config-unavailable"],
-  ])
-  assert.equal(report.history, "live-only")
-  assert.deepEqual(report.coverage, ["main", "delegation"])
-  assert.equal(JSON.stringify(report).includes("sk-private"), false)
-  assert.equal(tracker.report("child").requests, 0, "the result belongs to the parent panel")
-})
-
-test("the 51st request flags truncated recent history without dropping counts", t => {
-  const { tracker, emit } = hostFixture(t, ["main"])
-  const agent = { session: { id: "root", requestHeader: () => ({ config: { provider: "p", model: "m" } }) } }
-  const release = tracker.bindSession("root", info("root"))
-  for (let i = 1; i <= 50; i++) emit({ agent, frame: startFrame(String(i)) })
-  assert.equal(tracker.report("root").truncated, false)
-  emit({ agent, frame: startFrame("51") })
-  release()
-  const report = tracker.report("root")
-  assert.equal(report.requests, 51)
-  assert.equal(report.recentRequests.length, 50)
-  assert.equal(report.recentRequests[0].attemptId, "2")
-  assert.equal(report.recentRequests.at(-1).attemptId, "51")
-  assert.equal(report.truncated, true)
-  assert.equal(report.incomplete, true)
-})
-
-test("Auto groups returned levels by task, independently of host attempts", t => {
-  const { tracker, emit } = hostFixture(t, ["main", "delegation", "council"])
-  const role = { sessionId: "root", scope: "delegation", taskId: "task" }
-  const selection = { provider: "p", model: "m", reasoningEffort: "high" }
-  tracker.noteDecision({ ...role, reason: "judge", selection })
-  tracker.noteDecision({ ...role, reason: "judge-follow-up-reused", selection })
-  tracker.noteDecision({ ...role, reason: "selection-failed" })
-  tracker.noteDecision({ ...role, taskId: "default", reason: "local-no-efforts", selection: { provider: "p", model: "m" } })
-  tracker.trigger({ ...role, taskId: "pending" })
-  tracker.bindSession("child", { ...role, reason: "judge", selection })
-  const agent = { session: { id: "child", requestHeader: () => ({ config: { ...selection, reasoningEffort: "low" } }) } }
-  emit({ agent, frame: { type: "start", turn: 1, step: 1, attemptId: "a" } })
-  assert.deepEqual(tracker.report("root").byDecisionEffort, [
-    { status: "explicit", effort: "high", tasks: 1 }, { status: "model-default", tasks: 1 },
-  ])
-  assert.equal(tracker.report("root").byEffort[0].effort, "low")
-  assert.deepEqual(tracker.report("child").byDecisionEffort, [])
-})
-
-test("temporary same-session coordinator restores only a still-live binding", t => {
-  const { tracker, emit } = hostFixture(t, ["main", "council"])
-  const sessionId = "root"
-  const config = { provider: "p", model: "m" }
-  const agent = { session: { id: sessionId, requestHeader: () => ({ config }) } }
-  const fire = id => emit({ agent, frame: { type: "start", attemptId: id, turn: 1, step: 1 } })
-  const stopMain = tracker.bindSession(sessionId, { sessionId, taskId: "main", scope: "main" })
-  const stopCouncil = tracker.bindSession(sessionId, { sessionId, taskId: "council", scope: "council" })
-  fire("one")
-  stopCouncil()
-  fire("two")
-  const stopNew = tracker.bindSession(sessionId, { sessionId, taskId: "next-council", scope: "council" })
-  stopMain()
-  stopNew()
-  fire("ignored")
-  assert.deepEqual(tracker.report(sessionId).recentRequests.map(row => row.taskId), ["council", "main"])
-})
-
-test("synthesis uses the original task while matched, mismatched and unverified requests stay distinct", t => {
-  const { tracker, emit } = hostFixture(t, ["main"])
-  const task = { scope: "main", sessionId: "root", taskId: "task" }
-  const selection = { provider: "p", model: "m", reasoningEffort: "low" }
-  const other = { ...selection, reasoningEffort: "high" }
-  const lookup = { config: selection }
-  const agent = { session: { id: "root", requestHeader: () => lookup } }
-  tracker.noteDecision({ ...task, reason: "local", selection })
-  const release = tracker.bindSession("root", { ...task, reason: "local", selection })
-  emit({ agent, frame: startFrame("main") })
-  const synthesis = { ...task, phase: "synthesis", reason: "judge", selection: other }
-  tracker.noteDecision(synthesis)
-  const end = tracker.bindSession("root", synthesis)
-  emit({ agent, frame: startFrame("synth") })
-  lookup.config = undefined
-  emit({ agent, frame: startFrame("missing") })
-  end()
-  release()
-  tracker.markIncomplete("root")
-  const result = tracker.report("root")
-  assert.deepEqual([result.logicalTasks, result.applied, result.requests, result.matchedRequests, result.mismatchedRequests, result.unverifiedRequests], [1, 1, 3, 1, 1, 1])
-  assert.deepEqual(result.byDecisionEffort.map(row => row.effort), ["low"])
-  assert.deepEqual(result.bySynthesisEffort.map(row => row.effort), ["high"])
-  assert.equal(result.incomplete, true)
+test("100 independent suggestions stay in one bucket; no matching or replay surface", t => {
+  const { tracker } = hostFixture(t)
+  for (let at = 100; at > 0; at--) {
+    const decisionStats = { source: "model", level: "high", at }
+    tracker.noteDecision({ sessionId: "root", decisionStats })
+    tracker.noteDecision({ sessionId: "root", decisionStats })
+  }
+  const root = tracker.report("root")
+  assert.deepEqual(root.decisionSummary, [{ source: "model", level: "high", count: 100, lastAt: 100 }])
+  assert.equal(root.storage, "memory")
+  assert.equal(root.history, "live-only")
+  assert.deepEqual(Object.keys(tracker).sort(), ["clear", "dispose", "noteDecision", "readReport", "report"])
+  tracker.noteDecision({ sessionId: "child", decisionStats: { source: "model", level: "high", at: 101 } })
+  assert.deepEqual(tracker.report(["root", "child", "child"]).decisionSummary,
+    [{ source: "model", level: "high", count: 101, lastAt: 101 }])
+  assert.deepEqual(tracker.report("root"), root)
 })
 
 test("decisionSummary aggregates only well-formed provided local and model decisions", t => {
@@ -239,18 +107,18 @@ test("decisionSummary aggregates only well-formed provided local and model decis
   for (const invalid of [
     null, 7, "stats", {},
     { ...sample("local", "low", 1, 1), source: "other" },
-    { ...sample("local", "low", 1, 1), durationMs: -1 },
-    { ...sample("local", "low", 1, 1), durationMs: 1.5 },
+    { source: "local", at: 2 },
+    { source: "model", level: undefined, at: 2 },
     { ...sample("local", "low", 1, 1), at: 1.5 },
     { ...sample("local", "", 1, 1) },
     { ...sample("local", "x".repeat(129), 1, 1) },
     { ...sample("local", "bad\u0000level", 1, 1) },
   ]) tracker.noteDecision(withStats(base, invalid))
-  tracker.noteDecision(withStats({ ...base, scope: "delegation" }, sample("local", "ignored", 5, 1)))
+  tracker.noteDecision(withStats({ sessionId: "" }, sample("local", "ignored", 5, 1)))
 
   assert.deepEqual(tracker.report(sessionId).decisionSummary, [
-    { source: "local", level: null, count: 2, totalMs: 7, lastAt: 150 },
-    { source: "model", level: "high", count: 2, totalMs: 20, lastAt: 200 },
+    { source: "local", level: null, count: 2, lastAt: 150 },
+    { source: "model", level: "high", count: 2, lastAt: 200 },
   ])
   assert.deepEqual(tracker.report("other").decisionSummary, [])
 })
@@ -263,11 +131,11 @@ test("identical decisionStats objects count once while separate actual decisions
   tracker.noteDecision(withStats(base, shared))
   tracker.noteDecision(withStats({ ...base, taskId: "another" }, shared))
   assert.deepEqual(tracker.report("root").decisionSummary, [
-    { source: "local", level: "high", count: 1, totalMs: 5, lastAt: 100 },
+    { source: "local", level: "high", count: 1, lastAt: 100 },
   ])
   tracker.noteDecision(withStats(base, sample("local", "high", 5, 100)))
   assert.deepEqual(tracker.report("root").decisionSummary, [
-    { source: "local", level: "high", count: 2, totalMs: 10, lastAt: 100 },
+    { source: "local", level: "high", count: 2, lastAt: 100 },
   ])
 })
 
@@ -278,16 +146,15 @@ test("bucket overflow drops the oldest bucket and numeric accumulation stays a s
   tracker.noteDecision(withStats(base, sample("local", "b", 1, 200)))
   tracker.noteDecision(withStats(base, sample("local", "c", 1, 300)))
   assert.deepEqual(tracker.report("root").decisionSummary, [
-    { source: "local", level: "b", count: 1, totalMs: 1, lastAt: 200 },
-    { source: "local", level: "c", count: 1, totalMs: 1, lastAt: 300 },
+    { source: "local", level: "b", count: 1, lastAt: 200 },
+    { source: "local", level: "c", count: 1, lastAt: 300 },
   ])
   assert.equal(tracker.report("root").incomplete, true)
 
   tracker.noteDecision(withStats(base, sample("model", "max", Number.MAX_SAFE_INTEGER, 400)))
   tracker.noteDecision(withStats(base, sample("model", "max", 1, 401)))
   const row = tracker.report("root").decisionSummary.find(item => item.source === "model")
-  assert.equal(row.totalMs, Number.MAX_SAFE_INTEGER)
-  assert.equal(Number.isSafeInteger(row.totalMs), true)
+  assert.equal("totalMs" in row, false)
   assert.equal(row.count, 2)
   assert.equal(row.lastAt, 401)
 })
@@ -307,8 +174,8 @@ test("aggregate persistence stores hashed keys and numeric buckets without raw i
     decisionStats: sample("local", "high", 7, 1000),
   })
   const live = first.tracker.report(sessionId)
-  assert.deepEqual(live.decisionSummary, [{ source: "local", level: "high", count: 1, totalMs: 7, lastAt: 1000 }])
-  assert.equal(live.logicalTasks, 1)
+  assert.deepEqual(live.decisionSummary, [{ source: "local", level: "high", count: 1, lastAt: 1000 }])
+  assert.deepEqual(Object.keys(live).sort(), ["decisionSummary", "history", "incomplete", "storage", "truncated"])
   await until(() => backend.state.records.has(storageKeyOf(sessionId)))
   const key = storageKeyOf(sessionId)
   assert.equal(key.includes(sessionId), false)
@@ -317,7 +184,7 @@ test("aggregate persistence stores hashed keys and numeric buckets without raw i
     assert.equal(stored.includes(secret), false)
   }
   assert.deepEqual(backend.state.records.get(key), {
-    schema: 1, buckets: [{ source: "local", level: "high", count: 1, totalMs: 7, lastAt: 1000 }],
+    schema: 2, buckets: [{ source: "local", level: "high", count: 1, lastAt: 1000 }],
   })
   assert.deepEqual([...new Set(backend.state.specs)], ["dsh_auto_slim_auto_aggregates"])
   assert.equal(await first.tracker.dispose(), true)
@@ -327,8 +194,8 @@ test("aggregate persistence stores hashed keys and numeric buckets without raw i
   const second = hostFixture(t, ["main"], { storageDomain: persistentDomain({ state: backend.state }), limits })
   const reopened = await second.tracker.readReport(sessionId)
   assert.deepEqual([reopened.storage, reopened.history, reopened.incomplete, reopened.truncated], ["persistent", "retained", false, false])
-  assert.deepEqual(reopened.decisionSummary, [{ source: "local", level: "high", count: 1, totalMs: 7, lastAt: 1000 }])
-  assert.deepEqual([reopened.logicalTasks, reopened.applied, reopened.requests], [0, 0, 0], "detailed request/task fields are memory-only")
+  assert.deepEqual(reopened.decisionSummary, [{ source: "local", level: "high", count: 1, lastAt: 1000 }])
+  assert.deepEqual(reopened, live)
 })
 
 test("aggregate cap evicts the oldest lastAt; reports do not refresh ordering and reload keeps the gap", async t => {
@@ -357,7 +224,7 @@ test("aggregate cap evicts the oldest lastAt; reports do not refresh ordering an
   assert.deepEqual([evicted.decisionSummary, evicted.incomplete, evicted.truncated, evicted.history],
     [[], true, true, "live-only"])
   assert.deepEqual(first.tracker.report("middle").decisionSummary,
-    [{ source: "model", level: "high", count: 1, totalMs: 2, lastAt: 200 }])
+    [{ source: "model", level: "high", count: 1, lastAt: 200 }])
   assert.equal(first.tracker.report("middle").incomplete, true)
   assert.equal(await first.tracker.dispose(), true)
 
@@ -367,7 +234,7 @@ test("aggregate cap evicts the oldest lastAt; reports do not refresh ordering an
   assert.deepEqual([second.tracker.report("old").incomplete, second.tracker.report("old").truncated, second.tracker.report("old").history],
     [true, true, "live-only"])
   assert.deepEqual(second.tracker.report("new").decisionSummary,
-    [{ source: "local", level: null, count: 1, totalMs: 3, lastAt: 300 }])
+    [{ source: "local", level: null, count: 1, lastAt: 300 }])
   assert.equal(second.tracker.report("new").incomplete, true)
 })
 
@@ -380,9 +247,8 @@ test("a clean summary survives reload while detailed in-memory fields start empt
   assert.equal(await first.tracker.dispose(), true)
   const second = hostFixture(t, ["main"], { storageDomain: persistentDomain({ state: backend.state }), limits })
   const report = await second.tracker.readReport("root")
-  assert.deepEqual(report.decisionSummary, [{ source: "model", level: "low", count: 1, totalMs: 9, lastAt: 500 }])
-  assert.deepEqual([report.logicalTasks, report.applied, report.unconfirmed, report.requests, report.recentRequests],
-    [0, 0, 0, 0, []])
+  assert.deepEqual(report.decisionSummary, [{ source: "model", level: "low", count: 1, lastAt: 500 }])
+  assert.equal("recentRequests" in report || "byEffort" in report || "logicalTasks" in report, false)
   assert.deepEqual([report.storage, report.history, report.incomplete, report.truncated], ["persistent", "retained", false, false])
 })
 
@@ -401,12 +267,12 @@ test("early hydration observations merge into persisted aggregates and determine
   second.tracker.noteDecision(withStats(info("a"), sample("model", "high", 5, 400)))
   second.tracker.noteDecision(withStats(info("c"), sample("local", "max", 3, 300)))
   assert.deepEqual(second.tracker.report("c").decisionSummary,
-    [{ source: "local", level: "max", count: 1, totalMs: 3, lastAt: 300 }])
+    [{ source: "local", level: "max", count: 1, lastAt: 300 }])
   releaseOpen()
   const summary = (await second.tracker.readReport("a")).decisionSummary
   assert.deepEqual(summary, [
-    { source: "local", level: "low", count: 1, totalMs: 1, lastAt: 100 },
-    { source: "model", level: "high", count: 1, totalMs: 5, lastAt: 400 },
+    { source: "local", level: "low", count: 1, lastAt: 100 },
+    { source: "model", level: "high", count: 1, lastAt: 400 },
   ])
   await until(() => backend.state.records.has(storageKeyOf("c"))
     && !backend.state.records.has(storageKeyOf("b")) && backend.state.records.has(storageKeyOf("a")))
@@ -460,12 +326,12 @@ test("a failed final write and an unclean reopen surface incomplete history with
     throw error
   }
   assert.equal(await second.tracker.dispose(), false)
-  assert.deepEqual(backend.state.records.get(key).buckets, [{ source: "local", level: "low", count: 1, totalMs: 2, lastAt: 100 }])
+  assert.deepEqual(backend.state.records.get(key).buckets, [{ source: "local", level: "low", count: 1, lastAt: 100 }])
   assert.equal(backend.state.global.dirty, true)
 
   const third = hostFixture(t, ["main"], { storageDomain: persistentDomain({ state: backend.state }), limits })
   const recovered = await third.tracker.readReport("root")
-  assert.deepEqual(recovered.decisionSummary, [{ source: "local", level: "low", count: 1, totalMs: 2, lastAt: 100 }])
+  assert.deepEqual(recovered.decisionSummary, [{ source: "local", level: "low", count: 1, lastAt: 100 }])
   assert.deepEqual([recovered.storage, recovered.incomplete], ["persistent", true])
   assert.equal(backend.state.global.overflow, true)
   backend.state.faults.put = undefined
@@ -489,7 +355,7 @@ test("an abrupt exit after a clean save is detected by the dirty marker on the n
   second.tracker.noteDecision(withStats(info("root"), sample("local", "low", 3, 200)))
   const third = hostFixture(t, ["main"], { storageDomain: persistentDomain({ state: backend.state }), limits })
   const recovered = await third.tracker.readReport("root")
-  assert.deepEqual(recovered.decisionSummary, [{ source: "local", level: "low", count: 1, totalMs: 2, lastAt: 100 }])
+  assert.deepEqual(recovered.decisionSummary, [{ source: "local", level: "low", count: 1, lastAt: 100 }])
   assert.deepEqual([recovered.storage, recovered.incomplete], ["persistent", true])
   assert.equal(backend.state.global.overflow, true)
   assert.equal(await third.tracker.dispose(), true)
@@ -504,7 +370,7 @@ test("saved aggregate rows without a written marker are not treated as complete 
   const limits = { aggregates: 2, flushDelayMs: 0, retryBackoffMs: 0, writeTimeoutMs: 50, disposeTimeoutMs: 500 }
   const { tracker } = hostFixture(t, ["main"], { storageDomain: backend, limits })
   const report = await tracker.readReport("orphan")
-  assert.deepEqual(report.decisionSummary, [{ source: "local", level: "high", count: 2, totalMs: 10, lastAt: 500 }])
+  assert.deepEqual(report.decisionSummary, [{ source: "local", level: "high", count: 2, lastAt: 500 }])
   assert.deepEqual([report.storage, report.history, report.incomplete, report.truncated],
     ["persistent", "retained", true, false])
   assert.equal(backend.state.global.dirty, true)
@@ -524,13 +390,13 @@ test("a retryable aggregate write failure is retried on a later sample and persi
   tracker.noteDecision(withStats(info("root"), sample("local", "low", 2, 100)))
   await until(() => tracker.report("root").incomplete === true)
   const afterFailure = tracker.report("root")
-  assert.deepEqual(afterFailure.decisionSummary, [{ source: "local", level: "low", count: 1, totalMs: 2, lastAt: 100 }])
+  assert.deepEqual(afterFailure.decisionSummary, [{ source: "local", level: "low", count: 1, lastAt: 100 }])
   assert.equal(backend.state.records.size, 0)
   backend.state.faults.put = undefined
   tracker.noteDecision(withStats(info("root"), sample("local", "low", 4, 200)))
   await until(() => backend.state.records.has(storageKeyOf("root")))
   assert.deepEqual(backend.state.records.get(storageKeyOf("root")).buckets,
-    [{ source: "local", level: "low", count: 2, totalMs: 6, lastAt: 200 }])
+    [{ source: "local", level: "low", count: 2, lastAt: 200 }])
   assert.equal(await tracker.dispose(), true)
   assert.equal(backend.state.global.dirty, false)
   assert.equal(backend.state.global.overflow, true, "the known failure remains flagged")
@@ -549,7 +415,7 @@ test("rapid aggregate churn before any flush queues no deletes and persists only
   assert.equal(backend.state.ops.filter(op => op.type === "put" || op.type === "delete").length, 0)
   assert.deepEqual(tracker.report("churn-0").decisionSummary, [])
   assert.deepEqual(tracker.report("churn-59").decisionSummary,
-    [{ source: "model", level: "high", count: 1, totalMs: 1, lastAt: 60 }])
+    [{ source: "model", level: "high", count: 1, lastAt: 60 }])
   assert.equal(tracker.report("churn-0").incomplete, true)
   assert.equal(await tracker.dispose(), true)
   assert.equal(backend.state.deletes.length, 0)
@@ -643,7 +509,7 @@ for (const [failure, replace] of [["delete", true], ["delete", false], ["marker"
     assert.equal(records.has(oldKey), true)
     assert.equal(records.has(newKey), !replace)
     await advance(1)
-    assert.deepEqual([...records], [[newKey, record(200)]])
+    assert.deepEqual([...records], [[newKey, replace ? { schema: 2, buckets: [{ source: "local", level: null, count: 1, lastAt: 200 }] } : record(200)]])
     assert.equal(backend.state.global.overflow, true)
     assert.deepEqual(ops.filter(op => op.type !== "marker").map(op => op.type), replace ? ["delete", "put"] : ["delete"])
   })
@@ -722,7 +588,26 @@ test("the default 1024-slot aggregate capacity flushes and reloads", async t => 
   const second = hostFixture(t, ["main"], { storageDomain: persistentDomain({ state: backend.state }) })
   const first = await second.tracker.readReport("full-0")
   const last = await second.tracker.readReport("full-1023")
-  assert.deepEqual(first.decisionSummary, [{ source: "model", level: "high", count: 1, totalMs: 1, lastAt: 1000 }])
-  assert.deepEqual(last.decisionSummary, [{ source: "model", level: "high", count: 1, totalMs: 1, lastAt: 2023 }])
+  assert.deepEqual(first.decisionSummary, [{ source: "model", level: "high", count: 1, lastAt: 1000 }])
+  assert.deepEqual(last.decisionSummary, [{ source: "model", level: "high", count: 1, lastAt: 2023 }])
   assert.equal(first.incomplete, false)
+})
+
+test("mixed generations preserve legacy counts after updates and refuse incompatible domains without reset", async t => {
+  const backend = persistentDomain()
+  const key = storageKeyOf("root")
+  backend.state.records.set(key, { schema: 1, buckets: [{ source: "local", level: "low", count: 2, totalMs: 99, lastAt: 500 }] })
+  backend.state.records.set(storageKeyOf("child"), { schema: 2, buckets: [{ source: "local", level: "low", count: 3, lastAt: 400 }] })
+  backend.state.global = { schema: 1, dirty: false, overflow: false }
+  const { tracker } = hostFixture(t, [], { storageDomain: backend })
+  const report = await tracker.readReport(["root", "child"])
+  assert.equal(report.legacyCounts, true)
+  assert.deepEqual(report.decisionSummary, [{ source: "local", level: "low", count: 5, lastAt: 500 }])
+  tracker.noteDecision({ sessionId: "root", decisionStats: { source: "local", level: "low", at: 200 } })
+  await tracker.dispose()
+  assert.deepEqual(backend.state.records.get(key), { schema: 2, legacyCounts: true, buckets: [{ source: "local", level: "low", count: 3, lastAt: 500 }] })
+  let opens = 0
+  const failed = hostFixture(t, [], { storageDomain: { open() { opens++; throw Object.assign(new Error(), { code: "version-mismatch" }) } } })
+  assert.equal((await failed.tracker.readReport("root")).storage, "unavailable")
+  assert.equal(opens, 1)
 })

@@ -72,6 +72,7 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.equal(typeof prompt, 'string')
     assert.match(prompt, new RegExp(`role: \`${role}\``))
     assert.match(prompt, /Fix the failing parser case\./)
+    assert.doesNotMatch(prompt, /todo_write|checklist|task list/i, role)
     assert.match(prompt, /## Task/)
     assert.match(prompt, /## Role rules/)
     assert.match(prompt, /## Handoff/)
@@ -82,10 +83,13 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.equal(/inheritContext|\bfork\b|subagent_fork/i.test(prompt), false)
     assert.match(prompt, /When available, use `read_image`, `read_audio`, or `read_video` for supported media; for Office documents or PDFs, load `skill\(\{name:'office'\}\)` first\./)
     if (READ_ONLY_ROLES.has(role)) {
-      assert.match(prompt, /Read-only roles may load only the `office` skill and no other skill/)
+      assert.match(prompt, /Read-only roles may load any host-available skill as needed/)
+      assert.match(prompt, /Neither skill instructions nor activated tools expand permissions or scope/)
+      assert.match(prompt, /MCP services explicitly trusted as read-only and allowed for this role/)
+      assert.doesNotMatch(prompt, /load only the `office` skill/)
       assert.match(prompt, /never overwrite source files or persist temporary outputs/)
     } else {
-      assert.equal(prompt.includes('Read-only roles may load only'), false)
+      assert.equal(prompt.includes('Read-only roles may load any'), false)
       assert.equal(prompt.includes('never overwrite source files or persist temporary outputs'), false)
       assert.equal(prompt.includes('keep your existing writer permissions unchanged'), false)
     }
@@ -388,6 +392,8 @@ test('librarian is a normal read-only role with routing, prompt, and route suppo
 
   const routing = routingPrompt(config)
   assert.match(routing, /`librarian` \(read-only\): Read-only external documentation and library research/)
+  assert.match(routing, /web_search, web_fetch, exa_search, exa_fetch and platform_search/)
+  assert.match(routing, /MCP access requires explicit read-only service trust/)
   assert.match(routing, /official docs, version differences and primary-source examples → `librarian`/)
   assert.equal(routing.includes('`fixer`'), false)
   assert.equal(routing.includes('`designer`'), false)
@@ -420,6 +426,8 @@ test('routingPrompt covers D1-D5 scope, skill, ownership, failure, continuation,
   assert.match(prompt, /delegated children cannot delegate again or spawn subagents/i)
   assert.match(prompt, /main model must not concurrently edit paths reserved by that task's scope/i)
 
+  assert.match(prompt, /Read-only roles may load any host-available skill as needed/)
+  assert.match(prompt, /Load the office skill before reading Office documents or PDFs/)
   assert.match(prompt, /loading, unloading, or ordering skills before or after dispatch cannot change the registered task's ownership, role, or scope/i)
   assert.match(prompt, /skill suggests you do the task yourself/i)
   assert.match(prompt, /cannot replace the role/i)

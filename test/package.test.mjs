@@ -983,8 +983,8 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'mountOrchestrator',
   ])
   assert.equal(host.listeners.get('loader/volatile-update')?.size, 2)
+  assert.equal(host.listeners.has('agent/assistant-stream'), false)
   assert.deepEqual([...host.listeners.keys()].sort(), [
-    'agent/assistant-stream',
     'agent/request',
     'llm/stream',
     'loader/volatile-update',

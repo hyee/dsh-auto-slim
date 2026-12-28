@@ -500,46 +500,12 @@ function createPendingCancellationEnvironment() {
 }
 
 function createAutoUsageStub() {
-  const calls = { trigger: [], noteDecision: [], bindSession: [], markIncomplete: [] }
-  const bindings = new Map()
-  return {
-    api: {
-      trigger(info) {
-        calls.trigger.push({ ...info })
-      },
-      noteDecision(info) {
-        calls.noteDecision.push({ ...info })
-      },
-      bindSession(requestSessionId, info) {
-        calls.bindSession.push({ requestSessionId, ...info })
-        const binding = { ...info, released: false, previous: bindings.get(requestSessionId) }
-        bindings.set(requestSessionId, binding)
-        return () => {
-          binding.released = true
-          if (bindings.get(requestSessionId) !== binding) return
-          let previous = binding.previous
-          while (previous?.released) previous = previous.previous
-          if (previous === undefined) bindings.delete(requestSessionId)
-          else bindings.set(requestSessionId, previous)
-        }
-      },
-      markIncomplete(sessionId) {
-        calls.markIncomplete.push(sessionId)
-      },
-    },
-    calls,
-    active(requestSessionId) {
-      const binding = bindings.get(requestSessionId)
-      return binding === undefined ? undefined : {
-        sessionId: binding.sessionId,
-        taskId: binding.taskId,
-        scope: binding.scope,
-        phase: binding.phase,
-        reason: binding.reason,
-        selection: binding.selection,
-      }
-    },
-  }
+  const calls = { noteDecision: [], trigger: [], bindSession: [] }
+  return { calls, api: {
+    noteDecision: data => calls.noteDecision.push(data),
+    trigger: data => calls.trigger.push(data),
+    bindSession: id => calls.bindSession.push(id),
+  } }
 }
 
 
@@ -579,7 +545,7 @@ test('admission wait is bounded: an occupied tree yields explicit start failures
   assert.match(result.councilRunId, /^[0-9a-f-]{36}$/)
 })
 
-test('dynamic council seats and the independent synthesizer attribute actual starts to their parent', async () => {
+test('dynamic seats and independent synthesis record suggestions only on their parent', async () => {
   const agents = []
   const env = createEnvironment({
     trackAuto: true,
@@ -595,17 +561,15 @@ test('dynamic council seats and the independent synthesizer attribute actual sta
     } },
   })
   try {
-    const result = await env.council.execute(env.parent, { question: 'What is the best approach?' })
+    const result = await env.council.execute(env.parent, { question: 'Fix a typo in README.md' })
     assert.equal(result.status, 'completed')
     const owner = env.parent.session.id
     const report = env.autoUsage.report(owner)
-    assert.equal(report.logicalTasks, 3)
-    assert.equal(report.applied, 3)
-    assert.equal(report.requests, 3)
-    assert.deepEqual(report.recentRequests.map(row => row.scope), ['council', 'council', 'council'])
-    assert.equal(env.autoUsage.report(agents[0].session.id).requests, 0)
+    assert.equal(report.decisionSummary.reduce((n, row) => n + row.count, 0), 3)
+    assert.equal('recentRequests' in report, false)
+    assert.deepEqual(env.autoUsage.report(agents[0].session.id).decisionSummary, [])
     env.events.emit('agent/assistant-stream', { agent: agents[0], frame: { type: 'start', attemptId: 'late', turn: 2, step: 1 } })
-    assert.equal(env.autoUsage.report(owner).requests, 3, 'completed council child releases the binding')
+    assert.deepEqual(env.autoUsage.report(owner), report)
   } finally {
     await env.council.dispose()
     env.autoUsage.dispose()
@@ -1612,8 +1576,8 @@ test('main synthesis reuses the main task id and its ledger judge budget across 
     assert.equal(runnable.current.reasoningEffort, 'high')
     assert.equal(env.llm.calls.prepareCall.length, 1)
     assert.deepEqual(judgeCalls.map(call => call.phase), ['started', 'settled'])
-    assert.equal(judgeCalls[0].taskId, 'main-task-1')
-    assert.equal(judgeCalls[0].callId, judgeCalls[1].callId)
+    assert.ok(judgeCalls.every(row => !('taskId' in row) && !('callId' in row)))
+    assert.equal(judgeCalls[0].flight, judgeCalls[1].flight)
 
     runnable.turnStopping()
     await new Promise(resolve => setImmediate(resolve))
@@ -1637,7 +1601,7 @@ test('main synthesis reuses the main task id and its ledger judge budget across 
   }
 })
 
-test('main synthesis passes Auto telemetry through council execution and restores the earlier main Auto binding', async () => {
+test('main synthesis forwards its final suggestion without a request binding and restores selection', async () => {
   const mainTasks = new WeakMap()
   const auto = createAutoUsageStub()
   const snapshot = councilSnapshot({
@@ -1660,21 +1624,6 @@ test('main synthesis passes Auto telemetry through council execution and restore
   const runnable = makeRunnable(env, { selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' } })
   mainTasks.set(env.parent, 'main-task-1')
   const owner = env.parent.session.id
-  const mainSelection = { provider: 'p', model: 'parent-model', reasoningEffort: 'low' }
-  auto.api.trigger({ sessionId: owner, taskId: 'main-task-1', scope: 'main' })
-  auto.api.noteDecision({ sessionId: owner, taskId: 'main-task-1', scope: 'main', reason: 'judge', selection: mainSelection })
-  const stopMain = auto.api.bindSession(owner, {
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    reason: 'judge',
-    selection: mainSelection,
-  })
-  const mainCalls = {
-    trigger: auto.calls.trigger.length,
-    noteDecision: auto.calls.noteDecision.length,
-    bindSession: auto.calls.bindSession.length,
-  }
 
   const result = await env.council.execute(env.parent, { question: 'Architecture redesign synthesis' })
   assert.equal(result.status, 'ready_for_main')
@@ -1682,67 +1631,20 @@ test('main synthesis passes Auto telemetry through council execution and restore
   assert.equal(runnable.current.reasoningEffort, 'max')
   assert.equal(env.host.starts.length, 2, 'main synthesis starts no extra child request')
   assert.equal(env.llm.calls.prepareCall.length, 0, 'local dynamic resolution starts no judge request')
-  assert.deepEqual(auto.calls.trigger.slice(mainCalls.trigger), [{
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: 'synthesis',
-  }])
-  const synthesisNotes = auto.calls.noteDecision.slice(mainCalls.noteDecision)
+  assert.deepEqual(auto.calls.trigger, [])
+  const synthesisNotes = auto.calls.noteDecision
   assert.equal(synthesisNotes.length, 1)
   const { decisionStats: synthesisStats, ...synthesisNote } = synthesisNotes[0]
-  assert.deepEqual(synthesisNote, {
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: 'synthesis',
-    reason: 'local',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
-  })
-  assert.deepEqual(Object.keys(synthesisStats).sort(), ['at', 'durationMs', 'level', 'source'])
+  assert.deepEqual(synthesisNote, { sessionId: owner })
+  assert.deepEqual(Object.keys(synthesisStats).sort(), ['at', 'level', 'source'])
   assert.equal(synthesisStats.source, 'local')
   assert.equal(synthesisStats.level, 'max')
-  assert.equal(Number.isSafeInteger(synthesisStats.durationMs) && synthesisStats.durationMs >= 0, true)
   assert.equal(Number.isSafeInteger(synthesisStats.at) && synthesisStats.at > 0, true)
-  assert.deepEqual(auto.calls.bindSession.slice(mainCalls.bindSession), [{
-    requestSessionId: owner,
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: 'synthesis',
-    reason: 'local',
-    agent: env.parent,
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
-  }])
-  assert.deepEqual(auto.active(owner), {
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: 'synthesis',
-    reason: 'local',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'max' },
-  })
-  const logicalIds = new Set([
-    ...auto.calls.trigger,
-    ...auto.calls.noteDecision,
-    ...auto.calls.bindSession,
-  ].map(entry => entry.taskId))
-  assert.deepEqual([...logicalIds], ['main-task-1'])
-  assert.equal(auto.calls.markIncomplete.length, 0)
-  assert.equal(auto.calls.bindSession.length, mainCalls.bindSession + 1)
+  assert.deepEqual(auto.calls.bindSession, [])
 
   runnable.turnStopping()
   assert.equal(runnable.current.reasoningEffort, 'low')
-  assert.deepEqual(auto.active(owner), {
-    sessionId: owner,
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: undefined,
-    reason: 'judge',
-    selection: mainSelection,
-  })
-  stopMain()
-  assert.equal(auto.active(owner), undefined)
+  assert.equal(auto.calls.noteDecision.length, 1)
   assert.equal(env.events.total(), 0)
 })
 
@@ -1768,21 +1670,17 @@ test('council Auto forwards decisionStats on completed decisions and omits them 
     try {
       const result = await env.council.execute(env.parent, { question: 'Fix a typo in README.md' })
       assert.equal(result.status, 'completed')
-      assert.equal(auto.calls.trigger.length, 1)
-      assert.equal(auto.calls.trigger[0].scope, 'council')
+    assert.deepEqual(auto.calls.trigger, [])
       assert.equal(auto.calls.noteDecision.length, 1)
       const note = auto.calls.noteDecision[0]
-      assert.equal(note.scope, 'council')
-      assert.equal(note.reason, 'local')
+    assert.deepEqual(Object.keys(note).sort(), ['decisionStats', 'sessionId'])
+    assert.equal(note.sessionId, env.parent.session.id)
       assert.equal(typeof note.decisionStats, 'object')
-      assert.deepEqual(Object.keys(note.decisionStats).sort(), ['at', 'durationMs', 'level', 'source'])
+      assert.deepEqual(Object.keys(note.decisionStats).sort(), ['at', 'level', 'source'])
       assert.equal(note.decisionStats.source, 'local')
-      assert.equal(note.decisionStats.level, note.selection.reasoningEffort ?? null)
-      assert.equal(Number.isSafeInteger(note.decisionStats.durationMs) && note.decisionStats.durationMs >= 0, true)
+    assert.equal(note.decisionStats.level, 'low')
       assert.equal(Number.isSafeInteger(note.decisionStats.at) && note.decisionStats.at > 0, true)
-      assert.equal(auto.calls.bindSession.length, 1)
-      assert.equal(Object.hasOwn(auto.calls.bindSession[0], 'decisionStats'), false)
-      assert.equal(auto.calls.bindSession[0].scope, 'council')
+    assert.deepEqual(auto.calls.bindSession, [])
     } finally {
       await env.council.dispose()
     }
@@ -1805,12 +1703,8 @@ test('council Auto forwards decisionStats on completed decisions and omits them 
     try {
       const result = await env.council.execute(env.parent, { question: 'Fix a typo in README.md' })
       assert.equal(result.status, 'failed')
-      assert.equal(auto.calls.trigger.length >= 1, true)
-      assert.equal(auto.calls.noteDecision.length >= 1, true)
-      for (const note of auto.calls.noteDecision) {
-        assert.equal(note.reason, 'decision-failed')
-        assert.equal(Object.hasOwn(note, 'decisionStats'), false)
-      }
+    assert.deepEqual(auto.calls.trigger, [])
+    assert.deepEqual(auto.calls.noteDecision, [])
       assert.equal(auto.calls.bindSession.length, 0)
     } finally {
       await env.council.dispose()

@@ -1463,3 +1463,17 @@ test('the original 470 + 402 = 872 fixture survives cursor/tree accounting and l
   assert.equal(walkerHost.readCounts.get('child-fork'), undefined)
   assert.equal(walkerHost.readCounts.get('child-missing'), undefined)
 })
+
+test('clearing during a read rejects its stale result without resurrecting a cached session', async () => {
+  const root = liveSession(header('root'), [assistantMessage(0, { inputTokens: 3, outputTokens: 2 })])
+  const host = makeHost({ live: [root] })
+  const entered = deferred(), finish = deferred()
+  const tracker = createUsageTracker(host.ctx, { reportAuto: async () => { entered.resolve(); await finish.promise; return null }, clearAuto: () => true })
+  const pending = tracker.report('root')
+  await entered.promise
+  assert.equal(await tracker.clearConfirmed('root', 'usage_cleared'), true)
+  finish.resolve()
+  assert.deepEqual(await pending, { error: 'usage_cleared' })
+  assert.deepEqual(await tracker.report('root'), { error: 'usage_cleared' })
+  await tracker.dispose()
+})

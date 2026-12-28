@@ -391,9 +391,9 @@ test('root 470 + subagent 402 = 872, with failed retry, compaction, unreported j
   assert.deepEqual(Object.keys(report), [
     'schemaVersion', 'sessionId', 'generatedAt', 'dataVersion',
     'totals', 'rootTotals', 'subagentTotals', 'byModel', 'byEffort', 'byAgent', 'byAgentType',
-    'council', 'judges', 'auxiliaryCalls', 'unavailable', 'range', 'warnings',
+    'council', 'judges', 'auxiliaryCalls', 'immediateDeletionSupported', 'unavailable', 'range', 'warnings',
   ])
-  assert.equal(report.schemaVersion, 2)
+  assert.equal(report.schemaVersion, 3)
   assert.equal(report.sessionId, 'root-1')
   assert.equal(report.generatedAt, T0)
   assert.match(report.dataVersion, /^[0-9a-f]{64}$/)
@@ -1051,7 +1051,8 @@ test('display titles never change token totals, role grouping, or independent ju
   assert.deepEqual(report.auxiliaryCalls.byKind.map(row => [row.kind, row.calls, row.totalTokens]), [
     ['task-card', 1, 15],
   ])
-  assert.equal(report.auxiliaryCalls.byModel[0].label, 'card-co/card-model')
+    assert.equal('byModel' in report.auxiliaryCalls, false)
+    assert.deepEqual(report.auxiliaryCalls.rootByKind, report.auxiliaryCalls.byKind)
   const judgeOverhead = report.judges.reduce((sum, row) => sum + row.totalTokens, 0)
   const cardOverhead = report.auxiliaryCalls.byKind.reduce((sum, row) => sum + row.totalTokens, 0)
   assert.equal(judgeOverhead, 10)
@@ -1586,7 +1587,7 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
   const empty = makeHost({ live: [liveSession(header('empty'), [])] })
   const emptyReport = await createUsageTracker(empty.ctx).report('empty')
   const { schemaVersion, sessionId, generatedAt, dataVersion, ...emptyBody } = emptyReport
-  assert.equal(schemaVersion, 2)
+  assert.equal(schemaVersion, 3)
   assert.equal(sessionId, 'empty')
   assert.equal(typeof generatedAt, 'number')
   assert.match(dataVersion, /^[0-9a-f]{64}$/)
@@ -1618,7 +1619,8 @@ test('attribution gaps, invalid usage, unreadable sessions and unknown roles pro
     byAgentType: [],
     council: [],
     judges: [],
-    auxiliaryCalls: { history: 'untraceable', storage: 'memory', unreconciled: 0, byKind: [], byModel: [] },
+    auxiliaryCalls: { history: 'untraceable', storage: 'memory', unreconciled: 0, incomplete: false, truncated: false, byKind: [], rootByKind: [] },
+    immediateDeletionSupported: false,
     unavailable: [],
     range: {
       sessionCount: 1,

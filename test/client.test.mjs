@@ -45,7 +45,8 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   const requests = []
   const slotInjections = [], slotRegistrations = []
   const fetch = (url, init) => new Promise(resolve => requests.push({ url, init,
-    reply: value => resolve({ ok: true, json: async () => value }), fail: value => resolve({ ok: false, json: async () => value }),
+    reply: value => resolve({ ok: true, status: 200, json: async () => value }),
+    fail: (value, status = 500) => resolve({ ok: false, status, json: async () => value }),
   }))
   const hooks = []
   let cursor, nodes
@@ -365,7 +366,13 @@ test('duplicate captures unsaved settings including hidden routes; delete and ne
   const view = host.tab('other')
   assert.match(readingView(view), /Preference: Per step.*This host: per turn/)
   assert.equal(host.find('input', 'Per step').disabled, true)
-  host.find('input', 'Adaptive').onChange()
+  assert.equal(host.find('input', 'Adaptive').disabled, true)
+  assert.equal(host.find('input', 'Per turn').disabled, false)
+  assert.match(textOf(view), /Per-step and Adaptive have not been verified on this host and cannot be selected; a saved preference is kept and shown/)
+  assert.match(textOf(host.tab('other', 'zh')), /每步判断和智能动态尚未在此宿主验证，暂不可选；已保存的原偏好会保留并显示/)
+  host.tab('other')
+  host.find('input', 'Per turn').onChange()
+  assert.equal(host.scheme().auto.trigger, 'turn')
   host.tab('specialists')
   host.change('Strategy', 'aggressive')
   host.tab('general')
@@ -376,7 +383,7 @@ test('duplicate captures unsaved settings including hidden routes; delete and ne
   assert.notEqual(clone.council.synthesizer.model, before.council.synthesizer.model)
   assert.equal(clone.council.synthesizer.model.temperature, 0)
   assert.equal(clone.delegationStrategy, 'aggressive')
-  assert.equal(clone.auto.trigger, 'adaptive')
+  assert.equal(clone.auto.trigger, 'turn')
   host.render()
   host.click('Delete')
   assert.match(readingView(host.render()), /Deleting.*Review.*unsaved changes/)
@@ -1022,6 +1029,7 @@ test('settings show one contextual hint on hover or keyboard focus and release E
 test('settings explain main effort, judge scope and failure choices; session controls stay separate', async t => {
   const host = fixture(t)
   const field = name => host.find('label', name).children[1]
+  const select = name => host.find('select', name)
   const help = name => field(name)['aria-description']
   host.render()
   assert.match(help('Main model effort'), /host.*default.*Dynamic Auto.*native auto/i)
@@ -1037,12 +1045,12 @@ test('settings explain main effort, judge scope and failure choices; session con
   assert.match(values.find(o => o.value === 'dynamic').title, /Auto Slim/)
   host.change('Decision method', 'model')
   assert.match(help('Timeout (ms)'), /100.*60000.*not.*task/i)
-  assert.match(help('Judge model'), /task model.*fixed/i)
-  assert.match(help('Judge model'), /best-effort.*sensitive/i)
-  host.change('Judge model', 'fixed')
+  assert.match(select('Judge model')['aria-description'], /task model.*fixed/i)
+  assert.match(select('Judge model')['aria-description'], /best-effort.*sensitive/i)
+  host.choose('Judge model', 'fixed')
   assert.match(help('Provider'), /judge/i)
   assert.match(help('Model'), /judge/i)
-  assert.match(help('If judging fails'), /local.*default/i)
+  assert.match(select('If judging fails')['aria-description'], /local.*default/i)
   const zhAutoView = host.render('zh')
   assert.match(help('判断来源'), /本地.*最多.*一次/)
   assert.match(help('判断超时（毫秒）'), /不.*任务/)
@@ -1214,11 +1222,15 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   const host = fixture(t)
   host.render()
   host.expand(0)
-  const first = textOf(host.render('zh'))
-  assert.match(first, /续派.*供应商.*模型.*新建/)
-  assert.match(first, /最多 3.*供应商.*模型.*取消.*不.*重试/)
-  assert.match(first, /MCP.*可信只读服务.*网页检索/)
-  assert.match(first, /提示词.*权限/)
+  const first = host.render('zh')
+  assert.match(textOf(first), /续派.*供应商.*模型.*新建/)
+  assert.match(textOf(first), /最多 3.*供应商.*模型.*取消.*不.*重试/)
+  assert.match(textOf(first), /MCP.*可信只读服务.*网页检索/)
+  assert.match(textOf(first), /按既有政策使用只读 MCP/)
+  assert.match(textOf(first), /可加载宿主可用的任意技能.*加载技能不授予额外工具或权限/)
+  assert.match(textOf(first), /slim_auto_feedback.*核实父会话.*反馈不是结果，不代替最终答复/)
+  assert.doesNotMatch(textOf(first), /不使用 MCP|仅最终答复/)
+  assert.match(textOf(first), /提示词.*权限/)
   host.render()
   host.click('Fixer · fixer')
   host.render()
@@ -1228,7 +1240,11 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   assert.match(writing, /MCP.*does not restrict.*writ/i)
   assert.match(writing, /instructions.*permissions/i)
   host.expand(4)
-  assert.match(textOf(host.render()), /web search.*host/i)
+  const librarian = textOf(host.render())
+  assert.match(librarian, /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search/)
+  assert.match(librarian, /read-only MCP under existing policy/i)
+  assert.match(librarian, /slim_auto_feedback.*verified parent session/i)
+  assert.doesNotMatch(librarian, /no MCP|final-only/i)
   assert.equal(host.writes.length, 0)
 })
 
@@ -1245,11 +1261,16 @@ test('settings explain every specialist, role-level access, prompts and each fal
   await setImmediate()
   host.render()
   const help = name => host.find('label', name).children[1]['aria-description']
+  const rendered = host.render()
   assert.match(help('Routing'), /parent.*fixed/i)
   assert.match(help('Reasoning effort'), /default.*inherit.*dynamic.*native/i)
   assert.match(host.find('textarea', 'librarian · Additional instructions')['aria-description'], /8000.*permissions/i)
-  assert.match(help('External tools'), /services.*list/i)
-  host.change('External tools', 'selected')
+  assert.match(textOf(rendered), /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search/)
+  assert.match(textOf(rendered), /Same read-only access as a councillor seat.*read-only MCP.*slim_auto_feedback/is)
+  assert.match(textOf(rendered), /load any skill available to the host/i)
+  assert.doesNotMatch(textOf(rendered), /no MCP|final-only/i)
+  assert.match(host.find('select', 'External tools')['aria-description'], /services.*list/i)
+  host.choose('External tools', 'selected')
   assert.match(host.find('label', 'Service IDs, one per line', 1).children[1]['aria-description'], /empty.*disable/i)
   host.click('Add fallback · 0/3')
   host.render()
@@ -1260,8 +1281,80 @@ test('settings explain every specialist, role-level access, prompts and each fal
   assert.match(host.find('button', 'Add fallback · 2/3')['aria-description'], /three|3/)
   host.render('zh')
   assert.match(host.find('textarea', 'librarian · 附加提示词')['aria-description'], /8000.*权限/)
-  assert.match(help('外部工具范围'), /全部.*列表/)
+  assert.match(host.find('select', '外部工具范围')['aria-description'], /全部.*列表/)
+  assert.match(textOf(host.render('zh')), /web_search.*exa_search.*platform_search.*五项检索工具/)
+  assert.match(textOf(host.render('zh')), /按既有政策使用只读 MCP/)
+  assert.match(textOf(host.render('zh')), /slim_auto_feedback/)
+  assert.doesNotMatch(textOf(host.render('zh')), /不使用 MCP|仅最终答复/)
   assert.match(help('模型来源'), /跟随.*固定/)
+  assert.equal(host.writes.length, 0)
+})
+
+test('expanded settings keep disclosure titles out of field labels while preserving counts, help and controls', t => {
+  const count = (text, value) => text.split(value).length - 1
+  const openReading = node => typeof node !== 'object' ? String(node)
+    : node.tag === 'option' || node.hidden ? ''
+      : node.children.map(openReading).join(' ')
+  const host = fixture(t)
+  host.render('en')
+  host.expand(0)
+  let root = host.render('en')
+  const openRole = () => findNode(root, node => hasClass(node, 'role') && hasClass(node, 'is-open'))
+  const advanced = (node, name) => descendants(node).find(section => section.tag === 'details'
+    && hasClass(section, 'role-advanced') && textOf(section.children[0]) === name)
+  let role = openRole()
+  let prompt = advanced(role, 'Additional instructions')
+  assert.equal(count(openReading(prompt), 'Additional instructions'), 1)
+  assert.match(openReading(prompt), /0\/8000/)
+  assert.match(openReading(prompt), /guidance, not permissions/i)
+  const promptField = findNode(prompt, node => node.tag === 'textarea')
+  assert.equal(promptField['aria-label'], 'explorer · Additional instructions')
+  assert.match(promptField['aria-description'], /8000.*permissions/i)
+  assert.equal(promptField.maxLength, 8000)
+  host.prompt('explorer', 'Be brief.')
+  root = host.render('en')
+  role = openRole()
+  prompt = advanced(role, 'Additional instructions')
+  assert.equal(findNode(prompt, node => node.tag === 'textarea').value, 'Be brief.')
+  assert.equal(count(openReading(prompt), 'Additional instructions'), 1)
+  assert.match(openReading(prompt), /9\/8000/)
+
+  let tools = advanced(role, 'External tools')
+  assert.equal(count(openReading(tools), 'External tools'), 1)
+  let toolsField = findNode(tools, node => node.tag === 'select')
+  assert.equal(toolsField['aria-label'], 'External tools')
+  assert.equal(toolsField.value, 'all')
+  assert.match(toolsField['aria-description'], /services.*list/i)
+  host.choose('External tools', 'selected')
+  root = host.render('en')
+  role = openRole()
+  tools = advanced(role, 'External tools')
+  assert.equal(count(openReading(tools), 'External tools'), 1)
+  toolsField = findNode(tools, node => node.tag === 'select')
+  assert.equal(toolsField.value, 'selected')
+  assert.match(openReading(tools), /Service IDs, one per line/)
+
+  host.click('Add fallback · 0/3')
+  root = host.render('en')
+  const routePrompt = findNode(root, node => node.tag === 'details' && hasClass(node, 'route-prompt'))
+  assert.equal(count(openReading(routePrompt), 'Additional instructions'), 1)
+  assert.match(openReading(routePrompt), /0\/8000/)
+  assert.match(findNode(routePrompt, node => node.tag === 'textarea')['aria-description'], /8000.*permissions/i)
+
+  host.tab('other', 'en')
+  host.change('Decision method', 'model')
+  root = host.render('en')
+  const auto = findNode(root, node => node.tag === 'details' && hasClass(node, 'auto-settings'))
+  assert.equal(auto.hidden, false)
+  const judge = findNode(auto, node => node.tag === 'select' && node['aria-label'] === 'Judge model')
+  const failure = findNode(auto, node => node.tag === 'select' && node['aria-label'] === 'If judging fails')
+  assert.equal(judge.value, 'model')
+  assert.match(judge['aria-description'], /task model.*fixed/i)
+  assert.equal(failure.value, 'local')
+  assert.match(failure['aria-description'], /local.*default/i)
+  const autoReading = openReading(auto)
+  assert.equal(count(autoReading, 'Judge model'), 1)
+  assert.equal(count(autoReading, 'If judging fails'), 1)
   assert.equal(host.writes.length, 0)
 })
 
@@ -1338,29 +1431,34 @@ test('council clarifies independent permissions, startup failures and which sett
   const zh = report('zh')
   assert.doesNotMatch(zh, /须同时开启总开关|默认使用全部已启用席位|等待超时、有席位未启动/)
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
-  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*MCP/)
+  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*按全局“可信只读服务”与宿主授权使用只读 MCP.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
   assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
-  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*先加载 office 技能.*读取 PDF、Office 文件.*仅用于查找并核对已引用来源，不扩大调查范围/)
+  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
   assert.doesNotMatch(zh, /只能用宿主的 read/)
+  assert.doesNotMatch(zh, /不使用 MCP|仅最终答复|不能使用 MCP/)
   const en = report('en')
   assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
+  assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools.*read-only MCP under the global “Trusted read-only services” and host permission.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
   assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
-  assert.match(en, /host and model support.*can also read images, audio, and video.*load the office skill first.*read PDF and Office files.*limited to finding and checking already-cited sources.*no expanded investigation/i)
+  assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
+  assert.match(en, /loading a skill grants no extra tools or permissions/i)
+  assert.doesNotMatch(en, /no MCP|final-only/i)
   assert.doesNotMatch(en, /only the host’s read/i)
   const limits = [
-    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 MCP 或 LSP.*不能调用代理工具.*发送消息和再委派/,
-      /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*先加载 office 技能.*读取 PDF、Office 文件.*仅用于查找并核对已引用来源，不扩大调查范围.*未核实/],
-    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use MCP or LSP.*call agent tools.*messaging and delegation/i,
-      /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load the office skill first.*read PDF and Office files.*limited to finding and checking already-cited sources.*no expanded investigation.*unverified/i],
+    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
+      /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*查找与核对仅限已引用来源，不扩大调查范围.*未核实/],
+    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
+      /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
     host.render(lang)
     const note = textOf(host.find('fieldset', label))
     assert.match(note, unverified)
     assert.match(note, restricted)
+    assert.doesNotMatch(note, lang === 'zh' ? /使用 MCP 或 LSP|不使用 MCP|仅最终答复/ : /use MCP or LSP|no MCP|final-only/i)
     assert.match(note, noRunClaim)
     const description = host.find('h3', label)['aria-description']
     assert.match(description, help)
@@ -1373,6 +1471,73 @@ test('council clarifies independent permissions, startup failures and which sett
   }
   assert.equal(host.calls, 0)
   assert.equal(host.writes.length, 0)
+})
+
+test('read-only roles keep MCP scope controls and explain skills, MCP and verified-parent feedback', async t => {
+  const config = defaultConfig()
+  Object.assign(config.schemes[0].specialists.explorer, { externalTools: ['docs'] })
+  Object.assign(config.schemes[0].specialists.observer, { externalTools: ['obs'] })
+  Object.assign(config.schemes[0].specialists.librarian, { externalTools: ['docs', 'archive'] })
+  const host = fixture(t, config)
+  const open = (language, role) => {
+    const root = host.render(language)
+    const toggle = descendants(root).filter(node => hasClass(node, 'role-toggle'))[specialists.indexOf(role)]
+    if (toggle['aria-expanded'] !== true) toggle.onClick()
+    return host.render(language)
+  }
+  const selectNode = language => node => node.tag === 'select' && node['aria-label'] === (language === 'zh' ? '外部工具范围' : 'External tools')
+  const copy = {
+    zh: {
+      skills: /可加载宿主可用的任意技能.*加载技能不授予额外工具或权限/,
+      mcp: /按既有政策使用只读 MCP/,
+      feedback: /slim_auto_feedback.*核实父会话.*反馈不是结果，不代替最终答复/,
+      forbidden: /不使用 MCP|仅最终答复/,
+      role: { explorer: /只读权限同议员席位/, librarian: /在议员席位只读权限上增加五项检索工具/ },
+      five: /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search.*五项检索工具/,
+    },
+    en: {
+      skills: /load any skill available to the host.*loading a skill grants no extra tools or permissions/i,
+      mcp: /read-only MCP under existing policy/i,
+      feedback: /slim_auto_feedback.*verified parent session.*reports are not results and never replace the final answer/i,
+      forbidden: /no MCP|final-only/i,
+      role: { explorer: /same read-only permissions as a councillor seat/i, librarian: /councillor read-only permissions plus five search tools/i },
+      five: /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search/,
+    },
+  }
+  const expectedTools = { explorer: ['docs'], oracle: null, observer: ['obs'], librarian: ['docs', 'archive'] }
+  for (const language of ['zh', 'en']) {
+    for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
+      const root = open(language, role)
+      const roleNode = findNode(root, node => hasClass(node, 'role') && hasClass(node, 'is-open'))
+      const text = textOf(roleNode)
+      const tools = findAllNodes(roleNode, selectNode(language))
+      assert.equal(tools.length, 1)
+      assert.ok(!tools[0].disabled)
+      assert.equal(tools[0].value, expectedTools[role] ? 'selected' : 'all')
+      assert.match(text, copy[language].skills)
+      assert.match(text, copy[language].mcp)
+      assert.match(text, copy[language].feedback)
+      assert.doesNotMatch(text, copy[language].forbidden)
+      if (copy[language].role[role]) assert.match(text, copy[language].role[role])
+      if (role === 'librarian') assert.match(text, copy[language].five)
+      const textareas = findAllNodes(roleNode, node => node.tag === 'textarea')
+      if (expectedTools[role]) assert.equal(textareas.at(-1).value, expectedTools[role].join('\n'))
+      else assert.equal(textareas.length, 1)
+    }
+  }
+  open('en', 'explorer')
+  host.prompt('explorer', 'Trace calls.')
+  open('en', 'librarian')
+  host.prompt('librarian', 'Cite primary docs.')
+  await host.click('Save changes')
+  const saved = active(host.snapshot.value).specialists
+  assert.equal(saved.explorer.prompt, 'Trace calls.')
+  assert.equal(saved.librarian.prompt, 'Cite primary docs.')
+  assert.deepEqual(saved.explorer.externalTools, ['docs'])
+  assert.equal(saved.oracle.externalTools, 'all')
+  assert.deepEqual(saved.observer.externalTools, ['obs'])
+  assert.deepEqual(saved.librarian.externalTools, ['docs', 'archive'])
+  assert.equal(host.writes.length, 1)
 })
 
 test('settings describe read-only council seats and explain why independent controls are hidden', t => {
@@ -1464,7 +1629,7 @@ test('disabled settings explain how to make them available, and hovered options 
   assert.match(save['aria-description'], /change.*before saving.*next/i)
   const timeout = host.find('label', 'Timeout (ms)').children[1]
   assert.match(timeout['aria-description'], /wait.*local rules/i)
-  const failure = host.find('label', 'If judging fails').children[1]
+  const failure = host.find('select', 'If judging fails')
   assert.match(failure['aria-description'], /fallback.*local rules/i)
   const strategy = host.find('label', 'Strategy').children[1]
   const option = strategy.children.find(entry => entry.value === 'aggressive')
@@ -1523,14 +1688,16 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   const [effort, temperature, proxy] = host.group('request-fields')
   assert.equal(effort.children[1], host.find('select', 'explorer · Reasoning effort'))
   assert.equal(temperature.children[1], host.find('input', 'explorer · Temperature'))
-  assert.equal(proxy.children[1], host.find('span', 'Proxy · Managed by the host'))
-  assert.match(proxy.children[1]['aria-description'], /host level only/)
+  assert.equal(proxy.children[1], host.find('span', 'Proxy · Host network policy'))
+  assert.match(proxy.children[1]['aria-description'], /not been verified on the tested host/)
+  assert.match(proxy.children[1]['aria-description'], /follows the host network policy, which does not mean a direct connection/)
+  assert.match(proxy.children[1]['aria-description'], /may vary across DSH versions/)
   host.change('Reasoning effort', 'high')
   host.change('Model', 'b')
   assert.equal(host.page().issues[0].reason, 'unsupported')
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.change('Reasoning effort', 'low')
-  host.change('External tools', 'selected')
+  host.choose('External tools', 'selected')
   host.change('Service IDs, one per line', 'docs\ndocs\n', 1)
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
@@ -1651,7 +1818,7 @@ test('legacy judge strings keep their runtime meaning and are not rewritten by u
     host.render()
     await setImmediate()
     const view = host.render()
-    const selected = host.find('label', 'Judge model').children[1].value
+    const selected = host.find('select', 'Judge model').value
     if (judgeModel === 'fast') assert.match(textOf(view), /Task provider · fast/)
     else if (judgeModel.includes('/')) {
       assert.equal(selected, 'fixed')
@@ -1686,7 +1853,7 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   host.change('Main model effort', 'dynamic')
   host.change('Decision method', 'model')
   assert.equal(host.scheme().auto.judgeModel, 'model')
-  host.change('Judge model', 'fixed')
+  host.choose('Judge model', 'fixed')
   assert.equal(host.page().issues[0].reason, 'incomplete')
   host.change('Provider', 'p')
   host.change('Model', 'missing')
@@ -1694,14 +1861,15 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   host.change('Model', 'a')
   const [temperature, proxy, timeout] = host.group('judge-fields')
   assert.equal(temperature.children[1], host.find('input', 'Judge model · Temperature'))
-  assert.equal(proxy.children[1], host.find('span', 'Proxy · Managed by the host'))
+  assert.equal(proxy.children[1], host.find('span', 'Proxy · Host network policy'))
+  assert.match(proxy.children[1]['aria-description'], /not been verified on the tested host/)
   assert.equal(timeout.children[0], 'Timeout (ms)')
   host.find('input', 'Judge model · Temperature').onChange({ target: { value: '3' } })
   host.render()
   assert.equal(host.find('button', 'Save changes').disabled, true)
   host.find('input', 'Judge model · Temperature').onChange({ target: { value: '0' } })
   host.render()
-  host.change('If judging fails', 'default')
+  host.choose('If judging fails', 'default')
   for (const invalid of ['99', '60001', '500.5', '']) {
     host.change('Timeout (ms)', invalid)
     assert.equal(host.find('button', 'Save changes').disabled, true)
@@ -1950,7 +2118,7 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   host.choose('librarian · Model', 'b')
   host.choose('librarian · Reasoning effort', 'low')
   host.prompt('librarian', 'Cite official manuals.')
-  host.change('External tools', 'selected')
+  host.choose('External tools', 'selected')
   host.change('Service IDs, one per line', 'docs\narchive', 1)
   for (let i = 0; i < 3; i++) {
     host.click(`Add fallback · ${i}/3`)
@@ -2241,6 +2409,34 @@ function usageReport(label = 'Model A') {
   }
 }
 
+const summaryTimeOptions = { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+const zonedTimeOptions = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'short' }
+const shortTimeOf = (ms, tag = 'en-US') => new Intl.DateTimeFormat(tag, summaryTimeOptions).format(new Date(ms))
+const zonedTimeOf = (ms, tag = 'en-US') => new Intl.DateTimeFormat(tag, zonedTimeOptions).format(new Date(ms))
+const emptyRange = (subagentCount = 0) => ({ sessionCount: 1, subagentCount, activeSessionCount: 1, idleSessionCount: 0,
+  excludedNonSubagentCount: 0, assistantWithoutUsage: 0 })
+function reportV3({ auto, auxiliaryCalls, range = emptyRange(), immediateDeletionSupported } = {}) {
+  const report = typedUsageReport()
+  report.schemaVersion = 3
+  report.sessionId = 'S'
+  report.range = range
+  if (auto !== undefined) report.auto = auto
+  if (auxiliaryCalls !== undefined) report.auxiliaryCalls = auxiliaryCalls
+  if (immediateDeletionSupported !== undefined) report.immediateDeletionSupported = immediateDeletionSupported
+  return report
+}
+function auxRow(kind, fields = {}) {
+  return { kind, label: `PRIVATE_LABEL_${kind}`, calls: 0, unreported: 0, pending: 0,
+    inputTokens: 0, cacheRead: 0, cacheWrite: 0, outputTokens: 0, totalTokens: 0, ...fields }
+}
+const summaryOf = root => findNode(root, node => Object.hasOwn(node, 'data-auto-decision-summary'))
+const summaryRowsOf = root => findAllNodes(findNode(summaryOf(root), node => node.tag === 'table'), node => node.tag === 'tr' && node['data-decision-source'] !== undefined)
+const summaryTotalsOf = root => findNode(summaryOf(root), node => node['data-summary-total'] !== undefined).children
+  .filter(node => hasClass(node, 'auto-total')).map(node => textOf(node.children.find(child => child.tag === 'strong')))
+const auxSectionOf = root => findNode(root, node => Object.hasOwn(node, 'data-auto-auxiliary'))
+const auxRowOf = (root, kind) => findNode(auxSectionOf(root), node => node.tag === 'tr' && node['data-aux-kind'] === kind)
+const auxCellOf = (root, kind, attr) => textOf(findNode(auxRowOf(root, kind), node => Object.hasOwn(node, attr)))
+
 function fakeClock() {
   let now = 0, nextId = 0
   const timers = new Map()
@@ -2467,7 +2663,7 @@ test('usage shows only reported cache values and withholds rates without complet
   host.requests[0].reply(data)
   await setImmediate()
   const root = host.usage('A')
-  assert.equal(heroText(root), 'Total tokens8Main session470Subagents402')
+  assert.equal(heroText(root), 'Execution tokens8Main session470Subagents402')
   assert.deepEqual(statsOf(root), {
     inputTotal: '8Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—',
     outputTokens: '0', reasoningTokens: 'Not reported',
@@ -2506,7 +2702,7 @@ test('usage marks partial cache reporting per field, also within a confirmed cou
   host.requests[0].reply(data)
   await setImmediate()
   let root = host.usage('A')
-  assert.equal(heroText(root), 'Total tokens872Main session470Subagents402')
+  assert.equal(heroText(root), 'Execution tokens872Main session470Subagents402')
   assert.deepEqual(statsOf(root), {
     inputTotal: '800Partial coverage', cacheHit: '400Coverage 3 / 5', cacheHitRate: '≈50%',
     outputTokens: '72', reasoningTokens: 'Not reported',
@@ -2543,7 +2739,7 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
   host.requests[0].reply(data)
   await setImmediate()
   let root = host.usage('A')
-  assert.equal(heroText(root), 'Total tokens0Main session0SubagentsNo reported calls yet')
+  assert.equal(heroText(root), 'Execution tokens0Main session0SubagentsNo reported calls yet')
   assert.deepEqual(statsOf(root), {
     inputTotal: '0Partial coverage', cacheHit: 'Not reported', cacheHitRate: '—',
     outputTokens: '0', reasoningTokens: '0Coverage 1 / 2',
@@ -2572,930 +2768,581 @@ test('usage distinguishes explicit zeros from absent reports, including mixed ju
   await refresh
   const missingRoot = host.usage('A', 'zh')
   const missing = textOf(missingRoot)
-  assert.match(missing, /总用量暂无已上报调用主会话暂无已上报调用子代理暂无已上报调用/)
+  assert.match(missing, /执行 Token暂无已上报调用主会话暂无已上报调用子代理暂无已上报调用/)
   const hint = textOf(findNode(missingRoot, n => n.tag === 'p' && hasClass(n, 'note') && textOf(n).startsWith('输入合计 = ')))
   assert.match(hint, /≈ 与斜纹条显示已上报部分的近似值，未上报部分不计入/)
   assert.doesNotMatch(missing.replace(hint, ''), /输入0|输出0|推理0|命中率0%|未上报/)
 })
 
-test('usage shows Auto triggers, actual requests, fallback reasons and separate overhead without guessing history', async t => {
+test('usage v3 renders Auto suggestions by source sorted by lastAt with readable local zoned times and drops old details', async t => {
   const host = fixture(t)
-  host.usage('A')
-  const data = usageReport()
-  data.totals = { ...data.totals, cacheHitRate: 0.5, cacheHitRateComplete: false, cacheHitRateReportedCalls: 1,
-    cacheReadReportedCalls: 3, cacheWriteReportedCalls: 2 }
-  data.auto = { history: 'live-only', coverage: ['main', 'delegation', 'council'], logicalTasks: 4,
-    applied: 3, unconfirmed: 1, fallbacks: 1, requests: 6, truncated: true,
-    byEffort: [{ status: 'explicit', effort: 'high', requests: 4 }, { status: 'model-default', requests: 1 }, { status: 'unconfirmed', requests: 1 }],
-    byDecisionEffort: [{ status: 'explicit', effort: 'medium', tasks: 2 }, { status: 'model-default', tasks: 1 }],
-    byFallback: [{ reason: 'judge-failure:timeout', tasks: 1 }],
-    recentRequests: [{ scope: 'main', turn: 5, step: 1, status: 'explicit', effort: 'high', reason: 'judge-failure:timeout', taskId: 'INTERNAL_ID' }] }
-  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 0 },
-    { kind: 'task-card', label: 'Card', calls: 0, totalTokens: 0, unreported: 0, pending: 1 },
-  ] }
+  const older = Date.UTC(2026, 5, 10, 5, 23)
+  const middle = Date.UTC(2026, 5, 10, 6, 26)
+  const newer = Date.UTC(2026, 5, 10, 6, 31)
+  const data = reportV3({
+    auto: {
+      storage: 'persistent', history: 'retained', incomplete: false, truncated: false, legacyCounts: true,
+      decisionSummary: [
+        { source: 'model', level: 'max', count: 1, totalMs: 999, lastAt: middle, provider: 'PRIVATE_PROVIDER' },
+        { source: 'local', level: 'high', count: 2, lastAt: newer, taskId: 'PRIVATE_TASK' },
+        { source: 'local', level: null, count: 3, totalMs: 4000, lastAt: older, caller: 'PRIVATE_CALLER' },
+        { source: 'judge', level: 'low', count: 4, lastAt: newer, prompt: 'PRIVATE_PROMPT' },
+      ],
+    },
+    auxiliaryCalls: {
+      history: 'untraceable', storage: 'persistent', unreconciled: 0,
+      byKind: [auxRow('auto-judge', { calls: 3, totalTokens: 240, totalDurationMs: 2100, timedCalls: 3 })],
+      rootByKind: [auxRow('auto-judge', { calls: 2, totalTokens: 160, totalDurationMs: 1200, timedCalls: 2 })],
+      byModel: [{ ...auxRow('auto-judge'), label: 'PRIVATE_BY_MODEL', calls: 99, totalTokens: 99999 }],
+    },
+    range: emptyRange(1),
+  })
+  host.usage('S')
   host.requests[0].reply(data)
   await setImmediate()
-  const view = host.usage('A')
-  const order = descendants(view).flatMap(node => Object.hasOwn(node, 'data-auto-slim-dimensions') ? ['Breakdown']
-    : Object.hasOwn(node, 'data-auto-statistics') ? ['AutoStatistics']
-      : Object.hasOwn(node, 'data-auto-auxiliary') ? ['AutoAuxiliary'] : [])
-  assert.deepEqual(order, ['Breakdown', 'AutoStatistics', 'AutoAuxiliary'],
-    'Auto Level statistics render before Auto Token overhead')
-  const orderText = textOf(view)
-  assert.ok(orderText.indexOf('Auto Level statistics') < orderText.indexOf('Auto token overhead'),
-    'Auto Level statistics text precedes Auto token overhead text')
-  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  const text = textOf(panel)
-  assert.match(text, /Auto triggers4Host config observed3Unconfirmed1Fallbacks1Observed requests6Judge calls \(overhead\)3/)
-  assert.match(text, /Host config observed means a readable request config existed, not a strict tier match/)
-  assert.match(text, /Judge calls are separate overhead/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount; earlier history is not reconstructed/)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-request-match')).length, 0)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
-  assert.doesNotMatch(text, /Matched |Mismatched |Unverified |Coverage since|incomplete or missing|memory-only|bounded saved window|persisted history is unavailable/)
-  assert.match(text, /Final effort levelshigh4Model default1Unconfirmed1/)
-  assert.match(text, /Fallback reasonsJudgement timed out1/)
-  assert.match(text, /Turn 5 · Step 1high · Judgement timed out/)
-  assert.match(text, /The retention limit was reached; some records are not counted/)
-  assert.doesNotMatch(text, /Earlier records exceeded/)
-  assert.doesNotMatch(text, /INTERNAL_ID/)
-  const overhead = textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary')))
-  assert.match(overhead, /Effort judgementTotal tokens99Recorded calls3Not reported1Usage pending0/)
-  assert.match(overhead, /Task cardTotal tokens—Recorded calls1Not reported0Usage pending1/)
-  const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
-  assert.match(textOf(decisions), /By Auto decision level.*medium2Model default1/)
-  assert.doesNotMatch(textOf(decisions), /high4/)
-  assert.doesNotMatch(textOf(decisions), /Only decisions recorded since/)
-  assert.match(overhead, /cannot be reconstructed and is not counted as zero/)
-  assert.doesNotMatch(overhead, /Judge R|Judge U/)
-  assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
-  assert.match(findNode(view, n => hasClass(n, 'rate-meter')).title, /Sample 1 \/ 5$/)
+  const root = host.usage('S')
   assert.equal(host.requests.length, 1)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-auto-statistics')).length, 0)
+  assert.doesNotMatch(JSON.stringify(root), /PRIVATE_|99999/)
+  const panel = summaryOf(root)
+  assert.equal(panel['aria-label'], 'Auto-Level summary')
+  const text = textOf(panel)
+  assert.match(text, /^Auto-Level summaryCurrent session tree · data retained within limits/)
+  assert.match(text, /Legacy counts/)
+  assert.match(text, /Historical counts follow the older method and may include reused or cached decisions/)
+  assert.deepEqual(summaryTotalsOf(root), ['6', '5', '1'])
+  const rows = summaryRowsOf(root)
+  assert.deepEqual(rows.map(row => [row['data-decision-source'], row['data-decision-level']]), [
+    ['local', 'high'], ['model', 'max'], ['local', ''],
+  ])
+  assert.equal(rows[2]['data-decision-default'], '')
+  assert.deepEqual(rows.map(row => textOf(row.children[2])), ['2', '1', '3'])
+  assert.equal(textOf(rows[2].children[1]), 'Model default')
+  const time = findNode(rows[0], node => node.tag === 'time')
+  assert.equal(textOf(time), shortTimeOf(newer))
+  assert.equal(time.title, zonedTimeOf(newer))
+  assert.equal(time['aria-label'], zonedTimeOf(newer))
+  assert.equal(time.dateTime, new Date(newer).toISOString())
+  assert.match(time.title, /2026/)
+  assert.doesNotMatch(textOf(panel), /Average latency|totalMs|4,000/)
+  assert.match(text, /Some summary entries were invalid and were ignored; counts are incomplete/)
+  assert.equal(textOf(findNode(panel, node => Object.hasOwn(node, 'data-summary-partial'))), 'Partial')
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
+  assert.equal(auxSectionOf(root)['aria-label'], 'Auto overhead')
+  assert.match(textOf(auxSectionOf(root)), /Not included in execution tokens/)
+  const zhPanel = summaryOf(host.usage('S', 'zh'))
+  const zhText = textOf(zhPanel)
+  assert.match(zhText, /^Auto-Level 建议汇总当前会话树 · 保留期内可用数据/)
+  assert.match(zhText, /旧口径/)
+  assert.match(zhText, /历史计数沿用旧口径/)
+  assert.deepEqual(findAllNodes(findNode(zhPanel, node => node.tag === 'table'), node => node.tag === 'th').map(textOf),
+    ['来源', '建议档位', '次数', '最后建议时间（本地）'])
+  const zhTime = findNode(zhPanel, node => node.tag === 'time')
+  assert.equal(textOf(zhTime), shortTimeOf(newer, 'zh-CN'))
+  assert.equal(zhTime.title, zonedTimeOf(newer, 'zh-CN'))
+  assert.equal(zhText.includes('模型默认'), true)
 })
 
-test('usage shows Auto request match counts, retained coverage warnings and synthesis decisions separately', async t => {
+test('usage v3 separates known zero, unknown, limited and partial Auto summaries without breaking execution usage', async t => {
   const host = fixture(t)
-  host.usage('A')
-  const data = usageReport()
-  data.auto = {
-    history: 'retained', storage: 'persistent', coverageSince: '2026-01-02T03:04:05.000Z',
-    incomplete: true, coverage: ['main', 'delegation', 'council'],
-    logicalTasks: 5, applied: 4, unconfirmed: 1, fallbacks: 2, requests: 7,
-    matchedRequests: 4, mismatchedRequests: 1, unverifiedRequests: 2,
-    byEffort: [{ status: 'explicit', effort: 'high', requests: 4 }, { status: 'explicit', effort: 'medium', requests: 2 },
-      { status: 'unconfirmed', requests: 1 }],
-    byDecisionEffort: [
-      { status: 'explicit', effort: 'medium', tasks: 2 }, { status: 'model-default', tasks: 1 },
-      { status: 'explicit', effort: '', tasks: 3 }, { status: 'explicit', effort: 'low', tasks: 0 }, { status: 'unconfirmed', tasks: 4 },
-    ],
-    bySynthesisEffort: [
-      { status: 'explicit', effort: 'high', tasks: 2 }, { status: 'model-default', tasks: 1 },
-      { status: 'explicit', effort: '', tasks: 3 }, { status: 'explicit', effort: 'low', tasks: 0 }, { status: 'unconfirmed', tasks: 4 },
-    ],
-    byFallback: [{ reason: 'judge-failure:timeout', tasks: 1 }],
-    recentRequests: [
-      { scope: 'main', turn: 4, step: 1, status: 'explicit', effort: 'medium', reason: 'judge' },
-      { scope: 'main', phase: 'synthesis', turn: 5, step: 2, status: 'explicit', effort: 'high',
-        reason: 'judge-failure:timeout', taskId: 'INTERNAL_ID' },
-    ],
-    truncated: false,
+  const ts = Date.UTC(2026, 5, 10, 6, 26)
+  const base = { storage: 'persistent', history: 'retained', incomplete: false, truncated: false }
+  host.usage('S')
+  let index = 0
+  const load = async auto => {
+    const report = { ...reportV3({ auto }), dataVersion: `state-${index++}` }
+    if (index === 1) host.requests[0].reply(report)
+    else {
+      const pending = host.click('Refresh usage')
+      host.requests.at(-1).reply(report)
+      await pending
+    }
+    await setImmediate()
+    return host.usage('S')
   }
-  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 0 },
-  ] }
-  host.requests[0].reply(data)
-  await setImmediate()
-  const view = host.usage('A')
-  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  const text = textOf(panel)
-  assert.match(text, /Auto triggers5Host config observed4Unconfirmed1Fallbacks2Observed requests7Matched 4 · Mismatched 1 · Unverified 2Judge calls \(overhead\)3/)
-  assert.match(findNode(panel, n => n['data-stat'] === 'autoRequests').title, /compared with Auto’s choice/)
-  assert.match(text, /Host config observed means a readable request config existed, not a strict tier match/)
-  assert.match(text, /Judge calls are separate overhead/)
-  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse(data.auto.coverageSince))}`))
-  assert.match(text, /bounded saved window; an abrupt crash may drop the latest tail, so completeness is not guaranteed/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.doesNotMatch(text, /memory-only|persisted history is unavailable|Live-only/)
-  const recent = findNode(panel, n => n.tag === 'details')
-  assert.equal(textOf(findNode(recent, n => n['data-phase'] === 'synthesis')), 'Synthesis')
-  assert.equal(findAllNodes(recent, n => n['data-phase'] === 'synthesis').length, 1)
-  assert.match(textOf(recent), /Main session · Synthesis · Turn 5 · Step 2high · Judgement timed out/)
-  assert.match(textOf(recent), /Main session · Turn 4 · Step 1medium · Model judgement/)
-  assert.doesNotMatch(textOf(recent), /INTERNAL_ID/)
-  const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
-  assert.equal(textOf(findNode(decisions, n => n.tag === 'dl' && hasClass(n, 'metrics'))), 'medium2Model default1')
-  const synthesis = findNode(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels'))
-  assert.match(textOf(synthesis), /By synthesis decision level/)
-  assert.match(textOf(synthesis), /Main-synthesis decisions are counted separately from regular Auto decisions/)
-  assert.equal(textOf(findNode(synthesis, n => n.tag === 'dl' && hasClass(n, 'metrics'))), 'high2Model default1')
-  assert.doesNotMatch(textOf(view), /INTERNAL_ID/)
-  const zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /Auto 触发5已读到宿主配置4未确认1回退2实际请求7匹配 4 · 不一致 1 · 未核实 2判断调用（开销）3/)
-  assert.match(zh, /已读到宿主配置.*不保证档位严格匹配/)
-  assert.ok(zh.includes(`覆盖自 ${stampOf(Date.parse(data.auto.coverageSince), 'zh-CN')}`))
-  assert.match(zh, /突发崩溃可能丢失尾部，无法承诺完整/)
-  assert.match(zh, /部分 Auto 观察不完整或缺失/)
-  assert.match(zh, /按主模型合成决策返回档位.*high2模型默认1/)
-  assert.match(zh, /主会话 · 合成 · 轮次 5 · 步骤 2/)
-  assert.equal(host.requests.length, 1)
+  let root = await load({ ...base, decisionSummary: [] })
+  assert.deepEqual(summaryTotalsOf(root), ['0', '0', '0'])
+  assert.match(textOf(summaryOf(root)), /No Auto-Level suggestions were recorded in the retained data\./)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-summary-partial')).length, 0)
+  assert.equal(findAllNodes(root, node => node['data-auto-summary-table'] !== undefined).length, 0)
+  assert.match(textOf(host.usage('S', 'zh')), /保留期内没有 Auto-Level 建议记录。/)
+  host.usage('S')
+  root = await load({ ...base, decisionSummary: [{ source: 'local', level: 'low', count: 2, lastAt: ts }] })
+  assert.deepEqual(summaryTotalsOf(root), ['2', '2', '0'])
+  assert.equal(summaryRowsOf(root).length, 1)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-summary-partial')).length, 0)
+  root = await load({ ...base, incomplete: true, decisionSummary: [] })
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.match(textOf(summaryOf(root)), /Some Auto observations are incomplete or missing/)
+  assert.match(textOf(summaryOf(root)), /Coverage limits mean it cannot be confirmed whether suggestions were recorded/)
+  assert.doesNotMatch(textOf(summaryOf(root)), /No Auto-Level suggestions were recorded/)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-auto-summary-table')).length, 0)
+  root = await load({ storage: 'memory', history: 'live-only', incomplete: false, truncated: false, decisionSummary: [] })
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.match(textOf(summaryOf(root)), /Auto records are memory-only and not persisted/)
+  assert.match(textOf(summaryOf(root)), /Live-only: shows only Auto observations/)
+  assert.match(textOf(summaryOf(root)), /Coverage limits mean it cannot be confirmed/)
+  root = await load({ storage: 'unavailable', history: 'retained', incomplete: true, truncated: true })
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.match(textOf(summaryOf(root)), /No suggestion summary is available, so suggestion counts are unknown/)
+  assert.match(textOf(summaryOf(root)), /Auto persisted history is unavailable/)
+  assert.match(textOf(summaryOf(root)), /Some Auto observations are incomplete or missing/)
+  assert.match(textOf(summaryOf(root)), /The retention limit was reached; some records are not counted/)
+  root = await load({ ...base, decisionSummary: [
+    { source: 'local', level: 'low', count: 2, lastAt: ts },
+    { source: 'local', level: '', count: 1, lastAt: ts },
+    null,
+  ] })
+  assert.deepEqual(summaryTotalsOf(root), ['2', '2', '—'])
+  assert.equal(summaryRowsOf(root).length, 1)
+  assert.match(textOf(summaryOf(root)), /Some summary entries were invalid and were ignored; counts are incomplete/)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-summary-partial')).length, 1)
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330', 'a bad summary row never hides execution usage')
+  root = await load({ ...base, decisionSummary: [{ source: 'local', level: '', count: 1, lastAt: ts }] })
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-auto-summary-table')).length, 0)
+  assert.match(textOf(summaryOf(root)), /Some summary entries were invalid and were ignored/)
+  assert.doesNotMatch(textOf(summaryOf(root)), /No Auto-Level suggestions were recorded|Coverage limits mean/)
+  root = await load({ ...base, decisionSummary: 'rows' })
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.match(textOf(summaryOf(root)), /No suggestion summary is available/)
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
+  root = await load(null)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-auto-decision-summary')).length, 0)
+  assert.match(textOf(root), /Auto-Level suggestion summary is unavailable/)
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
+  assert.equal(host.requests.length, 9)
 })
 
-test('usage distinguishes absent Auto request details from explicit zeros and surfaces memory and unavailable coverage', async t => {
+test('usage v3 auxiliary overhead separates root judgement timing from tree categories without adding them', async t => {
   const host = fixture(t)
-  host.usage('A')
-  const data = usageReport()
-  const auto = { history: 'live-only', storage: 'memory', incomplete: false, coverage: ['main'], logicalTasks: 1, applied: 0,
-    unconfirmed: 1, fallbacks: 0, requests: 1, byEffort: [], byFallback: [], byDecisionEffort: [], recentRequests: [] }
-  host.requests[0].reply({ ...data, auto })
+  const data = reportV3({
+    auxiliaryCalls: {
+      history: 'untraceable', storage: 'persistent', unreconciled: 2,
+      byKind: [
+        auxRow('auto-judge', { calls: 3, unreported: 1, pending: 0, totalTokens: 240, totalDurationMs: 2100, timedCalls: 3 }),
+        auxRow('task-card', { calls: 1, unreported: 0, pending: 1, totalTokens: 80, totalDurationMs: 350, timedCalls: 1 }),
+      ],
+      rootByKind: [
+        auxRow('auto-judge', { calls: 2, unreported: 1, pending: 0, totalTokens: 160, totalDurationMs: 1200, timedCalls: 2 }),
+        auxRow('task-card', { calls: 1, unreported: 0, pending: 0, totalTokens: 80, totalDurationMs: 350, timedCalls: 1 }),
+      ],
+      byModel: [{ ...auxRow('auto-judge'), label: 'PRIVATE_BY_MODEL', calls: 99, totalTokens: 99999 }],
+    },
+    range: emptyRange(1),
+  })
+  host.usage('S')
+  host.requests[0].reply(data)
   await setImmediate()
-  let panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
-  let text = textOf(panel)
-  assert.match(text, /Auto records are memory-only and not persisted; only this process’s records are shown/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.doesNotMatch(text, /Matched|Mismatched|Unverified|Coverage since|bounded saved window|incomplete or missing|persisted history is unavailable/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
-  assert.equal(findNode(panel, n => n['data-stat'] === 'autoRequests').title, undefined)
-  assert.match(textOf(host.usage('A', 'zh')), /Auto 记录仅保存在内存中，不写入持久历史；仅显示当前进程的记录.*仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
-  host.usage('A')
+  const root = host.usage('S')
+  const section = auxSectionOf(root)
+  const text = textOf(section)
+  assert.doesNotMatch(JSON.stringify(root), /PRIVATE_|99999/)
+  assert.match(text, /^Auto overheadNot included in execution tokens/)
+  const rootMetric = findNode(section, node => Object.hasOwn(node, 'data-aux-root'))
+  assert.equal(rootMetric['data-timing-state'], 'partial')
+  assert.equal(textOf(findNode(rootMetric, node => Object.hasOwn(node, 'data-aux-root-average'))), '600 ms · 2/3 timed')
+  assert.doesNotMatch(textOf(rootMetric), /350 ms/)
+  assert.doesNotMatch(textOf(rootMetric), /(^|[^0-9])0 ms/)
+  assert.deepEqual(findAllNodes(findNode(section, node => node.tag === 'thead'), node => node.tag === 'th').map(textOf),
+    ['Category', 'Calls', 'Reported tokens', 'Average duration', 'Timing samples'])
+  assert.equal(textOf(auxRowOf(root, 'auto-judge').children[0]), 'Effort judgement')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '4Not reported 1')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '240Partially reported')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '700 ms')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '3 / 4')
+  assert.equal(textOf(auxRowOf(root, 'task-card').children[0]), 'Task card')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-calls'), '2Usage pending 1')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-tokens'), '80Partially reported')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-average'), '350 ms')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-timing'), '1 / 2')
+  assert.equal(auxRowOf(root, 'task-card')['data-timing-state'], 'partial')
+  assert.equal((text.match(/350 ms/g) || []).length, 1)
+  assert.doesNotMatch(text, /3,300|1,300|160/)
+  assert.match(text, /Missing history from before this tracking was available/)
+  assert.match(text, /2 records were not reconciled and are not included/)
+  assert.doesNotMatch(text, /does not support immediate cleanup|Some auxiliary overhead records/)
+  const zh = textOf(auxSectionOf(host.usage('S', 'zh')))
+  assert.match(zh, /^Auto 辅助开销未计入执行 Token/)
+  assert.match(zh, /本会话选档模型平均耗时仅当前会话600 ms · 2\/3 次有计时/)
+  assert.match(zh, /类别（含子会话）/)
+  assert.match(zh, /选档判断4未上报 1240部分已上报700 ms3 \/ 4/)
+  assert.match(zh, /任务便签2用量待确认 180部分已上报350 ms1 \/ 2/)
+})
 
-  const unavailable = host.click('Refresh usage')
-  const missing = { ...auto, history: 'retained', storage: 'unavailable', incomplete: true, coverageSince: '2026-03-04T05:06:07.000Z' }
-  host.requests[1].reply({ ...data, auto: missing })
-  await unavailable
-  panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.match(text, /Auto persisted history is unavailable, so completeness cannot be confirmed/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.match(text, /bounded saved window; an abrupt crash may drop the latest tail/)
-  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse(missing.coverageSince))}`))
-  assert.doesNotMatch(text, /memory-only|Live-only|Matched|Mismatched|Unverified/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
-  const zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /Auto 持久历史不可用，无法确认记录完整性；以下仅为已观察部分/)
-  assert.match(zh, /部分 Auto 观察不完整或缺失/)
-  assert.match(zh, /突发崩溃可能丢失尾部，无法承诺完整/)
-  assert.ok(zh.includes(`覆盖自 ${stampOf(Date.parse(missing.coverageSince), 'zh-CN')}`))
-  host.usage('A')
+test('usage v3 auxiliary distinguishes true zero, missing samples and invalid timing; identical root and tree data shows once', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  const reply = async (data, version) => {
+    if (version === 't1') host.requests[0].reply({ ...data, dataVersion: version })
+    else {
+      const pending = host.click('Refresh usage')
+      host.requests.at(-1).reply({ ...data, dataVersion: version })
+      await pending
+    }
+    await setImmediate()
+    return host.usage('S')
+  }
+  const shared = [
+    auxRow('auto-judge', { calls: 1, totalTokens: 50, totalDurationMs: 0, timedCalls: 1 }),
+    auxRow('task-card', { calls: 0, totalTokens: 0 }),
+  ]
+  let root = await reply(reportV3({
+    auxiliaryCalls: { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: shared, rootByKind: shared.map(row => ({ ...row })) },
+    range: emptyRange(0),
+  }), 't1')
+  let section = auxSectionOf(root)
+  let text = textOf(section)
+  assert.equal(findAllNodes(section, node => Object.hasOwn(node, 'data-aux-root')).length, 0)
+  assert.match(text, /By category/)
+  assert.doesNotMatch(text, /including subagents/)
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '1')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '50')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '0 ms')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '1 / 1')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-calls'), '0')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-tokens'), '0')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-average'), '—No timing data in older records')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-timing'), '—')
+  assert.equal((text.match(/0 ms/g) || []).length, 1, 'true zero appears once across the merged view')
+  root = await reply(reportV3({
+    auxiliaryCalls: {
+      history: 'untraceable', storage: 'persistent', unreconciled: 0,
+      byKind: [
+        auxRow('auto-judge', { calls: 3, totalTokens: 300, totalDurationMs: 0, timedCalls: 1 }),
+        auxRow('task-card', { calls: 2, totalTokens: 10, totalDurationMs: 900, timedCalls: 1 }),
+      ],
+      rootByKind: [auxRow('auto-judge', { calls: 2, totalTokens: 120, totalDurationMs: 0, timedCalls: 0 })],
+    },
+    range: emptyRange(1),
+  }), 't2')
+  section = auxSectionOf(root)
+  const rootMetric = findNode(section, node => Object.hasOwn(node, 'data-aux-root'))
+  assert.equal(rootMetric['data-timing-state'], 'none')
+  assert.equal(textOf(findNode(rootMetric, node => Object.hasOwn(node, 'data-aux-root-average'))), '—')
+  assert.match(textOf(rootMetric), /No valid timing samples/)
+  assert.doesNotMatch(textOf(rootMetric), /0 ms|900 ms/)
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '0 ms')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-average'), '900 ms')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-timing'), '1 / 2')
+  assert.equal(auxRowOf(root, 'task-card')['data-timing-state'], 'partial')
+  root = await reply(reportV3({
+    auxiliaryCalls: {
+      history: 'untraceable', storage: 'persistent', unreconciled: 0,
+      byKind: [auxRow('auto-judge', { calls: 1, totalTokens: 10, totalDurationMs: 100, timedCalls: 2 })],
+      rootByKind: [auxRow('auto-judge', { calls: 1, totalTokens: 10, totalDurationMs: 100, timedCalls: 2 })],
+    },
+    range: emptyRange(1),
+  }), 't3')
+  section = auxSectionOf(root)
+  text = textOf(section)
+  assert.equal(findNode(section, node => Object.hasOwn(node, 'data-aux-root'))['data-timing-state'], 'invalid')
+  assert.equal(textOf(findNode(section, node => Object.hasOwn(node, 'data-aux-root-average'))), '—')
+  assert.match(text, /Timing data is invalid and was ignored/)
+  assert.doesNotMatch(text, /200 ms|50 ms/)
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '—Timing data is invalid and was ignored')
+  root = await reply(reportV3({
+    auxiliaryCalls: { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [], rootByKind: [] },
+    range: emptyRange(0),
+  }), 't4')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '—')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '—')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '—Not recorded')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-tokens'), '—')
+  assert.equal(host.requests.length, 4)
+})
 
-  const explicitZero = host.click('Refresh usage')
-  const zeros = { ...missing, storage: 'persistent', incomplete: false, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0 }
-  host.requests[2].reply({ ...data, auto: zeros })
-  await explicitZero
-  panel = findNode(host.usage('A'), n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.match(text, /Observed requests0Matched 0 · Mismatched 0 · Unverified 0/)
-  assert.match(text, /bounded saved window/)
-  assert.doesNotMatch(text, /incomplete or missing|persisted history is unavailable|memory-only|Live-only/)
+test('usage v3 timing coverage counts pending in the recorded denominator while validity uses settled calls', async t => {
+  const host = fixture(t)
+  host.usage('S')
+  let index = 0
+  const reply = async auxiliary => {
+    const report = { ...reportV3({ auxiliaryCalls: auxiliary, range: emptyRange(1) }), dataVersion: `cov-${index++}` }
+    if (index === 1) host.requests[0].reply(report)
+    else {
+      const pending = host.click('Refresh usage')
+      host.requests.at(-1).reply(report)
+      await pending
+    }
+    await setImmediate()
+    return host.usage('S')
+  }
+  let root = await reply({
+    history: 'untraceable', storage: 'persistent', unreconciled: 0,
+    byKind: [
+      auxRow('auto-judge', { calls: 1, unreported: 1, pending: 1, totalTokens: 0, totalDurationMs: 300, timedCalls: 1 }),
+      auxRow('task-card', { calls: 0, unreported: 2, pending: 0, totalTokens: 0, totalDurationMs: 1200, timedCalls: 2 }),
+    ],
+    rootByKind: [auxRow('auto-judge', { calls: 2, unreported: 1, pending: 2, totalTokens: 100, totalDurationMs: 1200, timedCalls: 2 })],
+  })
+  let section = auxSectionOf(root)
+  const rootMetric = findNode(section, node => Object.hasOwn(node, 'data-aux-root'))
+  assert.equal(rootMetric['data-timing-state'], 'partial')
+  assert.equal(textOf(findNode(rootMetric, node => Object.hasOwn(node, 'data-aux-root-average'))), '600 ms · 2/5 timed')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '3Not reported 1 · Usage pending 1')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '0Partially reported')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '300 ms')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '1 / 3')
+  assert.equal(auxRowOf(root, 'auto-judge')['data-timing-state'], 'partial')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-calls'), '2Not reported 2')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-tokens'), '—')
+  assert.equal(findAllNodes(auxRowOf(root, 'task-card'), node => Object.hasOwn(node, 'data-aux-tokens-partial')).length, 0)
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-average'), '600 ms')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-timing'), '2 / 2')
+  assert.equal(auxRowOf(root, 'task-card')['data-timing-state'], 'full')
+  const zh = textOf(auxSectionOf(host.usage('S', 'zh')))
+  assert.match(zh, /600 ms · 2\/5 次有计时/)
+  assert.match(zh, /1 \/ 3/)
+  host.usage('S')
+  root = await reply({
+    history: 'untraceable', storage: 'persistent', unreconciled: 0,
+    byKind: [auxRow('task-card', { calls: 0, unreported: 0, pending: 2, totalTokens: 0 })],
+    rootByKind: [auxRow('auto-judge', { calls: 1, unreported: 0, pending: 2, totalTokens: 50, totalDurationMs: 200, timedCalls: 1 })],
+  })
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-calls'), '2Usage pending 2')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-tokens'), '—')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-timing'), '—')
+  assert.equal(auxCellOf(root, 'task-card', 'data-aux-average'), '—No timing data in older records')
+  assert.equal(findAllNodes(auxRowOf(root, 'task-card'), node => Object.hasOwn(node, 'data-aux-tokens-partial')).length, 0)
+  root = await reply({
+    history: 'untraceable', storage: 'persistent', unreconciled: 0,
+    byKind: [auxRow('auto-judge', { calls: 1, unreported: 0, pending: 2, totalTokens: 10, totalDurationMs: 100, timedCalls: 2 })],
+    rootByKind: [auxRow('auto-judge', { calls: 1, unreported: 0, pending: 2, totalTokens: 10, totalDurationMs: 100, timedCalls: 2 })],
+  })
+  section = auxSectionOf(root)
+  assert.equal(findNode(section, node => Object.hasOwn(node, 'data-aux-root'))['data-timing-state'], 'invalid')
+  assert.equal(textOf(findNode(section, node => Object.hasOwn(node, 'data-aux-root-average'))), '—')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '—')
+  assert.match(textOf(section), /Timing data is invalid and was ignored/)
+  assert.doesNotMatch(textOf(section), /50 ms|100 ms|2 \/ 3/)
   assert.equal(host.requests.length, 3)
 })
 
-test('usage marks unobserved Auto counters unknown when coverage is unavailable and explains coverage before them', async t => {
+test('usage v2 reports only project trusted summary and overhead, discarding legacy details and never treating totalMs as timing', async t => {
   const host = fixture(t)
-  const data = usageReport()
-  data.auto = {
-    history: 'retained', storage: 'unavailable', incomplete: true, truncated: true,
-    coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], recentRequests: [],
+  const older = Date.UTC(2026, 5, 1, 2, 3, 4)
+  const newer = Date.UTC(2026, 5, 2, 3, 4, 5)
+  const legacy = typedUsageReport()
+  delete legacy.range
+  legacy.auto = {
+    storage: 'persistent', history: 'retained', incomplete: false, truncated: false,
+    logicalTasks: 9, applied: 8, unconfirmed: 1, fallbacks: 4, requests: 12,
+    coverage: ['main', 'delegation'], coverageSince: '2026-01-02T03:04:05.000Z',
+    byEffort: [{ status: 'explicit', effort: 'high', requests: 5 }],
+    byDecisionEffort: [{ status: 'explicit', effort: 'high', tasks: 1 }],
+    bySynthesisEffort: [{ status: 'model-default', tasks: 1 }],
+    byFallback: [{ reason: 'judge-failure:timeout', tasks: 2 }],
+    recentRequests: [{ scope: 'main', turn: 7, step: 2, status: 'explicit', effort: 'high', reason: 'judge', taskId: 'PRIVATE_RECENT' }],
+    decisionSummary: [
+      { source: 'model', level: 'low', count: 2, totalMs: 9000, lastAt: older, provider: 'PRIVATE_PROVIDER' },
+      { source: 'local', level: null, count: 1, totalMs: 0, lastAt: newer, prompt: 'PRIVATE_PROMPT' },
+    ],
   }
-  data.auxiliaryCalls = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
-  host.usage('A')
+  const bucket = { inputTokens: 100, cacheRead: 0, cacheWrite: 0, outputTokens: 20, totalTokens: 120, calls: 2, unreported: 1, pending: 0 }
+  legacy.auxiliaryCalls = {
+    history: 'untraceable', storage: 'persistent', unreconciled: 0,
+    byKind: [{ ...bucket, kind: 'auto-judge', label: 'PRIVATE_JUDGE_LABEL' }],
+    byModel: [{ ...bucket, kind: 'auto-judge', label: 'PRIVATE_BY_MODEL', calls: 50, totalTokens: 99999 }],
+  }
+  let oldReads = 0
+  for (const key of ['byEffort', 'byFallback', 'recentRequests', 'byDecisionEffort', 'bySynthesisEffort']) {
+    const old = legacy.auto[key]
+    Object.defineProperty(legacy.auto, key, { enumerable: true, get() { oldReads += 1; return old } })
+  }
+  const oldByModel = legacy.auxiliaryCalls.byModel
+  Object.defineProperty(legacy.auxiliaryCalls, 'byModel', { enumerable: true, get() { oldReads += 1; return oldByModel } })
+  host.usage('S')
+  host.requests[0].reply(legacy)
+  await setImmediate()
+  assert.equal(oldReads, 0, 'legacy detail fields are dropped before they can be cached or read again')
+  let root = host.usage('S')
+  assert.equal(host.requests.length, 1)
+  assert.doesNotMatch(JSON.stringify(root), /PRIVATE_|99999|9,000/)
+  const text = textOf(root)
+  for (const old of ['Auto triggers', 'Host config observed', 'Observed requests', 'Final effort levels', 'Fallback reasons',
+    'Recent Auto requests', 'Coverage since', 'Saved Auto decision summary', 'Average latency', 'Turn 7']) {
+    assert.equal(text.includes(old), false, 'legacy detail not rendered: ' + old)
+  }
+  assert.deepEqual(summaryTotalsOf(root), ['3', '1', '2'])
+  const rows = summaryRowsOf(root)
+  assert.deepEqual(rows.map(row => [row['data-decision-source'], row['data-decision-level']]), [['local', ''], ['model', 'low']])
+  assert.doesNotMatch(textOf(summaryOf(root)), /ms|Average|latency/i, 'legacy totalMs is never shown as timing')
+  assert.match(textOf(summaryOf(root)), /^Auto-Level summaryLegacy report scope · not a complete session tree; historical counts differ/)
+  assert.equal(findAllNodes(summaryOf(root), node => Object.hasOwn(node, 'data-legacy-report')).length, 1)
+  assert.equal(findAllNodes(summaryOf(root), node => Object.hasOwn(node, 'data-legacy-counts')).length, 1)
+  assert.doesNotMatch(textOf(root), /Current session tree/)
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '3Not reported 1')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '120Partially reported')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '—No timing data in older records')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '—')
+  const legacyAux = textOf(auxSectionOf(root))
+  assert.match(legacyAux, /^Auto overheadNot included in execution tokensCategory \(legacy; includes subagents\)/)
+  assert.match(legacyAux, /Legacy category totals include discovered subagents, cannot isolate this session, and may not include every subagent; historical counts differ from current totals/)
+  assert.doesNotMatch(legacyAux, /including subagents\)/)
+  assert.equal(findAllNodes(auxSectionOf(root), node => Object.hasOwn(node, 'data-aux-root')).length, 0, 'legacy byKind is never shown as the current-session root metric')
+  assert.equal(findAllNodes(auxSectionOf(root), node => Object.hasOwn(node, 'data-aux-legacy-root')).length, 1)
+  assert.match(textOf(auxSectionOf(root)), /Missing history from before this tracking was available/)
+  let pending = host.click('Refresh usage')
+  host.requests[1].reply({ ...legacy, dataVersion: 'v2-empty', auto: {
+    storage: 'persistent', history: 'retained', incomplete: false, truncated: false, decisionSummary: [],
+  } })
+  await pending
+  root = host.usage('S')
+  assert.deepEqual(summaryTotalsOf(root), ['0', '0', '0'])
+  assert.match(textOf(summaryOf(root)), /No Auto-Level suggestions were recorded/)
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
+  assert.equal(findNode(overviewOf(root), node => Object.hasOwn(node, 'data-execution-note')).children[0],
+    'Execution tokens only. Auto overhead is counted separately and is not included.')
+  pending = host.click('Refresh usage')
+  host.requests[2].reply({ ...legacy, dataVersion: 'v2-legacy-only', auto: {
+    storage: 'persistent', history: 'retained', incomplete: false, truncated: false,
+    byEffort: [], byFallback: [], recentRequests: [],
+  } })
+  await pending
+  root = host.usage('S')
+  assert.deepEqual(summaryTotalsOf(root), ['—', '—', '—'])
+  assert.match(textOf(summaryOf(root)), /No suggestion summary is available/)
+  assert.doesNotMatch(textOf(summaryOf(root)), /No Auto-Level suggestions were recorded|\b0\b/)
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
+})
+
+test('usage shows host immediate-cleanup limits and auxiliary history gaps without hiding valid values', async t => {
+  const host = fixture(t)
+  const data = reportV3({
+    immediateDeletionSupported: false,
+    auxiliaryCalls: {
+      history: 'untraceable', storage: 'persistent', unreconciled: 3, incomplete: true, truncated: true,
+      byKind: [auxRow('auto-judge', { calls: 2, unreported: 1, pending: 0, totalTokens: 240, totalDurationMs: 2100, timedCalls: 3 })],
+      rootByKind: [auxRow('auto-judge', { calls: 1, unreported: 0, pending: 0, totalTokens: 80, totalDurationMs: 0, timedCalls: 1 })],
+    },
+    range: emptyRange(1),
+  })
+  host.usage('S')
   host.requests[0].reply(data)
   await setImmediate()
-  const view = host.usage('A')
-  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '—', autoApplied: '—', autoUnconfirmed: '—', autoFallback: '—',
-    autoRequests: '—', autoJudgeCalls: '4',
-  })
-  const text = textOf(panel)
-  const counters = text.indexOf('Auto triggers')
-  assert.ok(counters > 0)
-  assert.match(text, /No observation was recorded for this session; Auto counts are unknown, not zero/)
-  assert.match(text, /One task can produce multiple observed request starts \(stream starts\); each request is compared with Auto’s choice, the tier Auto selected: matched, mismatched or unverified/)
-  assert.match(text, /The retention limit was reached; some records are not counted/)
-  assert.doesNotMatch(text, /Earlier records exceeded/)
-  assert.ok(text.indexOf('No observation was recorded for this session') < counters)
-  const visible = readingView(panel)
-  for (const warning of ['Partial coverage', 'History unavailable', 'Truncated']) {
-    assert.ok(visible.includes(warning) && visible.indexOf(warning) < visible.indexOf('Auto triggers'))
-  }
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.match(text, /Auto persisted history is unavailable/)
-  assert.match(text, /bounded saved window/)
-  assert.doesNotMatch(visible, /One task can produce multiple|bounded saved window/)
-  assert.doesNotMatch(text, /Auto triggers0|Host config observed0|Observed requests0|Matched 0|Mismatched 0|Unverified 0/)
-  assert.doesNotMatch(text, /No observed request or fallback details yet|No Auto decisions recorded yet/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 0)
-  const overhead = findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))
-  assert.match(textOf(overhead), /Effort judgementTotal tokens99Recorded calls4Not reported1Usage pending1/)
-  assert.doesNotMatch(textOf(overhead), /No Auto decisions recorded yet/)
-  const zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较/)
-  assert.match(zh, /当前会话没有观察记录，Auto 计数未知，不按 0 计/)
-  assert.equal(host.requests.length, 1)
+  let root = host.usage('S')
+  const text = textOf(root)
+  assert.match(text, /The host does not support immediate cleanup of usage statistics; records for deleted or cleared sessions may remain until expiry or capacity eviction/)
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-no-immediate-delete')).length, 1)
+  const auxText = textOf(auxSectionOf(root))
+  assert.match(auxText, /Some auxiliary overhead records are incomplete or missing; figures below cover recorded data only, not complete counts/)
+  assert.match(auxText, /Auxiliary overhead history reached its retention limit; some records are not counted/)
+  assert.match(auxText, /3 records were not reconciled and are not included/)
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-calls'), '3Not reported 1')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-tokens'), '240Partially reported')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-average'), '700 ms')
+  assert.equal(auxCellOf(root, 'auto-judge', 'data-aux-timing'), '3 / 3')
+  assert.equal(textOf(findNode(auxSectionOf(root), node => Object.hasOwn(node, 'data-aux-root-average'))), '0 ms (1 timed)')
+  const zh = textOf(host.usage('S', 'zh'))
+  assert.match(zh, /宿主不支持即时清理用量统计；已删除或清空会话的记录可能保留到过期或容量回收/)
+  assert.match(zh, /部分辅助开销记录不完整或缺失；以下仅为已记录部分，不代表完整计数/)
+  assert.match(zh, /辅助开销历史已达到保留上限；部分记录未计入/)
+  assert.match(zh, /未核对记录 3 条，未计入/)
+  host.usage('S')
+  let pending = host.click('Refresh usage')
+  host.requests[1].reply({ ...reportV3({ auto: null }), dataVersion: 'no-flag' })
+  await pending
+  root = host.usage('S')
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-no-immediate-delete')).length, 0, 'legacy reports do not infer cleanup support')
+  assert.match(textOf(root), /Auto-Level suggestion summary is unavailable/)
+  pending = host.click('Refresh usage')
+  host.requests[2].reply({ ...reportV3({ immediateDeletionSupported: true }), dataVersion: 'true-flag' })
+  await pending
+  root = host.usage('S')
+  assert.equal(findAllNodes(root, node => Object.hasOwn(node, 'data-no-immediate-delete')).length, 0)
+  assert.equal(host.requests.length, 3)
 })
 
-test('usage keeps explicit zero Auto counts for proven coverage and separates empty observed details, decisions and unavailable statistics', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auto = {
-    history: 'retained', storage: 'persistent', incomplete: false, truncated: false,
-    coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
+test('usage clears cached data only on an explicit 410 deletion or clear and rejects late responses', async t => {
+  const clock = fakeClock()
+  const host = fixture(t, defaultConfig(), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  const report = (sessionId, name, version, generatedAt = 1000000000000) => {
+    const value = usageReport(name)
+    value.sessionId = sessionId
+    value.dataVersion = version
+    value.generatedAt = generatedAt
+    return value
   }
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
   host.usage('A')
-  host.requests[0].reply({ ...data, auto, auxiliaryCalls: auxiliary })
+  host.requests[0].reply(report('A', 'Old A', 'a1'))
   await setImmediate()
-  let view = host.usage('A')
-  let panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  })
-  let text = textOf(panel)
-  assert.match(text, /Retained history covers only a bounded saved window/)
-  assert.match(text, /No observed request or fallback details yet/)
-  assert.match(text, /One task can produce multiple observed request starts/)
-  assert.doesNotMatch(text, /No observation was recorded|No Auto decisions recorded yet|incomplete or missing|persisted history is unavailable/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-request-match')).length, 1)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
-  assert.doesNotMatch(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No observed request or fallback details yet/)
-
-  let refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auxiliaryCalls: auxiliary, auto: { ...auto, history: 'live-only', storage: 'memory' } })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.equal(statsOf(panel).autoRequests, '0Matched 0 · Mismatched 0 · Unverified 0')
-  text = textOf(panel)
-  assert.match(text, /Auto records are memory-only and not persisted/)
-  assert.match(text, /No observed request or fallback details yet/)
-  assert.doesNotMatch(text, /No observation was recorded|incomplete or missing|persisted history is unavailable/)
-
-  refresh = host.click('Refresh usage')
-  host.requests[2].reply({ ...data, auxiliaryCalls: auxiliary,
-    auto: { ...auto, storage: 'unavailable', incomplete: true, coverageSince: '2026-04-05T06:07:08.000Z' } })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.equal(statsOf(panel).autoTriggered, '0')
-  assert.equal(statsOf(panel).autoRequests, '0Matched 0 · Mismatched 0 · Unverified 0')
-  text = textOf(panel)
-  assert.match(text, /Auto persisted history is unavailable/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.ok(text.includes(`Coverage since ${stampOf(Date.parse('2026-04-05T06:07:08.000Z'))}`))
-  assert.match(text, /No observed request or fallback details yet/)
-  assert.doesNotMatch(text, /No observation was recorded|No Auto decisions recorded yet/)
-
-  refresh = host.click('Refresh usage')
-  const legacy = {
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-  }
-  host.requests[3].reply({ ...data, auxiliaryCalls: auxiliary, auto: legacy })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  })
-  text = textOf(panel)
-  assert.match(text, /No observed request or fallback details yet/)
-  assert.doesNotMatch(text, /No observation was recorded|persisted history is unavailable|memory-only|incomplete or missing|bounded saved window/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
-  const zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /一个任务可产生多次实际请求（流开始）；每次请求与 Auto 选择的档位比较/)
-  assert.match(zh, /暂未观察到实际请求或回退明细/)
-  assert.match(zh, /暂无已记录的 Auto 决策/)
-  assert.equal(host.requests.length, 4)
-})
-
-test('usage distinguishes omitted or unreadable Auto detail collections from explicit empty ones', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
-  host.usage('A')
-  const current = {
-    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-  }
-  host.requests[0].reply({ ...data, auto: current, auxiliaryCalls: auxiliary })
-  await setImmediate()
-  let view = host.usage('A')
-  let panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  let text = textOf(panel)
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  })
-  assert.match(text, /No observed request or fallback details yet/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels'))), /No Auto decisions recorded yet/)
-  let zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /暂未观察到实际请求或回退明细/)
-  assert.match(zh, /暂无已记录的 Auto 决策/)
-
-  host.usage('A')
-  let refresh = host.click('Refresh usage')
-  const legacyPartial = {
-    history: 'live-only', coverage: ['main'], logicalTasks: 2, applied: 1, unconfirmed: 1, fallbacks: 0,
-    requests: 3, byEffort: [{ status: 'explicit', effort: 'high', requests: 3 }],
-  }
-  host.requests[1].reply({ ...data, auto: legacyPartial, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '2', autoApplied: '1', autoUnconfirmed: '1', autoFallback: '0',
-    autoRequests: '3', autoJudgeCalls: '4',
-  })
-  assert.match(text, /Final effort levelshigh3/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
-  assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4').map(textOf), ['Final effort levels'])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-levels')).length, 0)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
-  assert.doesNotMatch(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))),
-    /No Auto decisions recorded yet|No observed request or fallback details yet/)
-  zh = textOf(host.usage('A', 'zh'))
-  assert.match(zh, /最终档位high3/)
-  assert.doesNotMatch(zh, /暂未观察到实际请求或回退明细|暂无已记录的 Auto 决策|当前会话没有观察记录/)
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  const partialEmpty = {
-    history: 'live-only', coverage: ['main'], logicalTasks: 1, applied: 1, unconfirmed: 0, fallbacks: 0,
-    requests: 0, byEffort: [], byDecisionEffort: [], recentRequests: [],
-  }
-  host.requests[2].reply({ ...data, auto: partialEmpty, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.match(text, /Auto triggers1Host config observed1Unconfirmed0Fallbacks0Observed requests0Judge calls \(overhead\)4/)
-  assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
-  assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4'), [])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
-  zh = textOf(host.usage('A', 'zh'))
-  assert.doesNotMatch(zh, /暂未观察到实际请求或回退明细|当前会话没有观察记录/)
-  assert.match(textOf(findNode(host.usage('A', 'zh'), n => Object.hasOwn(n, 'data-auto-decision-levels'))), /暂无已记录的 Auto 决策/)
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  const partialNoRecent = {
-    history: 'live-only', coverage: ['main'], logicalTasks: 1, applied: 1, unconfirmed: 0, fallbacks: 0,
-    requests: 0, byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [],
-  }
-  host.requests[3].reply({ ...data, auto: partialNoRecent, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
-  assert.deepEqual(findAllNodes(panel, n => n.tag === 'h4'), [])
-  assert.equal(findAllNodes(panel, n => n.tag === 'details' && !hasClass(n, 'auto-more')).length, 0)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))), /No Auto decisions recorded yet/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels'))), /No Auto decisions recorded yet/)
-  zh = textOf(host.usage('A', 'zh'))
-  assert.doesNotMatch(zh, /暂未观察到实际请求或回退明细|当前会话没有观察记录/)
-  assert.match(zh, /暂无已记录的 Auto 决策/)
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  const unreadable = {
-    history: 'live-only', coverage: ['main'], logicalTasks: 1, applied: 1, unconfirmed: 0, fallbacks: 0,
-    requests: 0, byEffort: [], byDecisionEffort: 'unavailable', bySynthesisEffort: { rows: [] },
-  }
-  host.requests[4].reply({ ...data, auto: unreadable, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  text = textOf(panel)
-  assert.deepEqual(statsOf(panel), {
-    autoTriggered: '1', autoApplied: '1', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '0', autoJudgeCalls: '4',
-  })
-  assert.doesNotMatch(text, /No observed request or fallback details yet|No observation was recorded/)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-levels')).length, 0)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-synthesis-levels')).length, 0)
-  assert.doesNotMatch(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No Auto decisions recorded yet/)
-  zh = textOf(host.usage('A', 'zh'))
-  assert.doesNotMatch(zh, /暂未观察到实际请求或回退明细|暂无已记录的 Auto 决策|当前会话没有观察记录/)
-  assert.equal(host.requests.length, 5)
-})
-
-test('usage renders saved Auto decision aggregates by local or model source with exact levels, averages and localized last times', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
-  const localTime = Date.UTC(2026, 6, 15, 12, 34, 56)
-  const modelTime = Date.UTC(2026, 6, 15, 13, 0, 0)
-  const olderTime = Date.UTC(2026, 6, 14, 23, 59, 59)
-  const auto = {
-    history: 'live-only', storage: 'memory', coverage: ['main'], incomplete: false, truncated: false,
-    logicalTasks: 1, applied: 1, unconfirmed: 0, fallbacks: 0, requests: 1,
-    matchedRequests: 1, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [{ status: 'explicit', effort: 'high', requests: 1 }], byFallback: [],
-    byDecisionEffort: [{ status: 'explicit', effort: 'high', tasks: 5 }], bySynthesisEffort: [],
-    recentRequests: [],
-    decisionSummary: [
-      { source: 'model', level: 'low', count: 2, lastAt: olderTime,
-        provider: 'PRIVATE_PROVIDER', taskId: 'PRIVATE_TASK', caller: 'PRIVATE_CALLER', prompt: 'PRIVATE_PROMPT' },
-      { source: 'local', level: null, count: 1, totalMs: 0, lastAt: modelTime, sessionId: 'PRIVATE_SESSION' },
-      { source: 'local', level: 'High-Custom', count: 3, totalMs: 1500, lastAt: localTime },
-      { source: 'model', level: 'Exact-Custom', count: 4, totalMs: 1001, lastAt: modelTime },
-    ],
-  }
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto, auxiliaryCalls: auxiliary })
-  await setImmediate()
-  const view = host.usage('A')
-  assert.equal(host.requests.length, 1)
-  assert.doesNotMatch(JSON.stringify(view), /PRIVATE_/)
-  assert.equal(findAllNodes(view, n => ['provider', 'taskId', 'caller', 'prompt', 'sessionId']
-    .some(key => Object.hasOwn(n, key))).length, 0)
-  const panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const text = textOf(panel)
-  assert.equal(panel['aria-label'], 'Auto decision summary')
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Auto records are memory-only and not persisted/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.match(text, /This summary contains decision aggregates only/)
-  assert.match(text, /no live request, turn, caller, prompt or task detail/)
-  assert.match(text, /stays separate from live Auto statistics and judge-call overhead/)
-  assert.doesNotMatch(text, /Saved|No saved decisions/)
-  assert.doesNotMatch(text, /Auto triggers|Host config observed|Judge calls \(overhead\)|Total tokens/)
-  assert.equal(findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-summary')).length, 1)
-  assert.equal(findAllNodes(findNode(view, n => Object.hasOwn(n, 'data-auto-statistics')),
-    n => Object.hasOwn(n, 'data-auto-decision-summary')).length, 0)
-  assert.equal(findAllNodes(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary')),
-    n => Object.hasOwn(n, 'data-auto-decision-summary')).length, 0)
-  const groups = findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source'))
-  assert.deepEqual(groups.map(group => group['data-decision-source']), ['local', 'model'])
-  assert.deepEqual(findAllNodes(groups[0], n => n.tag === 'h4').map(textOf), ['Local rules'])
-  assert.deepEqual(findAllNodes(groups[1], n => n.tag === 'h4').map(textOf), ['Model judgement'])
-  const rowsOf = group => findAllNodes(group, n => Object.hasOwn(n, 'data-decision-level'))
-  const local = rowsOf(groups[0])
-  assert.equal(local.length, 2)
-  assert.equal(local[0]['data-decision-level'], '')
-  assert.ok(Object.hasOwn(local[0], 'data-decision-default'))
-  assert.equal(textOf(local[0].children[0]), 'Model default')
-  assert.equal(textOf(local[0].children[1]), `Count 1 · Average latency 0 ms · Last decision ${stampOf(modelTime)}`)
-  assert.equal(local[1]['data-decision-level'], 'High-Custom')
-  assert.equal(Object.hasOwn(local[1], 'data-decision-default'), false)
-  assert.equal(textOf(local[1].children[0]), 'High-Custom')
-  assert.equal(textOf(local[1].children[1]), `Count 3 · Average latency 500 ms · Last decision ${stampOf(localTime)}`)
-  const model = rowsOf(groups[1])
-  assert.equal(model.length, 2)
-  assert.equal(model[0]['data-decision-level'], 'low')
-  assert.equal(textOf(model[0].children[1]), `Count 2 · Average latency — · Last decision ${stampOf(olderTime)}`)
-  assert.equal(model[1]['data-decision-level'], 'Exact-Custom')
-  assert.equal(textOf(model[1].children[1]), `Count 4 · Average latency 250.3 ms · Last decision ${stampOf(modelTime)}`)
-  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|Invalid (?:saved )?Auto decision summary entries were ignored|No saved decisions/)
-  const stats = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(stats), {
-    autoTriggered: '1', autoApplied: '1', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '1Matched 1 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  })
-  const decisions = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-levels'))
-  assert.equal(textOf(findNode(decisions, n => n.tag === 'dl' && hasClass(n, 'metrics'))), 'high5')
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /Total tokens99/)
-  const headings = findAllNodes(view, n => n.tag === 'h4').map(textOf)
-  assert.equal(new Set(headings).size, headings.length)
-  for (const label of ['Local rules', 'Model judgement', 'By Auto decision level', 'By synthesis decision level']) {
-    assert.equal(headings.filter(heading => heading === label).length, 1)
-  }
-
-  const zhPanel = findNode(host.usage('A', 'zh'), n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const zhText = textOf(zhPanel)
-  assert.equal(zhPanel['aria-label'], 'Auto 决策汇总')
-  assert.match(zhText, /^Auto 决策汇总/)
-  assert.match(zhText, /Auto 记录仅保存在内存中，不写入持久历史/)
-  assert.match(zhText, /仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
-  assert.match(zhText, /只汇总可用的判断，不含请求明细，耗时为每次判断的均值/)
-  assert.match(readingView(zhPanel), /本地规则 4.*模型判断 6/)
-  assert.doesNotMatch(readingView(zhPanel), /只汇总|最后判定|平均耗时/)
-  assert.doesNotMatch(zhText, /已保存/)
-  assert.deepEqual(findAllNodes(zhPanel, n => n.tag === 'h4').map(textOf), ['本地规则', '模型判断'])
-  assert.ok(zhText.includes(`模型默认次数 1 · 平均耗时 0 毫秒 · 最后判定 ${stampOf(modelTime, 'zh-CN')}`))
-  assert.ok(zhText.includes(`High-Custom次数 3 · 平均耗时 500 毫秒 · 最后判定 ${stampOf(localTime, 'zh-CN')}`))
-  assert.ok(zhText.includes(`low次数 2 · 平均耗时 — · 最后判定 ${stampOf(olderTime, 'zh-CN')}`))
-  assert.ok(zhText.includes(`Exact-Custom次数 4 · 平均耗时 250.3 毫秒 · 最后判定 ${stampOf(modelTime, 'zh-CN')}`))
-  assert.doesNotMatch(zhText, /暂无已保存的 Auto 决策汇总|格式无效的(?:已保存 )?Auto 决策汇总记录已被忽略/)
-  assert.equal(host.requests.length, 1)
-})
-
-test('usage keeps the saved Auto decision summary optional and separates absent from explicitly empty history', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
-  const base = {
-    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-  }
-  const summariesOf = view => findAllNodes(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const zeroStats = {
-    autoTriggered: '0', autoApplied: '0', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '0Matched 0 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  }
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto: base, auxiliaryCalls: auxiliary })
-  await setImmediate()
-  let view = host.usage('A')
-  let text = textOf(view)
-  assert.equal(summariesOf(view).length, 0)
-  assert.doesNotMatch(text, /Saved Auto decision summary|No saved Auto decision aggregates yet|decision aggregates only|Local rules|Model judgement/)
-  let stats = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(stats), zeroStats)
-  assert.match(textOf(stats), /No observed request or fallback details yet/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No Auto decisions recorded yet/)
-  assert.doesNotMatch(textOf(host.usage('A', 'zh')), /已保存的 Auto 决策汇总|暂无已保存的 Auto 决策汇总/)
-
-  host.usage('A')
-  let refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auto: { ...base, decisionSummary: [] }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  let panels = summariesOf(view)
-  assert.equal(panels.length, 1)
-  const panel = panels[0]
-  text = textOf(panel)
-  assert.match(text, /Saved Auto decision summary/)
-  assert.match(text, /No saved Auto decision aggregates yet\./)
-  assert.doesNotMatch(text, /Invalid saved Auto decision summary entries|No saved decisions|Local rules|Model judgement/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source')).length, 0)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level')).length, 0)
-  stats = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-  assert.deepEqual(statsOf(stats), zeroStats)
-  assert.match(textOf(stats), /No observed request or fallback details yet/)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No Auto decisions recorded yet/)
-  assert.match(textOf(host.usage('A', 'zh')), /暂无已保存的 Auto 决策汇总。/)
-  assert.equal(host.requests.length, 2)
-
-  for (const malformed of ['rows', 7, null, { rows: [{ source: 'local', level: 'high', count: 1, lastAt: 1, prompt: 'PRIVATE' }] }]) {
-    host.usage('A')
-    refresh = host.click('Refresh usage')
-    host.requests.at(-1).reply({ ...data, auto: { ...base, decisionSummary: malformed }, auxiliaryCalls: auxiliary })
-    await refresh
-    view = host.usage('A')
-    assert.equal(summariesOf(view).length, 0)
-    text = textOf(view)
-    assert.doesNotMatch(text, /Saved Auto decision summary|No saved Auto decision aggregates yet|Invalid saved Auto decision summary entries/)
-    assert.doesNotMatch(JSON.stringify(view), /PRIVATE/)
-    stats = findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))
-    assert.deepEqual(statsOf(stats), zeroStats)
-    assert.match(textOf(stats), /No observed request or fallback details yet/)
-    assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /No Auto decisions recorded yet/)
-  }
+  let root = host.usage('A')
+  assert.match(JSON.stringify(root), /Old A/)
+  const clearedOf = view => findAllNodes(view, node => Object.hasOwn(node, 'data-cleared'))
+  let pending = host.click('Refresh usage')
+  host.requests.at(-1).fail({ error: 'usage_unavailable' }, 500)
+  await pending
+  root = host.usage('A')
+  assert.match(JSON.stringify(root), /Old A/)
+  assert.match(textOf(root), /Refresh failed\. Showing data from/)
+  pending = host.click('Refresh usage')
+  host.requests.at(-1).fail({ error: 'session_deleted' }, 500)
+  await pending
+  root = host.usage('A')
+  assert.match(JSON.stringify(root), /Old A/, 'a 500 never clears cached data even with a deletion-looking error')
+  assert.equal(clearedOf(root).length, 0)
+  pending = host.click('Refresh usage')
+  host.requests.at(-1).fail({ error: 'other_error' }, 410)
+  await pending
+  root = host.usage('A')
+  assert.match(JSON.stringify(root), /Old A/, 'a 410 without a known error code never clears cached data')
+  assert.equal(clearedOf(root).length, 0)
+  pending = host.click('Refresh usage')
+  host.requests.at(-1).fail({ error: 'usage_cleared' }, 410)
+  await pending
+  root = host.usage('A')
+  assert.equal(clearedOf(root).length, 1)
+  assert.equal(clearedOf(root)[0]['data-cleared'], 'usage_cleared')
+  assert.match(textOf(root), /Usage was cleared; cached data on this page was removed/)
+  assert.doesNotMatch(JSON.stringify(root), /Old A/)
+  assert.equal(findAllNodes(root, node => node.tag === 'section' && hasClass(node, 'overview')).length, 0)
+  assert.equal(refreshButton(root).disabled, false)
+  pending = host.click('Refresh usage')
+  host.requests.at(-1).reply(report('A', 'Fresh A', 'a2', 1000000005000))
+  await pending
+  root = host.usage('A')
+  assert.match(JSON.stringify(root), /Fresh A/)
+  assert.equal(clearedOf(root).length, 0)
   assert.equal(host.requests.length, 6)
-})
 
-test('usage validates and projects saved Auto summary rows without affecting live usage', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [
-    { ...data.totals, kind: 'auto-judge', label: 'Judge', totalTokens: 99, calls: 2, unreported: 1, pending: 1 },
-  ] }
-  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
-  const auto = {
-    history: 'live-only', storage: 'memory', incomplete: false, truncated: false, coverage: ['main'],
-    logicalTasks: 1, applied: 1, unconfirmed: 0, fallbacks: 0, requests: 1,
-    matchedRequests: 1, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-    decisionSummary: [
-      { source: 'model', level: 'low', count: 2, totalMs: 0, lastAt: timestamp, provider: 'PRIVATE_VALID', prompt: 'PRIVATE_PROMPT' },
-      { source: 'local', level: 'high', count: 1, lastAt: timestamp, taskId: 'PRIVATE_TASK', sessionId: 'PRIVATE_SESSION' },
-      null,
-      [],
-      'local',
-      { source: 'judge', level: 'high', count: 1, lastAt: timestamp, provider: 'PRIVATE_INVALID' },
-      { source: 'local', level: '', count: 1, lastAt: timestamp, caller: 'PRIVATE_INVALID' },
-      { source: 'local', level: 5, count: 1, lastAt: timestamp },
-      { source: 'local', count: 1, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 0, lastAt: timestamp },
-      { source: 'local', level: 'high', count: -1, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1.5, lastAt: timestamp },
-      { source: 'local', level: 'high', count: '2', lastAt: timestamp },
-      { source: 'local', level: 'high', count: Number.MAX_SAFE_INTEGER + 1, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, totalMs: -1, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, totalMs: 0.5, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, totalMs: null, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, totalMs: '10', lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, totalMs: Number.MAX_SAFE_INTEGER + 1, lastAt: timestamp },
-      { source: 'local', level: 'high', count: 1, lastAt: 0 },
-      { source: 'local', level: 'high', count: 1, lastAt: -1 },
-      { source: 'local', level: 'high', count: 1, lastAt: 1.5 },
-      { source: 'local', level: 'high', count: 1, lastAt: '123' },
-      { source: 'local', level: 'high', count: 1, lastAt: Number.MAX_SAFE_INTEGER },
-    ],
-  }
-  const expectedStats = {
-    autoTriggered: '1', autoApplied: '1', autoUnconfirmed: '0', autoFallback: '0',
-    autoRequests: '1Matched 1 · Mismatched 0 · Unverified 0', autoJudgeCalls: '4',
-  }
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto, auxiliaryCalls: auxiliary })
+  const clock2 = fakeClock()
+  const host2 = fixture(t, defaultConfig(), { setTimeout: clock2.setTimeout, clearTimeout: clock2.clearTimeout })
+  host2.usage('A')
+  host2.usage('B')
+  host2.usage('A')
+  assert.equal(host2.requests.length, 3)
+  assert.equal(host2.requests[0].init.signal.aborted, true)
+  assert.equal(host2.requests[1].init.signal.aborted, true)
+  host2.requests[2].fail({ error: 'session_deleted' }, 410)
   await setImmediate()
-  let view = host.usage('A')
-  assert.equal(host.requests.length, 1)
-  assert.doesNotMatch(JSON.stringify(view), /PRIVATE_/)
-  assert.equal(findAllNodes(view, n => ['provider', 'taskId', 'caller', 'prompt', 'sessionId']
-    .some(key => Object.hasOwn(n, key))).length, 0)
-  let panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  let text = textOf(panel)
-  assert.equal(panel['aria-label'], 'Auto decision summary')
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Auto records are memory-only and not persisted/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.doesNotMatch(text, /Saved/)
-  assert.match(text, /Invalid Auto decision summary entries were ignored\./)
-  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions/)
-  let groups = findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source'))
-  assert.deepEqual(groups.map(group => group['data-decision-source']), ['local', 'model'])
-  const rowsOf = group => findAllNodes(group, n => Object.hasOwn(n, 'data-decision-level'))
-  assert.deepEqual(rowsOf(groups[0]).map(n => [n['data-decision-level'], textOf(n.children[1])]), [
-    ['high', `Count 1 · Average latency — · Last decision ${stampOf(timestamp)}`],
-  ])
-  assert.deepEqual(rowsOf(groups[1]).map(n => [n['data-decision-level'], textOf(n.children[1])]), [
-    ['low', `Count 2 · Average latency 0 ms · Last decision ${stampOf(timestamp)}`],
-  ])
-  assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
-  assert.deepEqual(statsOf(findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))), expectedStats)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /Total tokens99/)
-  const zhPanel = findNode(host.usage('A', 'zh'), n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const zhText = textOf(zhPanel)
-  assert.equal(zhPanel['aria-label'], 'Auto 决策汇总')
-  assert.match(zhText, /^Auto 决策汇总/)
-  assert.match(zhText, /格式无效的 Auto 决策汇总记录已被忽略。/)
-  assert.doesNotMatch(zhText, /已保存/)
-  assert.doesNotMatch(zhText, /暂无已保存的 Auto 决策汇总。|暂无记录/)
-  assert.ok(zhText.includes(`high次数 1 · 平均耗时 — · 最后判定 ${stampOf(timestamp, 'zh-CN')}`))
-  assert.ok(zhText.includes(`low次数 2 · 平均耗时 0 毫秒 · 最后判定 ${stampOf(timestamp, 'zh-CN')}`))
-
-  host.usage('A')
-  const refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auxiliaryCalls: auxiliary, auto: { ...auto, decisionSummary: [
-    { source: 'local', level: 'high', count: 0, lastAt: timestamp },
-    { source: 'judge', level: 'low', count: 1, lastAt: timestamp, prompt: 'PRIVATE_INVALID' },
-  ] } })
-  await refresh
-  view = host.usage('A')
-  assert.doesNotMatch(JSON.stringify(view), /PRIVATE_/)
-  panel = findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  text = textOf(panel)
-  assert.match(text, /^Auto decision summary/)
-  assert.doesNotMatch(text, /Saved/)
-  assert.match(text, /Invalid Auto decision summary entries were ignored\./)
-  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions|Local rules|Model judgement/)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source')).length, 0)
-  assert.equal(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level')).length, 0)
-  assert.equal(heroText(view), 'Total tokens872Main session470Subagents402')
-  assert.deepEqual(statsOf(findNode(view, n => Object.hasOwn(n, 'data-auto-statistics'))), expectedStats)
-  assert.match(textOf(findNode(view, n => Object.hasOwn(n, 'data-auto-auxiliary'))), /Total tokens99/)
-  assert.equal(host.requests.length, 2)
-})
-
-test('usage never labels uncertain Auto decision summaries as saved or empty', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
-  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
-  const base = {
-    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-  }
-  const rows = [
-    { source: 'local', level: 'high', count: 2, totalMs: 20, lastAt: timestamp },
-    { source: 'model', level: null, count: 1, lastAt: timestamp },
-  ]
-  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const levelsOf = panel => findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level'))
-    .map(n => n['data-decision-level'])
-
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto: {
-    ...base, storage: 'unavailable', incomplete: true, history: 'live-only', decisionSummary: [],
-  }, auxiliaryCalls: auxiliary })
+  let view = host2.usage('A')
+  assert.equal(clearedOf(view)[0]['data-cleared'], 'session_deleted')
+  assert.match(textOf(view), /This session was deleted; cached data on this page was cleared/)
+  host2.requests[0].reply(report('A', 'Old A', 'old-a'))
+  host2.requests[1].reply(report('B', 'Old B', 'old-b'))
   await setImmediate()
-  let view = host.usage('A')
-  let panel = panelOf(view)
-  let text = textOf(panel)
-  assert.equal(panel['aria-label'], 'Auto decision summary')
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.match(text, /Auto persisted history is unavailable/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
-  assert.doesNotMatch(text, /Saved|No saved Auto decision aggregates yet|No saved decisions|No valid decisions shown|Invalid Auto decision summary entries/)
-  assert.deepEqual(levelsOf(panel), [])
-  let zhText = textOf(panelOf(host.usage('A', 'zh')))
-  assert.match(zhText, /^Auto 决策汇总/)
-  assert.doesNotMatch(zhText, /已保存|暂无已保存的 Auto 决策汇总|暂无记录/)
-  assert.match(zhText, /部分 Auto 观察不完整或缺失/)
-  assert.match(zhText, /Auto 持久历史不可用/)
-  assert.match(zhText, /仅当前运行：只显示本插件挂载期间观察到的 Auto 记录/)
-  assert.match(zhText, /未显示决策聚合；受覆盖范围限制，不能据此确认没有记录。/)
-
-  host.usage('A')
-  let refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auto: {
-    ...base, storage: 'unavailable', history: 'retained', decisionSummary: rows,
-  }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Auto persisted history is unavailable/)
-  assert.doesNotMatch(text, /Saved|Some Auto observations are incomplete|Live-only: shows only Auto observations|The retention limit was reached|No saved decisions|not a confirmed zero|Invalid Auto decision summary entries/)
-  assert.deepEqual(levelsOf(panel), ['high', ''])
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  host.requests[2].reply({ ...data, auto: {
-    ...base, storage: 'memory', history: 'live-only', decisionSummary: rows,
-  }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Auto records are memory-only and not persisted/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.doesNotMatch(text, /Saved|No saved decisions|not a confirmed zero|Auto persisted history is unavailable|Some Auto observations are incomplete|The retention limit was reached/)
-  assert.deepEqual(levelsOf(panel), ['high', ''])
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  host.requests[3].reply({ ...data, auto: {
-    ...base, storage: 'memory', history: 'live-only', decisionSummary: [],
-  }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Auto decision summary/)
-  assert.match(text, /Auto records are memory-only and not persisted/)
-  assert.match(text, /Live-only: shows only Auto observations from this plugin mount/)
-  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
-  assert.doesNotMatch(text, /Saved|No saved Auto decision aggregates yet|No saved decisions/)
-  assert.deepEqual(levelsOf(panel), [])
-  assert.equal(host.requests.length, 4)
-})
-
-test('usage keeps valid Auto summary rows with partial coverage warnings and a verified empty state', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
-  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
-  const base = {
-    history: 'retained', storage: 'persistent', incomplete: false, truncated: false, coverage: ['main'],
-    logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-  }
-  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-  const groupsOf = panel => findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-source'))
-  const levelsOf = root => findAllNodes(root, n => Object.hasOwn(n, 'data-decision-level'))
-    .map(n => n['data-decision-level'])
-
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto: {
-    ...base, incomplete: true, truncated: true,
-    decisionSummary: [{ source: 'local', level: 'High-Custom', count: 3, totalMs: 1500, lastAt: timestamp }],
-  }, auxiliaryCalls: auxiliary })
+  view = host2.usage('A')
+  assert.equal(clearedOf(view)[0]['data-cleared'], 'session_deleted')
+  assert.doesNotMatch(JSON.stringify(view), /Old A|Old B|Fresh A/)
+  host2.usage('B')
+  assert.equal(host2.requests.length, 4)
+  view = host2.usage('B')
+  assert.equal(clearedOf(view).length, 0)
+  assert.doesNotMatch(JSON.stringify(view), /Old A|Old B|Fresh A/)
+  host2.requests[3].reply(report('B', 'New B', 'b2'))
   await setImmediate()
-  let view = host.usage('A')
-  let panel = panelOf(view)
-  let text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /Saved history contains decision aggregates only/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.match(text, /The retention limit was reached; some records are not counted\./)
-  assert.match(text, /No valid decisions shown for this source\./)
-  assert.doesNotMatch(text, /No saved decisions|No saved Auto decision aggregates yet|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
-  let groups = groupsOf(panel)
-  assert.deepEqual(groups.map(group => group['data-decision-source']), ['local', 'model'])
-  assert.deepEqual(levelsOf(groups[0]), ['High-Custom'])
-  const localRows = findAllNodes(groups[0], n => Object.hasOwn(n, 'data-decision-level'))
-  assert.equal(textOf(localRows[0].children[1]), `Count 3 · Average latency 500 ms · Last decision ${stampOf(timestamp)}`)
-  assert.equal(textOf(groups[1].children[1]), 'No valid decisions shown for this source.')
-  let zhText = textOf(panelOf(host.usage('A', 'zh')))
-  assert.match(zhText, /已保存的 Auto 决策汇总/)
-  assert.match(zhText, /部分 Auto 观察不完整或缺失/)
-  assert.match(zhText, /已达到保留上限；部分记录未计入。/)
-  assert.match(zhText, /此来源未显示有效决策。/)
-  assert.doesNotMatch(zhText, /暂无记录|暂无已保存的 Auto 决策汇总/)
-
-  host.usage('A')
-  let refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auto: { ...base, incomplete: true, decisionSummary: [] }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /Some Auto observations are incomplete or missing/)
-  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
-  assert.doesNotMatch(text, /No saved Auto decision aggregates yet|No saved decisions|The retention limit was reached|No valid decisions shown|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
-  assert.equal(groupsOf(panel).length, 0)
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  host.requests[2].reply({ ...data, auto: { ...base, truncated: true, decisionSummary: [] }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /The retention limit was reached; some records are not counted\./)
-  assert.match(text, /No decision aggregates are shown; coverage limitations mean this is not a confirmed zero\./)
-  assert.doesNotMatch(text, /Some Auto observations are incomplete|No saved Auto decision aggregates yet|No saved decisions|No valid decisions shown|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
-  assert.equal(groupsOf(panel).length, 0)
-
-  host.usage('A')
-  refresh = host.click('Refresh usage')
-  host.requests[3].reply({ ...data, auto: { ...base, decisionSummary: [] }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /Saved history contains decision aggregates only/)
-  assert.match(text, /No saved Auto decision aggregates yet\./)
-  assert.doesNotMatch(text, /Some Auto observations are incomplete|The retention limit was reached|No decision aggregates are shown|No valid decisions shown|No saved decisions|Invalid Auto decision summary entries|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only/)
-  assert.equal(groupsOf(panel).length, 0)
-  zhText = textOf(panelOf(host.usage('A', 'zh')))
-  assert.match(zhText, /^已保存的 Auto 决策汇总/)
-  assert.match(zhText, /暂无已保存的 Auto 决策汇总。/)
-  assert.doesNotMatch(zhText, /未显示决策聚合|此来源未显示有效决策|暂无记录/)
-  assert.equal(host.requests.length, 4)
-})
-
-test('usage preserves legacy Auto summary rendering when coverage fields are absent', async t => {
-  const host = fixture(t)
-  const data = usageReport()
-  const auxiliary = { history: 'untraceable', storage: 'persistent', unreconciled: 0, byKind: [] }
-  const timestamp = Date.UTC(2026, 5, 1, 2, 3, 4)
-  const legacy = {
-    coverage: ['main'], logicalTasks: 0, applied: 0, unconfirmed: 0, fallbacks: 0, requests: 0,
-    matchedRequests: 0, mismatchedRequests: 0, unverifiedRequests: 0,
-    byEffort: [], byFallback: [], byDecisionEffort: [], bySynthesisEffort: [], recentRequests: [],
-    decisionSummary: [{ source: 'local', level: 'high', count: 1, lastAt: timestamp }],
-  }
-  const panelOf = view => findNode(view, n => Object.hasOwn(n, 'data-auto-decision-summary'))
-
-  host.usage('A')
-  host.requests[0].reply({ ...data, auto: legacy, auxiliaryCalls: auxiliary })
+  view = host2.usage('B')
+  assert.match(JSON.stringify(view), /New B/)
+  host2.usage('A')
+  assert.equal(host2.requests.length, 5)
+  view = host2.usage('A')
+  assert.equal(clearedOf(view).length, 0, 'returning to a cleared session does not resurrect its old cache')
+  assert.doesNotMatch(JSON.stringify(view), /Old A|Old B|Fresh A|New B/)
+  host2.requests[4].reply(report('A', 'New A', 'a3'))
   await setImmediate()
-  let view = host.usage('A')
-  let panel = panelOf(view)
-  let text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /Saved history contains decision aggregates only/)
-  assert.doesNotMatch(text, /Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only|Some Auto observations are incomplete|The retention limit was reached|No decision aggregates are shown|No valid decisions shown|Invalid Auto decision summary entries/)
-  assert.deepEqual(findAllNodes(panel, n => Object.hasOwn(n, 'data-decision-level')).map(n => n['data-decision-level']), ['high'])
-
-  host.usage('A')
-  const refresh = host.click('Refresh usage')
-  host.requests[1].reply({ ...data, auto: { ...legacy, decisionSummary: [] }, auxiliaryCalls: auxiliary })
-  await refresh
-  view = host.usage('A')
-  panel = panelOf(view)
-  text = textOf(panel)
-  assert.match(text, /^Saved Auto decision summary/)
-  assert.match(text, /No saved Auto decision aggregates yet\./)
-  assert.doesNotMatch(text, /No decision aggregates are shown|No valid decisions shown|No saved decisions|Live-only: shows only Auto observations|Auto persisted history is unavailable|Auto records are memory-only|Some Auto observations are incomplete|The retention limit was reached|Invalid Auto decision summary entries/)
-  assert.equal(host.requests.length, 2)
+  view = host2.usage('A')
+  assert.match(JSON.stringify(view), /New A/)
+  assert.doesNotMatch(JSON.stringify(view), /Old A|Old B|Fresh A/)
 })
 
 test('usage reports the observed range and separates missing reasons without exposing session details', async t => {
@@ -3539,7 +3386,7 @@ test('usage group filters and council drill-down are local; unreported judge usa
   host.requests[0].reply(data)
   await setImmediate()
   let root = view()
-  assert.equal(heroText(root), 'Total tokens872Main session470Subagents402')
+  assert.equal(heroText(root), 'Execution tokens872Main session470Subagents402')
   assert.match(textOf(findNode(root, n => n.tag === 'dl' && hasClass(n, 'stats'))), /50%/)
   assert.deepEqual(parentLabels(root, 'judges'), ['Judge R', 'Judge U'])
   assert.deepEqual(metricsOf(rowOf(root, 'judges', 'Judge R')), {
@@ -3642,7 +3489,7 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
   assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], 1766560000000)
   assert.equal(textOf(findNode(root, n => hasClass(n, 'usage-meta'))), `Last generated ${stampOf(1766560000000)}`)
 
-  assert.equal(heroText(root), 'Total tokens1,530Main session1,200Subagents330')
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
   assert.deepEqual(statsOf(root), {
     inputTotal: '1,250Partial coverage', cacheHit: '400Coverage 4 / 7',
     cacheHitRate: '≈32%', outputTokens: '280', reasoningTokens: '75Coverage 4 / 7',
@@ -3755,6 +3602,9 @@ test('usage renders model, agent type and effort tables with five metrics, sorte
     outputTokens: '280', reasoningTokens: '75覆盖 4 / 7',
   })
   assert.equal(findNode(root, n => n.tag === 'section' && hasClass(n, 'overview'))['aria-label'], '用量总览')
+  assert.equal(textOf(findNode(overviewOf(root), node => hasClass(node, 'hero'))), '执行 Token1,530主会话1,200子代理330')
+  assert.equal(findNode(overviewOf(root), node => Object.hasOwn(node, 'data-execution-note')).children[0],
+    '仅统计执行 Token；Auto 辅助开销另计，不含在内。')
   assert.match(textOf(root), /输出已包含推理，推理单独列出，不重复计入。/)
   assert.deepEqual(findAllNodes(tableOf(root, 'byAgentType'), n => n.tag === 'th' && n.scope === 'col').map(textOf),
     ['维度', '调用', '总 Token', '输入合计', '缓存命中', '缓存命中率', '输出', '推理已含于输出'])
@@ -3838,7 +3688,31 @@ test('usage rejects malformed reports, efforts, agent types and council rows ins
   host.requests[4].reply(badSession)
   await retry
   assert.match(JSON.stringify(host.usage('S')), /Could not load usage/)
-  assert.equal(host.requests.length, 5)
+
+  retry = host.click('Refresh usage')
+  const badVersion = typedUsageReport()
+  badVersion.schemaVersion = 4
+  host.requests[5].reply(badVersion)
+  await retry
+  assert.match(JSON.stringify(host.usage('S')), /Could not load usage/)
+
+  retry = host.click('Refresh usage')
+  const badAux = typedUsageReport()
+  badAux.auxiliaryCalls = { byKind: [{ kind: '' }] }
+  host.requests[6].reply(badAux)
+  await retry
+  assert.match(JSON.stringify(host.usage('S')), /Could not load usage/)
+
+  retry = host.click('Refresh usage')
+  const badSummary = typedUsageReport()
+  badSummary.schemaVersion = 3
+  badSummary.auto = { decisionSummary: [{ source: 'local', level: '', count: 0, lastAt: 0 }, null] }
+  host.requests[7].reply(badSummary)
+  await retry
+  const recovered = host.usage('S')
+  assert.match(heroText(recovered), /Execution tokens1,530/)
+  assert.match(textOf(summaryOf(recovered)), /Some summary entries were invalid and were ignored/)
+  assert.equal(host.requests.length, 8)
 })
 
 test('usage agent type view maps canonical roles, unifies other and unknown, and labels legacy instance fallback', async t => {
@@ -4117,7 +3991,7 @@ test('usage refresh timeout aborts, retains the last good data and ignores the l
   assert.equal(clock.timers.size, 1)
   root = host.usage('S')
   assert.equal(root['aria-busy'], true)
-  assert.match(heroText(root), /Total tokens1,530/)
+  assert.match(heroText(root), /Execution tokens1,530/)
   clock.advance(12999)
   root = host.usage('S')
   assert.equal(root['aria-busy'], true, 'the timeout has not fired yet')
@@ -4130,7 +4004,7 @@ test('usage refresh timeout aborts, retains the last good data and ignores the l
   assert.equal(refreshButton(root).disabled, false)
   const staleMessage = `Refresh failed. Showing data from ${stampOf(first.generatedAt)}.`
   assert.equal(textOf(findNode(root, n => n.role === 'alert')), staleMessage)
-  assert.match(heroText(root), /Total tokens1,530/)
+  assert.match(heroText(root), /Execution tokens1,530/)
   assert.equal(findNode(root, n => hasClass(n, 'usage-time'))['data-generated-at'], first.generatedAt)
   assert.equal(findAllNodes(root, n => n.role === 'status').length, 0)
 
@@ -4141,7 +4015,7 @@ test('usage refresh timeout aborts, retains the last good data and ignores the l
   host.requests[1].reply(late)
   await pending
   root = host.usage('S')
-  assert.equal(heroText(root), 'Total tokens1,530Main session1,200Subagents330')
+  assert.equal(heroText(root), 'Execution tokens1,530Main session1,200Subagents330')
   assert.equal(textOf(findNode(root, n => n.role === 'alert')), staleMessage)
   assert.doesNotMatch(textOf(root), /424,242/)
 
@@ -4155,7 +4029,7 @@ test('usage refresh timeout aborts, retains the last good data and ignores the l
   await retry
   root = host.usage('S')
   assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
-  assert.match(heroText(root), /Total tokens2,048/)
+  assert.match(heroText(root), /Execution tokens2,048/)
   assert.equal(findNode(root, n => n.role === 'status')['data-outcome'], 'updated')
   assert.equal(host.requests.length, 3)
 })
@@ -4189,7 +4063,7 @@ test('usage first-load failures clear pending without data and recover on manual
   root = host.usage('A')
   assert.equal(root['aria-busy'], false)
   assert.equal(findAllNodes(root, n => n.role === 'alert').length, 0)
-  assert.match(heroText(root), /Total tokens1,530/)
+  assert.match(heroText(root), /Execution tokens1,530/)
 
   const second = fixture(t)
   second.usage('B')
@@ -4329,7 +4203,7 @@ test('usage follows completeness flags, sums available input parts and shows exp
   host.requests[0].reply(report)
   await setImmediate()
   let root = host.usage('S')
-  assert.equal(heroText(root), 'Total tokens10Main session10SubagentsNo reported calls yet')
+  assert.equal(heroText(root), 'Execution tokens10Main session10SubagentsNo reported calls yet')
   assert.deepEqual(statsOf(root), { inputTotal: '10', cacheHit: '0', cacheHitRate: '0%', outputTokens: '0', reasoningTokens: '0' })
   const cells = label => metricsOf(rowOf(root, 'byModel', label))
   assert.deepEqual(cells('Missing read'), {
@@ -4781,10 +4655,16 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:760px')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
   assert.equal(cssRule(rules, '.das.usage dl.stats>[data-stat=cacheHitRate]', 'max-width:760px')['grid-column'], 'span 2')
   assert.equal(cssRule(rules, '.das.usage dl.stats', 'max-width:640px')['grid-template-columns'], 'repeat(2,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats')['grid-template-columns'], 'repeat(4,minmax(0,1fr)) minmax(0,2fr) minmax(0,1fr)')
-  assert.equal(cssRule(rules, '.das.usage [data-aux-kind] dl.stats')['grid-template-columns'], 'repeat(4,minmax(0,1fr))')
-  assert.equal(cssRule(rules, '.das.usage [data-auto-statistics] dl.stats', 'max-width:640px')['grid-template-columns'],
-    'repeat(3,minmax(0,1fr))')
+  for (const removed of ['data-auto-statistics', 'data-aux-kind', 'data-decision-source', 'data-decision-level', 'auto-counts']) {
+    assert.equal(rules.some(rule => rule.selector.includes(removed)), false, 'removed AutoStatistics style is gone: ' + removed)
+  }
+  const autoTable = cssRule(rules, '.das.usage .auto-table')
+  assert.equal(autoTable.width, '100%')
+  assert.equal(autoTable['border-collapse'], 'collapse')
+  assert.equal(cssRule(rules, '.das.usage .auto-table th,.das.usage .auto-table td').padding, '7px 10px')
+  assert.equal(cssRule(rules, '.das.usage .auto-root-metric strong')['font-size'], '17px')
+  assert.ok(rules.some(rule => rule.selector === '.das.usage .auto-summary-totals'))
+  assert.ok(rules.some(rule => rule.selector === '.das.usage .auto-table .cell-hint'))
   const metrics = cssRule(rules, '.das.usage dl.metrics')
   assert.equal(metrics.gap, '10px 16px')
   assert.equal(metrics.padding, '12px 14px')

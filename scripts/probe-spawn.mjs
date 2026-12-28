@@ -1470,22 +1470,34 @@ export async function probeSpawn(ctx, hostRequire) {
         `B05: effort-only continuation status ${JSON.stringify(second.outcome?.status ?? null)} (${JSON.stringify(second.outcome ?? null)})`)
       expect(childCalls.length === 2,
         `B05: adapter calls for the same child ${childCalls.length}, expected 2`)
-      expectRoute(projectRoute(childCalls[1]), {
-        provider: MOCK_PROVIDER, model: MODEL_A, reasoningEffort: EFFORT_HIGH,
-      }, 'B05 continuation actual request')
+      expectRoute(projectRoute(childCalls[0]), hostSelectionLow, 'B05 first actual request')
+      expectRoute(projectRoute(childCalls[1]), hostSelectionHigh, 'B05 continuation actual request')
       expect(second.runId !== undefined && first.runId !== undefined && second.runId !== first.runId,
         `B05: continuation runId did not advance (${JSON.stringify({ first: first.runId, second: second.runId })})`)
+      expect(typeof first.outcome?.taskId === 'string' && first.outcome.taskId.length > 0
+        && second.outcome?.taskId === first.outcome.taskId, 'B05: continuation must reuse the logical task identity')
       const tracker = entry.moduleNamespace?.getUsageTracker?.(entry.fiber?.ctx)
-      const report = await tracker?.report(parentSessionId)
-      const autoRequests = report?.auto?.recentRequests.filter(row => row.scope === 'delegation' && row.requestSessionId === childId) ?? []
-      expect(autoRequests.length === 2 && autoRequests.every(row => row.status === 'explicit'),
-        `B05: observed ${autoRequests.length} Auto requests for the same confirmed child, expected 2`)
-      expect(autoRequests[0]?.effort === EFFORT_LOW && autoRequests[1]?.effort === EFFORT_HIGH,
-        'B05: actual Auto request evidence did not preserve low → high order')
-      expect(autoRequests[0]?.taskId === autoRequests[1]?.taskId, 'B05: continuation must reuse the logical Auto task identity')
+      const checkSummary = async (sessionId, label, levels) => {
+        const report = await tracker.report(sessionId)
+        const { auto, auxiliaryCalls } = report
+        expect(report.schemaVersion === 3 && report.sessionId === sessionId,
+          `B05 ${label}: expected v3 usage for the requested session`)
+        expect(isDeepStrictEqual(Object.keys(auto ?? {}).sort(), ['decisionSummary', 'history', 'incomplete', 'storage', 'truncated']),
+          `B05 ${label}: expected only Auto summary and coverage fields for a fresh session`)
+        expect(isDeepStrictEqual(auxiliaryCalls?.byKind, []) && isDeepStrictEqual(auxiliaryCalls?.rootByKind, [])
+          && !Object.hasOwn(auxiliaryCalls, 'byModel'), `B05 ${label}: local decisions must have no model overhead or breakdown`)
+        const rows = auto?.decisionSummary
+        const valid = Array.isArray(rows) && rows.length === levels.length && levels.every(level => rows.some(row =>
+          Number.isSafeInteger(row?.lastAt) && row.lastAt > 0
+          && isDeepStrictEqual(row, { source: 'local', level, count: 1, lastAt: row.lastAt })))
+        expect(valid, `B05 ${label}: expected ${levels.length} local suggestions (${levels.join(', ')}) without details`)
+        return valid ? rows : null
+      }
+      const decisionSummary = await checkSummary(parentSessionId, 'parent tree', [EFFORT_LOW, EFFORT_HIGH])
+      await checkSummary(childId, 'child', [])
       b05Continuation = {
         childId,
-        autoRequests: autoRequests.map(({ status, effort, reason }) => ({ status, effort, reason })),
+        decisionSummary,
         firstRunId: first.runId ?? null,
         secondRunId: second.runId ?? null,
         firstOutcome: first.outcome ?? null,

@@ -3035,7 +3035,7 @@ test('HMR-style remount attaches pre-existing live main agents and skips childre
   second()
 })
 
-test("main Auto binds only delivered dynamic work and keeps retry evidence on its logical task", async t => {
+test("main Auto records only the suggestion and ignores retry, manual and stream traffic", async t => {
   const host = createHost()
   host.ctx.llm = createLlm()
   const store = createStore({ mainEffort: "dynamic" })
@@ -3045,7 +3045,7 @@ test("main Auto binds only delivered dynamic work and keeps retry evidence on it
   t.after(tracker.dispose)
   t.after(mount(host, store, {
     autoUsage: tracker,
-    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, "high"), reasonCode: "local" })),
+    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, "high"), decisionStats: { source: 'local', level: 'high', at: 123 } })),
   }))
   host.emit("agent/created", { agent })
   agent.session.requestHeader = () => ({ config: agent.model.current() })
@@ -3057,7 +3057,7 @@ test("main Auto binds only delivered dynamic work and keeps retry evidence on it
   agent.followup(userMessage("Analyze the slow application"))
   await until(() => fixture.delivered.length === 1)
   const first = tracker.report(agent.session.id)
-  assert.deepEqual([first.logicalTasks, first.unconfirmed, first.requests], [1, 1, 0])
+  assert.deepEqual(first.decisionSummary, [{ source: 'local', level: 'high', count: 1, lastAt: 123 }])
   start("actual", 1)
   end(1)
   start("unrelated", 2)
@@ -3065,9 +3065,8 @@ test("main Auto binds only delivered dynamic work and keeps retry evidence on it
   start("retry", 3)
   end(3)
   const report = tracker.report(agent.session.id)
-  assert.deepEqual([report.logicalTasks, report.applied, report.requests], [1, 1, 2])
-  assert.deepEqual(report.recentRequests.map(row => row.attemptId), ["actual", "retry"])
-  assert.equal(report.recentRequests[0].taskId, report.recentRequests[1].taskId)
+  assert.deepEqual(report, first)
+  assert.equal('recentRequests' in report, false)
 
   store.set({ mainEffort: "follow" })
   agent.followup(userMessage("new manual request"))
@@ -3085,7 +3084,7 @@ test('main Auto ignores a start from a different Agent object with the same sess
   t.after(tracker.dispose)
   t.after(mount(host, store, {
     autoUsage: tracker,
-    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, 'high'), reasonCode: 'local' })),
+    resolveEffort: createResolver(options => ({ ...selectionFromRoute(options, 'high'), decisionStats: { source: 'local', level: 'high', at: 123 } })),
   }))
   host.emit('agent/created', { agent })
   const requestHeader = () => ({ config: agent.model.current() })
@@ -3098,17 +3097,16 @@ test('main Auto ignores a start from a different Agent object with the same sess
   await until(() => fixture.delivered.length === 1)
   start(agent, 'actual', 1)
   const bound = tracker.report(agent.session.id)
-  assert.deepEqual(bound.recentRequests.map(row => row.attemptId), ['actual'])
+  assert.equal(bound.decisionSummary[0].count, 1)
 
   const other = { id: 'session-shared', session: { id: 'session-shared', requestHeader } }
   start(other, 'other-agent', 2)
   assert.deepEqual(tracker.report(agent.session.id), bound,
-    'a different Agent object sharing the session id must not consume the binding')
+    'a different Agent object sharing the session id must not contribute a suggestion')
 
   start(agent, 'actual-again', 2)
   const report = tracker.report(agent.session.id)
-  assert.deepEqual(report.recentRequests.map(row => row.attemptId), ['actual', 'actual-again'])
-  assert.deepEqual([report.logicalTasks, report.applied, report.requests], [1, 1, 2])
+  assert.deepEqual(report, bound)
 })
 
 test('main Auto forwards the exact decisionStats object only on completed-decision notes', async () => {
@@ -3116,7 +3114,7 @@ test('main Auto forwards the exact decisionStats object only on completed-decisi
   host.ctx.llm = createLlm()
   const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
   const fixture = createAgent(host)
-  const stats = { source: 'model', level: 'high', durationMs: 7, at: 1790000000123 }
+  const stats = { source: 'model', level: 'high', at: 1790000000123 }
   const notes = []
   const bindings = []
   const autoUsage = {
@@ -3138,17 +3136,9 @@ test('main Auto forwards the exact decisionStats object only on completed-decisi
 
   assert.equal(resolver.calls.length, 1)
   assert.equal(resolver.calls[0].includeDecisionCode, true)
-  assert.equal(notes.length >= 1, true)
-  for (const note of notes) {
-    assert.equal(note.reason, 'judge')
-    assert.equal(note.scope, 'main')
-    assert.equal(note.decisionStats, stats)
-  }
-  assert.equal(notes.at(-1).selection.reasoningEffort, 'high')
-  assert.equal(bindings.length, 1)
-  assert.equal(Object.hasOwn(bindings[0].info, 'decisionStats'), false)
-  assert.equal(bindings[0].info.reason, 'judge')
-  assert.equal(bindings[0].info.selection.reasoningEffort, 'high')
+  assert.deepEqual(notes, [{ sessionId: fixture.agent.session.id, decisionStats: stats }])
+  assert.equal(notes[0].decisionStats, stats)
+  assert.equal(bindings.length, 0)
   dispose()
 })
 
@@ -3158,7 +3148,7 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     host.ctx.llm = createLlm()
     const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
     const fixture = createAgent(host)
-    const stats = { source: 'local', level: 'low', durationMs: 1, at: 1790000000124 }
+    const stats = { source: 'local', level: 'low', at: 1790000000124 }
     const notes = []
     const autoUsage = {
       trigger() {},
@@ -3178,11 +3168,7 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
     fixture.agent.followup(userMessage('Fix the login retry bug.'))
     await until(() => fixture.delivered.length === 1, `${variant} message was not delivered`)
-    assert.equal(notes.length >= 1, true)
-    for (const note of notes) {
-      assert.equal(note.reason, 'decision-failed')
-      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
-    }
+    assert.deepEqual(notes, [])
     dispose()
   }
 
@@ -3193,7 +3179,7 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     })
     const store = createStore({ mainEffort: 'dynamic', auto: { timeoutMs: 1000 } })
     const fixture = createAgent(host)
-    const stats = { source: 'model', level: 'high', durationMs: 3, at: 1790000000125 }
+    const stats = { source: 'model', level: 'high', at: 1790000000125 }
     const notes = []
     const bindings = []
     const autoUsage = {
@@ -3211,14 +3197,8 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
     fixture.agent.followup(userMessage('Fix the login retry bug and add regression tests.'))
     await until(() => fixture.delivered.length === 1, 'failed selection was not delivered')
-    assert.equal(notes[0].reason, 'judge')
-    assert.equal(notes[0].decisionStats, stats)
-    assert.equal(notes.length >= 2, true)
-    for (const note of notes.slice(1)) {
-      assert.equal(note.reason, 'selection-failed')
-      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
-    }
-    for (const binding of bindings) assert.equal(Object.hasOwn(binding, 'decisionStats'), false)
+    assert.deepEqual(notes, [{ sessionId: fixture.agent.session.id, decisionStats: stats }])
+    assert.equal(bindings.length, 0)
     dispose()
   }
 
@@ -3243,13 +3223,8 @@ test('main Auto omits decisionStats on failure callbacks and when resolvers omit
     host.emit('agent/created', { agent: fixture.agent, source: 'startup' })
     fixture.agent.followup(userMessage('Fix the login retry bug and add regression tests.'))
     await until(() => fixture.delivered.length === 1, 'decision without stats was not delivered')
-    for (const note of notes) {
-      assert.equal(note.reason, 'local')
-      assert.equal(note.selection.reasoningEffort, 'high')
-      assert.equal(Object.hasOwn(note, 'decisionStats'), false)
-    }
-    assert.equal(bindings.length, 1)
-    assert.equal(Object.hasOwn(bindings[0], 'decisionStats'), false)
+    assert.deepEqual(notes, [])
+    assert.equal(bindings.length, 0)
     dispose()
   }
 })

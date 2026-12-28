@@ -376,9 +376,9 @@ test('model mode prepares one judge call and streams the minimal request without
   assert.equal(judged[0].model, 'target-model')
   assert.equal(judged[0].sessionId, 'parent-id')
   assert.deepEqual(judged[0].usage, { inputTokens: 5, outputTokens: 1 })
-  assert.equal(judged[0].taskId, 'judge-shape')
+  assert.equal(Number.isFinite(judged[0].durationMs) && judged[0].durationMs >= 0, true)
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId', 'usage',
+    'durationMs', 'flight', 'kind', 'model', 'phase', 'provider', 'sessionId', 'usage',
   ])
 })
 
@@ -397,9 +397,9 @@ test('onJudge omits usage instead of writing zeros when none was reported', asyn
   assert.equal(judged.length, 1)
   assert.equal(Object.hasOwn(judged[0], 'usage'), false)
   assert.equal(judged[0].sessionId, 'parent-id')
-  assert.equal(judged[0].taskId, 'no-usage')
+  assert.equal(Number.isFinite(judged[0].durationMs) && judged[0].durationMs >= 0, true)
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId',
+    'durationMs', 'flight', 'kind', 'model', 'phase', 'provider', 'sessionId',
   ])
 })
 
@@ -507,7 +507,7 @@ test('onJudge prefers the explicit sessionId while the judge request stays sessi
   assert.equal(judged.length, 1)
   assert.equal(judged[0].sessionId, 'explicit-session-id')
   assert.deepEqual(Object.keys(judged[0]).sort(), [
-    'callId', 'kind', 'model', 'phase', 'provider', 'sessionId', 'taskId', 'usage',
+    'durationMs', 'flight', 'kind', 'model', 'phase', 'provider', 'sessionId', 'usage',
   ])
   assert.deepEqual(Object.keys(fake.prepareCalls[0].config).sort(), [
     'maxTokens', 'model', 'provider', 'reasoningEffort',
@@ -532,7 +532,7 @@ test('onJudge omits sessionId and keeps the original fields when no parent sessi
   assert.equal(usageJudged.length, 1)
   assert.equal(Object.hasOwn(usageJudged[0], 'sessionId'), false)
   assert.deepEqual(Object.keys(usageJudged[0]).sort(), [
-    'callId', 'kind', 'model', 'phase', 'provider', 'taskId', 'usage',
+    'durationMs', 'flight', 'kind', 'model', 'phase', 'provider', 'usage',
   ])
 
   const noUsage = createJudgeLlm({ replies: ['high'], usage: null })
@@ -548,7 +548,7 @@ test('onJudge omits sessionId and keeps the original fields when no parent sessi
   assert.equal(noUsageJudged.length, 1)
   assert.equal(Object.hasOwn(noUsageJudged[0], 'sessionId'), false)
   assert.deepEqual(Object.keys(noUsageJudged[0]).sort(), [
-    'callId', 'kind', 'model', 'phase', 'provider', 'taskId',
+    'durationMs', 'flight', 'kind', 'model', 'phase', 'provider',
   ])
 })
 
@@ -1558,7 +1558,7 @@ test('updateTaskCard redacts bounded input, sends no tools or sessionId, and rep
   assert.equal(judged[0].provider, 'target-provider')
   assert.equal(judged[0].model, 'target-model')
   assert.equal(judged[0].sessionId, 'parent-session')
-  assert.equal(judged[0].taskId, 'card-task')
+  assert.equal(Number.isFinite(judged[0].durationMs) && judged[0].durationMs >= 0, true)
   assert.equal(judged[0].kind, 'task-card')
   assert.deepEqual(judged[0].usage, { inputTokens: 30, outputTokens: 7 })
   assert.equal(events.length, 1)
@@ -1800,19 +1800,50 @@ test("a shared in-memory stream survives one waiter cancellation and records one
   assert.equal(fake.streamCalls.length, 1)
   assert.deepEqual(usage.map(info => info.phase), ["started", "settled"])
   assert.equal(usage[0].kind, "auto-judge")
-  assert.equal(usage[0].callId, usage[1].callId)
+  assert.equal(usage[0].flight, usage[1].flight)
+  assert.equal(Number.isFinite(usage[1].durationMs), true)
   assert.equal(Object.hasOwn(usage[0], "usage"), false)
   assert.deepEqual(usage[1].usage, { inputTokens: 5, outputTokens: 2 })
 })
 
-test("task cards share phase identity, not the cross-turn task judge identity", async () => {
+test('task cards settle once per real stream without request identifiers', async () => {
   const fake = createJudgeLlm({ replies: ["Login investigation"] })
   const events = []
   const settings = cardOptions({ llm: fake.llm, onJudge: info => events.push(info) })
   await updateTaskCard({ ...settings, callId: "turn-one" })
   await updateTaskCard({ ...settings, callId: "turn-two" })
-  assert.deepEqual(events.map(({ kind, callId, phase }) => [kind, callId, phase]), [
-    ["task-card", "turn-one", "started"], ["task-card", "turn-one", "settled"],
-    ["task-card", "turn-two", "started"], ["task-card", "turn-two", "settled"],
-  ])
+  assert.deepEqual(events.map(event => event.phase), ['started', 'settled', 'started', 'settled'])
+  assert.ok(events.every(event => event.kind === 'task-card' && !('callId' in event) && !('taskId' in event)))
+  assert.equal(events[0].flight, events[1].flight)
+  assert.equal(events[2].flight, events[3].flight)
+  assert.notEqual(events[1].flight, events[3].flight)
+})
+
+test('both helpers time only the real stream through finish, error and cancellation', async t => {
+  let time = 0
+  t.mock.method(performance, 'now', () => time)
+  for (const kind of ['auto-judge', 'task-card']) for (const end of ['finish', 'error', 'cancel', 'rollback', 'zero']) {
+    const callbacks = []
+    const controller = new AbortController()
+    const { llm } = createJudgeLlm({ async prepareCall(config) {
+      time += 100
+      if (config.reasoningEffort === 'off') throw Object.assign(new Error(), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+      return { config, async *stream() {
+        if (end !== 'zero') time += 12
+        yield { type: 'text-delta', text: 'high' }
+        if (end !== 'zero') time += end === 'rollback' ? -15 : 0.5
+        if (end === 'cancel') controller.abort(new Error('stopped'))
+        if (end === 'error') throw new Error('stopped')
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    } })
+    const options = { llm, signal: controller.signal, taskId: undefined, onJudge: data => callbacks.push(data) }
+    if (kind === 'task-card') await updateTaskCard(cardOptions(options))
+    else if (end === 'cancel') await assert.rejects(resolveDynamicEffort(optionsFor(options)), /stopped/)
+    else await resolveDynamicEffort(optionsFor(options))
+    assert.deepEqual(callbacks.map(row => row.phase), ['started', 'settled'])
+    assert.equal(callbacks[1].kind, kind)
+    assert.equal(callbacks[1].durationMs, end === 'rollback' ? undefined : end === 'zero' ? 0 : 12.5)
+    assert.ok(callbacks.every(row => !('usage' in row) && !('taskId' in row) && !('callId' in row)))
+  }
 })

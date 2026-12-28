@@ -172,33 +172,30 @@ function makeEnv(agentOptions = {}) {
   return { bus, fake, llm, ctx, parent: fake.agent }
 }
 
-test('real Auto tracker records the synthesis request without counting a second main task', async t => {
+test('main synthesis contributes only its own validated suggestion, never stream events', async t => {
   const env = makeEnv()
   const tracker = createAutoDecisionTracker(env.ctx)
   t.after(tracker.dispose)
   const task = { scope: 'main', sessionId: env.parent.session.id, taskId: 'existing-task', reason: 'local' }
   const baseline = env.parent.model.current()
-  tracker.noteDecision({ ...task, selection: baseline })
-  const release = tracker.bindSession(task.sessionId, { ...task, selection: baseline, agent: env.parent })
-  t.after(release)
+  tracker.noteDecision({ sessionId: task.sessionId, decisionStats: { source: 'local', level: 'low', at: 1 } })
   env.parent.session.requestHeader = () => ({ config: env.parent.model.current() })
   const fire = (attemptId, agent = env.parent) => env.bus.emit('agent/assistant-stream', {
     agent, frame: { type: 'start', attemptId, turn: 1, step: 1 },
   })
   fire('main')
   const result = await apply(env, { mainEffort: 'dynamic', mainTasks: new WeakMap([[env.parent, task.taskId]]),
-    autoUsage: tracker, resolveEffort: async () => ({ selection: { ...baseline, reasoningEffort: 'high' }, reasonCode: 'local' }) })
+    autoUsage: tracker, resolveEffort: async () => ({ selection: { ...baseline, reasoningEffort: 'high' },
+      decisionStats: { source: 'local', level: 'high', at: 2 } }) })
   assert.equal(result.applied, true)
   fire('stale-instance', { session: env.parent.session })
   fire('synthesis')
   env.fake.turnStopping()
   fire('restored')
   const auto = tracker.report(task.sessionId)
-  assert.equal(auto.logicalTasks, 1)
-  assert.equal(auto.matchedRequests, 3)
-  assert.deepEqual(auto.byDecisionEffort.map(row => row.effort), ['low'])
-  assert.deepEqual(auto.bySynthesisEffort.map(row => row.effort), ['high'])
-  assert.deepEqual(auto.recentRequests.map(row => row.phase), [undefined, 'synthesis', undefined])
+  assert.deepEqual(auto.decisionSummary.map(row => [row.level, row.count]), [['high', 1], ['low', 1]])
+  assert.equal('recentRequests' in auto, false)
+  assert.deepEqual(env.fake.current, baseline)
 })
 
 async function apply(env, {
@@ -228,17 +225,6 @@ async function apply(env, {
 
 function createAutoUsageStub() {
   const calls = { trigger: [], noteDecision: [], bindSession: [], markIncomplete: [] }
-  const bindings = new Map()
-  const snapshot = binding => binding === undefined
-    ? undefined
-    : {
-        sessionId: binding.sessionId,
-        taskId: binding.taskId,
-        scope: binding.scope,
-        phase: binding.phase,
-        reason: binding.reason,
-        selection: binding.selection,
-      }
   return {
     calls,
     trigger(info) {
@@ -249,22 +235,9 @@ function createAutoUsageStub() {
     },
     bindSession(requestSessionId, info) {
       calls.bindSession.push({ requestSessionId, ...info })
-      const binding = { ...info, released: false, previous: bindings.get(requestSessionId) }
-      bindings.set(requestSessionId, binding)
-      return () => {
-        binding.released = true
-        if (bindings.get(requestSessionId) !== binding) return
-        let previous = binding.previous
-        while (previous?.released) previous = previous.previous
-        if (previous === undefined) bindings.delete(requestSessionId)
-        else bindings.set(requestSessionId, previous)
-      }
     },
     markIncomplete(sessionId) {
       calls.markIncomplete.push(sessionId)
-    },
-    active(requestSessionId) {
-      return snapshot(bindings.get(requestSessionId))
     },
   }
 }
@@ -829,19 +802,10 @@ test('dynamic main synthesis without a main task id never calls the judge model'
   assert.equal(env.bus.total(), 0)
 })
 
-test('dynamic synthesis registers on the verified main task and overlays the main Auto binding', async () => {
+test('dynamic synthesis passes the verified main task to execution, not to statistics', async () => {
   const env = makeEnv({ exposeDeprecatedReads: false })
   const auto = createAutoUsageStub()
   const mainTasks = withMainTask(env)
-  const info = { sessionId: 'main-1', taskId: 'main-task-1', scope: 'main', phase: 'synthesis' }
-  const stopMain = auto.bindSession('main-1', {
-    sessionId: 'main-1',
-    taskId: 'main-task-1',
-    scope: 'main',
-    reason: 'judge',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
-  })
-  auto.calls.bindSession.length = 0
   const calls = []
   const result = await apply(env, {
     mainEffort: 'dynamic',
@@ -855,46 +819,15 @@ test('dynamic synthesis registers on the verified main task and overlays the mai
   assert.equal(calls.length, 1)
   assert.equal(calls[0].taskId, 'main-task-1')
   assert.equal(calls[0].includeDecisionCode, true)
-  assert.deepEqual(auto.calls.trigger, [info])
-  assert.deepEqual(auto.calls.noteDecision, [{
-    ...info,
-    reason: 'judge',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
-  }])
-  assert.deepEqual(auto.calls.bindSession, [{
-    requestSessionId: 'main-1',
-    ...info,
-    agent: env.parent,
-    reason: 'judge',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
-  }])
-  assert.deepEqual(auto.active('main-1'), {
-    ...info,
-    reason: 'judge',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'high' },
-  })
-  const logicalIds = new Set([
-    ...auto.calls.trigger.map(entry => entry.taskId),
-    ...auto.calls.noteDecision.map(entry => entry.taskId),
-    ...auto.calls.bindSession.map(entry => entry.taskId),
-  ])
-  assert.deepEqual([...logicalIds], ['main-task-1'])
-
+  assert.deepEqual(auto.calls.trigger, [])
+  assert.deepEqual(auto.calls.noteDecision, [])
+  assert.deepEqual(auto.calls.bindSession, [])
   env.fake.turnStopping()
-  assert.deepEqual(auto.active('main-1'), {
-    sessionId: 'main-1',
-    taskId: 'main-task-1',
-    scope: 'main',
-    phase: undefined,
-    reason: 'judge',
-    selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
-  })
-  stopMain()
-  assert.equal(auto.active('main-1'), undefined)
+  assert.equal(env.fake.current.reasoningEffort, 'low')
   assert.equal(env.bus.total(), 0)
 })
 
-test('dynamic synthesis without an earlier main Auto binding still binds and releases cleanly', async () => {
+test('dynamic synthesis never binds a request and releases selection cleanly', async () => {
   const env = makeEnv({ exposeDeprecatedReads: false })
   const auto = createAutoUsageStub()
   const calls = []
@@ -906,20 +839,13 @@ test('dynamic synthesis without an earlier main Auto binding still binds and rel
   })
 
   assert.equal(result.applied, true)
-  assert.equal(auto.calls.bindSession.length, 1)
-  assert.equal(auto.calls.bindSession[0].phase, 'synthesis')
-  assert.equal(auto.calls.bindSession[0].scope, 'main')
-  assert.equal(auto.calls.bindSession[0].taskId, 'main-task-1')
-  assert.equal(auto.active('main-1').phase, 'synthesis')
-  assert.deepEqual(
-    [...new Set(auto.calls.trigger.map(entry => entry.taskId))],
-    ['main-task-1'],
-    'no synthetic logical task id may be invented',
-  )
+  assert.deepEqual(auto.calls.bindSession, [])
+  assert.deepEqual(auto.calls.trigger, [])
+  assert.equal(calls[0].taskId, 'main-task-1')
   assert.equal(auto.calls.markIncomplete.length, 0)
 
   env.fake.turnStopping()
-  assert.equal(auto.active('main-1'), undefined)
+  assert.deepEqual(auto.calls.noteDecision, [])
   assert.equal(env.fake.current.reasoningEffort, 'low')
   assert.deepEqual(env.fake.selectCalls.map(call => call.reasoningEffort), ['high', 'low'])
   assert.equal(env.bus.total(), 0)
@@ -955,7 +881,7 @@ test('non-dynamic synthesis does not touch Auto telemetry or request a decision 
   }
 })
 
-test('dynamic synthesis without a verified main task id reports incomplete and registers nothing', async () => {
+test('dynamic synthesis without a verified main task id resolves locally without exporting identifiers', async () => {
   for (const mainTasks of [undefined, new WeakMap()]) {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
@@ -969,7 +895,7 @@ test('dynamic synthesis without a verified main task id reports incomplete and r
       resolveEffort: resolveEffortWith(calls),
     })
 
-    assert.deepEqual(auto.calls.markIncomplete, ['main-1'])
+    assert.deepEqual(auto.calls.markIncomplete, [])
     assert.equal(auto.calls.trigger.length, 0)
     assert.equal(auto.calls.noteDecision.length, 0)
     assert.equal(auto.calls.bindSession.length, 0)
@@ -978,7 +904,7 @@ test('dynamic synthesis without a verified main task id reports incomplete and r
     assert.equal(calls[0].config.auto.mode, 'local')
     assert.equal(Object.hasOwn(calls[0], 'includeDecisionCode'), false)
     assert.equal(result.applied, true)
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     env.fake.turnStopping()
   }
 })
@@ -1023,7 +949,7 @@ test('pre-resolution skips never register synthesis Auto telemetry', async () =>
   }
 })
 
-test('synthesis resolution errors and post-resolve skips are recorded without a binding', async () => {
+test('synthesis resolution errors and post-resolve skips never invent samples', async () => {
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
@@ -1043,14 +969,8 @@ test('synthesis resolution errors and post-resolve skips are recorded without a 
     assert.equal(result.info.code, 'JUDGE_UNAVAILABLE')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].includeDecisionCode, true)
-    assert.equal(auto.calls.trigger.length, 1)
-    assert.deepEqual(auto.calls.noteDecision, [{
-      sessionId: 'main-1',
-      taskId: 'main-task-1',
-      scope: 'main',
-      phase: 'synthesis',
-      reason: 'decision-failed',
-    }])
+    assert.deepEqual(auto.calls.trigger, [])
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(auto.calls.bindSession.length, 0)
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
@@ -1068,9 +988,7 @@ test('synthesis resolution errors and post-resolve skips are recorded without a 
       }),
     })
     assert.equal(result.info.code, 'PARENT_NOT_RUNNING')
-    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['judge', 'selection-failed'])
-    assert.equal(auto.calls.noteDecision[1].selection.reasoningEffort, 'high')
-    assert.equal(auto.calls.noteDecision[1].phase, 'synthesis')
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(auto.calls.bindSession.length, 0)
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
@@ -1088,7 +1006,7 @@ test('synthesis resolution errors and post-resolve skips are recorded without a 
       }),
     })
     assert.equal(result.info.code, 'EXTERNAL_SELECTION_CHANGED')
-    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['judge', 'selection-failed'])
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(auto.calls.bindSession.length, 0)
     assert.equal(env.fake.current.reasoningEffort, 'medium')
     assert.equal(env.bus.total(), 0)
@@ -1113,14 +1031,14 @@ test('synthesis resolution errors and post-resolve skips are recorded without a 
       resolveEffort: resolveEffortWith(calls),
     })
     assert.equal(result.info.code, 'EFFORT_APPLY_FAILED')
-    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['judge', 'selection-failed'])
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(auto.calls.bindSession.length, 0)
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
   }
 })
 
-test('verified unchanged dynamic synthesis binds the expected selection and cleans up without selecting', async () => {
+test('unchanged dynamic synthesis detaches immediately without selection or binding', async () => {
   {
     const env = makeEnv({
       exposeDeprecatedReads: false,
@@ -1136,20 +1054,14 @@ test('verified unchanged dynamic synthesis binds the expected selection and clea
     })
     assert.equal(result.applied, false)
     assert.equal(result.info.status, 'unchanged')
-    assert.equal(typeof result.restore, 'function')
+    assert.equal(result.restore, undefined)
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(isInternalSelection(env.parent), false)
-    assert.equal(auto.calls.bindSession.length, 1)
-    assert.equal(auto.calls.bindSession[0].reason, 'local')
-    assert.equal(auto.calls.bindSession[0].phase, 'synthesis')
-    assert.deepEqual(auto.calls.bindSession[0].selection, {
-      provider: 'p',
-      model: 'parent-model',
-      reasoningEffort: 'high',
-    })
-    assert.notEqual(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
+    assert.deepEqual(auto.calls.noteDecision, [])
+    assert.equal(env.bus.total(), 0)
     env.fake.turnStopping()
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
   }
@@ -1167,7 +1079,7 @@ test('verified unchanged dynamic synthesis binds the expected selection and clea
     })
     assert.equal(result.info.status, 'unchanged')
     env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     env.fake.turnStopping()
     assert.equal(env.fake.current.reasoningEffort, 'medium')
     assert.deepEqual(env.fake.selectCalls.map(call => call.reasoningEffort), ['medium'])
@@ -1186,9 +1098,9 @@ test('verified unchanged dynamic synthesis binds the expected selection and clea
       resolveEffort: resolveEffortWith([], undefined, { reasonCode: 'local' }),
     })
     assert.equal(result.info.status, 'unchanged')
-    assert.equal(auto.active('main-1').phase, 'synthesis')
-    result.restore()
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
+    assert.equal(result.restore, undefined)
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
   }
@@ -1206,24 +1118,17 @@ test('verified unchanged dynamic synthesis binds the expected selection and clea
     })
     assert.equal(result.info.status, 'unchanged')
     env.fake.turnEndDeferred('aborted')
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     await Promise.resolve()
     assert.equal(env.fake.selectCalls.length, 0)
     assert.equal(env.bus.total(), 0)
   }
 })
 
-test('external takeover releases the synthesis overlay and cancelled prior bindings stay released', async () => {
+test('external takeover wins and restoration never creates request bindings', async () => {
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
-    const stopMain = auto.bindSession('main-1', {
-      sessionId: 'main-1',
-      taskId: 'main-task-1',
-      scope: 'main',
-      reason: 'judge',
-      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
-    })
     const result = await apply(env, {
       mainEffort: 'dynamic',
       mainTasks: withMainTask(env),
@@ -1231,29 +1136,19 @@ test('external takeover releases the synthesis overlay and cancelled prior bindi
       resolveEffort: resolveEffortWith([]),
     })
     assert.equal(result.applied, true)
-    assert.equal(auto.active('main-1').phase, 'synthesis')
+    assert.deepEqual(auto.calls.bindSession, [])
 
     env.fake.userSelect({ provider: 'p', model: 'parent-model', reasoningEffort: 'medium' })
-    assert.equal(auto.active('main-1').phase, undefined)
-    assert.equal(auto.active('main-1').selection.reasoningEffort, 'low')
+    assert.deepEqual(auto.calls.noteDecision, [])
     env.fake.turnStopping()
     assert.equal(env.fake.current.reasoningEffort, 'medium')
     assert.deepEqual(env.fake.selectCalls.map(call => call.reasoningEffort), ['high', 'medium'])
-    assert.equal(auto.active('main-1').phase, undefined)
-    stopMain()
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     assert.equal(env.bus.total(), 0)
   }
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
-    const stopMain = auto.bindSession('main-1', {
-      sessionId: 'main-1',
-      taskId: 'main-task-1',
-      scope: 'main',
-      reason: 'judge',
-      selection: { provider: 'p', model: 'parent-model', reasoningEffort: 'low' },
-    })
     const result = await apply(env, {
       mainEffort: 'dynamic',
       mainTasks: withMainTask(env),
@@ -1261,16 +1156,15 @@ test('external takeover releases the synthesis overlay and cancelled prior bindi
       resolveEffort: resolveEffortWith([]),
     })
     assert.equal(result.applied, true)
-    stopMain()
-    assert.equal(auto.active('main-1').phase, 'synthesis')
+    assert.deepEqual(auto.calls.bindSession, [])
     env.fake.turnStopping()
-    assert.equal(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(env.fake.current.reasoningEffort, 'low')
     assert.equal(env.bus.total(), 0)
   }
 })
 
-test('agent disposal and abnormal turn end release the synthesis binding without waiting', async () => {
+test('agent disposal and abnormal turn end release synthesis without request bindings', async () => {
   for (const ending of ['disposed', 'turn-end']) {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
@@ -1281,10 +1175,10 @@ test('agent disposal and abnormal turn end release the synthesis binding without
       resolveEffort: resolveEffortWith([]),
     })
     assert.equal(result.applied, true)
-    assert.notEqual(auto.active('main-1'), undefined)
+    assert.deepEqual(auto.calls.bindSession, [])
     if (ending === 'disposed') env.bus.emit('agent/disposed', { agent: env.parent })
     else env.fake.turnEndDeferred('aborted')
-    assert.equal(auto.active('main-1'), undefined, ending)
+    assert.deepEqual(auto.calls.noteDecision, [])
     await Promise.resolve()
     assert.equal(env.fake.current.reasoningEffort, 'low', ending)
     assert.equal(env.bus.total(), 0, ending)
@@ -1304,7 +1198,8 @@ test('Auto telemetry failures never change synthesis resolution, selection, or s
     mainEffort: 'dynamic',
     mainTasks: withMainTask(env),
     autoUsage: auto,
-    resolveEffort: resolveEffortWith(calls),
+    resolveEffort: async options => ({ ...await resolveEffortWith(calls)(options),
+      decisionStats: { source: 'model', level: 'high', at: 100 } }),
   })
   assert.equal(result.applied, true)
   assert.equal(result.info.selection.reasoningEffort, 'high')
@@ -1323,7 +1218,7 @@ test('Auto telemetry failures never change synthesis resolution, selection, or s
 test('dynamic synthesis forwards the exact decisionStats object only on the completed decision note', async () => {
   const env = makeEnv({ exposeDeprecatedReads: false })
   const auto = createAutoUsageStub()
-  const stats = { source: 'model', level: 'high', durationMs: 11, at: 1790000000130 }
+  const stats = { source: 'model', level: 'high', at: 1790000000130 }
   const calls = []
   const result = await apply(env, {
     mainEffort: 'dynamic',
@@ -1343,11 +1238,10 @@ test('dynamic synthesis forwards the exact decisionStats object only on the comp
   assert.equal(result.applied, true)
   assert.equal(calls[0].includeDecisionCode, true)
   assert.equal(auto.calls.noteDecision.length, 1)
-  assert.equal(auto.calls.noteDecision[0].reason, 'judge')
+  assert.deepEqual(Object.keys(auto.calls.noteDecision[0]).sort(), ['decisionStats', 'sessionId'])
   assert.equal(auto.calls.noteDecision[0].decisionStats, stats)
-  assert.equal(auto.calls.bindSession.length, 1)
-  assert.equal(Object.hasOwn(auto.calls.bindSession[0], 'decisionStats'), false)
-  assert.equal(Object.hasOwn(auto.active('main-1'), 'decisionStats'), false)
+  assert.equal(auto.calls.noteDecision[0].sessionId, 'main-1')
+  assert.deepEqual(auto.calls.bindSession, [])
   env.fake.turnStopping()
   assert.equal(env.bus.total(), 0)
 })
@@ -1356,7 +1250,7 @@ test('synthesis skips and failure callbacks never carry decisionStats', async ()
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
-    const stats = { source: 'local', level: 'low', durationMs: 2, at: 1790000000131 }
+    const stats = { source: 'local', level: 'low', at: 1790000000131 }
     const result = await apply(env, {
       mainEffort: 'dynamic',
       mainTasks: withMainTask(env),
@@ -1372,15 +1266,13 @@ test('synthesis skips and failure callbacks never carry decisionStats', async ()
     })
 
     assert.equal(result.info.code, 'PARENT_NOT_RUNNING')
-    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['local', 'selection-failed'])
-    assert.equal(auto.calls.noteDecision[0].decisionStats, stats)
-    assert.equal(Object.hasOwn(auto.calls.noteDecision[1], 'decisionStats'), false)
+    assert.deepEqual(auto.calls.noteDecision, [])
     assert.equal(auto.calls.bindSession.length, 0)
   }
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
     const auto = createAutoUsageStub()
-    const stats = { source: 'local', level: 'low', durationMs: 2, at: 1790000000132 }
+    const stats = { source: 'local', level: 'low', at: 1790000000132 }
     const result = await apply(env, {
       mainEffort: 'dynamic',
       mainTasks: withMainTask(env),
@@ -1390,10 +1282,7 @@ test('synthesis skips and failure callbacks never carry decisionStats', async ()
 
     assert.equal(result.applied, false)
     assert.equal(result.info.code, 'EFFORT_RESULT_INVALID')
-    assert.deepEqual(auto.calls.noteDecision.map(entry => entry.reason), ['local', 'selection-failed'])
-    for (const entry of auto.calls.noteDecision) {
-      assert.equal(Object.hasOwn(entry, 'decisionStats'), false)
-    }
+    assert.deepEqual(auto.calls.noteDecision, [])
   }
   {
     const env = makeEnv({ exposeDeprecatedReads: false })
@@ -1406,8 +1295,6 @@ test('synthesis skips and failure callbacks never carry decisionStats', async ()
     })
 
     assert.equal(result.applied, false)
-    assert.equal(auto.calls.noteDecision.length, 1)
-    assert.equal(auto.calls.noteDecision[0].reason, 'decision-failed')
-    assert.equal(Object.hasOwn(auto.calls.noteDecision[0], 'decisionStats'), false)
+    assert.deepEqual(auto.calls.noteDecision, [])
   }
 })

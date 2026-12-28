@@ -292,3 +292,21 @@ test('requires a report-capable tracker and a connection fetch registry', () => 
   assert.throws(() => mountUsageApi({}, makeTracker()), /connection\.fetch\.register/)
   assert.throws(() => mountUsageApi({ fetch: {} }, makeTracker()), /connection\.fetch\.register/)
 })
+
+test('only an explicit confirmed result is gone; offline, disposal and generic read failures are not', async () => {
+  const req = () => request(`${USAGE_API_PATH}?sessionId=root`)
+  for (const reason of ['session_deleted', 'usage_cleared']) {
+    const tracker = createUsageTracker({})
+    const handle = createUsageHandler(tracker)
+    assert.equal(await tracker.clearConfirmed('root', 'session/disposed'), false)
+    assert.equal(await tracker.clearConfirmed('root', 'api-session/removed'), false)
+    assert.equal((await handle(req())).status, 500)
+    assert.equal(await tracker.clearConfirmed('root', reason), true)
+    const response = await handle(req())
+    assert.equal(response.status, 410)
+    assert.deepEqual(await response.json(), { error: reason })
+    await tracker.dispose()
+  }
+  const outage = createUsageHandler({ report() { throw Object.assign(new Error(), { code: 'session_deleted' }) } })
+  assert.equal((await outage(req())).status, 500)
+})

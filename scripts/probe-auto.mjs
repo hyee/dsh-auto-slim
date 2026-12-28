@@ -23,7 +23,7 @@ const DISPOSE_TIMEOUT_MS = 5_000
 const MANUAL_SETTLE_MS = 50
 const TOOL_SYNC_TIMEOUT_MS = 3_000
 const PLUGIN_TOOLS = ['slim_auto_orchestrator', 'slim_auto_council', 'slim_auto_read']
-const DECISION_SUMMARY_ROW_KEYS = ['count', 'lastAt', 'level', 'source', 'totalMs']
+const DECISION_SUMMARY_ROW_KEYS = ['count', 'lastAt', 'level', 'source']
 
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
@@ -48,7 +48,6 @@ function decisionSummaryRowsValid(summary) {
     (row.source === 'local' || row.source === 'model')
     && (row.level === null || (typeof row.level === 'string' && row.level.length > 0))
     && Number.isSafeInteger(row.count) && row.count > 0
-    && Number.isSafeInteger(row.totalMs) && row.totalMs >= 0
     && Number.isSafeInteger(row.lastAt) && row.lastAt > 0)
 }
 async function withTimeout(promise, milliseconds, label) {
@@ -505,20 +504,19 @@ export async function probeAuto(ctx, hostRequire) {
     const report = await tracker?.report(parentSessionId)
     const stats = report?.auto
     const judge = report?.auxiliaryCalls?.byKind?.find(row => row.kind === 'auto-judge')
-    expect(stats?.logicalTasks === 3 && stats.applied === 3 && stats.requests === 3,
-      `dynamic Auto must confirm all three actual requests including reused headers, saw ${JSON.stringify(stats)}`)
+    expect(report?.schemaVersion === 3 && isDeepStrictEqual(Object.keys(stats ?? {}).sort(),
+      ['decisionSummary', 'history', 'incomplete', 'storage', 'truncated']), 'expected an aggregate-only v3 report')
     expect(stats?.storage === 'persistent' && stats.history === 'retained', 'isolated DSH must open the Auto statistics domain')
-    expect(stats?.matchedRequests === 3 && stats.mismatchedRequests === 0 && stats.unverifiedRequests === 0,
-      'three observed requests must match the selected effort independently of header reuse')
-    expect(stats?.byEffort?.find(row => row.status === 'explicit' && row.effort === 'high')?.requests === 2,
-      'both same-effort requests must be classified as high')
+    expect(judge?.timedCalls === 3 && judge.totalDurationMs >= 0 && judge.pending === 0, 'all mock judge streams must settle once')
+    expect(!('byModel' in report.auxiliaryCalls) && isDeepStrictEqual(report.auxiliaryCalls.rootByKind, report.auxiliaryCalls.byKind),
+      'only the root agent ran judge streams')
     expect(judge?.calls === 3 && judge.totalTokens === 6, 'three independent judge calls should account for six tokens')
     expect(report?.rootTotals?.totalTokens === 6, 'the root total must not include judge overhead')
     const decisionSummary = stats?.decisionSummary
     expect(decisionSummaryRowKeys(decisionSummary),
-      `dynamic Auto decisionSummary rows must contain only source, level, count, totalMs and lastAt, saw ${JSON.stringify(decisionSummary)}`)
+      `dynamic Auto decisionSummary rows must contain only source, level, count and lastAt, saw ${JSON.stringify(decisionSummary)}`)
     expect(decisionSummaryRowsValid(decisionSummary),
-      `dynamic Auto decisionSummary rows need valid count, nonnegative totalMs and positive epoch lastAt, saw ${JSON.stringify(decisionSummary)}`)
+      `dynamic Auto decisionSummary rows need valid count and positive epoch lastAt, saw ${JSON.stringify(decisionSummary)}`)
     const decisionRows = Array.isArray(decisionSummary) ? decisionSummary : []
     const decisionLow = decisionRows.find(row => row?.source === 'model' && row?.level === 'low')
     const decisionHigh = decisionRows.find(row => row?.source === 'model' && row?.level === 'high')
@@ -528,8 +526,7 @@ export async function probeAuto(ctx, hostRequire) {
       && decisionLow?.count === 1 && decisionHigh?.count === 2,
       `three true mock judge turns must aggregate as model low 1 and model high 2, saw ${JSON.stringify(decisionSummary)}`)
     const decisionSummaryBeforeManual = structuredClone(decisionSummary)
-    usageEvidence = { logicalTasks: stats?.logicalTasks, requests: stats?.requests, matched: stats?.matchedRequests,
-      storage: stats?.storage, high: stats?.byEffort?.find(row => row.effort === 'high')?.requests,
+    usageEvidence = { storage: stats?.storage, timedCalls: judge?.timedCalls,
       judgeCalls: judge?.calls, judgeTokens: judge?.totalTokens, rootTokens: report?.rootTotals?.totalTokens,
       decisionSummary: decisionSummaryBeforeManual }
 
@@ -539,7 +536,7 @@ export async function probeAuto(ctx, hostRequire) {
     expect(calls.length === beforeManual, 'manual takeover selection triggered an LLM call')
     await runTurn('manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
     const afterManualReport = await tracker?.report(parentSessionId)
-    expect(afterManualReport?.auto?.requests === 3, 'manual takeover must not add an Auto request')
+    expect(isDeepStrictEqual(afterManualReport?.auxiliaryCalls, report.auxiliaryCalls), 'manual takeover must not add judge calls')
     expect(isDeepStrictEqual(afterManualReport?.auto?.decisionSummary, decisionSummaryBeforeManual),
       `manual takeover must not change the Auto decision summary, saw ${JSON.stringify(afterManualReport?.auto?.decisionSummary)}`)
 
