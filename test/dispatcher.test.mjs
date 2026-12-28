@@ -540,6 +540,7 @@ function createRecordingLedger(t, { recordEvent, beginAttempt, observe } = {}) {
     events,
     begins,
     observes,
+    hasRequest: real.hasRequest,
     get mode() {
       return real.mode
     },
@@ -2319,6 +2320,37 @@ test('a write-capable role error after only read-only tool events may fall back'
   assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
   assert.equal(env.events.total(), 0)
+})
+
+test('write fallback requires proof of each plugin-owned slim_auto_read call', async t => {
+  const owned = { name: 'slim_auto_read' }
+  for (const variant of ['missing', 'foreign', 'wrong-child', 'wrong-call', 'withdrawn', 'mixed', 'owned', 'projected']) {
+    const env = environment({
+      config: writeConfig(),
+      dispatcherOptions: { getSlimAutoReadTool: () => variant === 'withdrawn' ? undefined : owned },
+      host: { start(spec, tools) {
+        if (spec.agentOptions.model !== 'm1') return settledActivation(spec.childId, 'fallback')
+        tools.manual()
+        tools.startEvent()
+        tools.toolCall(owned.name, 'batch')
+        if (variant === 'mixed') tools.toolCall(owned.name, 'another-batch')
+        if (variant !== 'missing') env.events.emit('tools/result', {
+          agent: { session: { id: variant === 'wrong-child' ? 'other' : spec.childId } },
+          callId: variant === 'wrong-call' ? 'other' : 'batch', name: owned.name,
+          definition: variant === 'foreign' ? { ...owned } : variant === 'projected' ? { ...owned, origin: owned } : owned,
+        }, { isError: false })
+        tools.endEvent('error')
+        return settledActivation(spec.childId, '', 'error')
+      } },
+    })
+    t.after(() => env.dispatcher.dispose())
+    const result = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Check and fix.' })
+    const safe = variant === 'owned' || variant === 'projected'
+    assert.equal(env.host.starts.length, safe ? 2 : 1, variant)
+    assert.equal(result.status, safe ? 'completed' : 'failed', variant)
+    if (!safe) assert.match(result.code, /^SIDE_EFFECTS_(OBSERVED|UNVERIFIED)$/, variant)
+    assert.equal(env.events.total(), 0)
+  }
 })
 
 test('a write-capable role error without verified events refuses automatic fallback', async () => {
@@ -9497,6 +9529,26 @@ test('replaying an idle continuation after it becomes active cannot convert it i
   assert.equal(settled.code, 'TASK_DUPLICATE')
   assert.equal(ledger.begins.length, 3, 'idle replay is decided by the ledger')
   assert.equal(sends, 1)
+
+  const next = await env.dispatcher.execute(env.parent, { ...args, prompt: 'Second run.' }, undefined, EXEC_INFO.spawn('next-run'))
+  assert.equal(next.status, 'accepted')
+  const old = await run()
+  assert.equal(old.code, 'TASK_DUPLICATE')
+  assert.equal(old.messageId, first.messageId)
+  assert.equal(old.attemptId, first.attemptId)
+  assert.equal(live.sent.length, 0, 'a settled continuation must not steer a later run')
+  const changed = await env.dispatcher.execute(env.parent, { ...args, prompt: 'Different.' }, undefined, info)
+  assert.equal(changed.code, 'REQUEST_IDENTITY_CONFLICT')
+  for (let i = 0; i < 256; i++) {
+    const rejected = await env.dispatcher.execute(env.parent, { ...args, scope: ['src'] }, undefined, EXEC_INFO.spawn(`reject-${i}`))
+    assert.equal(rejected.code, 'SCOPE_ESCALATION')
+  }
+  assert.equal((await run()).code, 'TASK_DUPLICATE', 'ledger still fences the evicted continuation')
+  assert.equal(live.sent.length, 0)
+  const fresh = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('new-steer'))
+  assert.equal(fresh.delivery, 'steer')
+  assert.equal(live.sent.length, 1)
+  assert.equal(sends, 2)
   await env.dispatcher.dispose()
 })
 
@@ -9731,6 +9783,24 @@ async function finishSteerable(context) {
   await waitFor(() => context.env.registry.calls.finish.length === 1, 'background completion after steer test')
   await context.env.dispatcher.dispose()
 }
+
+test('a failed steer replay preserves the original refusal without sending anything', async t => {
+  const context = await setupSteerable(t, { callId: 'failed-steer' })
+  const { env, live, childId } = context
+  t.after(() => finishSteerable(context))
+  const args = { role: 'explorer', childId, prompt: 'Check scope.', scope: ['src'], intent: 'append' }
+  const info = EXEC_INFO.spawn('rejected-steer')
+  const run = () => env.dispatcher.execute(env.parent, args, undefined, info)
+  const refused = await run()
+  assert.equal(refused.code, 'SCOPE_ESCALATION')
+  const replay = await run()
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.code, 'TASK_DUPLICATE')
+  assert.equal(replay.taskStatus, 'failed')
+  assert.equal(replay.priorCode, refused.code)
+  assert.equal(replay.messageId, undefined)
+  assert.equal(live.sent.length, 0)
+})
 
 test('replaying a running-child steer cannot resend it or turn it into an idle continuation', async t => {
   const { env, gate, ledger, live, childId } = await setupSteerable(t, { callId: 'first-steer-replay' })

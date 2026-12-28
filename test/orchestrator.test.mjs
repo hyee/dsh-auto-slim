@@ -2112,6 +2112,11 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(stages, /Stages:/)
   assert.match(stages, /"role": "explorer"/)
 
+  const replay = render({ status: 'duplicate', taskStatus: 'failed', priorCode: 'SCOPE_ESCALATION' })
+  assert.match(replay, /Existing task status: failed/)
+  assert.match(replay, /SCOPE_ESCALATION/)
+  assert.doesNotMatch(replay, /Unrecognized delegation result/)
+
   const unknown = render({ status: 'mystery', extra: 7 })
   assert.match(unknown, /Unrecognized delegation result/)
   assert.match(unknown, /"extra": 7/)
@@ -2997,7 +3002,10 @@ test('slim_auto_read is visible and authorized for every role on Native and PTC 
       assert.equal(CHILD_DENY_TOOLS.includes(SLIM_AUTO_READ_TOOL_NAME), false, id)
       const guard = h.activeGuards(child)[0]
       assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }), undefined, id)
-      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME }), undefined, id)
+      assert.equal(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: originSlim }), undefined, id)
+      for (const definition of [undefined, { name: SLIM_AUTO_READ_TOOL_NAME }]) {
+        assert.match(guard({ agent: child.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition }), /not plugin-owned/, id)
+      }
       if (extra.ptc === true) {
         assert.equal(
           child.state.ptcRoot.bindings(child.agent).some(definition => definition.name === SLIM_AUTO_READ_TOOL_NAME),
