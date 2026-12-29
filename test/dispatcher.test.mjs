@@ -8289,6 +8289,100 @@ test('background result pages reassemble the verified original only for its pare
   assert.equal(read(parent, taskId), undefined)
 })
 
+function dependencyEnvironment(t, options) {
+  const storage = createTaskLedgerStorage()
+  const ledger = createTaskLedger({ storageDomain: storage.facility })
+  const agents = createAgentsService()
+  const env = environment({ ...options, ledger, agents })
+  env.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  t.after(async () => { await env.dispatcher.dispose(); await ledger.close() })
+  return { env, agents, ledger, storage }
+}
+
+async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed' } = {}) {
+  const started = deferred()
+  const gate = deferred()
+  let live, commit, events
+  const { env, agents, ledger } = dependencyEnvironment(t, {
+    recordEvent(event) {
+      if (event.type === 'dispatch.phase' && event.state === 'start-confirmed') started.resolve(event)
+    },
+    host: { start(spec, tools) {
+      if (live) return settledActivation(spec.childId, 'next task answer')
+      events = tools
+      tools.manual()
+      live = createLiveChildAgent(spec.childId)
+      agents.add(live.child)
+      commit = committedSession(env.events, live.child.session)
+      tools.startEvent()
+      const messageId = 'initial-a'
+      commit('turn/start', { turn: 1 })
+      commit('user/message', { id: messageId, role: 'user', content: spec.prompt })
+      return { ...gatedActivationHost(gate).start(spec), messageId }
+    } },
+  })
+  const task = { role: 'explorer', prompt: 'Task A.' }
+  const args = pipeline ? { pipeline: [task, { role: 'explorer', prompt: 'Use A.' }] } : task
+  const job = env.dispatcher.execute(env.parent, args, undefined, confirmedBackgroundExec('turns', 5000))
+  const { childId } = await withTimeout(started.promise, 'initial activation confirmed')
+  if (followup) {
+    live.inbox.nextTurn.push({ id: 'queued-b', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Task B.' }] })
+  } else {
+    const steer = await env.dispatcher.execute(env.parent, { intent: 'append', role: task.role, childId, prompt: 'Clarify A.' })
+    assert.equal(steer.delivery, 'steer')
+    commit('user/message', steerMessageOf(live, steer.messageId))
+  }
+  commit('turn/end', { turn: 1, reason: { kind: firstReason } })
+  if (followup) {
+    commit('turn/start', { turn: 2 })
+    commit('user/message', live.inbox.nextTurn.shift())
+    commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  }
+  const output = [{ type: 'text', text: followup ? 'foreign B answer' : 'steered A answer' }]
+  live.setStatus('idle')
+  events.endEvent('completed', { lastAssistantMessage: output })
+  gate.resolve({ stopReason: 'completed', output })
+  return { env, ledger, result: await job }
+}
+
+test('a same-turn append keeps the initial answer inside the wait budget', async t => {
+  const { result } = await dispatchTurns(t, { followup: false })
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'steered A answer')
+})
+
+test('a queued turn cannot supply the initial answer inside the wait budget', async t => {
+  const { result, ledger } = await dispatchTurns(t)
+  assert.equal(result.status, 'completed')
+  assert.equal((await ledger.inspectTask(result.taskId)).task.attempts.at(-1).state, 'succeeded')
+  assert.doesNotMatch(result.text ?? '', /foreign B answer/)
+})
+
+test('a queued turn cannot supply a pipeline stage result or the next stage prompt', async t => {
+  const { env, result } = await dispatchTurns(t, { pipeline: true })
+  assert.equal(result.stages[0].status, 'completed')
+  assert.deepEqual({
+    returned: result.stages[0].text?.includes('foreign B answer') ?? false,
+    forwarded: env.host.starts[1]?.prompt[0].text.includes('foreign B answer') ?? false,
+    starts: env.host.starts.length,
+  }, { returned: false, forwarded: false, starts: 1 })
+})
+
+for (const [firstReason, stopReason] of [['max-tokens', 'max-tokens'], ['blocked', 'refusal']]) {
+  test(`a queued turn completing after ${firstReason} cannot make the first task a successful prerequisite`, async t => {
+    const { env, ledger, result } = await dispatchTurns(t, { firstReason })
+    const { taskId, attemptId } = result
+    const attempt = (await ledger.inspectTask(taskId)).task.attempts.at(-1)
+    assert.equal(attempt.attemptId, attemptId)
+    const next = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Use A.', dependsOn: [{ taskId, attemptId }] })
+    assert.deepEqual({ status: result.status, state: attempt.state, dependent: next.code ?? next.status, starts: env.host.starts.length },
+      { status: 'failed', state: 'failed', dependent: 'DEPENDENCY_NOT_READY', starts: 1 })
+    assert.equal(result.stopReason, stopReason)
+    assert.equal(attempt.verifiedFailure, true)
+    assert.equal(attempt.resumableFailure, undefined)
+  })
+}
+
 test('background result belongs to one turn, not a queued followup in the same activation', async t => {
   for (const followup of [false, true]) {
     const { env, parent, live, gate, events, notices, receipt, last } = await runningForCancel(t)
@@ -8519,8 +8613,8 @@ test('after accepted the tool signal is detached: aborting it does not cancel th
 test('a background child that ends in error or aborted is finalized with one honest task status', async (t) => {
   for (const scenario of [
     { label: 'error', stopReason: 'error', state: 'failed', finish: 'failed', reason: 'child-error-verified' },
-    { label: 'max-tokens', stopReason: 'max-tokens', state: 'failed', finish: 'failed', reason: 'not-completed' },
-    { label: 'refusal', stopReason: 'refusal', state: 'failed', finish: 'failed', reason: 'not-completed' },
+    { label: 'max-tokens', stopReason: 'max-tokens', state: 'failed', finish: 'failed', reason: 'not-completed-verified' },
+    { label: 'refusal', stopReason: 'refusal', state: 'failed', finish: 'failed', reason: 'not-completed-verified' },
     { label: 'aborted', stopReason: 'aborted', state: 'cancelled', finish: 'aborted', reason: RUNTIME_REASONS.VERIFIED_CANCELLATION },
   ]) {
     const ledger = createRecordingLedger(t)
@@ -16256,6 +16350,45 @@ test('spawn verifies durable, same-parent/same-project prerequisites before capa
   assert.deepEqual(counters().slice(2), [...prior.slice(2, -1), prior.at(-1) + 1])
   assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined)
   assert.equal((await execute({})).status, 'completed', 'stale prerequisite released the capacity permit')
+})
+
+test('spawn rechecks the prerequisite attempt after model preflight and releases scope and capacity', async t => {
+  const checking = deferred()
+  const release = deferred()
+  t.after(() => release.resolve(true))
+  const { env, agents, ledger, storage } = dependencyEnvironment(t, {
+    config: makeConfig({ explorer: assignment(), fixer: assignment({ model: { provider: 'p', model: 'm2' } }) }),
+    host: { capacity: () => ({ running: 0, limit: 1 }) },
+    llm: { catalog(_provider, model) {
+      if (model !== 'm2') return true
+      checking.resolve()
+      return release.promise
+    } },
+  })
+  const first = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' })
+  assert.equal(first.status, 'completed')
+  agents.add(createLiveChildAgent(first.childId, { status: 'idle' }).child)
+  const dependent = ({ taskId, attemptId }) => env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'Fix B.', scope: ['src/b.js'], dependsOn: [{ taskId, attemptId }],
+  })
+  const pending = dependent(first)
+  await withTimeout(checking.promise, 'dependent model preflight')
+  assert.equal(storage.control.puts.at(-1).state, 'admitted')
+  assert.equal(env.host.starts.length, 1)
+  const continued = await env.dispatcher.execute(env.parent, {
+    intent: 'continue', role: first.role, childId: first.childId, expectedAttemptId: first.attemptId, prompt: 'Update A.',
+  })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(continued.taskId, first.taskId)
+  assert.equal(continued.attemptId, 'a2')
+  settleContinuationRun(env, { childId: first.childId, messageId: continued.messageId, runId: 'updated-a' })
+  await waitFor(() => env.registry.activeTaskIdOf(first.childId) === undefined, 'updated prerequisite settled')
+  assert.equal((await ledger.inspectTask(first.taskId)).task.attempts.at(-1).state, 'succeeded')
+  release.resolve(true)
+  const stale = await withTimeout(pending, 'stale dependent')
+  const outcome = { status: stale.status, code: stale.code, starts: env.host.starts.length, claims: env.registry.calls.claim.length }
+  assert.equal((await withTimeout(dependent(continued), 'reuse scope and single permit')).status, 'completed')
+  assert.deepEqual(outcome, { status: 'failed', code: 'DEPENDENCY_NOT_READY', starts: 1, claims: 1 })
 })
 
 test('released ordinary prerequisites require the exact durable local run and unchanged project', async t => {

@@ -27,6 +27,8 @@ import {
   mountOrchestrator,
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
+import { createDispatcher } from '../lib/dispatcher.js'
+import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
@@ -213,7 +215,7 @@ function createHarness(options = {}) {
     async execute(parent, args, signal, call) {
       dispatcherCalls.push({ parent, args, signal, call })
       return typeof dispatcherResult === 'function'
-        ? dispatcherResult(parent, args, signal)
+        ? dispatcherResult(parent, args, signal, call)
         : dispatcherResult
     },
   }
@@ -8928,6 +8930,79 @@ test('a real no-send tail is skipped for status and resume while an unproven sta
   assert.equal(denied.code, 'TASK_CONTINUATION_DENIED')
   assert.equal(h.dispatcherCalls.length, 1)
   h.dispose()
+})
+
+test('slim_auto_task_status settles a non-resumable first dispatch only with matching terminal evidence', async t => {
+  for (const [stopReason, matching] of [['max-tokens', true], ['refusal', true], ['max-tokens', false]]) {
+    await t.test(matching ? stopReason : 'mismatched end run', async t => {
+      const registry = createTaskRegistry()
+      const h = createHarness({
+        lookup: registry.lookup, identityOf: registry.identityOf, activeTaskIdOf: registry.activeTaskIdOf,
+      })
+      const records = new Map()
+      records.put = (key, value) => records.set(key, structuredClone(value))
+      h.ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+      const ledger = createTaskLedger(h.ctx)
+      const dispatcher = createDispatcher(h.ctx, h.store, registry, { ledger })
+      h.setDispatcherResult(dispatcher.execute)
+      t.after(h.dispose)
+      t.after(dispatcher.dispose)
+      t.after(registry.dispose)
+      t.after(ledger.close)
+      h.ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
+      h.ctx.subagents = {
+        capacityOf: () => ({ running: 0, limit: 1 }),
+        async startActivation({ parent, childId, provider }) {
+          const event = { id: childId, parentSessionId: parent.session.id, provider, local: true, runId: 'run-1' }
+          h.emit('subagent/start', event)
+          h.emit('subagent/end', { ...event, stopReason, runId: matching ? event.runId : 'other-run' })
+          return { childId, name: childId, result: Promise.resolve({ output: [], stopReason }), async dispose() {} }
+        },
+      }
+      const root = createRoot(h, 'root-1', { header: { cwd: process.cwd() } })
+      const exec = { agent: root.agent, signal: new AbortController().signal }
+      const receipt = await orchestratorTool(h, root).execute(
+        { role: 'explorer', prompt: 'Inspect the fixture.' }, { ...exec, callId: 'first-dispatch' },
+      )
+      const { taskId, childId, attemptId } = receipt
+      assert.deepEqual([receipt.code, receipt.stopReason, attemptId], ['CHILD_NOT_COMPLETED', stopReason, 'a1'])
+      assert.equal(registry.activeTaskIdOf(childId), undefined)
+      const tool = taskStatusTool(h, root)
+      const views = []
+      for (const id of [taskId, childId]) {
+        for (const args of [{ id }, { id, attemptId }]) {
+          const view = await tool.execute(args, { ...exec, name: tool.name, definition: tool })
+          assert.deepEqual([view.taskId, view.childId, view.lock, view.ledger], [taskId, childId, 'free', 'failed'])
+          views.push([view.status, view.verified, view.availability, view.attemptId])
+        }
+      }
+      const resume = await slimResumeTool(h, root).execute(
+        { childId, prompt: 'Do not reopen.' }, { ...exec, callId: 'resume' },
+      )
+      assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
+      assert.equal(h.dispatcherCalls.length, 1)
+      const expected = matching ? ['settled', true, 'blocked'] : ['unknown', false, 'unknown']
+      const byId = [...expected, undefined]
+      const exact = [...expected, matching ? attemptId : undefined]
+      assert.deepEqual(views, [byId, exact, byId, exact])
+    })
+  }
+})
+
+test('slim_auto_task_status does not verify a legacy not-completed record alone', async t => {
+  const taskId = 'legacy-task'
+  const childId = 'legacy-child'
+  const h = createHarness({
+    lookup: id => id === childId ? narrowClaim(childId, 'fixer', taskId) : undefined,
+    activeTaskIdOf: () => undefined,
+  })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  await seedTaskThrough(t, h, { taskId, childId, through: 'failed', reason: 'not-completed' })
+  for (const id of [taskId, childId]) {
+    const view = await taskStatusTool(h, root).execute({ id }, { agent: root.agent })
+    assert.deepEqual([view.ledger, view.lock, view.status, view.verified], ['failed', 'free', 'unknown', false])
+  }
 })
 
 test('a verified continuation failure is settled but is not eligible for slim_auto_resume', async t => {
