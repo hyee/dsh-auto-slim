@@ -4,6 +4,16 @@
 
 Related documents: [Chinese User Guide](README.md) · [English User Guide](README_en.md)
 
+### About this document
+
+This document is the internal design reference for `dsh-auto-slim` maintainers, reviewers, and contributors. It describes the architecture, state machines, invariants, failure and security boundaries, and the reasoning behind them. It is not a user manual: [README.md](README.md) (Chinese) and [README_en.md](README_en.md) (English) are the user and integrator guides for installation, configuration, UI, and tool usage. Use those guides when you need to operate the plugin, and this document when you need to understand or change how it works.
+
+Suggested reading paths:
+
+- **New contributors:** §1 (goals and terminology), §2–§3 (host integration, state precedence, and configuration snapshots), §4–§5 (roles, permissions, and model routes), then §6–§7 (delegation engine and ledger).
+- **Reviewers and maintainers:** §6–§9 (delegation, ledger, evidence, and council), followed by §10–§11 (Auto Level and telemetry) and §13 (fail-closed boundaries and known limits).
+- **Deployment and operations:** §3 (session overrides), §10–§11 (auto behavior and token views), §14 (build, deployment, verification, and rollback), with §13 for limits.
+
 ### Contents
 
 1. [Purpose, lineage, and design goals](#1-purpose-lineage-and-design-goals)
@@ -23,6 +33,8 @@ Related documents: [Chinese User Guide](README.md) · [English User Guide](READM
 15. [Licensing and attribution summary](#15-licensing-and-attribution-summary)
 
 ## 1. Purpose, lineage, and design goals
+
+**In short.** This chapter explains what `dsh-auto-slim` is, where its specialist model came from, and what it deliberately does not try to do. The rest of the document assumes the vocabulary defined here: the terminology table is the shared glossary for terms that recur across later chapters. Read the non-goals together with the guarantees: they mark where host permissions, explicit user intent, and conservative failure handling take over.
 
 `dsh-auto-slim` is a DeepSeek Harness plugin for role-based specialist delegation, explicit multi-model council review, adaptive reasoning effort (Auto Level), and session-tree Token accounting. It is distributed as a private local research build under the MIT license and declares a host engine range of `>=0.3.0-0 <0.7.0-0`.
 
@@ -63,8 +75,24 @@ On top of the five upstream specialist concepts (`explorer`, `oracle`, `designer
 | **Execution lock** | In-process registry reservation for one active execution round on a child. Distinct from both logical task and child identity. |
 | **`accepted`** | Non-terminal receipt meaning work was started or queued under a stated contract. Never proof of completion. |
 | **`delivered`** | For a running-child steer, proof that the host admitted that exact message into child input. Still not proof that the model read or acted on it. |
+| **Claim** | In-memory registry record binding a plugin-spawned child to its parent, role, and task; it is checked against durable `parentSession` and backed by conservative locks. Also used loosely for a judge-budget claim. |
+| **Ledger** | Durable task and judge store (`dsh_auto_slim_tasks`) that survives restarts, keyed by logical `taskId`, holding attempt state, reason codes, hashes, and the one-shot judge slot—never prompts, paths, or outputs. |
+| **Judge / judge slot** | The small bounded effort-selection step used by Dynamic Auto (`auto.mode: 'model'`); its single-use budget slot is owned by a logical `taskId` and persists across restarts, so a `pending` record never authorizes a second call. |
+| **Reconciliation** | Proving an attempt's real outcome by matching recorded state against host lifecycle evidence (`subagent/start`/`subagent/end`) and the ledger; unmatched work stays `unreconciled` and keeps its lock. |
+| **Fence / replay fence** | A durable guard that refuses a request id already present in task history and ties retries to verified start/stop and side-effect evidence. A ledger fence is the first seat attempt pre-opened as a meeting's anchor. |
+| **Lease (target lease)** | Process-local record of a physical path a verified active `fixer`/`designer` child was allowed to edit; blocks overlapping declared scopes or target leases until the task finishes, rolls back, or the registry is disposed. |
+| **Fail-closed / fail-open** | Fail-closed refuses the action or keeps the lock when evidence, storage, or permission is uncertain; fail-open or abstention deliberately preserves the user's message or host flow where losing work would be worse. §13 tabulates the boundary. |
+| **Scope** | Caller-declared file/directory paths intended for edits, normalized to physical keys. It is enforced at reservation (overlap conflicts), runtime target leases for editable paths, and post-run advisory `scopeAudit`; it is not a filesystem sandbox. |
+| **Settlement (`settled`)** | A verified terminal outcome—success, failure, or cancellation—backed by real lifecycle evidence and, where required, a durable terminal ledger write. `accepted`, `pending`, and a notice never prove settlement. |
+| **Admission** | Accepting work into active execution after capacity, lock, ownership, and ledger checks; council admission is bounded by one meeting-wide `admissionWaitMs` deadline. |
+| **Reservation** | An active registered task with its execution lock; overlapping non-empty declared scopes between reservations fail `SCOPE_CONFLICT`. |
+| **Receipt** | The tool response returned to the caller (`accepted`, `queued`, `pending`, `delivered`, etc.); it records a state at return time and proves no more than its row states. |
+| **PTC** | Programmatic Tool Calling: a host layout where the model's only outer tool is `run_code` and inner calls reach tools as SDK bindings; the plugin checks PTC-only root surfaces separately. |
+| **Surface / entry** | A surface is a model-visible tool or prompt registration; an entry is the verified path a call took into the plugin (native, PTC inner binding, or PTC outer transport). |
 
 ## 2. Host integration and architecture
+
+**Why it exists.** The plugin has to attach to several host versions without becoming the host: it uses optional services when present, degrades explicitly when they are absent, and refuses surfaces rather than compete with conflicting plugins. This chapter describes the package contract, service dependencies, ownership and transport rules, and conflict policy that determine where the plugin is allowed to appear. **What you can rely on:** runtime features keep working without Web services, optional storage degrades per subsystem rather than blocking mount, and delegation or council tools exist only on verified roots where their guards and required masks are available.
 
 ### Package and loader contract
 
@@ -145,6 +173,8 @@ Disabling the master switch, disabling council, disabling all specialists in the
 
 ## 3. Configuration model and state precedence
 
+**In short.** Effective behavior is a global configuration snapshot plus at most three per-session fields, so session menus can tune one session but never silently rewrite shared role, route, or council settings. Configuration is read lazily through immutable, revisioned snapshots, and each subsystem captures one at a documented boundary. Session overrides fall back to memory when their storage is unavailable; global saves are field-level with conflict detection.
+
 ### Two configuration layers
 
 Effective configuration for a session is the current global snapshot overlaid with at most three session fields: `enabled`, `mainEffort`, and the `manual` takeover marker (which forces effective `mainEffort` to `'follow'`). Session menus **cannot** override role models, role efforts, fallback lists, judge settings, strategy, schemes, or council settings.
@@ -224,6 +254,8 @@ If the session domain cannot be opened, all of this logic still runs in process 
 
 ## 4. Specialist roles, schemes, and permissions
 
+**In short.** Six ordinary specialist roles divide work by responsibility, mutation rights, and model-priority guidance, and each runs under a least-privilege tool policy enforced outside the prompt. Read-only roles share one closed read baseline, while `fixer` and `designer` may write under host permissions and task instructions. The guarantees are conservative: unknown roles get no tools, unverifiable definitions are omitted, and MCP trust is asserted per service rather than inferred from tool names.
+
 ### Canonical roles
 
 Model priorities below are **selection and configuration guidance**, not hidden automatic model routing. Every ordinary role starts with `model: 'inherit'` and `effort: 'default'`.
@@ -253,7 +285,12 @@ Permissions are not trusted to prompt compliance. Plugin-owned children are clai
 1. **Parentage verification:** a registry claim must agree with the child's durable `parentSession`. Disagreement refuses session creation or conservatively blocks mutating/shell/message tools. Unclaimed native children are left untouched.
 2. **Scoped ToolGuard installation:** every claimed child installs an execution-time guard bound to the exact Agent object and session id. A host without `tools.guard` refuses child creation; guard evaluation errors deny the call.
 3. **Visibility masking and filtered roots:** inherited tools are restricted with `allow` (read-only families) or `deny` (write roles), then the actual visible `getAll(agent)` surface is checked. Because host `restrict()` does not mask tools registered on a scope's own layer, disallowed leftover tools are removed by installing a read-only child-scoped native root containing only allowed resolved definitions where supported; otherwise child creation fails.
-4. **PTC handling:** non-write children on a PTC-only root resolve the projected bindings and receive a child-scoped native root of allowed definitions—never an arbitrary-code `run_code` entry. Write roles keep host-granted inherited tools (including a PTC `run_code` outer surface where present) with the actual bindings checked after masking. The host takes exact deny names, not globs. Writers include dormant skill names and refresh on tool/configuration changes, turn start and step end. The scoped guard checks the prefix even before a refresh. `slim_auto_read` is authorized for the root, write roles, ordinary read-only specialists, `librarian`, councillors, and the independent synthesizer on both Native and PTC policy surfaces (unknown roles are denied all tools); ordinary read-only specialists, `librarian`, and seats accept only the plugin-owned definition, origin-derived copies included. These non-write PTC children execute `slim_auto_read` through the synthetic Native root (no `exec.parent`), not through genuine PTC binding nesting. After those roots are installed, the [production entry](lib/host-entry.js) uses `tools.include` to omit its own wrapper on Agents whose sole outer tool is `run_code`. It tracks existing and newly created Agents and updates on `tools/change`; it does not deny the name for other owners. This affects newly captured steps, not a step’s pinned bindings.
+4. **PTC handling:**
+   - Non-write children on a PTC-only root resolve the projected bindings and receive a child-scoped native root of allowed definitions—never an arbitrary-code `run_code` entry.
+   - Write roles keep host-granted inherited tools (including a PTC `run_code` outer surface where present) with the actual bindings checked after masking.
+   - The host takes exact deny names, not globs. Writers include dormant skill names and refresh on tool/configuration changes, turn start and step end. The scoped guard checks the prefix even before a refresh.
+   - `slim_auto_read` is authorized for the root, write roles, ordinary read-only specialists, `librarian`, councillors, and the independent synthesizer on both Native and PTC policy surfaces (unknown roles are denied all tools); ordinary read-only specialists, `librarian`, and seats accept only the plugin-owned definition, origin-derived copies included. These non-write PTC children execute `slim_auto_read` through the synthetic Native root (no `exec.parent`), not through genuine PTC binding nesting.
+   - After those roots are installed, the [production entry](lib/host-entry.js) uses `tools.include` to omit its own wrapper on Agents whose sole outer tool is `run_code`. It tracks existing and newly created Agents and updates on `tools/change`; it does not deny the name for other owners. This affects newly captured steps, not a step’s pinned bindings.
 5. **Council synthesizer anchors:** the independent `council` synthesizer retains separate provenance checks for the shared readers. Its prompt limits verification to cited sources. The host tools keep their existing anchor rules: when an unscoped host global registration exists, it remains the sole anchor and any scoped same-name shadow, replacement, or withdrawal is rejected; when no global registration exists, the anchor is the registration resolved at the Agent's trusted parent scope (its preset scope, via `scopeParentOf(agent)`), falling back to the agent-scoped registration when that lookup is unavailable. `slim_auto_read` is pinned only as mode `'owned'` to this plugin's current registered definition (origin-derived copies accepted), never to a host global; a foreign same-name global or scoped registration is denied and is not an anchor. The same plugin-owned provenance requirement applies to ordinary read-only specialists, `librarian`, and councillors. The agent-scoped view must still resolve to each anchor (or an owned origin projection), so inherited same-name shadows and collisions are rejected live. Definitions are checked for origin, uniqueness, non-collision, and live registration status at call time; unverifiable or shadowed definitions are omitted, so the synthesizer degrades to fewer (or zero) verification tools rather than wider access.
 
 ### MCP trust model
@@ -288,6 +325,8 @@ The original verified local receiving root can explicitly acknowledge current ad
 
 ## 5. Model routes and effort preflight
 
+**In short.** Every model choice—main effort, specialist candidate, or council seat—passes through one shared read-only preflight resolver before anything is committed. Routes are ordered chains of at most four `{ provider, model, effort }` candidates, and policy efforts (`default`, `inherit`, `dynamic`, manual tiers, native `'auto'`) are resolved and validated against the target model's catalog capabilities. Resolution never silently downgrades an unsupported tier and never itself mutates a live Agent; selection commit is a separate path that handles staleness and aborts.
+
 ### Route chains
 
 Each ordinary role resolves an ordered chain of at most four candidates: primary route plus up to three valid configured fallbacks. Every candidate is `{ provider, model, effort }` where `effort` remains a policy string until preflight:
@@ -310,6 +349,8 @@ Main manual/default/dynamic selection, ordinary candidate resolution, council se
 Applying a validated selection to a live main Agent is separate from resolution. Selection commit snapshots the current route before asynchronous validation, shares only in-flight catalog membership queries (never completed catalog or capability results), supersedes older in-flight validations for the same Agent, aborts on external `model/selection` events including A→B→A changes, and re-checks staleness immediately before synchronous `agent.model.select()`. Committed or already-sent requests are never rewritten.
 
 ## 6. Delegation engine (`slim_auto_orchestrator`)
+
+**In short.** `slim_auto_orchestrator` is the model-facing delegation entry: it validates arguments, resolves routes and effort, reserves locks against the in-memory registry, records attempts in the durable ledger, and verifies the real host lifecycle before reporting a terminal outcome. This chapter defines the tool contract, identity model, state machine, fallback and capacity rules, background receipts, continuation semantics, and write coordination. **What you can rely on:** nothing is reported complete without matching lifecycle evidence, unverified work keeps conservative locks instead of being retried, and only explicit user cancellation or reassignment releases task ownership.
 
 ### Surface registration and root-only access
 
@@ -430,8 +471,13 @@ The model-facing wait policy applies only to direct ordinary first spawns. Inter
 - **Default (omit `waitMode`):** after confirmed running, wait up to 10,000 ms for settlement. A child that finishes inside this window returns its real terminal result inline and sends no extra notice. A child still running at expiry returns `accepted` with `background: true` and real `childId`/`taskId`/`attemptId` (and resolved selection where available), then continues running.
 - **`waitMode: 'background'`:** forwards zero post-start wait budget while still requiring confirmed start. It returns `accepted` as soon as the child is verified running, without waiting the 10 seconds.
 - **Startup is outside the post-confirmation clock:** slow preflight, route judging, or slow host start can make the call take longer than 10 seconds before any `accepted` receipt is possible.
-- **Completion notice:** for a direct first spawn that actually returned `accepted`, after terminal evidence checks, ledger terminal write, task lock release, and observation cleanup, the plugin attempts to post one message with `source.kind: 'subagent-settled'`, `form: 'notice'`, bounded summary, final text on success or bounded code/message on failure, and concise scope-audit summary when present (delivered via parent `steer`, with `followup` fallback). The inline final-answer body is capped at **65,536 UTF-16 code units**, with an explicit truncation marker if any text was omitted. Notice truncation is not model output exhaustion: `max-tokens` is a real model stop reason and retrieval does not change it. Notice delivery is best effort and is not guaranteed; an unverified terminal outcome never sends one. Ambiguous-delivery failures additionally include `Cause: AMBIGUOUS_DELIVERY` and the fixed non-replay `Next action`, never the provider's raw error message. A notice alone does not verify workspace side effects or settle a task. Both accepted first-dispatch and ordinary-continuation render text tell the caller to use the exact `taskId` from the receipt for one read-only `slim_auto_task_status` check if no notice arrives and it is ready to stop waiting (not polling; `unreconciled` does not authorize re-dispatch or resume). Continuations do not promise a plugin settlement notice; running-child steer wording and delivery/replacement behavior are unchanged.
-- **Cached result text:** `slim_auto_orchestrator({ intent: "result", taskId, offset? })` reads up to **8,192 UTF-16 code units** per page. PTC callers should display the original, unmodified object with `inspect(await tools.slim_auto_orchestrator({ intent: "result", taskId }))`: the rendered content carries the answer text, not the JSON exposed to the program. Only captured successful background answers are kept, in a bounded, non-persistent cache. A read requires the same plugin mount, the original parent, and a still-verifiable original registry claim. If the cache is unavailable or the text was never captured, check the original child session rather than blindly re-dispatching.
+- **Completion notice:** for a direct first spawn that actually returned `accepted`, after terminal evidence checks, ledger terminal write, task lock release, and observation cleanup, the plugin attempts to post one message with `source.kind: 'subagent-settled'`, `form: 'notice'`, bounded summary, final text on success or bounded code/message on failure, and concise scope-audit summary when present (delivered via parent `steer`, with `followup` fallback).
+  - **Size and truncation:** The inline final-answer body is capped at **65,536 UTF-16 code units**, with an explicit truncation marker if any text was omitted. Notice truncation is not model output exhaustion: `max-tokens` is a real model stop reason and retrieval does not change it.
+  - **Delivery limits:** Notice delivery is best effort and is not guaranteed; an unverified terminal outcome never sends one. Ambiguous-delivery failures additionally include `Cause: AMBIGUOUS_DELIVERY` and the fixed non-replay `Next action`, never the provider's raw error message. A notice alone does not verify workspace side effects or settle a task.
+  - **Caller follow-up:** Both accepted first-dispatch and ordinary-continuation render text tell the caller to use the exact `taskId` from the receipt for one read-only `slim_auto_task_status` check if no notice arrives and it is ready to stop waiting (not polling; `unreconciled` does not authorize re-dispatch or resume). Continuations do not promise a plugin settlement notice; running-child steer wording and delivery/replacement behavior are unchanged.
+- **Cached result text:** `slim_auto_orchestrator({ intent: "result", taskId, offset? })` reads up to **8,192 UTF-16 code units** per page. PTC callers should display the original, unmodified object with `inspect(await tools.slim_auto_orchestrator({ intent: "result", taskId }))`: the rendered content carries the answer text, not the JSON exposed to the program.
+  - Only captured successful background answers are kept, in a bounded, non-persistent cache. A read requires the same plugin mount, the original parent, and a still-verifiable original registry claim.
+  - If the cache is unavailable or the text was never captured, check the original child session rather than blindly re-dispatching.
 - **Abort and disposal:** after `accepted` is returned, later abort of the original tool-call signal does not cancel the background child. Plugin disposal or HMR teardown does not prove that a child stopped or that a task settled, does not transfer old ownership to a new instance, and does not make an unsettled old task safe to re-dispatch. After reload, inspect exact task/child state before any further dispatch.
 
 `accepted` must be interpreted by scenario:
@@ -511,7 +557,8 @@ On a confirmed PTC-only root, outer `run_code` is allowed through so the program
 Three distinct mechanisms are often conflated with `scope`:
 
 1. **Reservation-time scope overlap:** non-empty scopes are converted to physical path keys (resolving Windows case and symlink/junction identity) relative to the task's absolute cwd, deduplicated and pruned of redundant descendants. Any overlap between two active reservations' declared scope keys fails with `SCOPE_CONFLICT`. Scope overlap checks apply to any active reservation carrying non-empty scope, not only write roles.
-2. **Advisory `scopeAudit`:** observed child tool calls are inspected after the run. For a **completed** first dispatch (or completed pipeline stage) of a write-capable role with a non-empty declared scope, the result may include `scopeAudit` listing observed out-of-scope write targets, ambiguous/unparseable write targets, and shell/terminal calls whose paths were not checked. It is based on tool calls, not filesystem diffs; it is omitted for read-only roles, empty scopes, failed/aborted runs, and `accepted` continuation receipts. It never blocks a call.
+2. **Advisory `scopeAudit`:** observed child tool calls are inspected after the run. For a **completed** first dispatch (or completed pipeline stage) of a write-capable role with a non-empty declared scope, the result may include `scopeAudit` listing observed out-of-scope write targets, ambiguous/unparseable write targets, and shell/terminal calls whose paths were not checked.
+   - It is based on tool calls, not filesystem diffs; it is omitted for read-only roles, empty scopes, failed/aborted runs, and `accepted` continuation receipts. It never blocks a call.
 3. **Runtime target coordination:** only verified, active, local (non-remote) ordinary `fixer` and `designer` children calling exact native `edit` or `write` with a trimmed non-empty `file_path` participate. Before allowing the call, the target's freshly resolved physical path is checked against every other active task's declared scope keys and target leases. An overlap denies the write before execution. An allowed write records a provisional target lease for that execution task.
 
 Target leases can cover paths outside the writer's declared scope because they record observed writes; recording a lease never expands `scope`, permission, or authorization. New write-capable reservations/resumes also refuse declared scopes overlapping an active target lease. Leases are process-local and release on task finish, rollback, forget, or registry disposal. If a later guard or host policy denies a call after this plugin took a lease, the lease is conservatively kept until task release.
@@ -534,6 +581,8 @@ Prompt rules reinforce ownership across failures and capacity waits, but skills 
 
 ## 7. Durable task and judge ledger
 
+**Why it exists.** Host lifecycle APIs do not provide a cross-restart, one-shot judge budget or replay fences, so the plugin keeps a separate durable ledger keyed by logical task and attempt. Records hold only state, reason codes, hashes, and the judge slot—never prompts, paths, outputs, or exception text. **What you can rely on:** a judge slot is spent at most once per logical task id even across crashes, at most 2,048 completed records are retained by default, and when storage exists but cannot be trusted, ledger operations fail closed instead of falling back to memory.
+
 ### Why a separate ledger exists
 
 DSH's native subagent lifecycle and Jobs do not provide this plugin's cross-restart one-shot judge budget, side-effect-aware retry fences, and request-replay records. The plugin therefore maintains its own scoped KV domain `dsh_auto_slim_tasks` (schema/version 1, `layout: 'per-record'`, table `tasks`, one record per logical `taskId`).
@@ -551,7 +600,8 @@ Storage keys are filesystem-safe: short ids (at most 200 characters matching `[A
 - A successful or negative normalized outcome is persisted (`done` or `failed`) and reused on later calls for that `taskId`. Both positive and negative verdicts are cached.
 - A `pending` record recovered after process restart returns `judge-pending` and **never** authorizes another external judge call. There is no pending TTL and no automatic restart replay.
 - If persistence fails *after* the external judge ran, the remaining `pending` record still blocks future re-judging.
-- Retention bounds stored history (default at most 2,048 completed terminal records with no pending judgement, oldest cleanup-queue first, with bounded backoff retries). Evicted records no longer provide infinite-history deduplication. Active, unreconciled, and pending-judgement records are never cleanup candidates, and a retention guard prevents cleanup from deleting a task while a caller is using it.
+- **Retention bounds:** stored history (default at most 2,048 completed terminal records with no pending judgement, oldest cleanup-queue first, with bounded backoff retries). Evicted records no longer provide infinite-history deduplication.
+  - Active, unreconciled, and pending-judgement records are never cleanup candidates, and a retention guard prevents cleanup from deleting a task while a caller is using it.
 
 Storage failure policy is deliberately stricter than session overrides: only total absence of `ctx.storageDomain.open` selects explicit in-memory ledger mode (`mode: 'memory'`, `degraded: true`). If a storage service exists but fails to open, contains a corrupt record, cannot prove atomic state (`unknown-state`/`closed`), or needs migration, ledger operations fail closed instead of silently switching to memory and risking another paid judge call. Single-process per-task serialization orders writes for one task without blocking unrelated task chains.
 
@@ -579,6 +629,8 @@ Rollback is an operational restore, not an automatic bidirectional merge: stop D
 
 ## 8. Entry evidence, adaptive feedback, and diagnostics
 
+**In short.** Diagnostics and feedback explain what the plugin did without becoming a second control path. An observer correlates host tool results with real plugin body entry, a helper warns after pre-entry failures or repeated identical invalid calls, and all public diagnostics pass through one sanitizer. None of these mechanisms blocks, retries, replaces, or schedules work, and observer failures are contained.
+
 ### Delegation entry evidence
 
 An observer correlates host `tools/result` and `session/event` records with actual calls to the plugin's `slim_auto_orchestrator` body. It distinguishes native entry, PTC inner binding entry, and PTC outer transport observation, carrying real `sessionId`, `callId`, and `rootCallId` only when evidenced.
@@ -602,6 +654,8 @@ Public diagnostics use the existing `auto-slim/evidence` channel through one san
 Key event families include `config.committed`, `dispatch.requested`, metadata-only `dispatch.phase` (`preflight`, `start-confirmed`, `returned` with real call ids where supplied), `dispatch.gated`, attempt lifecycle/terminal events, judge budget events (`auto.judge.used` / `auto.judge.skipped`, owned by the ledger once a ledger claim path is entered), task-card events (`auto.card.updated` / `auto.card.skipped`), council snapshot pinning, entry evidence, and session persistence issue codes.
 
 ## 9. Council review (`slim_auto_council`)
+
+**In short.** Council is an explicit, high-stakes review by 2–5 independent `councillor-<seat>` children that never see one another's answers, followed by synthesis from either an independent `council` role (default) or the main model. A meeting pins one configuration snapshot and `councilRunId`, admits seats under one deadline, and applies a strict gate before any synthesis. **What you can rely on:** only explicit user requests start a council, partial or unverified seat results never yield a synthesized verdict, and disagreement is reported rather than voted away.
 
 ### Purpose and independence
 
@@ -632,7 +686,8 @@ Once accepted, the caller may continue authorized independent work or yield for 
 - Omitting `seats` or passing `[]` selects all enabled seats in canonical order. At least two seats must be enabled. A non-empty explicit selection must contain 2–5 unique known ids, all enabled, and is executed in canonical `alpha → epsilon` order.
 - Each `councillor-<seat>` child uses the §4 shared read baseline, including verified readers, `skill`, globally trusted read-only MCP subject to host authorization, and parent-only `slim_auto_feedback`. Seats do not get `librarian`'s five research tools, LSP, or `git`.
 - Seat configuration is completely separate from specialist schemes: seats have no `fallbacks` list. Each seat's model and effort policy are fixed from the pinned meeting snapshot for all of its attempts.
-- Because default seats all use `inherit`, a default council gives every seat the parent's current provider/model. **Model diversity is a recommendation, not automatic behavior.** To get distinct viewpoints from different models, configure different providers/models per enabled seat. Selecting multiple seats on one provider/model is allowed but reported with a correlation (`sameModel`) warning.
+- Because default seats all use `inherit`, a default council gives every seat the parent's current provider/model. **Model diversity is a recommendation, not automatic behavior.**
+  - To get distinct viewpoints from different models, configure different providers/models per enabled seat. Selecting multiple seats on one provider/model is allowed but reported with a correlation (`sameModel`) warning.
 
 ### Admission, retries, and strict synthesis gate
 
@@ -649,7 +704,9 @@ Before synthesis or `ready_for_main`, the coordinator applies a strict gate:
 1. Council cancellation or expiry of its own overall deadline returns `status: 'aborted'` rather than synthesizing.
 2. Any seat with `unverified` state, ledger refusal, or `started: true` without verified terminal evidence fails the whole meeting (`COUNCIL_SEAT_UNVERIFIED`).
 3. Any admission timeout, capacity-unavailable failure, non-started seat, or failure to reach verified terminal on every selected seat fails the whole meeting (`COUNCIL_ADMISSION_TIMEOUT`, `COUNCIL_CAPACITY_BLOCKED`, `COUNCIL_LEDGER_REFUSED`, or `COUNCIL_SEATS_NOT_STARTED`). Partial synthesis from a subset of seats is intentionally refused.
-4. A valid seat opinion has `status: 'completed'`, `started: true`, `verifiedTerminal: true`, and non-whitespace text. Seats that actually started and reached verified terminal `failed` or `aborted` states are disclosed with their failure records and do not individually block synthesis if every selected seat was admitted and verified terminal. Zero valid opinions fails (`COUNCIL_NO_VALID_OPINIONS`); exactly one valid opinion is allowed but flagged `singleOpinion: true` and never described as consensus.
+4. A valid seat opinion has `status: 'completed'`, `started: true`, `verifiedTerminal: true`, and non-whitespace text.
+   - Seats that actually started and reached verified terminal `failed` or `aborted` states are disclosed with their failure records and do not individually block synthesis if every selected seat was admitted and verified terminal.
+   - Zero valid opinions fails (`COUNCIL_NO_VALID_OPINIONS`); exactly one valid opinion is allowed but flagged `singleOpinion: true` and never described as consensus.
 
 ### Independent synthesizer mode (default)
 
@@ -657,7 +714,9 @@ When `council.useMain` is `false`, all selected seats must first satisfy the str
 
 - Its input includes the question, caller evidence, seat originals, and prior attempt/failure history. A preflight estimate compares total input size against the model context window; oversized synthesis is refused (`COUNCIL_SYNTHESIS_INPUT_LIMIT`) rather than truncating seat opinions. Complete seat results remain available in structured seat metadata.
 - It receives **one attempt only—no synthesis retry**. Unlike seats, it does not wait in the admission queue: available capacity must exist immediately when it is ready to start, otherwise synthesis fails `COUNCIL_CAPACITY_BLOCKED`.
-- Its prompt restricts `glob`/`grep` and `slim_auto_read` searches to locating sources already cited by a seat or caller and `read`/`slim_auto_read` reads to checking cited text for a specific claim. `slim_auto_read` is only a plugin-owned read-only batching wrapper for reading and grepping those already-cited sources; it adds no new investigation scope. The same citation limit applies to media, documents, skill-assisted checks, and approved read-only MCP; no new investigation is allowed. (Tool *identity* and plugin-owned provenance for `slim_auto_read` are enforced strictly; staying within cited sources is a prompt-level scope rule.)
+- Its prompt restricts `glob`/`grep` and `slim_auto_read` searches to locating sources already cited by a seat or caller and `read`/`slim_auto_read` reads to checking cited text for a specific claim.
+  - `slim_auto_read` is only a plugin-owned read-only batching wrapper for reading and grepping those already-cited sources; it adds no new investigation scope. The same citation limit applies to media, documents, skill-assisted checks, and approved read-only MCP; no new investigation is allowed.
+  - (Tool *identity* and plugin-owned provenance for `slim_auto_read` are enforced strictly; staying within cited sources is a prompt-level scope rule.)
 - Its final assistant message must be the complete, visible report text, not a reasoning-only, tool-call-only, or empty turn. The default report uses `## Council Response`, `## Per-Councillor Details` (by seat name/id, including failures), and `## Council Summary` (`Consensus Level: unanimous | majority | split`; consensus points, disagreements and resolution, unresolved items, next steps). With fewer than two valid seat results it must explicitly state this is not a consensus (single opinion). If `read`/`grep`/`glob`/`slim_auto_read` are unavailable, it still returns the report with affected claims marked unverified.
 - It may use `slim_auto_feedback` only to report to the verified parent, never to the seats. Shell, commands, tests, code execution, edits, LSP, general messaging, and delegation remain prohibited. If a cited source is missing, unreadable, denied, or lacks a needed tool, or if synthesis input is insufficient to verify a claim, that claim must remain marked unverified. Checking a citation is explicitly not evidence that a command or test ran or passed.
 - On success the tool returns `status: 'completed'` and `text`. The model-facing renderer deliberately shows the synthesized text (plus non-seat metadata and the instruction to present only that synthesis) and **does not replay raw seat originals**. Root prompt guidance instructs the main model to present that synthesis as-is and not re-synthesize or supplement it with raw seat material.
@@ -686,6 +745,8 @@ For direct, synchronous coordinator calls, `council.mainEffort` (default `'inher
 - If the user or another external owner changes model selection during resolution or synthesis, that external choice wins and the old baseline is never restored over it. Failure to apply or resolve temporary effort produces a warning/skip and leaves synthesis usable under host selection rather than failing verified seats.
 
 ## 10. Auto Level (adaptive reasoning effort)
+
+**In short.** Auto Level chooses only reasoning effort—never a different provider or model—for the main session and, when they opt in with `dynamic`, for specialists and council roles. Local rules are deterministic and free; model judging adds a bounded, redacted, tool-free call whose verdict is cached under the logical task id's one-shot judge slot. Out of the box the plugin runs Dynamic Auto locally with zero judge or task-card calls, and judge failures fall back locally or to the model default.
 
 ### Purpose and policy layers
 
@@ -820,7 +881,9 @@ The main controller wraps `agent.followup` and `agent.steer` on genuine main ses
 - **Commit sequence:** resolve target effort via shared preflight, validate/commit complete selection through `selectRoute`, then invoke the original host `followup`/`steer` with original arguments. Any timeout, unsupported tier, route mismatch, or failed selection still delivers the original user message unchanged.
 - **Timeouts:** ordinary explicit/default main selection uses valid `auto.timeoutMs` (fallback 5000 ms) as outer bound. Dynamic mode gives the outer controller `normalizeAutoSettings(auto).timeoutMs + 1000 ms` so the dynamic policy's own timeout/failure fallback can settle before the outer guard steps in.
 - **Mid-judgement changes:** non-disable global configuration saves do not cancel a started decision; the captured snapshot finishes that turn and new settings apply next time. Session-menu writes increment a per-session intent version and supersede an unprepared selection, causing the same held message to be re-decided once under the newest intent (including A→B→A choices). A selection already synchronously committed or a message already delivered is never rewritten. Per-session write intents also reject superseded HTTP posts.
-- **Disable/close:** setting effective configuration disabled aborts pending judgement/selection and drains all held accepted messages unchanged in queue order; wrappers stay mounted so re-enabling works and no manual takeover is recorded. Lifetime abort or disposed Agent drops held undelivered work rather than resurrecting it. Plugin close restores host methods, aborts pending automatic commits, and hands every accepted held message to the original host method unchanged. Because held messages are not yet in host inbox, `agent.whenIdle()` is intentionally not wrapped and may resolve while a judgement is still pending.
+- **Disable/close:** setting effective configuration disabled aborts pending judgement/selection and drains all held accepted messages unchanged in queue order; wrappers stay mounted so re-enabling works and no manual takeover is recorded.
+  - **Lifetime abort/disposal:** Lifetime abort or disposed Agent drops held undelivered work rather than resurrecting it. Plugin close restores host methods, aborts pending automatic commits, and hands every accepted held message to the original host method unchanged.
+  - **Idle checks:** Because held messages are not yet in host inbox, `agent.whenIdle()` is intentionally not wrapped and may resolve while a judgement is still pending.
 
 ### Manual takeover
 
@@ -842,6 +905,8 @@ Cross-turn task cards are disabled by default and run only when **all** of the f
 - **Lifecycle:** card text is memory-only per session and never persisted. A transient stream reference pairs start and settlement for accounting; only the session’s `task-card` aggregate survives (§11).
 
 ## 11. Token usage and Auto telemetry
+
+**In short.** Token usage is an on-demand, read-only audit of one session tree's reported usage, built from session event logs and bounded aggregates; it computes no prices and pushes nothing. Figures keep reported, unreported, invalid, unattributed, pending, and pre-tracking history distinct, and only labels, counters, fixed codes, and metadata leave the server. Auto suggestions and auxiliary calls measure different things from execution usage and are reported separately, never added into execution totals.
 
 ### Goals and security boundary
 
@@ -904,7 +969,8 @@ cacheHitRateComplete = all calls report both cache fields AND denominator > 0
 Calls not reporting cache reads are excluded from both sides of the hit-rate fraction. Calls reporting cache reads without writes use only known inputs and are marked partial; missing writes can make that estimate high.
 
 - **Full hit rate:** `cacheHitRateComplete` is true and denominator > 0 → rendered as a normal percentage (including an honest `0%` when all sampled cache reads are explicitly zero).
-- **Partial estimate:** sample coverage is incomplete but denominator > 0 → rendered with `≈` and a striped bar plus sample count (`cacheHitRateReportedCalls / calls`). Unsampled calls are excluded, not zero-filled. Example: call 1 reports uncached input `50`, cache read `50`, cache write `0`; call 2 reports uncached input `900` and omits cache fields. The estimate is `50 / (50 + 50 + 0) = 50%`, sample `1 / 2`, displayed `≈50%`—not the misleading `50 / 1050 ≈ 4.8%` across mismatched denominators.
+- **Partial estimate:** sample coverage is incomplete but denominator > 0 → rendered with `≈` and a striped bar plus sample count (`cacheHitRateReportedCalls / calls`). Unsampled calls are excluded, not zero-filled.
+  - Example: call 1 reports uncached input `50`, cache read `50`, cache write `0`; call 2 reports uncached input `900` and omits cache fields. The estimate is `50 / (50 + 50 + 0) = 50%`, sample `1 / 2`, displayed `≈50%`—not the misleading `50 / 1050 ≈ 4.8%` across mismatched denominators.
 - **Unavailable rate:** no sample or denominator `0` → `—`, never `0%`. Hover titles and accessible labels show cache-read and cache-write coverage counts and sample coverage.
 - **Other coverage indicators:** `cacheReadReportedCalls`, `cacheWriteReportedCalls`, and `reasoningReportedCalls` count reported fields independently. `reasoningComplete` is true only when `calls > 0` and all counted calls reported reasoning. Numeric `reasoningTokens` sums reported values only; unreported reasoning is not estimated. Partial cache/input coverage is marked compactly with `*` and full details in hover/accessible text; reasoning displays not-reported/partial state explicitly.
 
@@ -918,7 +984,9 @@ The report separates additive partitions from non-additive drill-downs:
   - A child is `registered` to a canonical role only when a trusted live role registration names that role **and** its registered parent matches the child's durable parent already in the included tree.
   - Otherwise, a host catalog child name equal to `role` or `role-<suffix>` for a canonical role yields `derived` attribution. Display labels and free-text descriptions never classify type.
   - Unknown registered roles, native/unclaimed subagents, children created when Auto Slim was off, and everything else merge into `other` with `roleSource: 'unknown'`—never into `main` and never into a separate `unknown` bucket.
-  - When a type row aggregates sessions from mixed sources, displayed `roleSource` uses strongest provenance (`registered` > `derived` > `unknown`). A type with zero reported calls is still emitted if it has assistant usage gaps (`unreported` = sum of `assistantWithoutUsage` in that group). Eviction from the bounded role-registration cache can move older historical entries from `registered` to `derived`/`other` rather than retaining unbounded identity records.
+  - When a type row aggregates sessions from mixed sources, displayed `roleSource` uses strongest provenance (`registered` > `derived` > `unknown`).
+    - A type with zero reported calls is still emitted if it has assistant usage gaps (`unreported` = sum of `assistantWithoutUsage` in that group).
+    - Eviction from the bounded role-registration cache can move older historical entries from `registered` to `derived`/`other` rather than retaining unbounded identity records.
 - `council[]` is a **non-additive drill-down**, surfaced by the `Council only` filter in the Agent Type view. It includes only non-root children with matching-parent trusted registration in `councillor-alpha`…`councillor-epsilon` or `council` and with reported calls or assistant gaps. Its rows re-group session usage already counted in `totals` and `byAgentType` and must never be added again. Missing/unreadable registered seats stay in `unavailable`. Seats and the independent synthesizer appear as their own role labels; main-mode synthesis has no independent synthesizer call and stays in `main`.
 
 ### Missingness and range metadata
@@ -947,7 +1015,9 @@ Logical task ids, the `judgeOnce` budget, pending claims and recovery remain exe
 
 - **Scope:** `auxiliaryCalls.byKind` includes the verified tree; `auxiliaryCalls.rootByKind` is the current session alone. Never add the two. Each groups `kind` (`auto-judge` or `task-card`) across models. The main timing metric uses only the current session’s `auto-judge`; the tree table keeps kinds separate. Identical scopes without subagents are shown once. There is no auxiliary `byModel`.
 - **Calls and tokens:** `calls` counts valid usage reports, including explicit zero; `unreported` covers absent or invalid usage; `pending` covers starts without settlement, including migrated pending counts. Their sum is recorded calls. Only reported tokens enter the usual bucket and coverage formulas. Missing or pending usage makes the total partial; invalid usage also raises `USAGE_INVALID`.
-- **Timing:** finite nonnegative durations contribute to `totalDurationMs` and `timedCalls`, independently of token reporting. Validation requires `timedCalls ≤ calls + unreported` because only settled calls can be timed. Displayed coverage uses all recorded calls: `timedCalls / (calls + unreported + pending)`. A `pending` call increases only that denominator; it adds neither duration nor a timing sample. Mean duration is `Σ totalDurationMs ÷ Σ timedCalls`, not an average of means. Two root samples totalling 1,200 ms and one 900 ms child sample yield 600 ms at the root and 700 ms in the tree. A timed zero is `0 ms`; absent or invalid timing is `—`.
+- **Timing:** finite nonnegative durations contribute to `totalDurationMs` and `timedCalls`, independently of token reporting. Validation requires `timedCalls ≤ calls + unreported` because only settled calls can be timed.
+  - Displayed coverage uses all recorded calls: `timedCalls / (calls + unreported + pending)`. A `pending` call increases only that denominator; it adds neither duration nor a timing sample.
+  - Mean duration is `Σ totalDurationMs ÷ Σ timedCalls`, not an average of means. Two root samples totalling 1,200 ms and one 900 ms child sample yield 600 ms at the root and 700 ms in the tree. A timed zero is `0 ms`; absent or invalid timing is `—`.
 - **Gaps:** `history: "untraceable"`, `storage`, `unreconciled`, `incomplete` and `truncated` describe limits. Do not infer history before tracking or treat an unavailable store as a complete total. `unreconciled` counts session keys with unconfirmed writes, not duplicate calls.
 
 **Non-additivity:** neither category enters execution totals, any execution breakdown or the council drill-down. Top-level `judges` is a separate compatibility table for untyped in-process callbacks only. Do not derive usage, prices or savings from suggestion counts.
@@ -957,9 +1027,13 @@ Logical task ids, the `judgeOnce` budget, pending claims and recovery remain exe
 Both `per-record` domains use the `owners` table keyed by `storageKeyOf(sessionId)` (a hash). Writes batch full session snapshots. Each domain targets at most 1,024 sessions; without `storageDomain` the same bounds apply in process memory only. Reads do not renew activity. Capacity eviction selects the oldest eligible activity first, breaking ties by stable key. Eviction, failed writes and unclean shutdown can leave gaps. An abrupt exit can lose unflushed increments.
 
 - `dsh_auto_slim_auto_aggregates` v2 declares `compatibleVersions: [1]` and reads mixed v1/v2 buckets, up to 64 source/level pairs per session. It preserves historical counts with `legacyCounts` but drops v1 `totalMs`, which measured a different interval. A failed compatibility read is not permission to reset the store. The old detail domain `dsh_auto_slim_auto_decisions` is never opened, migrated or cleared.
-- `dsh_auto_slim_aux_aggregates` v2 stores at most two kind buckets per session, including call states, token and coverage counters, timing sums and activity. Migration reads `dsh_auto_slim_aux_usage/calls` v1 **without modifying or pruning it**. It validates keys, ownership, kinds and records, folds retained rows, writes full snapshots and checks the stored set and values before committing the completion marker. Legacy `recordedAt` is not a completion time: `migratedAt` uses a fixed migration baseline for retention, not a fabricated `lastAt` or timing sample. Pending calls are never resent.
+- `dsh_auto_slim_aux_aggregates` v2 stores at most two kind buckets per session, including call states, token and coverage counters, timing sums and activity.
+  - Migration reads `dsh_auto_slim_aux_usage/calls` v1 **without modifying or pruning it**. It validates keys, ownership, kinds and records, folds retained rows, writes full snapshots and checks the stored set and values before committing the completion marker.
+  - Legacy `recordedAt` is not a completion time: `migratedAt` uses a fixed migration baseline for retention, not a fabricated `lastAt` or timing sample. Pending calls are never resent.
 - Before completion, live settlements are staged in memory. An interrupted migration can rebuild from the unchanged source with the same baseline; a completed migration never reimports old calls. Validation failure leaves coverage uncertain, not a clean empty history. There is no automatic cleanup of either legacy domain. Any later cleanup requires verification, backup and separate authorization.
-- **Time-based expiry is off by default** without explicit approval. The optional 90-day policy targets inactive groups, not a rolling total. `immediateDeletionSupported: false` means no reliable permanent-deletion signal is wired. `session/disposed`, `api-session/removed`, archiving, a failed lookup and disconnects are not evidence of deletion. The internal `clearConfirmed` path targets only the confirmed session key, invalidates older work and requires successful cleanup before reporting confirmation; it is not a host deletion API.
+- **Time-based expiry is off by default** without explicit approval. The optional 90-day policy targets inactive groups, not a rolling total.
+  - `immediateDeletionSupported: false` means no reliable permanent-deletion signal is wired. `session/disposed`, `api-session/removed`, archiving, a failed lookup and disconnects are not evidence of deletion.
+  - The internal `clearConfirmed` path targets only the confirmed session key, invalidates older work and requires successful cleanup before reporting confirmation; it is not a host deletion API.
 
 ### Report version and Web refresh behavior
 
@@ -974,6 +1048,8 @@ The **Tokens** **conversation tab** (not a settings section) loads on initial mo
 The UI exposes three grouping tabs—by model, by Agent type, and by reasoning effort—with expandable per-effort rows for model and Agent type groups, largest row open by default (and matching effort rows opened during search), local search over labels and effort names (changing display only, never totals), and the non-additive `Council only` toggle under Agent type. Old reports lacking `byAgentType` fall back to `byAgent` with an explicit legacy agent-instance note.
 
 ## 12. Delegation progress and Web surfaces
+
+**In short.** This chapter covers the read-only Web and API surfaces that observe and configure sessions: the in-memory progress projection, the session settings endpoint, the model-menu control, settings-page ergonomics, and the model availability check. Progress and receipts are observational—they never schedule, cancel, settle, or authorize work. Session settings write only per-session fields, while the settings page edits global configuration through a shared draft.
 
 ### Progress tracker
 
@@ -1020,6 +1096,8 @@ Model checks require a catalogued route, an exact prepared route and effort wher
 Fixed model references can optionally set a temperature from 0 to 2. Verified active subagent requests apply it as a sampling control before the host prepares the call, without changing model or reasoning selection. The fixed Auto judge and task card use it when preparing their independent calls. The settings test uses the same override. The settings page shows read-only host-managed proxy routing, not forced direct access. Member attribution and temperature do not select a network route. Per-member proxy selection is not enabled: a successful model check does not prove concurrent same-model isolation or failure without direct fallback. The plugin does not change system proxy settings.
 
 ## 13. Reliability, security posture, and known limits
+
+**In short.** The plugin's reliability posture is explicit about which side of a failure to err on: refuse when uncertainty could duplicate paid work, corrupt state, or widen permissions; preserve the user's message when automatic optimization fails. This chapter tabulates those boundaries, states the security and privacy principles, and lists known limits and intentional trade-offs. Host authority and explicit user intent remain final throughout.
 
 ### Fail-closed versus fail-open boundaries
 
@@ -1070,6 +1148,8 @@ The architecture uses fail-closed behavior where uncertainty could duplicate pai
 **Explicitly pending (P2), not current features.** Cross-instance HMR ownership handoff and reliably distinguishing a terminal whole-review outcome from a closing reply are P2 backlog items only. The implementation does not transfer old task ownership or locks to a new instance, does not treat reattachment as proof of an old child's state, and does not claim to classify a whole-review terminal result versus a closing reply. Any description of those capabilities is a future direction, and verification should continue to use exact task/child ids and verified terminal records.
 
 ## 14. Build, packaging, deployment, verification, and rollback
+
+**In short.** This chapter describes what ships in the package, how the browser bundle is built and checked, how to install or upgrade into a profile, and how to verify that a deployment is actually running this build. Verification layers differ in what they prove, and editing the checkout or passing tests does not update a live Web profile. Upgrade and rollback steps—including the one-way ledger migration—require backups and a stopped or isolated environment.
 
 ### Client artifact and package contents
 
@@ -1143,5 +1223,7 @@ Rollback procedure:
 4. Restart the target instance, refresh the browser, and verify role models/efforts, delegation registration, council configuration, session switches, and Token reporting before declaring rollback complete.
 
 ## 15. Licensing and attribution summary
+
+**In short.** The project is MIT-licensed and is an independent derivative of the named upstream projects. This summary states the attribution obligations and the distribution boundary; `LICENSE` and `NOTICE` carry the binding terms.
 
 This project is MIT-licensed. It is an independent derivative of `dsh-opencode-slim` `1.1.5` (itself derived from `oh-my-opencode-slim` and `oh-my-opencode`) and is neither published nor endorsed by those upstream authors. Condensed role prompts and adapted configuration/delegation concepts retain MIT notices. `LICENSE` and `NOTICE` must accompany distributions, and the verbatim/reference upstream server modules must remain excluded from the runtime bundle.
