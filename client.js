@@ -401,6 +401,7 @@ window.__ModuleLoader__.load({
       external: ['外部执行', 'External'], 'missing-log': ['缺少日志', 'Missing logs'], unavailableLogs: ['未纳入日志', 'Unavailable logs'],
       councilOnly: ['仅议会', 'Council only'], councilNote: ['仅列已确认的席位与独立合成器，用量已计入对应代理，不重复计入总量。由主模型合成时计入主会话。', 'Confirmed seats and the independent synthesizer only. Their usage is already counted under the corresponding agents, not added again. Main-model synthesis stays in the main session.'],
       councilDetails: ['议会明细', 'Council details'],
+      silenceReminder: ['有子任务的静默提醒待你查看', 'A child-task silence reminder is waiting for your review'],
     }
     const dictionary = i => Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, v[i]]))
 
@@ -682,6 +683,8 @@ window.__ModuleLoader__.load({
 @media(prefers-reduced-motion:no-preference){.das.usage .usage-refresh[aria-busy=true]::before{animation:das-usage-spin .9s linear infinite}.das.usage .rate-fill{transition:width .18s ease}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:transform .15s ease}@keyframes das-usage-spin{to{transform:rotate(360deg)}}}
 @media(prefers-reduced-motion:reduce){.das.usage .usage-refresh::before{animation:none;transition:none}.das.usage .rate-fill{transition:none}.das.usage .row-chevron,.das.usage .dim-more>summary::before{transition:none}}
 @media(forced-colors:active){.das.usage .rate-track{outline:1px solid CanvasText;box-shadow:none}.das.usage .rate-fill{background:Highlight;forced-color-adjust:none}.das.usage .rate-meter[data-state=partial] .rate-fill{background:repeating-linear-gradient(135deg,Highlight 0 3px,Canvas 3px 7px)}}
+.das-silence{display:inline-flex;align-items:center;box-sizing:border-box;gap:6px;min-width:0;max-width:100%;margin:0;padding:1px 8px;color:var(--dsw-alias-label-secondary);font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));overflow-wrap:anywhere;text-align:center}
+.das-silence::before{content:'';flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
 `
       document.head.appendChild(style)
     }
@@ -2882,6 +2885,22 @@ window.__ModuleLoader__.load({
           t(cleared === 'session_deleted' ? 'usageDeleted' : 'usageCleared')),
         data && h(StableReport, { data, t, locale: t('localeTag') }))
     }
+
+    function hasSilenceReminder(inbox) {
+      const silence = message => {
+        const source = message?.source
+        return source?.kind === 'agent-message' && source.form === 'relay' && source.reportKind === 'silence'
+      }
+      return ['next-step', 'next-turn'].some(queue => Array.isArray(inbox?.[queue]) && inbox[queue].some(silence))
+    }
+    function SilenceStatus({ useProjection, t }) {
+      return hasSilenceReminder(useProjection('inbox'))
+        ? h('p', { className: 'das-silence', role: 'status', 'data-auto-slim-silence': '' }, t('silenceReminder'))
+        : null
+    }
+    function SilenceDock({ useProjection, t }) {
+      return typeof useProjection === 'function' ? h(SilenceStatus, { useProjection, t }) : null
+    }
     return {
       inject: ['slots', 'locale', 'remote', 'configForms', 'modelDirectories'],
       apply(ctx) {
@@ -2902,6 +2921,9 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
         }, UsageView))
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock', id: ns, order: 2, locale: ns,
+        }, SilenceDock))
       },
     }
   },

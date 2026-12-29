@@ -40,7 +40,7 @@ const slimAutoReadDefaults = {
 const configWithSlimRead = (overrides = {}) => ({ ...defaultConfig(), ...slimAutoReadDefaults, ...overrides })
 
 function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.models', ...globals } = {}) {
-  let slot, section, menu, pane, usage, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, pane, usage, dock, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
   const slotInjections = [], slotRegistrations = []
@@ -122,6 +122,13 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
       return usage.component({ ...injected, sessionId, t: key => dictionaries[language][key],
         usePage: selector => selector(injected.hooks.page.getSnapshot()) })
     },
+    reminder(inbox, language = 'en', projection = true) {
+      nodes = []
+      cursor = 200
+      const props = { t: key => dictionaries[language][key] }
+      if (projection) props.useProjection = key => { assert.equal(key, 'inbox'); return inbox }
+      return dock.component(props)
+    },
     directories: new Map(),
     menu(sessionId, detail = false, locked = false, language = 'en') {
       nodes = []
@@ -192,6 +199,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
         else if (options.name === 'conversation.view') usage = { options, component }
         else if (options.name === 'conversation.input.model.pane') pane = { options, component }
         else if (options.name === 'conversation.input.model.options') menu = { options, component }
+        else if (options.name === 'conversation.composer.dock') dock = { options, component }
         return () => {}
       },
     },
@@ -214,6 +222,9 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   assert.equal(pane.options.key, 'auto-slim-effort')
   assert.equal(usage.options.name, 'conversation.view')
   assert.equal(usage.options.label(), 'Token 用量')
+  assert.equal(dock.options.name, 'conversation.composer.dock')
+  assert.equal(dock.options.id, 'auto-slim')
+  assert.equal(dock.options.locale, 'auto-slim')
   const face = slot.inject()
   t.after(() => {
     for (const hook of hooks) hook?.cleanup?.()
@@ -2462,17 +2473,46 @@ test('menu shows application failures and pending verification until a new level
 
 const textOf = node => typeof node === 'object' ? node?.children?.map(textOf).join('') ?? '' : String(node)
 
-test('Auto Slim registers its existing client slots without a composer dock', t => {
+test('Auto Slim registers its client slots including the composer reminder dock', t => {
   const host = fixture(t)
   const expected = [
     ['settings.section', 'auto-slim'],
     ['conversation.input.model.options', 'auto-slim'],
     ['conversation.input.model.pane', 'auto-slim-effort'],
     ['conversation.view', 'auto-slim-usage'],
+    ['conversation.composer.dock', 'auto-slim'],
   ]
   assert.deepEqual(host.slotInjections, expected.map(([name]) => name))
   assert.deepEqual(host.slotRegistrations, expected)
   assert.equal(host.requests.length, 0, 'applying the plugin does not fetch progress')
+})
+
+const silenceSource = { kind: 'agent-message', form: 'relay', senderSessionId: 'PRIVATE_CHILD_ID', reportKind: 'silence' }
+const pendingMessage = source => ({ id: 'PRIVATE_MESSAGE_ID', role: 'user', content: [{ type: 'text', text: 'PRIVATE_REPORT_BODY' }], source })
+
+test('composer reminder shows only pending child silence reports and disappears once consumed', t => {
+  const host = fixture(t)
+  assert.equal(host.reminder(undefined), null)
+  assert.equal(host.reminder({ 'next-step': [], 'next-turn': [] }), null)
+  assert.equal(host.reminder({ 'next-step': 'invalid', 'next-turn': [null] }), null)
+  assert.equal(host.reminder({ 'next-step': [pendingMessage({ kind: 'user' })] }), null)
+  assert.equal(host.reminder({ 'next-turn': [pendingMessage({ ...silenceSource, reportKind: 'result' })] }), null)
+  assert.equal(host.reminder({ 'next-step': [pendingMessage({ ...silenceSource, form: 'result' })] }), null)
+  assert.equal(host.reminder({ 'next-step': [pendingMessage({ ...silenceSource, kind: 'system' })] }), null)
+  assert.equal(host.reminder({ 'next-step': [pendingMessage({ kind: 'agent-message', form: 'relay' })] }), null)
+  const zh = host.reminder({ 'next-step': [pendingMessage(silenceSource)] }, 'zh')
+  assert.equal(zh.tag, 'p')
+  assert.equal(zh.role, 'status')
+  assert.equal(zh.className, 'das-silence')
+  assert.equal(textOf(zh), '有子任务的静默提醒待你查看')
+  assert.doesNotMatch(JSON.stringify(zh), /PRIVATE|pending/)
+  const en = host.reminder({ 'next-turn': [pendingMessage(silenceSource)] }, 'en')
+  assert.equal(textOf(en), 'A child-task silence reminder is waiting for your review')
+  assert.equal(host.reminder({ 'next-step': [pendingMessage(silenceSource)] }, 'en', false), null)
+  const active = { 'next-step': [pendingMessage(silenceSource)] }
+  assert.equal(host.reminder(active).role, 'status')
+  assert.deepEqual(active, { 'next-step': [pendingMessage(silenceSource)] }, 'rendering does not consume the inbox')
+  assert.equal(host.reminder({ 'next-step': [], 'next-turn': [] }), null, 'consumed reminders disappear')
 })
 
 function usageReport(label = 'Model A') {

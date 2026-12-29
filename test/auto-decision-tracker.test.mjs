@@ -283,6 +283,208 @@ test("early hydration observations merge into persisted aggregates and determine
   assert.equal(await second.tracker.dispose(), true)
 })
 
+test("a transient initial open backs off and persists surviving live decisions once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const backend = persistentDomain()
+  const { records } = backend.state
+  const root = storageKeyOf("root"), cleared = storageKeyOf("cleared"), live = storageKeyOf("live")
+  const history = { schema: 2, buckets: [{ source: "local", level: "low", count: 1, lastAt: 100 }] }
+  records.set(root, history)
+  records.set(cleared, history)
+  backend.state.global = { schema: 2, dirty: false, overflow: false }
+  let now = 1000, opens = 0
+  const storageDomain = { async open(spec) {
+    if (++opens === 1) throw Object.assign(new Error("backend unavailable"), { code: "backend-not-found" })
+    return backend.open(spec)
+  } }
+  const { tracker } = hostFixture(t, [], { storageDomain, now: () => now })
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  tracker.noteDecision(withStats(info("root"), sample("local", "low", 1, 200)))
+  tracker.noteDecision(withStats(info("live"), sample("model", "high", 1, 300)))
+  assert.equal(await tracker.clear("cleared"), false)
+  tracker.noteDecision(withStats(info("cleared"), sample("local", "low", 1, 400)))
+  now += 249
+  const before = await tracker.readReport("root")
+  assert.equal(before.storage, "unavailable")
+  assert.deepEqual(before.decisionSummary, [{ source: "local", level: "low", count: 1, lastAt: 200 }])
+  assert.equal(opens, 1)
+
+  now++
+  t.mock.timers.tick(250)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(opens, 1)
+  const [recovered, concurrent] = await Promise.all([tracker.readReport("root"), tracker.readReport("root")])
+  assert.deepEqual([recovered.storage, recovered.incomplete], ["persistent", true])
+  assert.deepEqual(concurrent, recovered)
+  assert.equal(opens, 3, "one failed open plus one v1/v2 initialization")
+  const rootBuckets = [{ source: "local", level: "low", count: 2, lastAt: 200 }]
+  const liveBuckets = [{ source: "model", level: "high", count: 1, lastAt: 300 }]
+  assert.deepEqual(recovered.decisionSummary, rootBuckets)
+  assert.deepEqual(tracker.report("live").decisionSummary, liveBuckets)
+  assert.deepEqual(tracker.report("cleared").decisionSummary, [])
+  assert.equal(tracker.report("cleared").truncated, true)
+
+  t.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(records.get(root), { schema: 2, buckets: rootBuckets })
+  assert.deepEqual(records.get(live), { schema: 2, buckets: liveBuckets })
+  assert.equal(records.has(cleared), false)
+  assert.equal(backend.state.global.overflow, true)
+})
+
+test("request-driven retries cap the delay and recover after the old domain closes", async t => {
+  const backend = persistentDomain()
+  let now = 1000, opens = 0, held = true
+  const storageDomain = { open(spec) {
+    opens++
+    if (held) throw Object.assign(new Error("busy"), { code: "already-open" })
+    return backend.open(spec)
+  } }
+  const { tracker } = hostFixture(t, [], { storageDomain, now: () => now })
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  const delays = [250, 500, 1000, 2000, 4000, 8000, 16_000, 30_000]
+  for (const [index, delay] of delays.entries()) {
+    now += delay - 1
+    assert.equal((await tracker.readReport("root")).storage, "unavailable")
+    assert.equal(opens, index + 1)
+    now++
+    assert.equal((await tracker.readReport("root")).storage, "unavailable")
+    assert.equal(opens, index + 2)
+  }
+  held = false
+  now += 29_999
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  assert.equal(opens, delays.length + 1)
+  now++
+  tracker.noteDecision(withStats(info("root"), sample("local", "low", 1, now)))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(opens, delays.length + 3)
+  assert.equal((await tracker.readReport("root")).storage, "persistent")
+})
+
+test("disposal stops pending initialization retries", async t => {
+  let now = 1000, opens = 0
+  const storageDomain = { open() { opens++; throw Object.assign(new Error("busy"), { code: "already-open" }) } }
+  const { tracker } = hostFixture(t, [], { storageDomain, now: () => now })
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  assert.equal(await tracker.dispose(), false)
+  now += 30_000
+  tracker.noteDecision(withStats(info("root"), sample("local", "low", 1, now)))
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  assert.equal(opens, 1)
+})
+
+test("terminal and unclassified initial open failures are never retried", async t => {
+  for (const code of ["closed", "unknown-state", "version-mismatch", "invalid-record", "malformed-medium", undefined]) {
+    let now = 1000, opens = 0
+    const storageDomain = { open() { opens++; throw Object.assign(new Error("busy"), { code }) } }
+    const { tracker } = hostFixture(t, [], { storageDomain, now: () => now })
+    assert.equal((await tracker.readReport("root")).storage, "unavailable")
+    now += 10_000
+    assert.equal((await tracker.readReport("root")).storage, "unavailable")
+    assert.equal(opens, 1, code ?? "uncoded error")
+  }
+})
+
+test("a retryable open code from a handle is not retried", async t => {
+  const backend = persistentDomain()
+  let now = 1000
+  const storageDomain = { async open(spec) {
+    const handle = await backend.open(spec)
+    return { ...handle, table() { throw Object.assign(new Error("busy"), { code: "already-open" }) } }
+  } }
+  const { tracker } = hostFixture(t, [], { storageDomain, now: () => now })
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  now += 10_000
+  assert.equal((await tracker.readReport("root")).storage, "unavailable")
+  assert.equal(backend.state.specs.length, 1)
+  assert.equal(backend.state.closes, 1)
+})
+
+for (const [blocked, before, after] of [
+  ["open 1", ["open 1"], ["close 1"]],
+  ["close 1", ["open 1", "table 1", "marker 1", "close 1"], []],
+  ["open 2", ["open 1", "table 1", "marker 1", "close 1", "open 2"], ["close 2"]],
+]) {
+  test(`an initialization timeout at ${blocked} only closes late handles`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const backend = persistentDomain()
+    backend.state.global = { schema: 2, dirty: false, overflow: false }
+    const gate = Promise.withResolvers()
+    const calls = []
+    const storageDomain = { async open(spec) {
+      const { version } = spec
+      calls.push(`open ${version}`)
+      if (blocked === `open ${version}`) await gate.promise
+      const handle = await backend.open(spec)
+      return {
+        table(name) { calls.push(`table ${version}`); return handle.table(name) },
+        get global() { calls.push(`marker ${version}`); return handle.global },
+        async close() {
+          calls.push(`close ${version}`)
+          if (blocked === `close ${version}`) await gate.promise
+          await handle.close()
+        },
+      }
+    } }
+    let now = 1000
+    const limits = { openTimeoutMs: 50 }
+    const { tracker } = hostFixture(t, [], { storageDomain, limits, now: () => now })
+    tracker.noteDecision(withStats(info("root"), sample("local", "low", 1, 200)))
+    const opening = tracker.readReport("root")
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(limits.openTimeoutMs)
+    const report = await opening
+    assert.deepEqual([report.storage, report.history, report.incomplete], ["unavailable", "live-only", true])
+    assert.deepEqual(report.decisionSummary, [{ source: "local", level: "low", count: 1, lastAt: 200 }])
+    now += 30_000
+    const expired = tracker.readReport("root")
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(limits.openTimeoutMs)
+    assert.deepEqual(await expired, report)
+    assert.equal(await tracker.dispose(), false)
+    const beforeRelease = [...calls]
+    gate.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual({ beforeRelease, calls }, { beforeRelease: before, calls: [...before, ...after] })
+    assert.deepEqual(backend.state.ops, [])
+  })
+}
+
+test("disposal drains live decisions after initialization finishes in time", async t => {
+  const backend = persistentDomain()
+  const gate = Promise.withResolvers()
+  const storageDomain = { async open(spec) {
+    if (spec.version === 1) await gate.promise
+    return backend.open(spec)
+  } }
+  const { tracker } = hostFixture(t, [], { storageDomain })
+  tracker.noteDecision(withStats(info("root"), sample("local", "low", 1, 200)))
+  const disposing = tracker.dispose()
+  gate.resolve()
+  assert.equal(await disposing, true)
+  assert.deepEqual(backend.state.records.get(storageKeyOf("root"))?.buckets, [
+    { source: "local", level: "low", count: 1, lastAt: 200 },
+  ])
+})
+
+test("a failed initial marker after hydration cannot reopen and merge history again", async t => {
+  const backend = persistentDomain()
+  const buckets = [{ source: "local", level: "low", count: 1, lastAt: 100 }]
+  backend.state.records.set(storageKeyOf("root"), { schema: 2, buckets })
+  backend.state.global = { schema: 2, dirty: false, overflow: false }
+  backend.state.faults.marker = () => { throw new Error("EIO") }
+  let now = 1000
+  const { tracker } = hostFixture(t, [], { storageDomain: backend, now: () => now, limits: { writeAttempts: 1 } })
+  const failed = await tracker.readReport("root")
+  assert.equal(failed.storage, "unavailable")
+  assert.deepEqual(failed.decisionSummary, buckets)
+  backend.state.faults.marker = undefined
+  now += 10_000
+  assert.deepEqual(await tracker.readReport("root"), failed)
+  assert.equal(backend.state.specs.length, 2)
+})
+
 test("reopening with a smaller aggregate cap trims the oldest persisted slots after confirming overflow", async t => {
   const backend = persistentDomain()
   const wide = { aggregates: 3, flushDelayMs: 0, retryBackoffMs: 0, writeTimeoutMs: 100, disposeTimeoutMs: 1000 }
@@ -593,7 +795,7 @@ test("the default 1024-slot aggregate capacity flushes and reloads", async t => 
   assert.equal(first.incomplete, false)
 })
 
-test("mixed generations preserve legacy counts after updates and refuse incompatible domains without reset", async t => {
+test("mixed generations preserve legacy counts after updates", async t => {
   const backend = persistentDomain()
   const key = storageKeyOf("root")
   backend.state.records.set(key, { schema: 1, buckets: [{ source: "local", level: "low", count: 2, totalMs: 99, lastAt: 500 }] })
@@ -606,8 +808,4 @@ test("mixed generations preserve legacy counts after updates and refuse incompat
   tracker.noteDecision({ sessionId: "root", decisionStats: { source: "local", level: "low", at: 200 } })
   await tracker.dispose()
   assert.deepEqual(backend.state.records.get(key), { schema: 2, legacyCounts: true, buckets: [{ source: "local", level: "low", count: 3, lastAt: 500 }] })
-  let opens = 0
-  const failed = hostFixture(t, [], { storageDomain: { open() { opens++; throw Object.assign(new Error(), { code: "version-mismatch" }) } } })
-  assert.equal((await failed.tracker.readReport("root")).storage, "unavailable")
-  assert.equal(opens, 1)
 })

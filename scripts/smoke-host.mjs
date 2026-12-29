@@ -405,10 +405,6 @@ async function runChild(hostRoot) {
     }
     const evidenceProbe = await probeEvidence(booted.ctx, scopeTarget)
     const configProbe = await probeConfig(booted.ctx, hostRequire)
-    const { probeSpawn } = await import('./probe-spawn.mjs')
-    const spawnProbe = await probeSpawn(booted.ctx, hostRequire)
-    const { probeAuto } = await import('./probe-auto.mjs')
-    const autoProbe = await probeAuto(booted.ctx, hostRequire)
     const { probeCouncil } = await import('./probe-council.mjs')
     const councilProbe = await probeCouncil(booted.ctx, hostRequire)
     const { probePtc } = await import('./probe-ptc.mjs')
@@ -421,6 +417,12 @@ async function runChild(hostRoot) {
     const fileConflictProbe = await probeFileConflict(booted.ctx, hostRequire)
     const { probeRoute } = await import('./probe-route.mjs')
     const routeProbe = loaded.pass ? await probeRoute(booted.ctx, hostRequire) : null
+    // Run after the write probes: reattach can quarantine managed writers.
+    const { probeSpawn } = await import('./probe-spawn.mjs')
+    const spawnProbe = await probeSpawn(booted.ctx, hostRequire)
+    // Keep Auto's persistent-storage check in the verified post-reattach phase.
+    const { probeAuto } = await import('./probe-auto.mjs')
+    const autoProbe = await probeAuto(booted.ctx, hostRequire)
     const { probeLedger } = await import('./probe-ledger.mjs')
     const ledgerProbe = await probeLedger(booted.ctx, hostRequire)
     result = {

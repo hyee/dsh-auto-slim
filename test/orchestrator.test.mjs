@@ -29,7 +29,8 @@ import {
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
+import { createProgressTracker } from '../lib/progress.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
@@ -133,6 +134,9 @@ function createHarness(options = {}) {
       lookupCalls.push(id)
       return lookupFn(id)
     },
+    activeTaskIdOf: options.activeTaskIdOf ?? (id => lookupFn(id)?.taskId),
+    identityOf: options.identityOf,
+    detachedWriteOf: options.detachedWriteOf,
     guard: registryGuard,
     ...(typeof options.inspectWorkspaceOccupancy === 'function'
       ? {
@@ -205,6 +209,7 @@ function createHarness(options = {}) {
 
   const dispatcher = {
     readBackgroundResult: options.readBackgroundResult,
+    acknowledgeSteer: options.acknowledgeSteer,
     async execute(parent, args, signal, call) {
       dispatcherCalls.push({ parent, args, signal, call })
       return typeof dispatcherResult === 'function'
@@ -653,12 +658,13 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   ])
   assert.equal(h.globalActiveGuards().length, 1)
   assert.equal(typeof h.globalActiveGuards()[0].fn, 'function')
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/inbox/claimed', 'loader/volatile-update', 'session/event', 'tools/change', 'tools/result'])
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/inbox/claimed', 'agent/inbox/discarded', 'loader/volatile-update', 'session/event', 'tools/change', 'tools/result'])
+  assert.equal(h.listeners.get('agent/inbox/claimed').size, 2)
 
   const definition = h.defineToolCalls[0]
   assert.equal(definition.name, 'slim_auto_orchestrator')
   assert.deepEqual(Object.keys(definition.parameters).sort(), [
-    'childId', 'description', 'inheritContext', 'intent', 'offset', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'taskId', 'waitMode',
+    'childId', 'dependsOn', 'description', 'expectedAttemptId', 'inheritContext', 'intent', 'messageId', 'offset', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'taskId', 'waitMode',
   ])
   assert.equal(definition.parameters.taskId.type, 'string')
   assert.equal(definition.parameters.taskId.required, undefined)
@@ -682,7 +688,9 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.description, /Do not send the same request again when capacity is known full or start\/completion evidence is unknown/)
   assert.equal(definition.parameters.intent.type, 'string')
   assert.deepEqual(definition.parameters.intent.enum, [...ORCHESTRATOR_INTENTS])
-  assert.deepEqual(ORCHESTRATOR_INTENTS, ['spawn', 'append', 'continue', 'cancel', 'result'])
+  assert.deepEqual(ORCHESTRATOR_INTENTS, ['spawn', 'append', 'continue', 'cancel', 'result', 'ack'])
+  assert.equal(definition.parameters.messageId.type, 'string')
+  assert.equal(definition.parameters.messageId.required, undefined)
   assert.equal(definition.parameters.intent.required, undefined)
   assert.match(definition.parameters.intent.description, /spawn.*append.*continue/i)
   assert.match(definition.parameters.intent.description, /CHILD_RUN_STATE_CHANGED/)
@@ -3166,23 +3174,23 @@ test('read-only roles recheck MCP trust and scoped parent-only feedback on Nativ
       assert.equal(check(name, report), undefined, id)
       assert.equal(typeof check(name, { name }), 'string', id)
       assert.equal(typeof check(name, null), 'string', id)
-      await assert.rejects(report.execute(args, { agent, definition: { name } }), /no longer verified/)
-      await assert.rejects(report.execute(args, { agent: parent }), /bound to one delegated child/)
+      assert.equal((await report.execute(args, { agent, definition: { name } })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
+      assert.equal((await report.execute(args, { agent: parent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
       const registered = state.toolRegistrations.find(entry => entry.tool === report)
       registered.active = false
       assert.equal(typeof check(name, report), 'string', id)
-      await assert.rejects(report.execute(args, { agent }), /no longer verified/)
+      assert.equal((await report.execute(args, { agent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
       registered.active = true
       const receipt = await report.execute(args, { agent, definition: report })
       assert.equal(receipt.status, 'accepted', id)
       assert.deepEqual(inbox.pop(), { kind: 'agent-message', form: 'relay', senderSessionId: id, senderRole: role, reportKind: args.kind })
       claims.delete(id)
-      await assert.rejects(report.execute(args, { agent }), /not a verified plugin-owned delegated child/)
+      assert.equal((await report.execute(args, { agent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
       claims.set(id, childRecord('root-1', role))
       for (const effect of state.effects.filter(entry => entry.active)) effect.cleanup()
       assert.equal(get(name), undefined, id)
       assert.equal(typeof check(name, report), 'string', id)
-      await assert.rejects(report.execute(args, { agent }), /no longer verified/)
+      assert.equal((await report.execute(args, { agent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
       assert.equal(inbox.length, 0, id)
     }
     const id = `collision-${ptc}`
@@ -4152,10 +4160,10 @@ test('child communication contexts and pending listeners dispose on scope teardo
   const probeFail = h2.addAgent({ id: 'child-probe-fail', parentId: 'root-1' })
   h2.emit('agent/created', { agent: probeFail.agent })
   assert.equal(h2.activeContexts(probeFail).length, 0)
-  assert.equal(h2.listenerCount(), 8)
+  assert.equal(h2.listenerCount(), 10)
   h2.emit('subagent/start', { id: 'child-probe-fail', parentSessionId: 'root-1', runId: 'run-probe-fail' })
   assert.equal(h2.activeContexts(probeFail).length, 0)
-  assert.equal(h2.listenerCount(), 7)
+  assert.equal(h2.listenerCount(), 9)
   assert.equal(
     h2.warnings.some(message => message.includes('verified ordinary child role "explorer" communication guidance was not mounted after subagent/start (identity-unavailable); existing policy continues')),
     true,
@@ -4813,7 +4821,7 @@ test('dispose removes listeners, root registrations, masks, and the global guard
   const restriction = root.state.restrictions.find(entry => entry.active)
   const section = root.state.sections.find(entry => entry.active)
   const guard = h.globalActiveGuards()[0]
-  assert.equal(h.listenerCount(), 7)
+  assert.equal(h.listenerCount(), 9)
 
   h.dispose()
   assert.equal(h.listenerCount(), 0)
@@ -6764,18 +6772,14 @@ test('slim_auto_feedback is scoped to eligible specialists on native and PTC sur
   const definition = h.activeTools(nativeExplorer)
     .find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
   assert.deepEqual(Object.keys(definition.parameters).sort(), ['kind', 'message'])
-  assert.deepEqual(definition.parameters.kind.enum, [...REPORT_TO_PARENT_KINDS])
+  assert.deepEqual(definition.parameters.kind.enum, [...REPORT_TO_PARENT_KINDS, 'ack'])
   assert.equal(definition.parameters.kind.required, true)
   assert.equal(definition.parameters.message.required, true)
   assert.equal(Object.hasOwn(definition.parameters, 'target'), false)
-  assert.match(definition.description, /selectively/i)
-  assert.match(definition.description, /no target argument/i)
-  assert.match(definition.description, /acceptance only/i)
-  assert.match(definition.description, /`blocker` and `decision_needed` reports are urgent and may wake the parent/)
-  assert.match(definition.description, /`evidence` reports are quiet \(no wake\)/)
-  assert.match(definition.description, /parent\.send\(message, target, false\)/)
-  assert.match(definition.description, /Routine progress and delivery receipts are routed to session progress/)
-  assert.match(definition.parameters.kind.description, /quiet, no wake/)
+  assert.match(definition.description, /only to this child’s verified parent/)
+  assert.match(definition.description, /may wake the parent; evidence is quiet and never falls back/)
+  assert.match(definition.description, /not proof of delivery or acknowledgment; do not resend/)
+  assert.match(definition.parameters.kind.description, /no wake/)
 
   for (const [id, role] of [
     ['child-invalid-seat', 'councillor-unknown'],
@@ -6799,6 +6803,77 @@ test('slim_auto_feedback is scoped to eligible specialists on native and PTC sur
   const unclaimed = h.addAgent({ id: 'unclaimed-child', parentId: 'root-1', hostTools })
   h.emit('agent/created', { agent: unclaimed.agent })
   assert.equal(unclaimed.state.toolRegistrations.length, 0)
+})
+
+test('Native and PTC: scoped child steer ack needs the exact current delivered receipt and never sends', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      const childId = 'steer-recipient'
+      const claim = childRecord('root-1', 'fixer')
+      const calls = []
+      let state
+      let otherChild
+      const h = createHarness({
+        lookup: id => id === childId || id === 'ack-sibling' ? claim
+          : id === 'ack-council' ? childRecord('root-1', 'councillor-alpha') : undefined,
+        acknowledgeSteer(agent, id) {
+          calls.push([agent, id])
+          return agent !== otherChild && id === 'delivered-exact-id' && state === 'delivered'
+        },
+      })
+      t.after(h.dispose)
+      const root = createRoot(h, 'root-1', { ptc })
+      const child = h.addAgent({ id: childId, parentId: 'root-1', ptc })
+      const other = h.addAgent({ id: 'ack-sibling', parentId: 'root-1', ptc })
+      const council = h.addAgent({ id: 'ack-council', parentId: 'root-1', ptc })
+      h.ctx.agents = { get: id => [root, child, other, council].find(({ agent }) => agent.id === id)?.agent }
+      otherChild = other.agent
+      for (const handle of [child, other, council]) {
+        h.emit('agent/created', { agent: handle.agent })
+      }
+      const steers = []
+      for (const name of ['steer', 'send', 'followup']) root.agent[name] = (...args) => { steers.push(args) }
+      const scoped = handle => h.activeTools(handle).find(({ tool }) => tool.name === REPORT_TO_PARENT_TOOL_NAME)?.tool
+      const report = scoped(child)
+      const toolStep = { agent: child.agent, declarations: child.agent.ctx.tools.getAll(child.agent) }
+      const binding = ptc ? child.agent.ctx.tools.selectBaseRoot(child.agent).bindings(child.agent, toolStep)
+        .find(d => d.name === REPORT_TO_PARENT_TOOL_NAME) : report
+      const exec = { agent: child.agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: binding, toolStep,
+        ...(ptc ? { parent: { name: 'run_code' } } : {}) }
+      const args = { kind: 'ack', message: 'delivered-exact-id' }
+      const ack = (input = args, execution = exec) => binding.execute(input, execution)
+      assert.deepEqual(scoped(council).parameters.kind.enum, [...REPORT_TO_PARENT_KINDS])
+      await assert.rejects(scoped(council).execute(args, { agent: council.agent }), /kind must be one of/)
+      for (const input of [{ ...args, extra: true }, { ...args, message: '' }, { ...args, message: ' delivered-exact-id' }]) {
+        assert.equal((await ack(input)).code, 'INVALID_ARGUMENT')
+      }
+      assert.equal((await ack(args, { ...exec, definition: { name: exec.name } })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
+      assert.equal((await ack(args, { ...exec, agent: root.agent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
+      assert.equal((await ack(args, { ...exec, ...(ptc ? { parent: { host: 'remote' } } : { host: 'remote' }) })).code, 'STEER_ACK_UNAVAILABLE')
+      assert.equal(calls.length, 0)
+      for (state of ['queued', 'stale']) {
+        assert.equal((await ack()).code, 'STEER_ACK_UNAVAILABLE')
+      }
+      state = 'delivered'
+      assert.equal((await scoped(other).execute(args, { agent: other.agent })).code, 'STEER_ACK_UNAVAILABLE')
+      assert.deepEqual(await ack(), { status: 'acknowledged', messageId: args.message })
+      assert.deepEqual(calls, [[child.agent, args.message], [child.agent, args.message], [other.agent, args.message], [child.agent, args.message]])
+      assert.deepEqual(steers, [])
+      assert.equal(h.dispatcherCalls.length, 0)
+    })
+  }
+})
+
+test('scoped steer ack is unavailable without an acknowledgment backend', async () => {
+  const h = createHarness({ lookup: id => id === 'child-fixer' ? childRecord('root-1', 'fixer') : undefined })
+  const { agent: parent } = createRoot(h)
+  h.ctx.agents = { get: id => id === parent.id ? parent : undefined }
+  const child = h.addAgent({ id: 'child-fixer', parentId: 'root-1' })
+  h.emit('agent/created', { agent: child.agent })
+  const report = h.activeTools(child).find(({ tool }) => tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+  const reply = await report.execute({ kind: 'ack', message: 'unknown' }, { agent: child.agent })
+  assert.equal(reply.code, 'STEER_ACK_UNAVAILABLE')
+  h.dispose()
 })
 
 test('slim_auto_feedback sends blocker reports urgently and evidence quietly to the verified live parent inbox', async () => {
@@ -6846,6 +6921,8 @@ test('slim_auto_feedback sends blocker reports urgently and evidence quietly to 
   assert.equal(result.kind, 'blocker')
   assert.equal(result.messageId, message.id)
   assert.equal(result.delivery, 'steer')
+  assert.equal(result.deliveryState, 'queued')
+  assert.ok(text.includes(`slim_auto_orchestrator({intent:"ack",messageId:"${message.id}"})`))
   assert.match(result.message, /does not confirm that the parent read, acknowledged, or acted on it/)
 
   const runningEvidence = await report.execute(
@@ -7020,22 +7097,34 @@ test('slim_auto_feedback evidence fails honestly when the host quiet send is una
     { agent: child.agent },
   )
 
-  await assert.rejects(evidence, /quiet evidence delivery is unavailable.*no steer\/followup fallback was attempted/)
+  const unavailable = await evidence()
+  assert.equal(unavailable.code, 'FEEDBACK_QUIET_UNAVAILABLE')
+  assert.match(unavailable.nextAction, /Do not switch to another send route/)
   assert.equal(steered.length, 0)
   assert.equal(followed.length, 0)
 
-  root.agent.send = () => { throw new Error('inbox locked') }
-  await assert.rejects(evidence, /quiet evidence delivery failed \(inbox locked\); evidence was not accepted and the parent was not woken/)
-  assert.equal(steered.length, 0)
-  assert.equal(followed.length, 0)
-
-  root.agent.send = async () => { throw new Error('async inbox locked') }
-  await assert.rejects(evidence, /quiet evidence delivery failed \(async inbox locked\)/)
+  const queued = []
+  root.agent.send = message => {
+    queued.push(message)
+    throw new Error('secret inbox failure')
+  }
+  const uncertain = await evidence()
+  assert.equal(uncertain.status, 'unconfirmed')
+  assert.equal(uncertain.code, 'FEEDBACK_DELIVERY_UNCONFIRMED')
+  assert.equal(uncertain.deliveryState, 'unconfirmed')
+  assert.equal(uncertain.messageId, queued[0].id)
+  assert.match(uncertain.nextAction, /Do not resend/)
+  assert.doesNotMatch(JSON.stringify(uncertain), /secret inbox failure/)
+  assert.match(report.output.render({}, uncertain)[0].text, new RegExp(queued[0].id))
+  const duplicate = await evidence()
+  assert.equal(duplicate.code, 'FEEDBACK_DUPLICATE')
+  assert.equal(duplicate.messageId, uncertain.messageId)
+  assert.equal(queued.length, 1)
   assert.equal(steered.length, 0)
   assert.equal(followed.length, 0)
 
   root.agent.send = 'not a function'
-  await assert.rejects(evidence, /quiet evidence delivery is unavailable/)
+  assert.equal((await evidence()).code, 'FEEDBACK_QUIET_UNAVAILABLE')
   assert.equal(steered.length, 0)
   assert.equal(followed.length, 0)
 
@@ -7076,6 +7165,14 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
   h.ctx.agents = { get: id => (id === 'root-1' ? root.agent : undefined) }
   const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
   const call = (kind, message) => report.execute({ kind, message }, { agent: child.agent })
+  const assertUnconfirmed = (receipt, sent) => {
+    assert.equal(receipt.status, 'unconfirmed')
+    assert.equal(receipt.code, 'FEEDBACK_DELIVERY_UNCONFIRMED')
+    assert.equal(receipt.deliveryState, 'unconfirmed')
+    assert.equal(receipt.messageId, sent.id)
+    assert.match(receipt.nextAction, /Do not resend/)
+    assert.doesNotMatch(JSON.stringify(receipt), /steer rejected|thenable rejected|steer threw|followup rejected/)
+  }
 
   root.agent.steer = message => { steered.push(message) }
   root.agent.followup = message => { followed.push(message) }
@@ -7115,16 +7212,11 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
     steered.push(message)
     return Promise.reject(new Error('async steer rejected'))
   }
-  await assert.rejects(
-    () => call('blocker', 'Rejected async blocker.'),
-    error => {
-      assert.match(error.message, /urgent steer delivery failed asynchronously \(async steer rejected\)/)
-      assert.match(error.message, /report was not accepted/)
-      assert.match(error.message, /delivery could not be confirmed/)
-      assert.match(error.message, /no fallback or retry was attempted/)
-      return true
-    },
-  )
+  const asyncFailure = await call('blocker', 'Rejected async blocker.')
+  assertUnconfirmed(asyncFailure, steered.at(-1))
+  const retry = await call('blocker', 'Rejected async blocker.')
+  assert.equal(retry.code, 'FEEDBACK_DUPLICATE')
+  assert.equal(retry.messageId, asyncFailure.messageId)
   assert.equal(steered.length, 3)
   assert.equal(followed.length, 0)
   assert.equal(steered.at(-1).content[0].text.includes('Rejected async blocker.'), true)
@@ -7137,10 +7229,7 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
       },
     }
   }
-  await assert.rejects(
-    () => call('decision_needed', 'Rejected thenable decision.'),
-    /urgent steer delivery failed asynchronously \(thenable rejected\).*not accepted.*delivery could not be confirmed.*no fallback or retry/,
-  )
+  assertUnconfirmed(await call('decision_needed', 'Rejected thenable decision.'), steered.at(-1))
   assert.equal(steered.length, 4)
   assert.equal(followed.length, 0)
 
@@ -7148,10 +7237,7 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
     steered.push(message)
     throw new Error('sync steer threw after queue')
   }
-  await assert.rejects(
-    () => call('blocker', 'Sync throw blocker.'),
-    /urgent steer delivery failed synchronously \(sync steer threw after queue\).*not accepted.*delivery could not be confirmed.*no fallback or retry/,
-  )
+  assertUnconfirmed(await call('blocker', 'Sync throw blocker.'), steered.at(-1))
   assert.equal(steered.length, 5)
   assert.equal(followed.length, 0)
 
@@ -7171,19 +7257,13 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
     followed.push(message)
     return Promise.reject(new Error('followup rejected'))
   }
-  await assert.rejects(
-    () => call('decision_needed', 'Followup rejected decision.'),
-    /urgent followup delivery failed asynchronously \(followup rejected\).*not accepted.*no fallback or retry/,
-  )
+  assertUnconfirmed(await call('decision_needed', 'Followup rejected decision.'), followed.at(-1))
   assert.equal(steered.length, 5)
   assert.equal(followed.length, 2)
 
   delete root.agent.steer
   delete root.agent.followup
-  await assert.rejects(
-    () => call('blocker', 'No channel blocker.'),
-    /has no working inbox delivery method; the report was not accepted/,
-  )
+  assert.equal((await call('blocker', 'No channel blocker.')).code, 'FEEDBACK_INBOX_UNAVAILABLE')
 
   root.agent.status = 'running'
   const quiet = []
@@ -7203,7 +7283,8 @@ test('slim_auto_feedback awaits urgent thenables, refuses known failures without
 
 test('slim_auto_feedback refuses borrowed callers, changed ownership, and missing or mismatched parents', async () => {
   const lookupTable = new Map()
-  const h = createHarness({ lookup: id => lookupTable.get(id) })
+  let activeTaskId
+  const h = createHarness({ lookup: id => lookupTable.get(id), activeTaskIdOf: () => activeTaskId })
   const root = createRoot(h, 'root-1')
   const deliveries = []
   root.agent.steer = message => { deliveries.push(message) }
@@ -7213,48 +7294,193 @@ test('slim_auto_feedback refuses borrowed callers, changed ownership, and missin
   h.ctx.agents = { get: id => (id === 'root-1' ? root.agent : undefined) }
   const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
   const call = (agent = child.agent) => report.execute({ kind: 'blocker', message: 'Help.' }, { agent })
+  const denied = async (agent = child.agent) => {
+    const outcome = await call(agent)
+    assert.equal(outcome.code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
+    assert.match(outcome.nextAction, /Do not send to another session/)
+  }
 
-  await assert.rejects(() => call(root.agent), /bound to one delegated child/)
+  await denied(root.agent)
   const other = h.addAgent({ id: 'other-agent' })
-  await assert.rejects(() => call(other.agent), /bound to one delegated child/)
+  await denied(other.agent)
+  await denied()
+  activeTaskId = 'task-1'
 
   lookupTable.delete('child-fixer')
-  await assert.rejects(() => call(), /not a verified plugin-owned delegated child/)
+  await denied()
   lookupTable.set('child-fixer', childRecord('root-1', 'fixer'))
 
   child.agent.session.header.parentSession = 'root-2'
-  await assert.rejects(() => call(), /live session header no longer matches the registered parent/)
+  await denied()
   child.agent.session.header.parentSession = 'root-1'
 
   lookupTable.set('child-fixer', childRecord('root-1', 'council'))
-  await assert.rejects(() => call(), /registered child ownership changed/)
+  await denied()
   lookupTable.set('child-fixer', childRecord('root-1', 'fixer'))
 
   delete h.ctx.agents
-  await assert.rejects(() => call(), /live parent lookup is unavailable/)
+  await denied()
   h.ctx.agents = { get: () => undefined }
-  await assert.rejects(() => call(), /verified parent session "root-1" is not live/)
+  await denied()
   h.ctx.agents = {
     get: () => ({
       id: 'stranger', session: { id: 'stranger', header: {} },
       steer() { throw new Error('must not deliver') },
     }),
   }
-  await assert.rejects(() => call(), /live parent session identity does not match/)
+  await denied()
   h.ctx.agents = {
     get: () => ({
       id: 'root-1',
-      session: { id: 'root-1', header: { parentSession: 'root-0', origin: 'subagent' } },
+      session: root.agent.session,
       steer() { throw new Error('must not deliver') },
     }),
   }
-  await assert.rejects(() => call(), /resolved parent is not a root session/)
+  await denied()
 
   assert.equal(deliveries.length, 0)
   h.ctx.agents = { get: id => (id === 'root-1' ? root.agent : undefined) }
   const repaired = await call()
   assert.equal(repaired.status, 'accepted')
   assert.equal(deliveries.length, 1)
+})
+
+test('slim_auto_feedback ack requires the original root’s admitted report on Native and PTC and does not unlock delegation', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      let claim = childRecord('root-1', 'fixer')
+      const taskId = 'feedback-logical-task'
+      const h = createHarness({
+        lookup: id => id === 'child-fixer' ? claim : undefined,
+        identityOf: id => id === 'child-fixer' ? { taskId } : undefined,
+        config: makeConfig({ delegationStrategy: 'aggressive' }),
+      })
+      t.after(h.dispose)
+      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId: 'child-fixer', through: 'pending' })
+      // Exercise the persistent-only proof path without opening a host storage domain.
+      if (!ptc) Object.defineProperty(ledger, 'mode', { value: 'persistent' })
+      const progress = createProgressTracker(h.ctx)
+      t.after(progress.dispose)
+      const root = createRoot(h, 'root-1', { ptc })
+      const { agent } = root
+      const { agent: other } = createRoot(h, 'other-root', { ptc })
+      const child = h.addAgent({ id: 'child-fixer', parentId: 'root-1', ptc })
+      h.ctx.agents = { get: id => [agent, other, child.agent].find(a => a.session.id === id) }
+      h.emit('agent/created', { agent: child.agent })
+      const toolStep = { id: 'ack-step' }
+      const rootTool = ptc ? root.state.ptcRoot.bindings(agent, toolStep).find(d => d.name === ORCHESTRATOR_TOOL_NAME)
+        : orchestratorTool(h, root)
+      const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+      const execFor = caller => ({
+        agent: caller, name: ORCHESTRATOR_TOOL_NAME, definition: rootTool, toolStep,
+        ...(ptc ? { parent: { name: 'run_code' }, callId: 'outer:ptc:1', rootCallId: 'outer' } : {}),
+      })
+      assert.ok(rootTool.parameters.intent.enum.includes('ack'))
+      assert.equal(rootTool.parameters.messageId.type, 'string')
+      const guard = h.globalActiveGuards()[0].fn
+      h.emit('session/event', agent.session, policyUserEvent('先处理 top 5，并自动更新插件和 commit'))
+      const gate = () => guard({ agent, name: 'edit' })
+      assert.match(gate(), /slim_auto_orchestrator/)
+      const sent = []
+      agent.steer = message => { sent.push(message) }
+      const give = message => report.execute({ kind: 'decision_needed', message }, { agent: child.agent })
+      const receipt = await give('Approve the missing fixture?')
+      assert.equal(receipt.deliveryState, 'queued')
+      const progressOf = () => progress.snapshot(agent.session.id).messages?.find(m => m.messageId === receipt.messageId)
+      const { at, ...queued } = progressOf()
+      assert.equal(typeof at, 'number')
+      assert.equal(queued.direction, 'to-parent')
+      assert.equal(queued.childId, 'child-fixer')
+      assert.equal(queued.attemptId, ptc ? undefined : attemptId)
+      assert.equal(queued.state, 'queued')
+      assert.doesNotMatch(JSON.stringify(progressOf()), /Approve the missing fixture/)
+      const args = { intent: 'ack', messageId: receipt.messageId }
+      const ack = (caller = agent, input = args) => rootTool.execute(input, execFor(caller))
+      const denied = async (caller = agent, input = args) => {
+        const reply = await ack(caller, input)
+        assert.equal(reply.code, 'FEEDBACK_ACK_UNAVAILABLE')
+        assert.equal(Object.hasOwn(reply, 'messageId'), false)
+      }
+      await denied()
+      await denied(agent, { ...args, messageId: 'unknown' })
+      for (const input of [
+        { intent: 'ack' }, { ...args, childId: undefined }, { ...args, prompt: '' },
+        { intent: 'spawn', messageId: args.messageId }, { messageId: args.messageId },
+      ]) {
+        assert.equal((await ack(agent, input)).code, 'INVALID_ARGUMENT')
+      }
+      const event = { type: 'user/message', surfaceOp: 'append', data: sent[0] }
+      h.emit('session/event', other.session, event)
+      h.emit('session/event', { ...agent.session }, event)
+      await denied()
+      h.emit('session/event', agent.session, { ...event, surfaceOp: 'update' })
+      await denied()
+      agent.inbox = { nextStep: [], nextTurn: [] }
+      const endTurn = (turn, session = agent.session) => h.emit('session/event', session, {
+        type: 'turn/end', data: { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      })
+      h.emit('agent/inbox/claimed', { agent, message: event.data, turn: 1 })
+      assert.equal(progressOf().state, 'queued')
+      h.emit('session/event', agent.session, event)
+      endTurn(1)
+      await Promise.resolve()
+      const { at: deliveredAt, ...delivered } = progressOf()
+      assert.deepEqual(delivered, { ...queued, state: 'delivered' })
+      assert.ok(deliveredAt >= at)
+      await denied(other)
+      await denied(child.agent)
+      const unregistered = h.addAgent({ id: agent.session.id }).agent
+      await denied(unregistered)
+      assert.equal(guard(execFor(agent)), undefined)
+      assert.deepEqual(await ack(), { status: 'acknowledged', messageId: args.messageId })
+      assert.deepEqual(await ack(), { status: 'acknowledged', messageId: args.messageId })
+      const { at: acknowledgedAt, ...visible } = progressOf()
+      assert.deepEqual(visible, { ...queued, state: ptc ? 'delivered' : 'acknowledged' })
+      assert.ok(acknowledgedAt >= deliveredAt)
+      assert.match(gate(), /slim_auto_orchestrator/)
+      assert.equal(h.dispatcherCalls.length, 0)
+      assert.equal(sent.length, 1)
+      const discarded = await give('Discard only the original exact pending report')
+      const pendingMessage = sent[1]
+      const discardedState = () => progress.snapshot(agent.session.id).messages.find(m => m.messageId === discarded.messageId).state
+      h.emit('agent/inbox/discarded', { agent: other, message: pendingMessage })
+      h.emit('agent/inbox/discarded', { agent, message: { ...pendingMessage, source: { ...pendingMessage.source, reportKind: 'evidence' } } })
+      agent.inbox.nextStep.push(pendingMessage)
+      h.emit('agent/inbox/discarded', { agent, message: pendingMessage })
+      await Promise.resolve()
+      assert.equal(discardedState(), 'queued')
+      agent.inbox.nextStep.pop()
+      h.emit('agent/inbox/discarded', { agent, message: pendingMessage })
+      await Promise.resolve()
+      assert.equal(discardedState(), 'not_delivered')
+      await denied(agent, { intent: 'ack', messageId: discarded.messageId })
+      h.emit('agent/inbox/discarded', { agent, message: sent[0] })
+      await Promise.resolve()
+      assert.equal(progressOf().state, ptc ? 'delivered' : 'acknowledged')
+      const abandoned = await give('Stop while preparing the next request')
+      const abandonedState = () => progress.snapshot(agent.session.id).messages.find(m => m.messageId === abandoned.messageId).state
+      h.emit('agent/inbox/claimed', { agent, message: sent.at(-1), turn: 2 })
+      h.emit('session/event', agent.session, { type: 'step/start', data: { turn: 2, step: 1 } })
+      endTurn(1)
+      endTurn(2, other.session)
+      await Promise.resolve()
+      assert.equal(abandonedState(), 'queued')
+      h.emit('session/event', agent.session, { type: 'step/end', data: { turn: 2, step: 1 } })
+      endTurn(2)
+      await Promise.resolve()
+      assert.equal(abandonedState(), 'not_delivered')
+      await denied(agent, { ...args, messageId: abandoned.messageId })
+      assert.match(gate(), /slim_auto_orchestrator/)
+      claim = { ...claim }
+      await denied()
+      const next = await give('Approve the missing fixture?')
+      assert.equal(next.status, 'accepted')
+      assert.notEqual(next.messageId, args.messageId)
+      h.emit('session/event', agent.session, { ...event, data: sent[1] })
+      for (const effect of child.state.effects.filter(entry => entry.active)) effect.cleanup()
+      await denied(agent, { ...args, messageId: next.messageId })
+    })
+  }
 })
 
 test('replaceMessageId is forwarded only with childId and rejected for new tasks and pipelines', async () => {
@@ -8254,6 +8480,132 @@ async function seedTaskThrough(t, h, {
   return { ledger, taskId, attemptId }
 }
 
+test('Native and PTC: exact task status separates historical attempts, current proof and detached locks', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      const taskId = 'logical-current-task'
+      const childId = 'logical-current-child'
+      let claim = narrowClaim(childId, 'fixer', taskId)
+      let liveLock
+      let failureClass = 'denied'
+      let detachedParent
+      const h = createHarness({
+        lookup: id => id === childId ? claim : undefined,
+        activeTaskIdOf: () => liveLock,
+        detachedWriteOf: (parent, id) => parent === detachedParent && [taskId, childId].includes(id)
+          ? { status: 'unreconciled', lock: 'held', role: 'fixer', scope: ['must-not-leak'] } : undefined,
+      })
+      t.after(h.dispose)
+      const root = createRoot(h, 'root-1', { ptc })
+      const { agent } = root
+      detachedParent = agent
+      const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
+      const tool = ptc ? root.state.ptcRoot.bindings(agent, toolStep).find(d => d.name === SLIM_AUTO_TASK_STATUS_TOOL_NAME)
+        : taskStatusTool(h, root)
+      const exec = { agent, name: tool.name, definition: tool, toolStep, ...(ptc ? { parent: { name: 'run_code' } } : {}) }
+      const read = (id, attemptId, call = exec) => tool.execute(attemptId === undefined ? { id } : { id, attemptId }, call)
+      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId })
+      assert.equal((await read(taskId, attemptId)).status, 'unknown', 'a memory-only attempt is not persisted evidence')
+      Object.defineProperty(ledger, 'mode', { value: 'persistent' })
+      const begun = await ledger.beginAttempt({ taskId, requestId: 'next-attempt', parentId: agent.id, role: 'fixer', scopeKeys: [], continuation: true })
+      assert.equal(begun.ok, true)
+      for (const state of ['admitted', 'dispatched', 'running', 'failed']) {
+        assert.equal(await ledger.observe({ taskId, attemptId: begun.attemptId, state, childId,
+          ...(state === 'failed' ? { reason: VERIFIED_CHILD_FAILURE } : {}) }), true)
+      }
+      const inspectTask = ledger.inspectTask
+      ledger.inspectTask = async id => {
+        const response = await inspectTask(id)
+        if (id === taskId) response.task.attempts.at(-1).failureClass = failureClass
+        return response
+      }
+      const unknown = await read(taskId, 'a99')
+      assert.equal(unknown.status, 'unknown')
+      assert.doesNotMatch(JSON.stringify(unknown), /logical-current|attemptId|failureClass/)
+      for (const id of [taskId, childId]) {
+        liveLock = 'held-by-current'
+        const history = await read(id, attemptId)
+        assert.deepEqual([history.attemptId, history.historical, history.status, history.verified, history.lock, history.availability],
+          [attemptId, true, 'settled', true, 'unknown', 'blocked'])
+        assert.match(history.nextAction, /not the current run/)
+        assert.equal(Object.hasOwn(history, 'failureClass'), false)
+        const running = await read(id, begun.attemptId)
+        assert.deepEqual([running.lock, running.status, running.failureClass], ['held', 'pending', undefined])
+        liveLock = undefined
+        const current = await read(id, begun.attemptId)
+        assert.deepEqual([current.attemptId, current.status, current.failureClass, current.availability], [begun.attemptId, 'settled', 'denied', 'blocked'])
+        assert.match(current.nextAction, /Do not retry or bypass/)
+        const { attemptId: _selected, ...idOnly } = current
+        assert.deepEqual(await read(id), idOnly)
+      }
+      failureClass = 'private-unsanitized-class'
+      assert.equal(Object.hasOwn(await read(taskId, begun.attemptId), 'failureClass'), false)
+      assert.deepEqual(await read(taskId, attemptId, { ...exec, definition: { name: tool.name } }), unknown)
+      claim = { ...claim, parentId: 'foreign-parent' }
+      assert.deepEqual(await read(childId, attemptId), unknown)
+      assert.deepEqual(await read(taskId, begun.attemptId), unknown)
+      claim = undefined
+      for (const id of [taskId, childId]) {
+        const detached = await read(id)
+        assert.deepEqual([detached.status, detached.lock, detached.availability], ['unreconciled', 'held', 'blocked'])
+        assert.doesNotMatch(JSON.stringify(detached), /must-not-leak/)
+      }
+      assert.deepEqual(await read(childId, begun.attemptId), unknown)
+      assert.deepEqual(await read(taskId, 'a99'), unknown)
+      assert.equal((await read(taskId, begun.attemptId)).lock, 'held')
+      assert.equal((await read(taskId, attemptId)).lock, 'unknown')
+      assert.equal(h.dispatcherCalls.length, 0)
+    })
+  }
+})
+
+test('Native and PTC: versioned legacy fields are limited to the matching dispatch intent', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      const h = createHarness()
+      t.after(h.dispose)
+      const root = createRoot(h, 'root-1', { ptc })
+      const { agent } = root
+      const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
+      const tool = ptc ? root.state.ptcRoot.bindings(agent, toolStep).find(d => d.name === ORCHESTRATOR_TOOL_NAME)
+        : orchestratorTool(h, root)
+      const exec = { agent, name: tool.name, definition: tool, toolStep, ...(ptc ? { parent: { name: 'run_code' } } : {}) }
+      const base = { role: 'explorer', prompt: 'Handle the isolated fixture' }
+      const dependsOn = [{ taskId: 'already-settled', attemptId: 'a2' }]
+      const expectedAttemptId = 'a2'
+      for (const [fields, field] of [
+        [{ expectedAttemptId }, 'expectedAttemptId'],
+        [{ intent: 'spawn', expectedAttemptId }, 'expectedAttemptId'],
+        [{ intent: 'append', childId: 'child-1', expectedAttemptId: '' }, 'expectedAttemptId'],
+        [{ intent: 'continue', childId: 'child-1', expectedAttemptId: ' a2' }, 'expectedAttemptId'],
+        [{ intent: 'continue', childId: 'child-1', pipeline: [], expectedAttemptId }, 'expectedAttemptId'],
+        [{ dependsOn: [] }, 'dependsOn'],
+        [{ dependsOn: Array.from({ length: 9 }, (_, i) => ({ taskId: String(i), attemptId: 'a1' })) }, 'dependsOn'],
+        [{ dependsOn: [...dependsOn, { ...dependsOn[0], attemptId: 'a3' }] }, 'dependsOn'],
+        [{ dependsOn: [{ ...dependsOn[0], extra: true }] }, 'dependsOn'],
+        [{ dependsOn, intent: 'spawn', childId: '' }, 'dependsOn'],
+        [{ dependsOn, intent: 'spawn', pipeline: [] }, 'dependsOn'],
+        [{ dependsOn, intent: 'spawn', replaceMessageId: '' }, 'dependsOn'],
+        [{ dependsOn, intent: 'continue', childId: 'child-1' }, 'dependsOn'],
+        [{ dependsOn, extra: true }, 'arguments'],
+      ]) {
+        const result = await tool.execute({ ...base, ...fields }, exec)
+        assert.deepEqual([result.code, result.field], ['INVALID_ARGUMENT', field], JSON.stringify(fields))
+      }
+      assert.equal((await tool.execute({ intent: 'cancel', childId: 'child-1', role: 'explorer', expectedAttemptId }, exec)).code, 'INVALID_ARGUMENT')
+      assert.equal((await slimDelegateTool(h, root).execute({ ...base, dependsOn }, exec)).code, 'INVALID_ARGUMENT')
+      await assert.rejects(tool.execute({ ...base, dependsOn }, { ...exec, definition: { name: tool.name } }), /no active verified root registration/)
+      assert.equal(h.dispatcherCalls.length, 0)
+      for (const fields of [{ dependsOn }, { intent: 'append', childId: 'child-1', expectedAttemptId },
+        { intent: 'continue', childId: 'child-1', expectedAttemptId }]) {
+        const args = { ...base, ...fields }
+        assert.equal((await tool.execute(args, exec)).status, 'completed')
+        assert.deepEqual(h.dispatcherCalls.at(-1).args, args)
+      }
+    })
+  }
+})
+
 test('narrow delegation tools expose exact schemas and native/PTC guidance', () => {
   for (const ptc of [false, true]) {
     const h = createHarness()
@@ -8267,9 +8619,11 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     assert.equal(resume.parameters.childId.required, true)
     assert.equal(resume.parameters.prompt.type, 'string')
     assert.equal(resume.parameters.prompt.required, true)
-    assert.deepEqual(Object.keys(status.parameters).sort(), ['id'])
+    assert.deepEqual(Object.keys(status.parameters).sort(), ['attemptId', 'id'])
     assert.equal(status.parameters.id.type, 'string')
     assert.equal(status.parameters.id.required, true)
+    assert.equal(status.parameters.attemptId.type, 'string')
+    assert.notEqual(status.parameters.attemptId.required, true)
     for (const key of ['intent', 'options', 'pipeline', 'role', 'scope', 'waitMode', 'replaceMessageId', 'inheritContext']) {
       assert.equal(Object.hasOwn(resume.parameters, key), false, 'resume parameter ' + key)
       assert.equal(Object.hasOwn(status.parameters, key), false, 'status parameter ' + key)
@@ -8282,7 +8636,7 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     assert.match(resume.description, /continue-only path/)
     assert.match(resume.description, /aggressive-delegation handoff/)
     assert.match(status.description, /Read-only status/)
-    assert.match(status.description, /exactly one required string argument, `id`/)
+    assert.match(status.description, /required `id`.*Optional `attemptId` selects only that exact persisted same-parent attempt/)
     assert.match(status.description, /A registered child id takes precedence/)
     assert.match(status.description, /former taskId\/childId arguments are refused/)
     assert.match(status.description, /does not count as a delegation handoff/)
@@ -8296,17 +8650,17 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     const text = h.activeSections(root)[0].definition.text()
     if (ptc) {
       assert.match(text, /`tools\.slim_auto_resume` inside `run_code` and exactly `childId` and `prompt`/)
-      assert.match(text, /`tools\.slim_auto_task_status` inside `run_code` and exactly one required argument `id`/)
+      assert.match(text, /`tools\.slim_auto_task_status` inside `run_code` and required `id`.*optional exact `attemptId`/)
       assert.doesNotMatch(text, /with `slim_auto_resume` and exactly/)
       assert.doesNotMatch(text, /with `slim_auto_task_status` and exactly/)
     } else {
       assert.match(text, /with `slim_auto_resume` and exactly `childId` and `prompt`/)
-      assert.match(text, /with `slim_auto_task_status` and exactly one required argument `id`/)
+      assert.match(text, /with `slim_auto_task_status` and required `id`.*optional exact `attemptId`/)
       assert.doesNotMatch(text, /tools\.slim_auto_resume/)
       assert.doesNotMatch(text, /tools\.slim_auto_task_status/)
     }
     assert.doesNotMatch(text, /exactly one selector/)
-    assert.match(text, /does not count as a delegation handoff/)
+    assert.match(text, /does not count as a handoff/)
     h.dispose()
   }
 })
@@ -8385,9 +8739,7 @@ test('slim_auto_resume never reopens unknown, foreign, active, retained or uncer
     }
     const h = createHarness({ lookup: id => table.get(id) })
     h.registry.identityOf = () => ({ taskId: 'logical-1' })
-    if (item.omitActive !== true) {
-      h.registry.activeTaskIdOf = typeof item.active === 'function' ? item.active : () => item.active
-    }
+    h.registry.activeTaskIdOf = item.omitActive ? undefined : typeof item.active === 'function' ? item.active : () => item.active
     const root = createRoot(h)
     if (item.lookupThrows === true) {
       const originalLookup = h.registry.lookup

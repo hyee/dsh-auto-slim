@@ -61,7 +61,7 @@ function assertCompleteArgs(guidance) {
   assert.match(guidance, /offset: nextOffset only when nextOffset is present/)
   assert.match(guidance, /model output limit means no further text was generated/)
   assert.match(guidance, /Long silence is a reminder only/)
-  assert.match(guidance, /verified failure, lock release.*side effects.*Never bypass permission denial/)
+  assert.match(guidance, /Do not retry automatically.*verify settlement and lock release.*side effects.*Never bypass permission denial/)
 }
 
 function createHost() {
@@ -536,6 +536,8 @@ test('ordinary and council modes use fixed static text and preserve native ident
   assert.ok(ordinaryGuidance.includes('Acceptance only means queued, not read or complete'))
   assert.ok(ordinaryGuidance.includes('does not replace your final response'))
   assert.ok(ordinaryGuidance.includes('grants no permission'))
+  assert.ok(ordinaryGuidance.includes('{kind: "ack", message: "<exact messageId>"}'))
+  assert.match(ordinaryGuidance, /never use a queued receipt or the message body/)
   assert.ok(ordinaryGuidance.includes('Do not use send_message for parent feedback, your final result, or to contact another Auto Slim child, including a sibling.'))
   assert.ok(ordinaryGuidance.includes('coordinate scope and dependencies using slim_auto_feedback with kind decision_needed'))
   assert.doesNotMatch(ordinaryGuidance, /If send_message is available|list_agents|todo_write|checklist/i)
@@ -561,6 +563,7 @@ test('ordinary and council modes use fixed static text and preserve native ident
   assert.ok(councilGuidance.includes('there is no target argument'))
   assert.ok(councilGuidance.includes('Acceptance only means queued, not read or complete'))
   assert.ok(councilGuidance.includes('does not replace your final response'))
+  assert.doesNotMatch(councilGuidance, /kind: "ack"/)
   assert.ok(councilGuidance.includes('Feedback goes only to your verified root parent session'))
   assert.ok(councilGuidance.includes('Do not use send_message or contact other seats'))
   assert.doesNotMatch(councilGuidance, /list_agents|todo_write|checklist/i)

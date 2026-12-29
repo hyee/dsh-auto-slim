@@ -406,7 +406,10 @@ test('active seat and synthesis claims can deliver feedback only to the council 
     },
   })
   env.ctx.tools = { guard: () => () => {} }
-  env.ctx.agents = { get: id => id === env.parent.session.id ? env.parent : undefined }
+  env.ctx.agents = {
+    get: id => id === env.parent.session.id ? env.parent : undefined,
+    list: () => [env.parent],
+  }
   env.parent.send = (message, target, wake) => messages.push({ role: message.source.senderRole, wake })
   const unmount = mountOrchestrator(env.ctx, env.store, {
     registry: env.registry.inner, dispatcher: { execute() {} }, defineTool: definition => definition,
@@ -416,7 +419,7 @@ test('active seat and synthesis claims can deliver feedback only to the council 
     assert.equal(result.status, 'completed', JSON.stringify(result))
     assert.deepEqual(messages.map(item => item.role).sort(), ['council', 'councillor-alpha', 'councillor-beta'])
     assert.ok(messages.every(item => item.wake === false))
-    for (const send of stale) await assert.rejects(send(), /no matching active child task|not a verified plugin-owned delegated child/)
+    for (const send of stale) assert.equal((await send()).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
     assert.equal(messages.length, 3)
   } finally {
     unmount()

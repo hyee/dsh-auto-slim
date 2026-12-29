@@ -50,6 +50,7 @@ for (const version of versions) {
   test(`PTC ${version} checks only the named tool's input, never prose, outputs or adjacent tools`, () => {
     const delegate = 'slim_auto_delegate'
     const status = 'slim_auto_workspace_status'
+    const taskStatus = 'slim_auto_task_status'
     const fields = ['role: string;', 'prompt: string;', 'scope?: string | string[];']
     const workspace = ['/** Optional relative literal paths. */', 'paths?: string[];']
     const sdk = (name, args) => version === versions[0]
@@ -63,6 +64,10 @@ for (const version of versions) {
     assert.equal(matchesPtcSignature(sdk(delegate, workspace), version, status), false)
     assert.equal(matchesPtcSignature(sdk(status, [...workspace, 'cwd: string;']), version, status), false)
     assert.equal(matchesPtcSignature(sdk(status, ['paths?: string[];']), version, status), false)
+    assert.ok(matchesPtcSignature(sdk(taskStatus, ['id: string;', 'attemptId?: string;']), version, taskStatus))
+    for (const args of [['id: string;'], ['id: string;', 'attemptId: string;'], ['id: string;', 'attemptId?: number;']]) {
+      assert.equal(matchesPtcSignature(sdk(taskStatus, args), version, taskStatus), false)
+    }
     const invalid = [
       ['role?: string;', ...fields.slice(1)], ['/** role: string; */', ...fields.slice(1)],
       ['role: string;', 'prompt: number;', fields[2]], [...fields.slice(0, 2), 'scope?: string;'],
@@ -71,13 +76,16 @@ for (const version of versions) {
     for (const args of invalid) assert.equal(matchesPtcSignature(sdk(delegate, args), version, delegate), false, args.join(' '))
     const pipeline = ['role?: string;', 'prompt?: string;', 'description?: string;', 'scope?: string[];',
       'pipeline?: {', '  role: string;', '  prompt: string;', '}[];', 'childId?: string;',
-      'intent?: "spawn" | "append" | "continue" | "cancel" | "result";', 'taskId?: string;', 'offset?: number;',
-      'waitMode?: "background";', 'replaceMessageId?: string;', 'inheritContext?: boolean;']
+      'intent?: "spawn" | "append" | "continue" | "cancel" | "result" | "ack";', 'taskId?: string;', 'offset?: number;',
+      'messageId?: string;', 'waitMode?: "background";', 'replaceMessageId?: string;', 'expectedAttemptId?: string;',
+      'dependsOn?: {', '  taskId: string;', '  attemptId: string;', '}[];', 'inheritContext?: boolean;']
     const orchestrator = 'slim_auto_orchestrator'
     const input = sdk(orchestrator, pipeline)
     assert.ok(matchesPtcSignature(input, version, orchestrator))
     assert.equal(matchesPtcSignature(input.replace('offset?: number;', 'offset: string;'), version, orchestrator), false)
     assert.equal(matchesPtcSignature(input.replace('childId?: string;', '/** childId?: string; */'), version, orchestrator), false)
+    assert.equal(matchesPtcSignature(input.replace('expectedAttemptId?: string;', 'expectedAttemptId: string;'), version, orchestrator), false)
+    assert.equal(matchesPtcSignature(input.replace('attemptId: string;', 'attemptId?: string;'), version, orchestrator), false)
   })
 }
 

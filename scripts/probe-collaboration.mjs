@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isMessageAttemptId } from '../lib/progress.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'collaboration-probe'
@@ -183,6 +184,7 @@ function parseOrchestratorReceipt(text) {
     childId: field('Child'),
     taskId: field('Task'),
     attemptId,
+    direction: extras?.direction ?? null,
     delivery: extras?.delivery ?? null,
     deliveryState,
     background: extras?.background === true,
@@ -802,9 +804,10 @@ export async function probeCollaboration(ctx, hostRequire) {
       ? snapshot.items.find(item => item?.role === ROLE) : undefined
     const progressMessageOf = snapshot => Array.isArray(snapshot?.messages)
       ? snapshot.messages.find(message => message?.messageId === steerReceipt?.messageId) : undefined
-    const hasOnlyProgressMessageFields = message => message !== null && typeof message === 'object'
+    const hasSteerProgressMetadata = message => message !== null && typeof message === 'object'
       && !Array.isArray(message)
-      && Object.keys(message).sort().join(',') === 'at,childId,itemId,messageId,state'
+      && Object.keys(message).sort().join(',') === 'at,attemptId,childId,direction,itemId,messageId,state'
+      && message.attemptId === steerReceipt?.attemptId && message.direction === steerReceipt?.direction
       && Number.isSafeInteger(message.at) && message.at >= 0
     const emptyProgress = progressSnapshot('empty')
     const queuedProgress = progressSnapshot('queued')
@@ -977,7 +980,9 @@ export async function probeCollaboration(ctx, hostRequire) {
     expect(steerReceipt !== null && steerReceipt.accepted && steerReceipt.delivery === 'steer'
       && steerReceipt.deliveryState === 'queued' && steerReceipt.role === ROLE
       && steerReceipt.childId === adapterState.childId
-      && steerReceipt.taskId === initialReceipt?.taskId && typeof steerReceipt.messageId === 'string'
+      && steerReceipt.taskId === initialReceipt?.taskId && steerReceipt.direction === 'to-child'
+      && isMessageAttemptId(steerReceipt.attemptId) && steerReceipt.attemptId === initialReceipt?.attemptId
+      && typeof steerReceipt.messageId === 'string'
       && steerReceipt.messageId.length > 0,
       `collaboration probe steer receipt lacks queued steer metadata on the same child/task: ${JSON.stringify(steerReceipt)}`)
     expect(emptyProgress !== null && emptyProgress.sessionId === parentSessionId
@@ -1002,19 +1007,19 @@ export async function probeCollaboration(ctx, hostRequire) {
     expect(queuedTask?.id !== undefined && queuedTask.id === deliveredTask?.id
       && deliveredTask?.id === completedTask?.id,
       `collaboration probe running/completed task item id was not stable: ${JSON.stringify([queuedTask?.id, deliveredTask?.id, completedTask?.id])}`)
-    expect(queuedMessage !== undefined && hasOnlyProgressMessageFields(queuedMessage)
+    expect(queuedMessage !== undefined && hasSteerProgressMetadata(queuedMessage)
       && queuedMessage.messageId === steerReceipt?.messageId
       && queuedMessage.childId === adapterState.childId
       && queuedMessage.itemId === queuedTask?.id
       && queuedMessage.state === 'queued',
-      `collaboration probe queued progress message lacks metadata-only ids/state/at: ${JSON.stringify(queuedMessage)}`)
-    expect(deliveredMessage !== undefined && hasOnlyProgressMessageFields(deliveredMessage)
+      `collaboration probe queued progress message does not match the metadata-only steer receipt tuple: ${JSON.stringify(queuedMessage)}`)
+    expect(deliveredMessage !== undefined && hasSteerProgressMetadata(deliveredMessage)
       && deliveredMessage.messageId === steerReceipt?.messageId
       && deliveredMessage.childId === adapterState.childId
       && deliveredMessage.itemId === queuedTask?.id
       && deliveredMessage.state === 'delivered',
       `collaboration probe progress did not record verified delivery against the same child and item: ${JSON.stringify(deliveredMessage)}`)
-    expect(completedMessage !== undefined && hasOnlyProgressMessageFields(completedMessage)
+    expect(completedMessage !== undefined && hasSteerProgressMetadata(completedMessage)
       && completedMessage.messageId === steerReceipt?.messageId
       && completedMessage.childId === adapterState.childId
       && completedMessage.itemId === queuedTask?.id

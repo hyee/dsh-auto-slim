@@ -146,11 +146,13 @@ export function matchesPtcSignature(systemText, version, name) {
   if (name === 'slim_auto_workspace_status') {
     return isDeepStrictEqual(fields, ['paths?: string[];']) && block.includes('relative literal paths')
   }
+  if (name === 'slim_auto_task_status') return isDeepStrictEqual(fields, ['id: string;', 'attemptId?: string;'])
   return name === 'slim_auto_orchestrator' && isDeepStrictEqual(fields, [
     'role?: string;', 'prompt?: string;', 'description?: string;', 'scope?: string[];',
     'pipeline?: {', 'role: string;', 'prompt: string;', '}[];', 'childId?: string;',
-    'intent?: "spawn" | "append" | "continue" | "cancel" | "result";', 'taskId?: string;', 'offset?: number;',
-    'waitMode?: "background";', 'replaceMessageId?: string;', 'inheritContext?: boolean;',
+    'intent?: "spawn" | "append" | "continue" | "cancel" | "result" | "ack";', 'taskId?: string;', 'offset?: number;',
+    'messageId?: string;', 'waitMode?: "background";', 'replaceMessageId?: string;', 'expectedAttemptId?: string;',
+    'dependsOn?: {', 'taskId: string;', 'attemptId: string;', '}[];', 'inheritContext?: boolean;',
   ])
 }
 
@@ -1527,6 +1529,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { args: { childId: '', pipeline: [], description: 'DE_NATIVE_P2_INVALID_' + id, scope: [], inheritContext: false }, field: 'childId', action: 'omit both childId and pipeline' },
         { args: { pipeline: [] }, field: 'pipeline', action: 'Omit pipeline' },
         { args: { intent: 'continue' }, field: 'childId', action: 'Keep intent "continue"' },
+        { args: { expectedAttemptId: 'a1' }, field: 'expectedAttemptId', action: 'Use the exact current attemptId' },
+        { args: { dependsOn: [] }, field: 'dependsOn', action: 'Use exact {taskId, attemptId} pairs' },
       ]
       const state = { invalidCallIds: [], validCallId: null }
       const h = addHandler(sessionId, async function* ({ n, call, options }) {
@@ -1535,6 +1539,12 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(schema?.description?.includes('Minimal ordinary first dispatch') === true, 'native p2: model schema did not advertise the minimum')
           expect(schema?.parameters?.properties?.childId !== undefined && schema?.parameters?.properties?.pipeline !== undefined
             && !schema.parameters.required?.some(name => name === 'childId' || name === 'pipeline'), 'native p2: placeholders were not optional in model schema')
+          const args = schema?.parameters?.properties
+          expect(args?.expectedAttemptId?.type === 'string' && args?.dependsOn?.items?.additionalProperties === false
+            && isDeepStrictEqual(args?.dependsOn?.items?.required, ['taskId', 'attemptId']), 'native p2: versioned legacy schema mismatch')
+          const status = options.tools.find(tool => tool.name === 'slim_auto_task_status')?.parameters
+          expect(status?.properties?.attemptId?.type === 'string' && isDeepStrictEqual(status?.required, ['id']),
+            'native p2: exact task status schema mismatch')
         }
         if (n === 1) {
           expect(call.delegationAdvisorySeen === true && call.delegationAdvisoryRepeatSeen === false, 'native p2: first refusal must advise correction before any repeated invalid result')
@@ -1606,6 +1616,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { args: { childId: '', pipeline: [], description: 'DE_PTC_P2_INVALID_' + id, scope: [], inheritContext: false }, field: 'childId', action: 'omit both childId and pipeline' },
         { args: { pipeline: [] }, field: 'pipeline', action: 'Omit pipeline' },
         { args: { intent: 'continue' }, field: 'childId', action: 'Keep intent "continue"' },
+        { args: { expectedAttemptId: 'a1' }, field: 'expectedAttemptId', action: 'Use the exact current attemptId' },
+        { args: { dependsOn: [] }, field: 'dependsOn', action: 'Use exact {taskId, attemptId} pairs' },
       ]
       const state = { outerCallId: null, innerIds: [], programCode: '' }
       let guardOff
@@ -1617,7 +1629,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
           expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_orchestrator'),
-            'ptc p2: SDK did not declare the expected optional orchestrator arguments and required pipeline stage fields')
+            'ptc p2: SDK did not declare the versioned legacy inputs and required pipeline stage/dependency fields')
+          expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_task_status'), 'ptc p2: SDK exact task status signature mismatch')
           expect(systemText.includes('Minimal ordinary first dispatch'), 'ptc p2: model prompt lacked minimal dispatch guidance')
           const validArgs = { role: 'explorer', prompt: childMarker }
           const lines = [

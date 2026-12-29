@@ -496,6 +496,183 @@ test('dispose clears state, disables the guard, and rejects new work', () => {
   )
 })
 
+test('same-root reload refuses managed writes even outside the old scope and observed lease', async (t) => {
+  const root = Symbol.for('cordis.root')
+  const hostRoot = {}
+  const cwd = mkdtempSync(join(tmpdir(), 'slim-detached-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const scopePath = join(cwd, 'declared')
+  const lease = join(cwd, 'out-of-scope.js')
+  const gap = join(cwd, 'unobserved.js')
+  const disjoint = join(cwd, 'unrelated.js')
+  const parent = { session: { id: 'parent-1' } }
+  const foreign = { session: { id: 'parent-2' } }
+  const agents = new Map([[parent.session.id, parent], [foreign.session.id, foreign]])
+  const old = createTaskRegistry({ [root]: hostRoot, agents })
+  const handle = reserveFor(old, { cwd, scope: [scopePath], logicalTaskId: 'old-logical-task' })
+  claimFor(old, handle, 'old-child')
+  const attemptWrite = (registry, path) => {
+    const denied = registry?.guard(execFor('edit', { file_path: path }, 'old-child', cwd))
+    if (denied === undefined) writeFileSync(path, 'fixture write')
+    return denied
+  }
+  assert.equal(attemptWrite(old, lease), undefined)
+  assert.ok(existsSync(lease))
+  assert.throws(() => reserveFor(old, { cwd, scope: [lease] }), { code: 'SCOPE_CONFLICT' })
+
+  old.freeze()
+  old.freeze()
+  assert.throws(() => reserveFor(old, { role: 'explorer' }), /frozen/)
+  assert.throws(() => claimFor(old, handle, 'late-child'), /frozen/)
+  assert.throws(() => old.resume('old-child', {}), /frozen/)
+  assert.match(attemptWrite(old, gap), /unconfirmed writes/)
+  assert.equal(handle.finish('failed'), true)
+  old.dispose()
+
+  // No registry observes this simulated host tool call between unmount and remount.
+  assert.equal(attemptWrite(undefined, gap), undefined)
+  assert.ok(existsSync(gap))
+  const nextModule = await import('../lib/task-registry.js?detached-next')
+  const next = nextModule.createTaskRegistry({ [root]: hostRoot, agents })
+  const sameError = { code: 'WRITES_UNRECONCILED' }
+  for (const scope of [[], [scopePath], [lease], [gap], [disjoint]]) {
+    assert.throws(() => reserveFor(next, { role: 'designer', cwd, scope }), error => {
+      assert.equal(error.code, sameError.code)
+      assert.match(error.message, /unconfirmed writes/)
+      assert.doesNotMatch(error.message, /old-child|old-logical-task|parent-1|out-of-scope\.js|unobserved\.js/)
+      return true
+    })
+  }
+  assert.throws(() => next.resume('old-child', { parentId: 'parent-1', role: 'fixer' }), sameError)
+  assert.match(attemptWrite(next, disjoint), /unconfirmed writes/)
+  assert.equal(existsSync(disjoint), false)
+  for (const name of ['write', 'edit', 'apply_patch', 'pwsh', 'run_code']) {
+    assert.match(next.guard(execFor(name, { file_path: '/unrelated/file.js' }, 'old-child')), /unconfirmed writes/)
+  }
+  assert.equal(next.guard(execFor('read', { file_path: gap }, 'old-child')), undefined)
+  const reader = reserveFor(next, { role: 'explorer', scope: [gap] })
+  assert.ok(claimFor(next, reader, 'new-reader', { role: 'explorer' }))
+  assert.equal(next.guard(execFor('read', { file_path: gap }, 'new-reader')), undefined)
+  const detached = { status: 'unreconciled', lock: 'held', role: 'fixer' }
+  assert.deepEqual(next.detachedWriteOf(parent, 'old-child'), detached)
+  assert.deepEqual(next.detachedWriteOf(parent, 'old-logical-task'), detached)
+  assert.equal(next.detachedWriteOf(foreign, 'old-child'), undefined)
+  assert.equal(next.detachedWriteOf({ session: parent.session }, 'old-logical-task'), undefined)
+  assert.equal(next.detachedWriteOf(undefined, 'old-child'), undefined)
+  assert.equal(next.detachedWriteOf(parent, 'unknown-task'), undefined)
+  assert.equal(next.lookup('old-child'), undefined)
+  assert.equal(next.identityOf('old-child'), undefined)
+  assert.equal(next.activeTaskIdOf('old-child'), undefined)
+  assert.equal(next.forget('old-child'), false)
+  next.dispose()
+
+  const thirdModule = await import('../lib/task-registry.js?detached-third')
+  const third = thirdModule.createTaskRegistry({ [root]: hostRoot, agents })
+  assert.throws(() => reserveFor(third), sameError)
+  assert.deepEqual(third.detachedWriteOf(parent, 'old-child'), detached)
+  assert.equal(third.detachedWriteOf(parent, 'new-reader'), undefined)
+  const unrelated = thirdModule.createTaskRegistry({ [root]: {}, agents })
+  assert.ok(reserveFor(unrelated, { scope: [lease, gap] }))
+  assert.equal(unrelated.detachedWriteOf(parent, 'old-child'), undefined)
+  assert.equal(unrelated.guard(execFor('write', { file_path: gap }, 'old-child')), undefined)
+})
+
+test('detached detail overflow fences the 65th preclaimed writer, not verified unrelated sessions', () => {
+  const parent = { session: { id: 'parent-1' } }
+  const reader = { session: { id: 'new-reader', header: { parentSession: parent.session.id } } }
+  const agents = new Map([parent, reader].map(agent => [agent.session.id, agent]))
+  const ctx = { [Symbol.for('cordis.root')]: {}, agents }
+  const old = createTaskRegistry(ctx)
+  for (let i = 1; i <= 65; i++) {
+    const parentId = i === 65 ? parent.session.id : `other-tree-${i}`
+    const handle = reserveFor(old, { parentId, scope: [] })
+    claimFor(old, handle, `old-writer-${i}`, { parentId })
+  }
+  old.dispose()
+
+  const last = { session: { id: 'old-writer-65', header: { parentSession: parent.session.id } } }
+  agents.set(last.session.id, last)
+  const next = createTaskRegistry(ctx)
+  const write = agent => next.guard({ name: 'write', arguments: { file_path: '/repo/a.js' }, agent })
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  assert.equal(next.detachedWriteOf(parent, last.session.id), undefined)
+  assert.match(write(last), /unconfirmed writes/)
+  assert.match(write(undefined), /unconfirmed writes/)
+  assert.match(write({ ...parent }), /unconfirmed writes/)
+
+  claimFor(next, reserveFor(next, { role: 'explorer' }), reader.session.id, { role: 'explorer' })
+  assert.equal(write(parent), undefined)
+  assert.equal(write(reader), undefined)
+})
+
+test('an unclaimed reservation and a scopeless writer without observable targets are held', () => {
+  const ctx = { [Symbol.for('cordis.root')]: {} }
+  const parent = { session: { id: 'parent-1' } }
+  ctx.agents = new Map([[parent.session.id, parent]])
+  const old = createTaskRegistry(ctx)
+  const shell = reserveFor(old, { scope: [] })
+  claimFor(old, shell, 'old-shell-child')
+  assert.equal(old.guard(execFor('pwsh', {}, 'old-shell-child')), undefined)
+  reserveFor(old, { role: 'designer', logicalTaskId: 'old-reserved-task' })
+  old.dispose()
+  const next = createTaskRegistry(ctx)
+  assert.throws(() => reserveFor(next, { scope: ['/beyond-cwd'] }), { code: 'WRITES_UNRECONCILED' })
+  assert.deepEqual(next.detachedWriteOf(parent, 'old-reserved-task'), { status: 'unreconciled', lock: 'held', role: 'designer' })
+  assert.deepEqual(next.detachedWriteOf(parent, 'old-shell-child'), { status: 'unreconciled', lock: 'held', role: 'fixer' })
+  assert.equal(next.detachedWriteOf(parent, shell.logicalTaskId), undefined)
+  assert.match(next.guard(execFor('pwsh', {}, 'old-shell-child')), /unconfirmed writes/)
+  assert.equal(next.guard(execFor('glob', {}, 'old-shell-child')), undefined)
+})
+
+test('clean tracked reload excludes writers settled before freeze and does not quarantine readers', () => {
+  const ctx = { [Symbol.for('cordis.root')]: {} }
+  const old = createTaskRegistry(ctx)
+  const done = reserveFor(old)
+  claimFor(old, done, 'settled-child')
+  assert.equal(old.guard(execFor('edit', { file_path: '/repo/elsewhere.js' }, 'settled-child')), undefined)
+  assert.equal(done.finish('completed'), true)
+  reserveFor(old, { role: 'explorer', scope: [] })
+  old.freeze()
+  old.dispose()
+  const next = createTaskRegistry(ctx)
+  assert.ok(reserveFor(next, { scope: ['/repo/src', '/repo/elsewhere.js'] }))
+})
+
+test('unknown Host identity is not proof of a safe upgrade; unbounded metadata does not clear the barrier', () => {
+  for (const ctx of [undefined, {}, { subagents: { capacityOf: () => ({ active: 0 }) } }]) {
+    const next = createTaskRegistry(ctx)
+    assert.throws(() => reserveFor(next), { code: 'WRITE_COORDINATION_UNAVAILABLE' })
+    assert.ok(reserveFor(next, { role: 'explorer' }))
+  }
+
+  const ctx = { [Symbol.for('cordis.root')]: {} }
+  const parent = { session: { id: 'parent-1' } }
+  ctx.agents = new Map([[parent.session.id, parent]])
+  const old = createTaskRegistry(ctx)
+  const oldChildId = 'oversized-child-'.repeat(100)
+  const handle = reserveFor(old, { logicalTaskId: 'overflow-task' })
+  claimFor(old, handle, oldChildId)
+  old.dispose()
+  const next = createTaskRegistry(ctx)
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  assert.equal(next.detachedWriteOf(parent, 'overflow-task'), undefined)
+  claimFor(next, reserveFor(next, { role: 'explorer' }), oldChildId, { role: 'explorer' })
+  const child = { session: { id: oldChildId, header: { parentSession: parent.session.id } } }
+  ctx.agents.set(oldChildId, child)
+  assert.match(next.guard({ name: 'edit', arguments: { file_path: '/other/file.js' }, agent: child }), /unconfirmed writes/)
+  assert.equal(next.guard(execFor('read', {}, oldChildId)), undefined)
+})
+
+test('legacy detached overflow without complete identities remains conservative', () => {
+  const hostRoot = {}
+  const parent = { session: { id: 'parent-1' } }
+  const ctx = { [Symbol.for('cordis.root')]: hostRoot, agents: new Map([[parent.session.id, parent]]) }
+  globalThis[Symbol.for('dsh-auto-slim.detached-writes')].set(hostRoot, { writers: [], overflow: true })
+  createTaskRegistry(ctx).dispose()
+  const next = createTaskRegistry(ctx)
+  assert.match(next.guard({ name: 'write', arguments: { file_path: '/repo/a.js' }, agent: parent }), /unconfirmed writes/)
+})
+
 test('guard permits active parent writes while inspectScopeCalls audits them without blocking', () => {
   const { registry, handle } = setupGuard()
   const parentExec = (name, args, cwd = '/repo') => execFor(name, args, 'parent-1', cwd)

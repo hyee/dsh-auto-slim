@@ -435,6 +435,33 @@ function emitAdmittedUserMessage(env, session, message) {
   })
 }
 
+function committedSession(events, session) {
+  const log = []
+  Object.defineProperty(session, 'seq', { get: () => log.length })
+  session.readEvents = async (from, to) => log.slice(from, to)
+  return (type, data) => {
+    const event = { type, data, seq: log.length }
+    log.push(event)
+    events.emit('session/event', session, event)
+    return event
+  }
+}
+
+function providerFailure(env, spec, tools, beforeEnd = () => {}, error = { status: 504 }) {
+  const { child } = createLiveChildAgent(spec.childId, { parentId: env.parent.session.id })
+  env.ctx.agents.add(child)
+  const commit = committedSession(env.events, child.session)
+  const receipt = { id: 'receipt-' + spec.childId, role: 'user' }
+  tools.manual()
+  tools.startEvent()
+  commit('turn/start', { turn: 1 })
+  commit('user/message', receipt)
+  beforeEnd()
+  commit('turn/end', { turn: 1, reason: { kind: 'error', error } })
+  tools.endEvent('error')
+  return { ...settledActivation(spec.childId, '', 'error'), messageId: receipt.id }
+}
+
 function gatedActivationHost(gate) {
   return {
     start(spec) {
@@ -523,9 +550,9 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function createRecordingLedger(t, { recordEvent, beginAttempt, observe } = {}) {
+function createRecordingLedger(t, { recordEvent, beginAttempt, observe, storageDomain } = {}) {
   const events = []
-  const real = createTaskLedger({}, {
+  const real = createTaskLedger({ storageDomain }, {
     recordEvent: event => {
       events.push(event)
       if (typeof recordEvent === 'function') return recordEvent(event)
@@ -1206,8 +1233,9 @@ test('a preflight failure moves to the next configured fallback without starting
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed', 'completed'])
 })
 
-test('a runtime error finishes the failed task, reserves a fresh task, and starts the fallback', async () => {
+test('a runtime error finishes the failed task, reserves a fresh task, and starts the fallback', async t => {
   const env = environment({
+    agents: createAgentsService(), ledger: createRecordingLedger(t),
     config: makeConfig({
       explorer: assignment({
         model: { provider: 'p', model: 'm1' },
@@ -1216,14 +1244,8 @@ test('a runtime error finishes the failed task, reserves a fresh task, and start
       }),
     }),
     host: {
-      start(spec) {
-        if (spec.agentOptions.model === 'm1') {
-          return {
-            childId: spec.childId,
-            result: Promise.resolve({ output: [], stopReason: 'error' }),
-            async dispose() {},
-          }
-        }
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') return providerFailure(env, spec, tools)
         return settledActivation(spec.childId, 'fallback ok')
       },
     },
@@ -2289,19 +2311,18 @@ test('a write-capable role error after a side-effecting tool call refuses automa
   assert.equal(env.events.total(), 0)
 })
 
-test('a write-capable role error after only read-only tool events may fall back', async () => {
+test('a write-capable role error after only read-only tool events may fall back', async t => {
   const env = environment({
+    agents: createAgentsService(), ledger: createRecordingLedger(t),
     config: writeConfig(),
     host: {
       start(spec, tools) {
         if (spec.agentOptions.model === 'm1') {
-          tools.manual()
-          tools.startEvent()
-          tools.toolCall('read', 'call-1')
-          tools.toolCall('glob', 'call-2')
-          tools.toolCall('grep', 'call-3')
-          tools.endEvent('error')
-          return settledActivation(spec.childId, 'failed', 'error')
+          return providerFailure(env, spec, tools, () => {
+            tools.toolCall('read', 'call-1')
+            tools.toolCall('glob', 'call-2')
+            tools.toolCall('grep', 'call-3')
+          })
         }
         return settledActivation(spec.childId, 'fallback ok')
       },
@@ -2327,21 +2348,20 @@ test('write fallback requires proof of each plugin-owned slim_auto_read call', a
   const owned = { name: 'slim_auto_read' }
   for (const variant of ['missing', 'foreign', 'wrong-child', 'wrong-call', 'withdrawn', 'mixed', 'owned', 'projected']) {
     const env = environment({
+      agents: createAgentsService(), ledger: createRecordingLedger(t),
       config: writeConfig(),
       dispatcherOptions: { getSlimAutoReadTool: () => variant === 'withdrawn' ? undefined : owned },
       host: { start(spec, tools) {
         if (spec.agentOptions.model !== 'm1') return settledActivation(spec.childId, 'fallback')
-        tools.manual()
-        tools.startEvent()
-        tools.toolCall(owned.name, 'batch')
-        if (variant === 'mixed') tools.toolCall(owned.name, 'another-batch')
-        if (variant !== 'missing') env.events.emit('tools/result', {
-          agent: { session: { id: variant === 'wrong-child' ? 'other' : spec.childId } },
-          callId: variant === 'wrong-call' ? 'other' : 'batch', name: owned.name,
-          definition: variant === 'foreign' ? { ...owned } : variant === 'projected' ? { ...owned, origin: owned } : owned,
-        }, { isError: false })
-        tools.endEvent('error')
-        return settledActivation(spec.childId, '', 'error')
+        return providerFailure(env, spec, tools, () => {
+          tools.toolCall(owned.name, 'batch')
+          if (variant === 'mixed') tools.toolCall(owned.name, 'another-batch')
+          if (variant !== 'missing') env.events.emit('tools/result', {
+            agent: { session: { id: variant === 'wrong-child' ? 'other' : spec.childId } },
+            callId: variant === 'wrong-call' ? 'other' : 'batch', name: owned.name,
+            definition: variant === 'foreign' ? { ...owned } : variant === 'projected' ? { ...owned, origin: owned } : owned,
+          }, { isError: false })
+        })
       } },
     })
     t.after(() => env.dispatcher.dispose())
@@ -3290,15 +3310,14 @@ test('B01: audit exceptions are contained, keep valid findings, and do not fail 
   })
 })
 
-test('B01: audit exceptions do not turn retry-safe observed calls into fallback blockers', async () => {
+test('B01: audit exceptions do not turn retry-safe observed calls into fallback blockers', async t => {
   const env = environment({
+    agents: createAgentsService(), ledger: createRecordingLedger(t),
     config: writeConfig(),
     host: {
       start(spec, tools) {
         if (spec.agentOptions.model === 'm1') {
-          tools.manual()
-          tools.startEvent()
-          tools.toolCallEvent({
+          return providerFailure(env, spec, tools, () => tools.toolCallEvent({
             turn: 1,
             step: 1,
             callId: 'call-read-audit-failure',
@@ -3306,9 +3325,7 @@ test('B01: audit exceptions do not turn retry-safe observed calls into fallback 
             get arguments() {
               throw new Error('audit argument read failed')
             },
-          })
-          tools.endEvent('error')
-          return settledActivation(spec.childId, 'failed', 'error')
+          }))
         }
         return settledActivation(spec.childId, 'fallback ok')
       },
@@ -4172,6 +4189,7 @@ test('ledger: a runtime failure keeps the logical task and uses a fresh lock and
   const recorded = []
   const ledger = createRecordingLedger(t, { recordEvent: event => recorded.push(event) })
   const env = environment({
+    agents: createAgentsService(),
     config: makeConfig({
       explorer: assignment({
         model: { provider: 'p', model: 'm1' },
@@ -4180,14 +4198,8 @@ test('ledger: a runtime failure keeps the logical task and uses a fresh lock and
       }),
     }),
     host: {
-      start(spec) {
-        if (spec.agentOptions.model === 'm1') {
-          return {
-            childId: spec.childId,
-            result: Promise.resolve({ output: [], stopReason: 'error' }),
-            async dispose() {},
-          }
-        }
+      start(spec, tools) {
+        if (spec.agentOptions.model === 'm1') return providerFailure(env, spec, tools)
         return settledActivation(spec.childId, 'fallback ok')
       },
     },
@@ -4229,7 +4241,8 @@ test('ordinary continuation cannot borrow a fallback sibling’s successful atte
   const ledger = createRecordingLedger(t)
   const env = environment({
     config: ledgerConfig({ fallback: true }), agents, ledger,
-    host: { start: spec => settledActivation(spec.childId, '', spec.agentOptions.model === 'bad' ? 'error' : 'completed') },
+    host: { start: (spec, tools) => spec.agentOptions.model === 'bad'
+      ? providerFailure(env, spec, tools) : settledActivation(spec.childId, '') },
   })
   t.after(() => env.dispatcher.dispose())
   const request = { role: 'explorer', prompt: 'Complete via fallback.' }
@@ -8926,7 +8939,7 @@ test('a verified ambiguous delivery is included in the single background notice 
   assert.equal(notices.length, 1)
 })
 
-test('only ambiguous delivery from the matching running child turn prevents a synchronous fallback', async t => {
+test('ambiguous-delivery advice requires matching lifecycle events; unknown failures never fall back', async t => {
   for (const mode of ['verified', 'other-child', 'other-turn', 'later-turn', 'unknown-code']) await t.test(mode, async () => {
     const gate = deferred()
     const env = environment({
@@ -8948,15 +8961,14 @@ test('only ambiguous delivery from the matching running child turn prevents a sy
     }
     gate.resolve({ output: [], stopReason: 'error' })
     const result = await pending
-    assert.equal(env.host.starts.length, mode === 'verified' ? 1 : 2)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(result.status, 'failed')
     if (mode === 'verified') {
-      assert.equal(result.status, 'failed')
       assert.equal(result.code, 'CHILD_ERROR')
       assert.equal(result.childId, child.id)
       assert.equal(result.causeCode, 'AMBIGUOUS_DELIVERY')
       assert.match(result.nextAction, /Do not replay/)
     } else {
-      assert.equal(result.status, 'completed')
       assert.equal(result.causeCode, undefined)
     }
     await env.dispatcher.dispose()
@@ -9015,7 +9027,7 @@ test('a throwing parent.steer never fails the finished background job, blocks lo
   const onUnhandled = reason => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   try {
-    for (const mode of ['throws-no-followup', 'throws-with-followup', 'missing-steer-with-followup']) {
+    for (const mode of ['throws-no-followup', 'throws-with-followup', 'rejects-with-followup', 'missing-steer-with-followup']) {
       const ledger = createRecordingLedger(t)
       const gate = deferred()
       const followups = []
@@ -9026,6 +9038,7 @@ test('a throwing parent.steer never fails the finished background job, blocks lo
           : {
             steer() {
               steerCalls += 1
+              if (mode === 'rejects-with-followup') return Promise.reject(new Error('steer rejected'))
               throw new Error('steer exploded')
             },
           }),
@@ -9069,7 +9082,7 @@ test('a throwing parent.steer never fails the finished background job, blocks lo
       await new Promise(resolve => setTimeout(resolve, 10))
       assert.equal(steerCalls, mode === 'missing-steer-with-followup' ? 0 : 1, mode)
       assert.equal(env.dispatcher.readBackgroundResult(parent, accepted.taskId).text, 'finished anyway')
-      if (mode === 'throws-no-followup') {
+      if (mode !== 'missing-steer-with-followup') {
         assert.equal(followups.length, 0, mode)
       } else {
         assert.equal(followups.length, 1, mode)
@@ -9597,6 +9610,7 @@ test('a non-empty scope on an active running-child steer is refused with SCOPE_E
   const live = createLiveChildAgent(childId)
   agents.add(live.child)
   const before = {
+    getCalls: agents.getCalls.length,
     claims: env.registry.calls.claim.length,
     resumes: env.registry.calls.resume.length,
     begins: ledger.begins.length,
@@ -9616,7 +9630,7 @@ test('a non-empty scope on an active running-child steer is refused with SCOPE_E
   assert.equal(rejected.role, 'explorer')
   assert.equal(rejected.childId, childId)
   assert.equal(rejected.taskId, initial.taskId)
-  assert.equal(agents.getCalls.length, 0, 'the scope check refuses before resolving any Agent')
+  assert.equal(agents.getCalls.length, before.getCalls, 'the scope check refuses before resolving any Agent')
   assert.deepEqual(live.sent, [])
   assert.deepEqual(live.inbox.nextStep, [])
   assert.equal(env.registry.calls.claim.length, before.claims)
@@ -9976,16 +9990,16 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   assert.equal(env.events.total(), 0)
 })
 
-async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOptions, capacity } = {}) {
+async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, committed = false } = {}) {
   const gate = deferred()
   const agents = createAgentsService()
   const interrupts = []
   const notices = []
-  agents.turnBoundaryOf = () => ({ openTurnStartSeq: 2 })
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: committed ? 0 : 2, lastTurn: 1 })
   const parent = agents.add({ ...createParent({ steer: m => notices.push(m) }), id: 'parent-1' })
   const ledger = createRecordingLedger(t, ledgerOptions)
-  let live, events
-  const env = environment({ parent, agents, ledger, config: writeConfig(), host: {
+  let live, events, commit
+  const env = environment({ parent, agents, ledger, onMessageProgress, config: writeConfig(), host: {
     capacity,
     start(spec, tools) {
       events = tools
@@ -9995,8 +10009,14 @@ async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOpti
       if (!noStart) tools.startEvent()
       const messageId = 'first-message'
       if (!noTurn) {
-        env.events.emit('session/event', live.child.session, { type: 'turn/start', seq: 2, data: { turn: 1 } })
-        env.events.emit('session/event', live.child.session, { type: 'user/message', seq: 3, data: { id: messageId, turn: 1 } })
+        if (committed) {
+          commit = committedSession(env.events, live.child.session)
+          commit('turn/start', { turn: 1 })
+          commit('user/message', { id: messageId, role: 'user' })
+        } else {
+          env.events.emit('session/event', live.child.session, { type: 'turn/start', seq: 2, data: { turn: 1 } })
+          env.events.emit('session/event', live.child.session, { type: 'user/message', seq: 3, data: { id: messageId, turn: 1 } })
+        }
       }
       return { ...gatedActivationHost(gate).start(spec), messageId }
     },
@@ -10010,8 +10030,86 @@ async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOpti
   const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
     { intent: 'cancel', role: 'fixer', childId, ...patch }, undefined, EXEC_INFO.spawn(callId))
   const last = async () => (await ledger.real.inspectTask(taskId)).task.attempts.at(-1)
-  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices }
+  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit }
 }
+
+test('classified background failure requires the committed turn and a durable terminal write', async t => {
+  for (const mode of ['denied', 'delivery-unknown', 'forged', 'other-turn', 'write-failed', 'result-rejected']) await t.test(mode, async t => {
+    const { facility, control, records } = createTaskLedgerStorage()
+    const { env, live, gate, events, last, notices, commit } = await runningForCancel(t, {
+      committed: true, ledgerOptions: { storageDomain: facility },
+    })
+    if (mode === 'write-failed') control.failPut = (_key, record) => record.attempts.at(-1).state === 'failed'
+      ? new Error('private storage error') : undefined
+    const error = { status: mode === 'delivery-unknown' ? 504 : 403,
+      ...(mode === 'delivery-unknown' ? { code: 'AMBIGUOUS_DELIVERY' } : {}),
+      message: 'PRIVATE_PROVIDER_MESSAGE', requestId: 'PRIVATE_REQUEST_ID', traceId: 'PRIVATE_TRACE_ID' }
+    const data = { turn: mode === 'other-turn' ? 2 : 1, reason: { kind: 'error', error } }
+    if (mode === 'forged') env.events.emit('session/event', live.child.session, { type: 'turn/end', seq: 2, data })
+    else commit('turn/end', data)
+    events.endEvent('error')
+    if (mode === 'result-rejected') gate.reject(Object.assign(new Error(error.message), { code: 'PRIVATE_REJECTION_CODE' }))
+    else gate.resolve({ output: [], stopReason: 'error' })
+    await waitFor(() => env.registry.calls.finish.length === 1, 'the failed attempt settles')
+    await env.dispatcher.dispose()
+    assert.equal(env.host.starts.length, 1)
+    assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_/)
+    if (mode === 'write-failed') {
+      assert.deepEqual(notices, [])
+      assert.equal(control.puts.at(-1).state, 'failed')
+      return
+    }
+    const expected = mode === 'denied' || mode === 'delivery-unknown' ? mode : undefined
+    assert.equal((await last()).failureClass, expected)
+    assert.equal(notices.length, 1)
+    assert.doesNotMatch(noticeText(notices[0]), /PRIVATE_/)
+    if (expected) assert.match(noticeText(notices[0]), new RegExp(`Failure class: ${expected}`))
+    else assert.doesNotMatch(noticeText(notices[0]), /Failure class:/)
+  })
+})
+
+test('only the current exact live child can acknowledge a committed steer receipt', async t => {
+  const progress = []
+  const { env, agents, live, events, gate, receipt, notices, commit } = await runningForCancel(t, {
+    committed: true, onMessageProgress: event => progress.push(event),
+  })
+  const { taskId, childId, attemptId } = receipt
+  const lock = env.registry.inner.activeTaskIdOf(childId)
+  const args = { intent: 'append', role: 'fixer', childId, prompt: 'PRIVATE_STEER', expectedAttemptId: attemptId }
+  const sent = await env.dispatcher.execute(env.parent, args, undefined, EXEC_INFO.spawn('ack-steer'))
+  const { messageId } = sent
+  const message = live.child.inbox.nextStep[0]
+  assert.equal(sent.status, 'accepted')
+  assert.ok(message.content[0].text.endsWith(`slim_auto_feedback({kind:"ack",message:"${messageId}"}).`))
+  const { acknowledgeSteer } = env.dispatcher
+  assert.equal(acknowledgeSteer(live.child, messageId), false)
+  env.events.emit('session/event', live.child.session, { type: 'user/message', seq: 2, data: message })
+  await new Promise(setImmediate)
+  assert.equal(acknowledgeSteer(live.child, messageId), false)
+  assert.deepEqual(progress.map(event => event.state), ['queued'])
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: null, lastTurn: 1 })
+  commit('user/message', message)
+  assert.equal(acknowledgeSteer(live.child, messageId), false)
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: 0, lastTurn: 1 })
+  commit('user/message', message)
+  await waitFor(() => progress.length === 2, 'steer delivery is proven')
+  assert.equal(acknowledgeSteer({ ...live.child }, messageId), false)
+  assert.equal(acknowledgeSteer(live.child, 'other-receipt'), false)
+  assert.equal(acknowledgeSteer(live.child, messageId), true)
+  assert.equal(acknowledgeSteer(live.child, messageId), true)
+  assert.deepEqual(progress.map(({ at, state, ...metadata }) => [state, metadata]),
+    ['queued', 'delivered', 'acknowledged'].map(state => [state, {
+      parentId: env.parent.session.id, taskId, childId, messageId, attemptId, direction: 'to-child',
+    }]))
+  assert.deepEqual(notices, [])
+  assert.equal(env.host.starts.length, 1)
+  assert.ok(lock)
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lock)
+  events.endEvent('completed')
+  gate.resolve({ output: [], stopReason: 'completed' })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'the original execution is released')
+  assert.equal(acknowledgeSteer(live.child, messageId), false)
+})
 
 test('cancel targets only an exact live owner, ordinary role, active claim and proven current run', async t => {
   const { env, parent, agents, live, events, gate, ledger, receipt, cancel, interrupts } = await runningForCancel(t)
@@ -10349,7 +10447,7 @@ test('cancel preserves a racing completion or failure even without activation re
   }
 })
 
-async function continueForCancel({ env, agents, parent, events, gate, receipt, cancel, ledger }) {
+async function continueForCancel({ env, agents, parent, events, gate, receipt, cancel, ledger }, committed = false) {
   const { childId } = receipt
   events.endEvent('completed')
   gate.resolve({ stopReason: 'completed', output: [] })
@@ -10362,11 +10460,35 @@ async function continueForCancel({ env, agents, parent, events, gate, receipt, c
   emitRun(env, 'subagent/start', run)
   await waitFor(() => ledger.observes.some(e => e.attemptId === 'a2' && e.state === 'running'), 'continuation running')
   assert.equal((await cancel('before-commit')).status, 'failed')
+  if (committed) {
+    const commit = committedSession(env.events, child.session)
+    commit('turn/start', { turn: 2 })
+    commit('user/message', { id: next.messageId, role: 'user' })
+    return { child, run, commit }
+  }
   agents.turnBoundaryOf = () => ({ openTurnStartSeq: 10 })
   env.events.emit('session/event', child.session, { type: 'turn/start', seq: 10, data: { turn: 2 } })
   env.events.emit('session/event', child.session, { type: 'user/message', seq: 11, data: { id: next.messageId } })
   return { child, run }
 }
+
+test('the continuation commits a class only for the receipt-matching turn and exact child session', async t => {
+  for (const crossSession of [false, true]) await t.test({ name: crossSession ? 'cross-session' : 'exact-session' }, async t => {
+    const { facility, records } = createTaskLedgerStorage()
+    const context = await runningForCancel(t, { ledgerOptions: { storageDomain: facility } })
+    const { child, run, commit } = await continueForCancel(context, true)
+    const data = { turn: 2, reason: { kind: 'error', error: { status: 504, message: 'PRIVATE_CONTINUATION' } } }
+    if (crossSession) {
+      const impostor = { ...child.session }
+      committedSession(context.env.events, impostor)('turn/end', data)
+    } else commit('turn/end', data)
+    emitRun(context.env, 'subagent/end', { ...run, stopReason: 'error' })
+    await waitFor(() => context.env.registry.calls.finish.length === 2, 'the continued attempt settles')
+    assert.equal((await context.last()).failureClass, crossSession ? undefined : 'transient-provider')
+    assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_CONTINUATION/)
+    assert.equal(context.env.host.starts.length, 1)
+  })
+})
 
 for (const stage of ['spawn', 'continue']) test(`cancel capacity: ${stage} counts the stopping child once and holds its slot through settlement`, async t => {
   let running = 0
@@ -12481,7 +12603,7 @@ test('explicit continue resumes a cold established child by exact stored identit
   assert.equal(continued.taskId, first.taskId)
   assert.equal(continued.messageId, 'message-1')
   assert.equal(statReads, 1, 'the cold identity is read once')
-  assert.deepEqual(agents.getCalls, [first.childId, first.childId, first.childId],
+  assert.deepEqual(agents.getCalls.slice(1), [first.childId, first.childId, first.childId],
     'the live registry is checked before cold stat, before the durable attempt, and once more immediately before send')
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.host.sends.length, 1)
@@ -12656,7 +12778,7 @@ test('explicit continue rechecks a materialized live Agent before admission, ret
   assert.equal(refused.field, 'childId')
   assert.equal(typeof refused.nextAction, 'string')
   assert.equal(statCalls, 1)
-  assert.deepEqual(agents.getCalls, [first.childId, first.childId])
+  assert.deepEqual(agents.getCalls.slice(1), [first.childId, first.childId])
   assert.equal(env.host.sends.length, 0)
   assert.equal(ledger.begins.length, 1, 'the unsent not-idle refusal wrote no continuation attempt')
   assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined)
@@ -15972,4 +16094,316 @@ test('continuation keeps the task id but two independent local judgements stay o
   assert.deepEqual(autoUsage.report(env.parent.session.id).decisionSummary.map(({ source, level, count }) => [source, level, count]),
     [['local', 'high', 1], ['local', 'low', 1]])
   assert.deepEqual(autoUsage.report(first.childId).decisionSummary, [])
+})
+
+test('exact append checks the durable running attempt again at submission and binds replay arguments', async t => {
+  const storage = createTaskLedgerStorage()
+  const ledger = createTaskLedger({ storageDomain: storage.facility })
+  const agents = createAgentsService()
+  const terminal = deferred()
+  let live
+  const env = environment({ ledger, agents, config: makeConfig({ explorer: assignment({ effort: 'low' }) }), host: {
+    start(spec) {
+      live = createLiveChildAgent(spec.childId)
+      agents.add(live.child)
+      return { childId: spec.childId, name: spec.childId, result: terminal.promise, async dispose() {} }
+    },
+  } })
+  t.after(async () => {
+    terminal.resolve({ output: [], stopReason: 'completed' })
+    await env.dispatcher.dispose()
+    await ledger.close()
+  })
+  const first = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read this file.' },
+    undefined, backgroundExec('exact-append-start', 10))
+  assert.equal(first.status, 'accepted', JSON.stringify(first))
+  const args = { intent: 'append', role: first.role, childId: first.childId, prompt: 'Read one more paragraph.' }
+  const execute = (expectedAttemptId, callId) => env.dispatcher.execute(env.parent, { ...args, expectedAttemptId },
+    undefined, EXEC_INFO.spawn(callId))
+  const puts = storage.control.puts.length
+  const calls = env.llm.catalogCalls.length
+  assert.equal((await execute('a9', 'exact-append-stale')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await execute('a1', 'exact-append-stale')).code, 'REQUEST_IDENTITY_CONFLICT')
+  const isRunning = ledger.isRunningAttempt
+  let checks = 0
+  ledger.isRunningAttempt = attempt => ++checks === 1 && isRunning(attempt)
+  assert.equal((await execute('a1', 'exact-append-ended')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(checks, 2)
+  assert.equal(live.sent.length, 0)
+  ledger.isRunningAttempt = isRunning
+  assert.equal((await execute('a1', 'exact-append-current')).status, 'accepted')
+  assert.equal(live.sent.length, 1)
+  assert.equal(storage.control.puts.length, puts)
+  assert.equal(env.llm.catalogCalls.length, calls)
+  assert.equal(env.registry.calls.resume.length, 0)
+})
+
+test('exact continuation atomically excludes a second checked caller before judge or host effects', async t => {
+  const storage = createTaskLedgerStorage()
+  const ledger = createTaskLedger({ storageDomain: storage.facility })
+  const agents = createAgentsService()
+  const snapshots = deferred()
+  const paid = deferred()
+  const release = deferred()
+  const config = makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'dynamic' }) })
+  const env = environment({ config, ledger, agents })
+  t.after(async () => {
+    snapshots.resolve()
+    release.resolve(false)
+    await env.dispatcher.dispose()
+    await ledger.close()
+  })
+  env.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low', rank: 0 }, { id: 'high', rank: 1 }] } })
+  const first = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Read src before the fix.' })
+  assert.equal(first.status, 'completed')
+  agents.add(createLiveChildAgent(first.childId, { status: 'idle' }).child)
+  const args = { intent: 'continue', role: first.role, childId: first.childId, prompt: 'Fix one file in src.' }
+  const execute = (expectedAttemptId, callId) => env.dispatcher.execute(env.parent, { ...args, expectedAttemptId },
+    undefined, EXEC_INFO.spawn(callId))
+  const storeReads = env.store.reads
+  assert.equal((await env.dispatcher.execute(createParent({ id: 'other-parent' }), { ...args, expectedAttemptId: 'a1' })).code,
+    'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await execute('a9', 'exact-continue-stale')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await execute('a1', 'exact-continue-stale')).code, 'REQUEST_IDENTITY_CONFLICT')
+  assert.equal(env.store.reads, storeReads)
+  const inspectTask = ledger.inspectTask
+  let inspected = 0
+  ledger.inspectTask = async taskId => {
+    const result = await inspectTask(taskId)
+    if (++inspected === 2) snapshots.resolve()
+    await snapshots.promise
+    return result
+  }
+  let routeCalls = 0
+  const isModelInCatalog = env.llm.isModelInCatalog
+  env.llm.isModelInCatalog = async () => {
+    routeCalls += 1
+    paid.resolve()
+    return release.promise
+  }
+  const one = execute('a1', 'exact-continue-a')
+  const two = execute('a1', 'exact-continue-b')
+  await withTimeout(paid.promise, 'one continuation passed CAS')
+  assert.equal((await withTimeout(Promise.race([one, two]), 'stale competing continuation')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(routeCalls, 1)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(env.host.selects.length, 0)
+  assert.equal(env.host.sends.length, 0)
+  release.resolve(false)
+  const pair = await Promise.all([one, two])
+  assert.equal(pair.filter(result => result.code === 'CHILD_ROUTE_CHANGED').length, 1)
+  const saved = await inspectTask(first.taskId)
+  assert.deepEqual(saved.task.attempts.map(({ state, noSend }) => [state, noSend]), [['succeeded', undefined], ['failed', true]])
+  assert.equal((await execute('a2', pair[0].code === 'CHILD_ROUTE_CHANGED' ? 'exact-continue-a' : 'exact-continue-b')).code,
+    'REQUEST_IDENTITY_CONFLICT')
+  env.llm.isModelInCatalog = isModelInCatalog
+  const continued = await execute('a1', 'exact-continue-after-unsent')
+  assert.equal(continued.status, 'accepted', JSON.stringify(continued))
+  assert.equal(continued.attemptId, 'a3')
+  assert.equal(env.host.sends.length, 1)
+})
+
+test('spawn verifies durable, same-parent/same-project prerequisites before capacity and rechecks after waiting', async t => {
+  const storage = createTaskLedgerStorage()
+  const ledger = createTaskLedger({ storageDomain: storage.facility })
+  const agents = createAgentsService()
+  const progress = []
+  let running = 0
+  let capacityReads = 0
+  const env = environment({ ledger, agents, onProgress: event => progress.push(event),
+    host: { capacity: () => { capacityReads += 1; return { running, limit: 1 } } },
+    dispatcherOptions: { capacityWaitMs: 1000 },
+  })
+  env.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  t.after(async () => { await env.dispatcher.dispose(); await ledger.close() })
+  const args = { role: 'explorer', prompt: 'Read prerequisite output.' }
+  const first = await env.dispatcher.execute(env.parent, args)
+  assert.equal(first.status, 'completed')
+  agents.add(createLiveChildAgent(first.childId, { status: 'idle' }).child)
+  const dependsOn = [{ taskId: first.taskId, attemptId: first.attemptId }]
+  const execute = (fields, info) => env.dispatcher.execute(env.parent, { ...args, ...fields }, undefined, info)
+  const counters = () => [capacityReads, env.store.reads, env.llm.catalogCalls.length,
+    env.registry.calls.reserve.length, env.host.starts.length, storage.control.puts.length]
+  const before = counters()
+  for (const invalid of [[], [...dependsOn, ...dependsOn], [{ ...dependsOn[0], attemptId: 'a01' }], [{ ...dependsOn[0], extra: true }]]) {
+    assert.equal((await execute({ dependsOn: invalid })).code, 'INVALID_ARGUMENT')
+  }
+  const info = EXEC_INFO.spawn('dependency-first-refusal')
+  const missing = await execute({ dependsOn: [{ taskId: 'unknown', attemptId: 'a1' }] }, info)
+  assert.equal(missing.code, 'DEPENDENCY_NOT_READY')
+  assert.equal((await execute({ dependsOn }, info)).code, 'REQUEST_IDENTITY_CONFLICT')
+  const outsideParent = await env.dispatcher.execute(createParent({ id: 'another-parent' }), { ...args, dependsOn })
+  assert.deepEqual(outsideParent, missing)
+  const originalCwd = env.parent.session.header.cwd
+  env.parent.session.header.cwd = `${CWD}/other-project`
+  assert.deepEqual(await execute({ dependsOn }), missing)
+  env.parent.session.header.cwd = originalCwd
+  const lock = env.registry.inner.resume(first.childId, { parentId: env.parent.session.id, role: first.role, prompt: 'lock' })
+  assert.deepEqual(await execute({ dependsOn }), missing)
+  lock.rollback()
+  assert.deepEqual(counters(), before)
+  assert.equal((await execute({ intent: 'spawn', dependsOn })).status, 'completed')
+  running = 1
+  const next = execute({ dependsOn }, EXEC_INFO.spawn('dependency-capacity-race'))
+  await waitFor(() => progress.some(event => event.stage === 'waiting'), 'dependency waiting for capacity')
+  const prior = counters()
+  assert.deepEqual(await ledger.beginAttempt({ taskId: first.taskId, requestId: 'new-prerequisite-attempt',
+    continuation: true, continuationChildId: first.childId, parentId: env.parent.session.id, role: first.role }),
+    { ok: true, attemptId: 'a2' })
+  running = 0
+  emitRun(env, 'subagent/end', { childId: 'external-child', runId: 'external-run', stopReason: 'completed' })
+  assert.deepEqual(await withTimeout(next, 'dependent admission'), missing)
+  assert.deepEqual(counters().slice(2), [...prior.slice(2, -1), prior.at(-1) + 1])
+  assert.equal(env.registry.inner.activeTaskIdOf(first.childId), undefined)
+  assert.equal((await execute({})).status, 'completed', 'stale prerequisite released the capacity permit')
+})
+
+test('released ordinary prerequisites require the exact durable local run and unchanged project', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-auto-slim-cold-dependency-'))
+  const other = join(cwd, 'other-project')
+  mkdirSync(other)
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const storage = createTaskLedgerStorage()
+  const ledger = createTaskLedger({ storageDomain: storage.facility })
+  const agents = createAgentsService()
+  const parent = createParent({ cwd })
+  const projection = new WeakMap()
+  const directory = { get: session => projection.get(session)?.cwd ?? session.header.cwd, host: session => projection.get(session)?.host }
+  let arrangeChild
+  let continuationFixture = {}
+  const env = environment({ ledger, agents, parent, host: { start(spec, lifecycle) {
+    const child = agents.add(createLiveChildAgent(spec.childId, { cwd: spec.cwd }).child)
+    const finish = arrangeChild?.(child)
+    lifecycle.manual()
+    lifecycle.startEvent()
+    const activation = settledActivation(spec.childId, 'ok')
+    activation.result = activation.result.then(result => {
+      finish?.()
+      agents.remove(spec.childId)
+      lifecycle.endEvent(result.stopReason)
+      return result
+    })
+    return activation
+  }, send(owner, childId) {
+    assert.equal(owner, parent)
+    assert.equal(agents.get(childId), undefined)
+    const child = agents.add(createLiveChildAgent(childId, { cwd }).child)
+    const { uncommitted, senderSessionId = owner.session.id, host } = continuationFixture
+    if (host) projection.set(child.session, { host })
+    const append = committedSession(env.events, child.session)
+    const runId = `continued-${childId}`
+    const messageId = `increment-${childId}`
+    emitRun(env, 'subagent/start', { runId, childId })
+    append('turn/start', { turn: 1 })
+    const receipt = { id: messageId, role: 'user', content: [],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId } }
+    if (uncommitted) env.events.emit('session/event', child.session, { type: 'user/message', seq: child.session.seq, data: receipt })
+    else append('user/message', receipt)
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    agents.remove(childId)
+    emitRun(env, 'subagent/end', { runId, childId, stopReason: 'completed' })
+    return messageId
+  } } })
+  env.ctx.workingDirectory = directory
+  env.ctx.sessionPersistence = { stat: async id => ({ header: { id, cwd, parentSession: parent.session.id, origin: 'subagent' } }) }
+  t.after(async () => { await env.dispatcher.dispose(); await ledger.close() })
+  const args = { role: 'explorer', prompt: 'Use the previous result.' }
+  const execute = (dependsOn, owner = parent) => env.dispatcher.execute(owner,
+    dependsOn === undefined ? args : { ...args, dependsOn: [dependsOn] })
+  async function prerequisite(arrange) {
+    arrangeChild = arrange
+    const result = await execute()
+    arrangeChild = undefined
+    assert.equal(result.status, 'completed')
+    assert.equal(agents.get(result.childId), undefined)
+    assert.equal(env.registry.inner.activeTaskIdOf(result.childId), undefined)
+    return { taskId: result.taskId, attemptId: result.attemptId, childId: result.childId }
+  }
+  async function refused(dependency, owner) {
+    const { taskId, attemptId } = dependency
+    const counters = () => [env.store.reads, env.llm.catalogCalls.length, env.registry.calls.reserve.length,
+      env.host.starts.length, env.host.sends.length, storage.control.puts.length]
+    const before = counters()
+    assert.equal((await execute({ taskId, attemptId }, owner)).code, 'DEPENDENCY_NOT_READY')
+    assert.deepEqual(counters(), before)
+  }
+  const { taskId, attemptId, childId } = await prerequisite()
+  const exact = { taskId, attemptId }
+  assert.equal((await execute(exact)).status, 'completed')
+  await refused(exact, createParent({ cwd, id: 'foreign-parent' }))
+  await refused(exact, createParent({ cwd }))
+  await refused({ taskId, attemptId: 'a2' })
+
+  assert.deepEqual(await ledger.beginAttempt({ taskId, parentId: parent.session.id, role: args.role, requestId: 'new-cold-attempt',
+    continuation: true, continuationChildId: childId }), { ok: true, attemptId: 'a2' })
+  for (const state of ['dispatched', 'running', 'succeeded']) {
+    assert.equal(await ledger.observe({ taskId, childId, attemptId: 'a2', state }), true)
+  }
+  await refused(exact)
+  await refused({ taskId, attemptId: 'a2' })
+
+  async function continueCold(first) {
+    const result = await env.dispatcher.execute(parent, {
+      ...args, intent: 'continue', childId: first.childId, expectedAttemptId: first.attemptId,
+    })
+    assert.equal(result.status, 'accepted')
+    assert.equal(result.taskId, first.taskId)
+    assert.equal(result.attemptId, 'a2')
+    await waitFor(() => env.registry.inner.activeTaskIdOf(first.childId) === undefined, 'cold continuation release')
+    assert.equal(agents.get(first.childId), undefined)
+    assert.equal((await ledger.inspectTask(first.taskId)).task.attempts.at(-1).state, 'succeeded')
+    return { taskId: result.taskId, attemptId: result.attemptId }
+  }
+  const firstRun = await prerequisite()
+  const continued = await continueCold(firstRun)
+  await refused(firstRun)
+  assert.equal((await execute(continued)).status, 'completed')
+  for (const fixture of [{ uncommitted: true }, { senderSessionId: 'foreign-parent' }, { host: { id: 'remote', cwd } }]) {
+    continuationFixture = fixture
+    await refused(await continueCold(await prerequisite()))
+  }
+  continuationFixture = {}
+
+  const remote = await prerequisite(child => {
+    projection.set(child.session, { host: { id: 'remote', cwd } })
+  })
+  await refused(remote)
+  const unknown = await prerequisite(child => { child.ctx = { workingDirectory: { get: directory.get } } })
+  await refused(unknown)
+  const missingDirectory = await prerequisite(child => { projection.set(child.session, { cwd: other }) })
+  await refused(missingDirectory)
+  const move = (session, next) => {
+    projection.set(session, { cwd: next })
+    env.events.emit('session/event', session, { type: 'workspace-root/change', data: { cwd: next } })
+  }
+  const changedDuringRun = await prerequisite(child => () => {
+    move(child.session, other)
+    move(child.session, cwd)
+  })
+  await refused(changedDuringRun)
+  const movedBeforeContinuation = await prerequisite()
+  move(parent.session, other)
+  move(parent.session, cwd)
+  await refused(await continueCold(movedBeforeContinuation))
+  const changedAfterRelease = await prerequisite()
+  move(parent.session, other)
+  await refused(changedAfterRelease)
+  move(parent.session, cwd)
+  await refused(changedAfterRelease)
+
+  const changedAtCommit = await prerequisite()
+  const begin = ledger.beginAttempt
+  ledger.beginAttempt = input => {
+    if (input.dependsOn !== undefined) {
+      const reopened = agents.add(createLiveChildAgent(changedAtCommit.childId, { cwd }).child)
+      move(reopened.session, other)
+      agents.remove(changedAtCommit.childId)
+    }
+    return begin(input)
+  }
+  const beforeCommit = [env.llm.configCalls.length, env.host.starts.length, storage.control.puts.length]
+  const atCommit = await execute({ taskId: changedAtCommit.taskId, attemptId: changedAtCommit.attemptId })
+  assert.equal(atCommit.code, 'DEPENDENCY_NOT_READY')
+  assert.deepEqual([env.llm.configCalls.length, env.host.starts.length, storage.control.puts.length], beforeCommit)
+  await refused(changedAtCommit)
 })

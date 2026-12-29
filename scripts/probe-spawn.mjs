@@ -3,6 +3,7 @@ import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { isAttemptId } from '../lib/task-ledger.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'spawn-probe'
@@ -1627,6 +1628,7 @@ export async function probeSpawn(ctx, hostRequire) {
         taskId: view.taskId ?? null,
         childId: view.childId ?? null,
         role: view.role ?? null,
+        attemptId: view.attemptId ?? null,
       }
       const report = {
         pass: false,
@@ -1712,7 +1714,7 @@ export async function probeSpawn(ctx, hostRequire) {
         } else {
           expect(false, 'resume probe: initial child model call was not recorded')
         }
-        const before = await callRootTool('resume-status-before', TASK_STATUS_TOOL, { id: childId })
+        const before = await callRootTool('resume-status-before', TASK_STATUS_TOOL, { id: childId, attemptId: report.initialAttemptId })
         report.status.before = statusSummary(before)
         const taskId = typeof before?.taskId === 'string' && before.taskId.length > 0 ? before.taskId : null
         report.taskId = taskId
@@ -1725,14 +1727,61 @@ export async function probeSpawn(ctx, hostRequire) {
           taskId,
           childId,
           role: SCOPED_ROLE,
+          attemptId: report.initialAttemptId,
           nextAction: RESUME_STATUS_NEXT_ACTION,
         }
         expect(first.outcome?.taskId === taskId
-          && typeof first.outcome?.attemptId === 'string' && first.outcome.attemptId.length > 0
+          && isAttemptId(report.initialAttemptId)
           && expectedSettled !== null && isDeepStrictEqual(before, expectedSettled),
           `resume probe: status before manual resume was ${JSON.stringify(before ?? null)} (initial=${JSON.stringify({ taskId: first.outcome?.taskId ?? null, attemptId: first.outcome?.attemptId ?? null })})`)
         if (expectedSettled === null || before?.status !== 'settled' || before?.lock !== 'free') {
           throw new Error('status before manual resume is not settled with a free lock')
+        }
+        const cold = report.coldDependency = { pass: false }
+        try {
+          const dependency = { taskId: first.outcome.taskId, attemptId: first.outcome.attemptId }
+          cold.prerequisite = dependency
+          const mounted = entry.moduleNamespace
+          const mountedCtx = entry.fiber?.ctx
+          const ledger = mounted?.getTaskLedger?.(mountedCtx)
+          if (ledger?.mode !== 'persistent') throw new Error(`persistent task ledger required (mode: ${ledger?.mode ?? 'unavailable'})`)
+          const inspected = await ledger.inspectTask(dependency.taskId)
+          const latest = inspected?.task?.attempts?.at(-1)
+          if (inspected?.ok !== true || inspected.found !== true || inspected.task.taskId !== taskId
+            || !isAttemptId(dependency.attemptId) || latest?.attemptId !== dependency.attemptId
+            || latest.state !== 'succeeded' || latest.childId !== childId || latest.parentId !== parentSessionId
+            || latest.role !== SCOPED_ROLE || !isDeepStrictEqual(before, expectedSettled)) {
+            throw new Error(`original parent's prerequisite is not a persisted, unlocked success (${JSON.stringify({ latest, before, reason: inspected?.reason })})`)
+          }
+          await waitFor(() => agents.get(childId) === undefined ? true : undefined, TURN_TIMEOUT_MS, 'cold prerequisite child cold')
+          const args = { role: SCOPED_ROLE, prompt: 'Fix other/probe-outside-target.js. Reply with ok.',
+            description: 'spawn-probe-cold-dependency', scope: ['other'] }
+          const tracker = mounted?.getUsageTracker?.(mountedCtx)
+          const usageBefore = await tracker.report(parentSessionId)
+          const callMark = calls.length
+          const startMark = rawLifecycle.length
+          const wrong = { ...dependency, attemptId: `a${Number(dependency.attemptId.slice(1)) + 1}` }
+          cold.refused = await callRootTool('cold-dependency-wrong-attempt', 'slim_auto_orchestrator', { ...args, dependsOn: [wrong] })
+          const usageAfter = await tracker.report(parentSessionId)
+          if (cold.refused?.status !== 'failed' || cold.refused.code !== 'DEPENDENCY_NOT_READY'
+            || cold.refused.childId !== undefined || cold.refused.selection !== undefined || calls.length !== callMark
+            || rawLifecycle.slice(startMark).some(item => item.event === 'subagent/start' && item.parentSessionId === parentSessionId)
+            || !isDeepStrictEqual(usageBefore.totals, usageAfter.totals)
+            || !isDeepStrictEqual(usageBefore.auxiliaryCalls, usageAfter.auxiliaryCalls)
+            || !isDeepStrictEqual(usageBefore.auto?.decisionSummary, usageAfter.auto?.decisionSummary)) {
+            throw new Error(`wrong ${wrong.attemptId} was not refused without starting, selecting a model, or spending usage (${JSON.stringify(cold.refused)})`)
+          }
+          if (agents.get(childId) !== undefined) throw new Error('prerequisite re-materialized before the valid first dispatch')
+          const dependent = await runOrchestratorRound('cold-dependency-valid', { ...args, dependsOn: [dependency] }, { expectedRoute })
+          cold.completed = dependent.outcome ?? null
+          if (dependent.gateEntered !== true || dependent.endStopReason !== 'completed' || dependent.outcome?.status !== 'completed'
+            || typeof dependent.childId !== 'string' || dependent.childId === childId || dependent.outcome.childId !== dependent.childId) {
+            throw new Error(`exact cold prerequisite did not complete a new child (${JSON.stringify(cold.completed ?? dependent.error)})`)
+          }
+          cold.pass = true
+        } catch (error) {
+          cold.error = errorMessage(error)
+          failures.push(`cold dependency probe: ${cold.error}`)
         }
         const entered = Promise.withResolvers()
         const release = Promise.withResolvers()
@@ -1797,8 +1846,6 @@ export async function probeSpawn(ctx, hostRequire) {
           role: SCOPED_ROLE,
           nextAction: ACTIVE_STATUS_NEXT_ACTION,
         }
-        expect(isDeepStrictEqual(active, expectedActive),
-          `resume probe: in-flight status was ${JSON.stringify(active ?? null)}`)
         const scopeConflict = await probeActiveScopeConflict('resume retained scope', {
           role: SCOPED_ROLE,
           prompt: 'Overlapping scope probe while the resumed child is active. Reply with ok.',
@@ -1832,10 +1879,12 @@ export async function probeSpawn(ctx, hostRequire) {
         report.resumedAttemptId = typeof receipt?.attemptId === 'string' ? receipt.attemptId : null
         expect(receipt?.status === 'accepted' && receipt?.role === SCOPED_ROLE && receipt?.childId === childId
           && receipt?.taskId === taskId
-          && typeof receipt?.attemptId === 'string' && receipt.attemptId.length > 0
-          && report.initialAttemptId !== null && receipt.attemptId !== report.initialAttemptId
+          && isAttemptId(report.initialAttemptId) && isAttemptId(report.resumedAttemptId)
+          && Number(report.resumedAttemptId.slice(1)) > Number(report.initialAttemptId.slice(1))
           && sameRoute(projectRoute(receipt?.selection), expectedRoute),
           `resume probe: unexpected resume receipt ${JSON.stringify(report.receipt)}`)
+        expect(isDeepStrictEqual(active, expectedActive),
+          `resume probe: in-flight status was ${JSON.stringify(active ?? null)}`)
         let secondStart
         let secondEnd
         try {
@@ -1855,17 +1904,17 @@ export async function probeSpawn(ctx, hostRequire) {
         const settledDeadline = Date.now() + TURN_TIMEOUT_MS
         let after
         for (;;) {
-          after = await callRootTool('resume-status-after', TASK_STATUS_TOOL, { id: childId })
+          after = await callRootTool('resume-status-after', TASK_STATUS_TOOL, { id: childId, attemptId: report.resumedAttemptId })
           if (after?.status === 'settled' && after?.lock === 'free' && after?.ledger === 'succeeded') break
           if (Date.now() >= settledDeadline) break
           await new Promise(resolveTimer => setTimeout(resolveTimer, 20))
         }
         report.status.after = statusSummary(after)
-        report.statusBeforeMatchesAfter = isDeepStrictEqual(before, after)
-        expect(isDeepStrictEqual(after, expectedSettled),
+        report.statusBeforeMatchesAfter = isDeepStrictEqual({ ...before, attemptId: report.resumedAttemptId }, after)
+        expect(isDeepStrictEqual(after, { ...expectedSettled, attemptId: report.resumedAttemptId }),
           `resume probe: status after manual resume was ${JSON.stringify(after ?? null)}`)
         expect(report.statusBeforeMatchesAfter,
-          `resume probe: status before and after manual resume differ (${JSON.stringify({ before, after })})`)
+          `resume probe: status before and after manual resume differ beyond attemptId (${JSON.stringify({ before, after })})`)
         const resumedStarts = rawLifecycle.slice(resumeLifecycleMark)
           .filter(item => item.parentSessionId === parentSessionId && item.event === 'subagent/start')
         const resumedEnds = rawLifecycle.slice(resumeLifecycleMark)
@@ -2162,6 +2211,7 @@ export async function probeSpawn(ctx, hostRequire) {
         evidenceTerminals: [],
         status: { before: null, byTaskAfter: null, byChildAfter: null },
         reattach: { disabled: null, enabled: null },
+        writerAdmission: null,
         calls: null,
         error: null,
       }
@@ -2453,6 +2503,12 @@ export async function probeSpawn(ctx, hostRequire) {
           `reattach probe: status after reattach was ${JSON.stringify({
             byTask: report.status.byTaskAfter, byChild: report.status.byChildAfter,
           })}`)
+        for (const view of [afterTask, afterChild]) {
+          expect(view?.status === 'unreconciled' && view.verified === false && view.lock === 'held'
+            && view.availability === 'blocked' && view.ledger === 'unreconciled' && view.role === SCOPED_ROLE
+            && view.taskId === undefined && view.childId === undefined && view.attemptId === undefined,
+          `reattach probe: old writer was not reported as held without restored capability (${JSON.stringify(view)})`)
+        }
         expect(!terminalEvidence.some(item => item.state === 'cancelled' || item.state === 'succeeded'),
           `reattach probe: plugin evidence synthesized a terminal outcome for the accepted continuation (${JSON.stringify(report.evidenceTerminals)})`)
         const liveAfter = agents.get(childId)
@@ -2473,6 +2529,19 @@ export async function probeSpawn(ctx, hostRequire) {
           && report.hostAfter.rawStarts === 1 && report.hostAfter.rawEnds === 0
           && report.hostAfter.adapterCallsSinceStart === 1,
           `reattach probe: host child or parked input did not survive plugin reattach (${JSON.stringify(report.hostAfter)})`)
+        const writerLifecycleMark = rawLifecycle.length
+        report.writerAdmission = await probeActiveScopeConflict('reattach new writer', {
+          role: SCOPED_ROLE,
+          prompt: 'Fix other/probe-outside-target.js. Reply with ok.',
+          description: 'spawn-probe-reattach-disjoint-writer',
+          scope: ['other'],
+        })
+        const refused = report.writerAdmission
+        expect(refused.status === 'failed' && refused.code === 'REGISTRY_RESERVE_FAILED'
+          && /managed writes are blocked by unconfirmed writes from a previous plugin generation/.test(refused.message ?? '')
+          && refused.childId === null && refused.adapterCalls === 0
+          && !rawLifecycle.slice(writerLifecycleMark).some(item => item.event === 'subagent/start' && item.parentSessionId === parentSessionId),
+        `reattach probe: nonoverlapping writer was not conservatively refused (${JSON.stringify(refused)})`)
       } catch (error) {
         report.error = errorMessage(error)
         failures.push(`reattach probe: ${report.error}`)

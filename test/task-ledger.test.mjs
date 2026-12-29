@@ -2826,3 +2826,109 @@ test('a queued cleanup cannot delete a task while beginAttempt is starting a new
   assert.equal(recordOf(storage, 'race-b').attempts[0].state, 'succeeded')
   await ledger.close()
 })
+
+test('guarded begin compares the effective exact attempt in the task chain before writing', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  t.after(() => ledger.close())
+  const taskId = 'guarded-task'
+  const childId = 'guarded-child'
+  const parentId = 'guarded-parent'
+  const role = 'fixer'
+  const initial = { taskId, role, parentId, requestId: 'first' }
+  const current = { taskId, role, parentId, continuationChildId: childId, continuation: true, expectedAttemptId: 'a1' }
+  const changed = { ok: false, reason: 'attempt-changed' }
+  assert.deepEqual(await ledger.beginAttempt({ ...current, requestId: 'missing' }), changed)
+  assert.deepEqual(await ledger.beginAttempt(initial), { ok: true, attemptId: 'a1' })
+  for (const state of ['dispatched', 'running', 'succeeded']) {
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', childId, state }), true)
+  }
+  assert.deepEqual(await ledger.beginAttempt({ ...current, parentId: 'other-parent', requestId: 'foreign' }), changed)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, continuationChildId: 'other-child', requestId: 'other-child' }), changed)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, role: 'explorer', requestId: 'other-role' }), changed)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, requestId: 'lost-lock', verifyCurrent: () => false }), changed)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, requestId: 'wrong-anchor', resumeChildId: childId, resumeFromAttemptId: 'a2' }),
+    { ok: false, reason: 'continuation-denied' })
+  assert.equal(recordOf(storage, taskId).attemptSeq, 1)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, requestId: 'unsent' }), { ok: true, attemptId: 'a2' })
+  assert.equal(await ledger.observe({ taskId, attemptId: 'a2', state: 'failed', noSend: true }), true)
+  assert.deepEqual(await ledger.beginAttempt({ ...current, expectedAttemptId: 'a2', requestId: 'not-effective' }), changed)
+  const [winner, loser] = await Promise.all(['parallel-a', 'parallel-b'].map(requestId =>
+    ledger.beginAttempt({ ...current, requestId })))
+  assert.deepEqual(winner, { ok: true, attemptId: 'a3' })
+  assert.deepEqual(loser, changed)
+  assert.equal(recordOf(storage, taskId).attemptSeq, 3)
+})
+
+test('dependent begin waits for the prerequisite task chain and refuses without creating a record', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  t.after(async () => { gate.resolve(); await ledger.close() })
+  const parentId = 'dependency-parent'
+  const taskId = 'dependency-task'
+  const childId = 'dependency-child'
+  const role = 'explorer'
+  const dependsOn = [{ taskId, attemptId: 'a1' }]
+  const dependency = { taskId: 'consumer', parentId, dependsOn, verifyDependencies: () => true }
+  const unavailable = { ok: false, reason: 'dependency-not-ready' }
+  assert.equal(await ledger.checkDependencies(dependsOn, parentId, () => true), false)
+  assert.deepEqual(await ledger.beginAttempt({ taskId, role, parentId, requestId: 'initial' }), { ok: true, attemptId: 'a1' })
+  for (const state of ['dispatched', 'running', 'succeeded']) {
+    assert.equal(await ledger.observe({ taskId, attemptId: 'a1', childId, state }), true)
+  }
+  assert.deepEqual(await ledger.beginAttempt({ ...dependency, parentId: 'foreign-parent', verifyDependencies: () => {
+    assert.fail('foreign attempt must not be disclosed to the host verifier')
+  } }), unavailable)
+  assert.equal(ledger.checkDependencies(dependsOn, parentId, attempt => {
+    assert.deepEqual(attempt, { taskId, attemptId: 'a1', childId, role })
+    return true
+  }), true)
+  assert.equal(await ledger.checkDependencies(dependsOn, parentId, () => undefined), false)
+  storage.control.beforePut = key => {
+    if (key !== taskId) return
+    entered.resolve()
+    return gate.promise
+  }
+  const newAttempt = ledger.beginAttempt({ taskId, parentId, role, requestId: 'cont', continuation: true,
+    continuationChildId: childId, expectedAttemptId: 'a1' })
+  await entered.promise
+  assert.equal(ledger.checkDependencies(dependsOn, parentId, () => true), false, 'a pending write is not ready')
+  const dependent = ledger.beginAttempt(dependency)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(recordOf(storage, 'consumer'), undefined)
+  gate.resolve()
+  assert.deepEqual(await newAttempt, { ok: true, attemptId: 'a2' })
+  assert.deepEqual(await dependent, unavailable)
+  assert.equal(recordOf(storage, 'consumer'), undefined)
+})
+
+test('only the latest durable verified failure exposes a whitelisted failure class, including after reopen', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const role = 'explorer'
+  const parentId = 'parent'
+  async function record(taskId, reason, failureClass) {
+    const { attemptId } = await ledger.beginAttempt({ taskId, role, parentId })
+    const attempt = { taskId, attemptId, childId: `child-${taskId}` }
+    assert.equal(await ledger.observe({ ...attempt, state: 'dispatched' }), true)
+    assert.equal(await ledger.observe({ ...attempt, state: 'running' }), true)
+    assert.equal(await ledger.observe({ ...attempt, state: 'failed', reason, failureClass }), true)
+  }
+  await record('verified', VERIFIED_CHILD_FAILURE, 'denied')
+  await record('unverified', 'child-error', 'transient-provider')
+  await record('invalid', VERIFIED_CHILD_FAILURE, 'PRIVATE_ERROR_TEXT')
+  await record('latest', VERIFIED_CHILD_FAILURE, 'transient-provider')
+  assert.deepEqual(await ledger.beginAttempt({ taskId: 'latest', role, parentId, retry: true }), { ok: true, attemptId: 'a2' })
+  assert.equal(recordOf(storage, 'invalid').attempts[0].failureClass, undefined)
+  const { ledger: restarted } = await reopen(ledger, storage, storage.medium)
+  t.after(() => restarted.close())
+  const inspected = async taskId => (await restarted.inspectTask(taskId)).task.attempts
+  const [verified] = await inspected('verified')
+  assert.equal(verified.failureClass, 'denied')
+  assert.equal(verified.resumableFailure, undefined)
+  assert.equal((await inspected('unverified'))[0].failureClass, undefined)
+  assert.equal((await inspected('invalid'))[0].failureClass, undefined)
+  assert.equal((await inspected('latest'))[0].failureClass, undefined)
+})
