@@ -991,6 +991,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'session/event',
     'subagent/end',
     'subagent/start',
+    'tools/execute',
   ])
   const store = hostEntry.getConfigStore(host.ctx)
   assert.notEqual(store, undefined)
