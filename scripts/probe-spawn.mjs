@@ -3,8 +3,8 @@ import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'spawn-probe'
 const MODEL_A = 'spawn-a'
 const MODEL_B = 'spawn-b'
@@ -277,6 +277,32 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
   })()
 }
 
+export function checkB05Decisions(parent, child) {
+  const rows = parent.auto?.decisionSummary
+  const valid = Array.isArray(rows) && rows.length === 2 && [EFFORT_LOW, EFFORT_HIGH].every(level => rows.some(row =>
+    Number.isSafeInteger(row?.lastAt) && row.lastAt > 0
+    && isDeepStrictEqual(row, { source: 'local', level, count: 1, lastAt: row.lastAt })))
+  if (!valid) throw new Error('parent tree must contain exactly one local low and one local high suggestion without details')
+  const { storage } = parent.auto
+  const unavailable = storage === 'unavailable'
+  const coverage = { storage, history: storage === 'persistent' ? 'retained' : 'live-only', incomplete: unavailable, truncated: unavailable }
+  if (!['persistent', 'memory', 'unavailable'].includes(storage)
+    || !isDeepStrictEqual(parent.auto, { ...coverage, decisionSummary: rows })) {
+    throw new Error('unexpected parent Auto coverage')
+  }
+  if (unavailable) {
+    const warned = [parent, child].every(({ warnings }) => Array.isArray(warnings) && warnings.includes('USAGE_AUTO_DECISIONS_UNAVAILABLE'))
+    if (!warned || !isDeepStrictEqual(child.auto, coverage)) {
+      throw new Error('unavailable Auto storage must flag unknown child coverage and omit its summary')
+    }
+    return 'unknown'
+  }
+  if (!isDeepStrictEqual(child.auto, { ...coverage, decisionSummary: [] })) {
+    throw new Error('expected a verified empty child Auto summary')
+  }
+  return 'verified-empty'
+}
+
 export async function probeSpawn(ctx, hostRequire) {
   if (ctx === null || typeof ctx !== 'object' || typeof ctx.on !== 'function') throw new TypeError('probeSpawn: ctx must be a Cordis context exposing on()')
   if (typeof hostRequire !== 'function' || typeof hostRequire.resolve !== 'function') throw new TypeError('probeSpawn: hostRequire must be a Node require() bound to the host')
@@ -337,7 +363,7 @@ export async function probeSpawn(ctx, hostRequire) {
   let disposeAdapter
 
   try {
-    expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
     const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents
@@ -1477,27 +1503,23 @@ export async function probeSpawn(ctx, hostRequire) {
       expect(typeof first.outcome?.taskId === 'string' && first.outcome.taskId.length > 0
         && second.outcome?.taskId === first.outcome.taskId, 'B05: continuation must reuse the logical task identity')
       const tracker = entry.moduleNamespace?.getUsageTracker?.(entry.fiber?.ctx)
-      const checkSummary = async (sessionId, label, levels) => {
+      const usageReport = async (sessionId, label) => {
         const report = await tracker.report(sessionId)
-        const { auto, auxiliaryCalls } = report
+        const { auxiliaryCalls } = report
         expect(report.schemaVersion === 3 && report.sessionId === sessionId,
           `B05 ${label}: expected v3 usage for the requested session`)
-        expect(isDeepStrictEqual(Object.keys(auto ?? {}).sort(), ['decisionSummary', 'history', 'incomplete', 'storage', 'truncated']),
-          `B05 ${label}: expected only Auto summary and coverage fields for a fresh session`)
         expect(isDeepStrictEqual(auxiliaryCalls?.byKind, []) && isDeepStrictEqual(auxiliaryCalls?.rootByKind, [])
           && !Object.hasOwn(auxiliaryCalls, 'byModel'), `B05 ${label}: local decisions must have no model overhead or breakdown`)
-        const rows = auto?.decisionSummary
-        const valid = Array.isArray(rows) && rows.length === levels.length && levels.every(level => rows.some(row =>
-          Number.isSafeInteger(row?.lastAt) && row.lastAt > 0
-          && isDeepStrictEqual(row, { source: 'local', level, count: 1, lastAt: row.lastAt })))
-        expect(valid, `B05 ${label}: expected ${levels.length} local suggestions (${levels.join(', ')}) without details`)
-        return valid ? rows : null
+        return report
       }
-      const decisionSummary = await checkSummary(parentSessionId, 'parent tree', [EFFORT_LOW, EFFORT_HIGH])
-      await checkSummary(childId, 'child', [])
+      const parentReport = await usageReport(parentSessionId, 'parent tree')
+      const childReport = await usageReport(childId, 'child')
+      const childDecisionCoverage = checkB05Decisions(parentReport, childReport)
       b05Continuation = {
         childId,
-        decisionSummary,
+        decisionSummary: parentReport.auto.decisionSummary,
+        autoStorage: parentReport.auto.storage,
+        childDecisionCoverage,
         firstRunId: first.runId ?? null,
         secondRunId: second.runId ?? null,
         firstOutcome: first.outcome ?? null,

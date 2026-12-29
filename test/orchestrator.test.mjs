@@ -204,6 +204,7 @@ function createHarness(options = {}) {
   })
 
   const dispatcher = {
+    readBackgroundResult: options.readBackgroundResult,
     async execute(parent, args, signal, call) {
       dispatcherCalls.push({ parent, args, signal, call })
       return typeof dispatcherResult === 'function'
@@ -657,8 +658,14 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   const definition = h.defineToolCalls[0]
   assert.equal(definition.name, 'slim_auto_orchestrator')
   assert.deepEqual(Object.keys(definition.parameters).sort(), [
-    'childId', 'description', 'inheritContext', 'intent', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'waitMode',
+    'childId', 'description', 'inheritContext', 'intent', 'offset', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'taskId', 'waitMode',
   ])
+  assert.equal(definition.parameters.taskId.type, 'string')
+  assert.equal(definition.parameters.taskId.required, undefined)
+  assert.equal(definition.parameters.offset.type, 'integer')
+  assert.equal(definition.parameters.offset.required, undefined)
+  assert.equal(typeof definition.projectContent, 'function')
+  assert.equal(definition.finalizeContent, undefined)
   assert.equal(definition.parameters.waitMode.type, 'string')
   assert.deepEqual(definition.parameters.waitMode.enum, [...ORCHESTRATOR_WAIT_MODES])
   assert.deepEqual(ORCHESTRATOR_WAIT_MODES, ['background'])
@@ -675,7 +682,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.description, /Do not send the same request again when capacity is known full or start\/completion evidence is unknown/)
   assert.equal(definition.parameters.intent.type, 'string')
   assert.deepEqual(definition.parameters.intent.enum, [...ORCHESTRATOR_INTENTS])
-  assert.deepEqual(ORCHESTRATOR_INTENTS, ['spawn', 'append', 'continue'])
+  assert.deepEqual(ORCHESTRATOR_INTENTS, ['spawn', 'append', 'continue', 'cancel', 'result'])
   assert.equal(definition.parameters.intent.required, undefined)
   assert.match(definition.parameters.intent.description, /spawn.*append.*continue/i)
   assert.match(definition.parameters.intent.description, /CHILD_RUN_STATE_CHANGED/)
@@ -1272,6 +1279,242 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
     /specialist delegation is unavailable/i,
   )
   assert.equal(h.dispatcherCalls.length, 3)
+})
+
+test('result reads a page only for the original parent on Native and PTC without dispatch or gate credit', async t => {
+  const taskId = 'Task:e\u0301-1'
+  const first = 'private'.padEnd(8191, 'x')
+  const last = '😀second'
+  const totalLength = first.length + last.length
+  for (const ptc of [false, true]) {
+    const reads = []
+    const h = createHarness({
+      config: makeConfig({ delegationStrategy: 'aggressive' }),
+      readBackgroundResult(parent, id, offset) {
+        reads.push([parent, id, offset])
+        if (parent !== root.agent || id !== taskId) return
+        const common = { taskId, childId: 'child', attemptId: 'attempt', offset, totalLength }
+        if (offset === 0) return { ...common, nextOffset: first.length, text: first, debug: first }
+        if (offset === first.length) return { ...common, text: last }
+      },
+    })
+    t.after(h.dispose)
+    const root = createRoot(h, 'owner', { ptc })
+    const tool = ptc ? root.state.ptcRoot.bindings(root.agent).find(d => d.name === ORCHESTRATOR_TOOL_NAME)
+      : orchestratorTool(h, root)
+    const guidance = h.activeSections(root)[0].definition.text()
+    assert.ok(guidance.includes('{intent: "result", taskId}'))
+    assert.equal(guidance.includes('inspect(await tools.slim_auto_orchestrator({intent: "result", taskId}))'), ptc)
+    const guard = h.globalActiveGuards()[0].fn
+    h.emit('session/event', root.agent.session, policyUserEvent('修复问题'))
+    const args = Object.freeze({ intent: 'result', taskId })
+    const exec = { agent: root.agent, callId: 'same-call', name: tool.name, definition: tool }
+    assert.equal(guard({ ...exec, arguments: args }), undefined)
+    const next = { ...exec }
+    const a = await tool.execute(args, exec)
+    const b = await tool.execute({ ...args, offset: a.nextOffset }, next)
+    assert.deepEqual(reads, [[root.agent, taskId, 0], [root.agent, taskId, first.length]])
+    const metadata = { status: 'result', taskId, childId: 'child', attemptId: 'attempt', totalLength }
+    assert.deepEqual(a, { ...metadata, offset: 0, nextOffset: first.length })
+    assert.deepEqual(b, { ...metadata, offset: first.length })
+    assert.doesNotMatch(JSON.stringify(tool.output.render(args, a)), /private/)
+    assert.deepEqual(tool.projectContent(next, { isError: false, value: { ...b } }), [{ type: 'text', text: last }])
+    const success = { isError: false, value: { ...a } }
+    const rendered = tool.projectContent(exec, success)[0].text
+    assert.ok(rendered.startsWith(first))
+    assert.match(rendered.slice(first.length), /nextOffset: 8191/)
+    assert.equal(tool.projectContent(exec, success), undefined)
+
+    const other = createRoot(h, 'other', { ptc })
+    const miss = await tool.execute(args, { agent: other.agent })
+    assert.equal(miss.code, 'RESULT_UNAVAILABLE')
+    assert.doesNotMatch(tool.output.render(args, miss)[0].text, /Delegation failed/)
+    assert.deepEqual(reads.at(-1), [other.agent, taskId, 0])
+    assert.deepEqual(await tool.execute({ ...args, taskId: taskId.normalize() }, exec), miss)
+    assert.deepEqual(await tool.execute({ ...args, offset: totalLength + 1 }, exec), miss)
+    assert.equal(tool.projectContent(exec, success), undefined)
+    assert.equal(h.dispatcherCalls.length, 0)
+    assert.match(guard({ agent: root.agent, name: 'edit' }), /aggressive delegation is active/)
+  }
+})
+
+test('result rejects placeholders, wrong types and result-only keys before any dispatch or lookup', async t => {
+  let reads = 0
+  const h = createHarness({ readBackgroundResult() { reads++ } })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const tool = orchestratorTool(h, root)
+  const args = { intent: 'result', taskId: 'exact' }
+  const cases = [
+    [{ intent: 'result' }, 'taskId'],
+    ...['', ' ', ' padded', 'id ', 'x'.repeat(513), null, 2, ['id']].map(taskId => [{ ...args, taskId }, 'taskId']),
+    ...[-1, 1.5, '0', null, undefined, NaN, Number.MAX_SAFE_INTEGER + 1].map(offset => [{ ...args, offset }, 'offset']),
+    ...Object.entries({ role: '', childId: 'child', prompt: '', scope: [], pipeline: [], waitMode: '', id: 'id',
+      replaceMessageId: '', inheritContext: false, description: '', extra: undefined }).map(([k, v]) => [{ ...args, [k]: v }, k]),
+  ]
+  for (const intent of [undefined, 'spawn', 'append', 'continue', 'unknown']) {
+    cases.push([{ intent, taskId: '' }, 'taskId'], [{ intent, offset: 0 }, 'offset'])
+  }
+  for (const [input, field] of cases) {
+    const invalid = await tool.execute(Object.freeze(input), { agent: root.agent })
+    assert.equal(invalid.code, 'INVALID_ARGUMENT', field)
+    assert.equal(invalid.field, field)
+    assert.match(invalid.nextAction, /intent: "result"/)
+  }
+  assert.equal(reads, 0)
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('result requires an enabled live local root and never exposes lookup errors or unmatched pages', async t => {
+  let reads = 0
+  const h = createHarness({
+    lookup: id => id === 'claimed' ? childRecord('owner', 'fixer') : undefined,
+    readBackgroundResult(_parent, taskId, offset) {
+      reads++
+      if (taskId === 'bad') throw new Error('secret')
+      return { taskId: 'different', offset, text: 'secret', childId: 'child', totalLength: 6 }
+    },
+  })
+  t.after(h.dispose)
+  const root = createRoot(h, 'owner')
+  const tool = orchestratorTool(h, root)
+  const args = { intent: 'result', taskId: 'task' }
+  const exec = { agent: root.agent }
+  const miss = await tool.execute(args, exec)
+  assert.equal(miss.code, 'RESULT_UNAVAILABLE')
+  assert.doesNotMatch(JSON.stringify(miss), /secret|different|child/)
+  assert.deepEqual(await tool.execute({ ...args, taskId: 'bad' }, exec), miss)
+  assert.deepEqual(await tool.execute(args, { ...exec, host: {} }), miss)
+  assert.deepEqual(await tool.execute(args, { ...exec, parent: { host: {} } }), miss)
+  assert.deepEqual(await tool.execute(args, { ...exec, signal: AbortSignal.abort() }), miss)
+  const child = h.addAgent({ parentId: 'owner' })
+  await assert.rejects(tool.execute(args, { agent: child.agent }), /only a root/)
+  await assert.rejects(tool.execute(args, { agent: h.addAgent({ id: 'claimed' }).agent }), /registered delegated child/)
+  await assert.rejects(tool.execute(args, { agent: { ...root.agent } }), /root registration/)
+  await assert.rejects(tool.execute(args, { ...exec, definition: { name: tool.name } }), /root registration/)
+  h.setConfig(makeConfig({ enabled: false }))
+  await assert.rejects(tool.execute(args, exec), /specialist delegation is unavailable/)
+  h.emit('loader/volatile-update')
+  await assert.rejects(tool.execute(args, exec), /root registration/)
+  assert.equal(reads, 2)
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('result projection consumes the page even on failure, cancellation or metadata substitution', async t => {
+  const h = createHarness({ readBackgroundResult: (_parent, taskId, offset) =>
+    ({ taskId, offset, childId: 'child', totalLength: 6, text: 'secret' }) })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const tool = orchestratorTool(h, root)
+  for (const mode of ['error', 'abort', 'substitute']) {
+    const controller = new AbortController()
+    const exec = { agent: root.agent, signal: controller.signal }
+    const value = await tool.execute({ intent: 'result', taskId: 'task' }, exec)
+    assert.deepEqual(value, { status: 'result', taskId: 'task', offset: 0, childId: 'child', totalLength: 6 })
+    if (mode === 'abort') controller.abort()
+    const wrong = mode === 'substitute' ? { ...value, totalLength: 7 } : value
+    assert.equal(tool.projectContent(exec, { isError: mode === 'error', value: wrong }), undefined)
+    assert.equal(tool.projectContent(exec, { isError: false, value }), undefined)
+  }
+})
+
+test('the host redacts projected result text before returning Native or PTC binding content', { skip: !process.env.DSH_HOST_ROOT }, async t => {
+  const host = createRequire(resolvePath(process.env.DSH_HOST_ROOT, 'package.json'))
+  const { defineTool } = await import(pathToFileURL(host.resolve('@deepseek-ai/dsh-tools')))
+  const { ToolExecutionPipeline, ToolStep } = await import(pathToFileURL(host.resolve('@deepseek-ai/dsh-tools/pipeline')))
+  for (const ptc of [false, true]) {
+    const h = createHarness({ defineTool, readBackgroundResult: (_parent, taskId, offset) =>
+      ({ taskId, offset, childId: 'child', totalLength: 6, text: 'secret' }) })
+    t.after(h.dispose)
+    const { agent, state } = createRoot(h, 'owner', { ptc })
+    const toolStep = ToolStep.capture(agent.ctx.tools, agent)
+    const entries = ptc ? state.ptcRoot.bindings(agent, toolStep) : toolStep.declarations
+    const redacted = [{ type: 'text', text: '[redacted]' }]
+    let projected
+    const pipeline = new ToolExecutionPipeline({
+      tools: { checkGuards: h.globalActiveGuards()[0].fn },
+      events: { dispatch: () => [] },
+      waterfall(_scope, name, _exec, ...args) {
+        if (name !== 'tools/post-execute') return args.at(-1)()
+        projected = args[0]
+        return { kind: 'accept', content: redacted }
+      },
+    }, { get: name => entries.find(d => d.name === name) })
+    const prepared = await pipeline.prepare({ agent, toolStep, signal: new AbortController().signal,
+      callId: 'call-0', name: ORCHESTRATOR_TOOL_NAME, arguments: { intent: 'result', taskId: 'task' } })
+    assert.equal(prepared.kind, 'dispatch')
+    const outcome = await pipeline.dispatch(prepared.exec)
+    assert.doesNotMatch(JSON.stringify(outcome), /secret/)
+    const result = await pipeline.complete(prepared.exec, outcome)
+    assert.deepEqual(projected.content, [{ type: 'text', text: 'secret' }])
+    assert.equal(result.isError, false)
+    assert.equal(result.value.status, 'result')
+    assert.deepEqual(result.content, redacted)
+    assert.doesNotMatch(JSON.stringify(result), /secret/)
+  }
+})
+
+test('cancel validates raw Native and PTC arguments and never credits delegation', async t => {
+  for (const ptc of [false, true]) {
+    const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive' }), dispatcherResult: { status: 'accepted' } })
+    t.after(() => h.dispose())
+    const root = createRoot(h, 'root-cancel', { ptc })
+    assert.match(h.activeSections(root)[0].definition.text(), /only `\{intent: "cancel", childId, role\}`/)
+    const tool = ptc ? root.state.ptcRoot.bindings(root.agent).find(d => d.name === ORCHESTRATOR_TOOL_NAME)
+      : orchestratorTool(h, root)
+    const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'cancel-1', rootCallId: 'root-call' }
+    const args = { intent: 'cancel', childId: 'running-1', role: 'fixer' }
+    const guard = h.globalActiveGuards()[0].fn
+    h.emit('session/event', root.agent.session, policyUserEvent('修复问题'))
+    for (const [key, value] of Object.entries({ prompt: '', scope: [], waitMode: '', pipeline: [], replaceMessageId: '',
+      taskId: '', offset: 0,
+      description: null, inheritContext: true, toolStep: {}, extra: undefined, role: 'council', childId: ' ' })) {
+      const invalid = await tool.execute(Object.freeze({ ...args, [key]: value }), exec)
+      assert.equal(invalid.code, 'INVALID_ARGUMENT', key)
+      assert.equal(invalid.field, key)
+    }
+    for (const key of ['role', 'childId']) {
+      const missing = { ...args }
+      delete missing[key]
+      assert.equal((await tool.execute(missing, exec)).field, key)
+    }
+    assert.equal(h.dispatcherCalls.length, 0)
+    for (const status of ['accepted', 'completed', 'pending']) {
+      h.setDispatcherResult({ status, intent: 'cancel' })
+      const result = await tool.execute(args, exec)
+      assert.equal(result.status, status)
+      assert.match(guard({ agent: root.agent, name: 'edit' }), /slim_auto_/)
+      assert.equal(h.dispatcherCalls.at(-1).parent, root.agent)
+      assert.equal(h.dispatcherCalls.at(-1).args, args)
+      assert.equal(h.dispatcherCalls.at(-1).call.background, undefined)
+      assert.deepEqual(h.dispatcherCalls.at(-1).call, { callId: exec.callId, rootCallId: exec.rootCallId })
+      if (status === 'pending') assert.match(tool.output.render(args, result)[0].text, /not confirmed/)
+    }
+  }
+})
+
+test('cancel forwards the exact Native and PTC ToolStep when call-0 repeats across steps', { skip: !process.env.DSH_HOST_ROOT }, async t => {
+  const requireHost = createRequire(resolvePath(process.env.DSH_HOST_ROOT, 'package.json'))
+  const { ToolStep } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tools/pipeline')))
+  const args = Object.freeze({ intent: 'cancel', childId: 'running-1', role: 'fixer' })
+  for (const ptc of [false, true]) {
+    const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive' }), dispatcherResult: { status: 'accepted' } })
+    t.after(h.dispose)
+    const { agent, state } = createRoot(h, 'root-cancel', { ptc })
+    const ids = { callId: ptc ? 'call-0:ptc:1' : 'call-0', rootCallId: 'call-0' }
+    h.emit('session/event', agent.session, policyUserEvent('修复问题'))
+    for (let i = 0; i < 2; i++) {
+      const toolStep = ToolStep.capture(agent.ctx.tools, agent)
+      const entries = ptc ? state.ptcRoot.bindings(agent, toolStep) : toolStep.declarations
+      const tool = entries.find(d => d.name === ORCHESTRATOR_TOOL_NAME)
+      await tool.execute(args, { agent, signal: new AbortController().signal, ...ids, toolStep })
+      const { call, args: forwarded } = h.dispatcherCalls[i]
+      assert.equal(forwarded, args)
+      assert.equal(call.toolStep, toolStep)
+      assert.deepEqual(call, { ...ids, toolStep })
+      assert.match(h.globalActiveGuards()[0].fn({ agent, name: 'edit' }), /slim_auto_/)
+    }
+  }
 })
 
 test('optional intent is forwarded unchanged and background metadata only annotates a direct first dispatch', async () => {
@@ -8651,6 +8894,8 @@ test('slim_auto_task_status accepts only one required exact id and rejects legac
   const raw = 'RAW-ECHO-SENTINEL'
   const cases = [
     [{}, 'id'],
+    [{ id: raw, offset: 0 }, 'offset'],
+    [{ id: raw, intent: 'result' }, 'intent'],
     [{ taskId: raw + '-task' }, 'taskId'],
     [{ childId: raw + '-child' }, 'childId'],
     [{ taskId: raw + '-task', childId: raw + '-child' }, 'taskId'],
@@ -9167,6 +9412,8 @@ test('council-first still blocks task status and resume, and reading status does
   const root = createRoot(h)
   const guard = h.globalActiveGuards()[0].fn
   h.emit('session/event', root.agent.session, policyUserEvent('/council review this plan'))
+  const blockedRead = guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME, arguments: { intent: 'result', taskId: 'task' } })
+  assert.match(blockedRead, /Call slim_auto_council now as your first tool call/)
   const blockedStatus = guard({ agent: root.agent, name: SLIM_AUTO_TASK_STATUS_TOOL_NAME })
   assert.match(blockedStatus, /Call slim_auto_council now as your first tool call/)
   assert.match(blockedStatus, /slim_auto_task_status/)

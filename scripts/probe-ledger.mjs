@@ -3,8 +3,8 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const ENTRY_ID = 'auto-slim'
 const ACTIVE = 2
 const DOMAIN = 'dsh_auto_slim_tasks'
@@ -60,7 +60,7 @@ export async function probeLedger(ctx, hostRequire) {
   let offEvidence
   const hostEvidence = []
   try {
-    assert.equal(hostRequire('@deepseek-ai/dsh/package.json').version, HOST_VERSION, 'host version mismatch')
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     const entry = [...ctx.loader.entries()].find(candidate => candidate.options.id === ENTRY_ID)
     assert.ok(entry, `entry ${ENTRY_ID} not found`)
     assert.equal(entry.fiber?.state, ACTIVE, `entry ${ENTRY_ID} fiber is not ACTIVE`)

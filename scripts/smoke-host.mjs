@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { isSupportedHostVersion } from './host-versions.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
-const HOST_VERSION = '0.3.0-rc.4'
 const HOST_PACKAGE = '@deepseek-ai/dsh'
 const PACKAGE_NAME = 'dsh-auto-slim'
 const BASE_BUNDLE = '@deepseek-ai/dsh-base'
@@ -24,7 +24,7 @@ function usage() {
   return [
     'Usage: node scripts/smoke-host.mjs [--host <dsh-install-root>] [--package <dir>] [--keep]',
     '',
-    '  --host     directory containing node_modules/@deepseek-ai/dsh (default: $DSH_HOST_ROOT or F:/dsh)',
+    '  --host     installation root or @deepseek-ai/dsh package directory (default: $DSH_HOST_ROOT or F:/dsh)',
     '  --package  dsh-auto-slim package directory (default: current directory)',
     '  --keep     keep the isolated temp root and print its path',
   ].join('\n')
@@ -55,14 +55,15 @@ function readJson(path, label) {
 }
 
 function hostManifestPath(hostRoot) {
-  return join(hostRoot, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
+  const installed = join(hostRoot, 'node_modules', HOST_PACKAGE, 'package.json')
+  return existsSync(installed) ? installed : join(hostRoot, 'package.json')
 }
 
-function readHost(hostRoot) {
+export function readHost(hostRoot) {
   const manifestPath = hostManifestPath(hostRoot)
   const manifest = readJson(manifestPath, 'DSH host manifest')
-  if (manifest.name !== HOST_PACKAGE || manifest.version !== HOST_VERSION) {
-    throw new Error(`expected ${HOST_PACKAGE}@${HOST_VERSION}, found ${manifest.name}@${manifest.version} at ${manifestPath}`)
+  if (manifest?.name !== HOST_PACKAGE || !isSupportedHostVersion(manifest.version)) {
+    throw new Error(`expected ${HOST_PACKAGE} at a supported version, found ${manifest?.name}@${manifest?.version} at ${manifestPath}`)
   }
   return manifest
 }
@@ -460,9 +461,8 @@ async function runChild(hostRoot) {
   }
 }
 
-const options = parseArgs(process.argv.slice(2))
-if (process.env.DSH_SLIM_SMOKE_CHILD === '1') {
-  await runChild(options.host)
-} else {
-  await runParent(options)
+if (import.meta.main ?? (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)) {
+  const options = parseArgs(process.argv.slice(2))
+  if (process.env.DSH_SLIM_SMOKE_CHILD === '1') await runChild(options.host)
+  else await runParent(options)
 }

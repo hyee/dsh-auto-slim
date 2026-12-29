@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'collaboration-probe'
 const MODEL = 'collaboration-probe-model'
 const ROLE = 'explorer'
@@ -265,8 +265,6 @@ export async function probeCollaboration(ctx, hostRequire) {
     }
   }
 
-  const hostVersion = hostRequire('@deepseek-ai/dsh/package.json').version
-  expect(hostVersion === HOST_VERSION, `host version ${JSON.stringify(hostVersion)}, expected ${HOST_VERSION}`)
   let LlmAdapter
   let createUserMessage
   let isAgentLoopRequest
@@ -352,6 +350,7 @@ export async function probeCollaboration(ctx, hostRequire) {
   let report = null
 
   try {
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     const llmModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     LlmAdapter = llmModule.LlmAdapter
     createUserMessage = llmModule.createUserMessage

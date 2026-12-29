@@ -137,6 +137,24 @@ test('projects only whitelisted item fields and never forwards tracker extras', 
   })
 })
 
+test('running activity allowlist drops invalid times, unsafe names, raw data and internal run identity', async () => {
+  const base = { role: 'fixer', stage: 'running' }
+  const good = { lastActivityAt: 0, phase: 'retry', model: 'model-1.0', toolName: 'run_code', retryCount: 2 }
+  const handle = createProgressHandler(makeTracker(sessionId => ({ sessionId, items: [
+    { id: 'a'.repeat(64), ...base, ...good, runId: 'SECRET', arguments: 'SECRET', updated: 55, text: 'SECRET' },
+    { id: 'b'.repeat(64), ...base, ...good, lastActivityAt: -1 },
+    { id: 'c'.repeat(64), ...base, ...good, stage: 'failed' },
+    { id: 'd'.repeat(64), ...base, lastActivityAt: 15, phase: 'SECRET', model: '/SECRET', toolName: 'read SECRET', retryCount: 1.5 },
+  ] })))
+  const response = await handle(request('/api/dsh-auto-slim/progress?sessionId=s1'))
+  assert.deepEqual((await response.json()).items, [
+    { id: 'a'.repeat(64), ...base, ...good },
+    { id: 'b'.repeat(64), ...base },
+    { id: 'c'.repeat(64), ...base, stage: 'failed' },
+    { id: 'd'.repeat(64), ...base, lastActivityAt: 15 },
+  ])
+})
+
 test('sanitizes a failing or malformed tracker without leaking its error', async () => {
   const secret = 'SECRET_INTERNAL_123'
   let mode = 'throw'

@@ -56,6 +56,12 @@ function assertCompleteArgs(guidance) {
   assert.ok(guidance.includes('omit unused keys entirely, especially childId and pipeline'))
   assert.ok(guidance.includes('do not resend the same invalid arguments'))
   assert.ok(guidance.includes('or turn an explicit append or continuation into a new delegation'))
+  assert.match(guidance, /only \{intent: "cancel", childId, role\}/)
+  assert.ok(guidance.includes('without a new model call using only {intent: "result", taskId}'))
+  assert.match(guidance, /offset: nextOffset only when nextOffset is present/)
+  assert.match(guidance, /model output limit means no further text was generated/)
+  assert.match(guidance, /Long silence is a reminder only/)
+  assert.match(guidance, /verified failure, lock release.*side effects.*Never bypass permission denial/)
 }
 
 function createHost() {
@@ -385,6 +391,10 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.equal(identityPart(ptcText), identityHeader(names))
   assertParentCommon(ptcGuidance)
   assertCompleteArgs(ptcGuidance)
+  const inspectResult = 'inspect(await tools.slim_auto_orchestrator({intent: "result", taskId}))'
+  assert.ok(ptcGuidance.includes(inspectResult))
+  assert.ok(!guidance.includes(inspectResult))
+  assert.match(ptcGuidance, /Do not destructure text/)
   assert.ok(ptcGuidance.includes('inside run_code, call tools.slim_auto_orchestrator'))
   assert.ok(ptcGuidance.includes('do not invoke an outer slim_auto_orchestrator tool directly'))
   assert.ok(!ptcGuidance.includes('the native slim_auto_orchestrator tool'))
@@ -402,6 +412,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
     assert.ok(simpleGuidance.includes(expected))
     assert.ok(!simpleGuidance.includes(unavailable))
     assert.ok(!simpleGuidance.includes('slim_auto_orchestrator'))
+    assert.ok(!simpleGuidance.includes('intent: "result"'))
     assert.ok(simpleGuidance.includes('complete prompt'))
   }
 
@@ -412,6 +423,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.ok(fallbackGuidance.includes('do not call or guess a slim_auto_orchestrator route'))
   assert.ok(!fallbackGuidance.includes('the native slim_auto_orchestrator tool'))
   assert.ok(!fallbackGuidance.includes('tools.slim_auto_orchestrator'))
+  assert.ok(!fallbackGuidance.includes('intent: "result"'))
 
   routeThrows = true
   const thrownText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text

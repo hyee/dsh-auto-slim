@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import createSettingsDraft from '../client-src/settings-draft.js'
 import { AGENT_IDS, DELEGATION_STRATEGIES, DEFAULT_ADMISSION_WAIT_MS, activeSchemeOf } from '../lib/normalize-config.js'
+import { assertHostManifest } from './host-versions.mjs'
 
 // Projected top-level fields are read-only compatibility values, not settings to edit.
 export function withActiveSettings(snapshot, changes) {
@@ -9,7 +10,6 @@ export function withActiveSettings(snapshot, changes) {
   return config
 }
 
-const HOST_VERSION = '0.3.0-rc.4'
 const ENTRY_ID = 'auto-slim'
 const ACTIVE = 2
 const INVALID_STRATEGY = 'smoke-invalid-strategy'
@@ -109,7 +109,7 @@ export async function probeConfig(ctx, hostRequire) {
   let settingsInitial
   let settingsDirty = false
   try {
-    assert.equal(hostRequire('@deepseek-ai/dsh/package.json').version, HOST_VERSION, 'host version mismatch')
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     entry = [...ctx.loader.entries()].find(candidate => candidate.options.id === ENTRY_ID)
     assert.ok(entry, `entry ${ENTRY_ID} not found`)
     const fiber = entry.fiber

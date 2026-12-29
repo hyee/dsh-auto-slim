@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { createProgressHandler } from '../lib/progress-api.js'
 import { SAFE_REASON_CODES, createProgressTracker, getProgressTracker } from '../lib/progress.js'
 import { RUNTIME_REASONS, SAFE_REASON_CODES as SHARED_SAFE_REASON_CODES } from '../lib/runtime-contract.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
@@ -15,8 +19,8 @@ function createHostContext() {
         return () => set.delete(listener)
       },
     },
-    emit(name, info) {
-      for (const listener of [...(listeners.get(name) ?? [])]) listener(info)
+    emit(name, ...args) {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
     },
     count(name) {
       return listeners.get(name)?.size ?? 0
@@ -65,6 +69,274 @@ function judge(taskId, overrides = {}) {
 function itemOf(tracker, sessionId, taskId) {
   return tracker.snapshot(sessionId).items.find(item => item.id === taskId)
 }
+
+const silence = 10 * 60 * 1000
+const activityHooks = ['session/event', 'llm/stream', 'tools/result', 'agent/assistant-stream']
+
+function silenceHost(t, options, host = createHostContext()) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+  const notices = []
+  const parent = { id: 's1', session: { id: 's1', header: {} }, steer: message => notices.push(message) }
+  const agents = new Map([['s1', parent]])
+  host.ctx.agents = agents
+  const tracker = createProgressTracker(host.ctx, options)
+  const ledger = createTaskLedger(host.ctx, { onProgress: tracker.onLedgerEvent })
+  t.after(async () => { tracker.dispose(); await ledger.close() })
+  async function start({
+    id = 'child', role = 'fixer', runId = 'r1', early = true, beforeDispatch, beforeRunning, continuation = false,
+    session = { id, header: { parentSession: 's1', origin: 'subagent' }, seq: 10 },
+  } = {}) {
+    const child = { id, session, status: 'running' }
+    agents.set(id, child)
+    const info = { id, parentSessionId: 's1', runId, local: true, provider: 'spawn' }
+    const taskId = digest(id)
+    const attempt = await ledger.beginAttempt({
+      taskId, requestId: `${id}-${runId}`, parentId: 's1', role, stage: continuation ? 'continue' : '0', continuation,
+    })
+    assert.equal(attempt.ok, true)
+    const record = { taskId, attemptId: attempt.attemptId }
+    assert.equal(await ledger.observe({ ...record, state: 'admitted' }), true)
+    if (early) host.emit('subagent/start', info)
+    beforeDispatch?.(info)
+    assert.equal(await ledger.observe({ ...record, childId: id, state: 'dispatched' }), true)
+    beforeRunning?.(info)
+    assert.equal(await ledger.observe({ ...record, childId: id, state: 'running' }), true)
+    if (!early) host.emit('subagent/start', info)
+    return {
+      child, session, info, taskId,
+      snapshot: () => itemOf(tracker, 's1', taskId),
+      finish: state => ledger.observe({ ...record, childId: id, state }),
+    }
+  }
+  return { ...host, agents, parent, notices, tracker, start, tick: ms => t.mock.timers.tick(ms) }
+}
+
+test('a matched early start times one notice per quiet period, never a settlement', async t => {
+  const host = silenceHost(t)
+  const { snapshot, taskId, info, session } = await host.start({ beforeDispatch() {
+    host.tick(100)
+    assert.deepEqual(host.notices, [])
+  } })
+  assert.deepEqual(snapshot(), { id: taskId, role: 'fixer', stage: 'running', attempt: 1, phase: 'start', lastActivityAt: 1000 })
+  host.tick(silence - 101)
+  host.emit('subagent/start', info)
+  host.tracker.onLedgerEvent(state(taskId, { state: 'running', childId: info.id }))
+  assert.equal(host.notices.length, 0)
+  host.tick(1)
+  host.tick(3 * silence)
+  assert.equal(host.notices.length, 1)
+  assert.equal(host.notices[0].source.reportKind, 'silence')
+  assert.equal(host.notices[0].source.senderSessionId, info.id)
+  assert.ok(host.notices[0].content[0].text.includes(taskId))
+  assert.equal(snapshot().stage, 'running')
+  host.emit('session/event', session, { type: 'llm/retry', seq: 10, data: { retry: 2, failure: 'SECRET' } })
+  assert.equal(snapshot().phase, 'retry')
+  assert.equal(snapshot().retryCount, 2)
+  assert.equal(snapshot().lastActivityAt, Date.now())
+  host.tick(silence - 1)
+  host.emit('session/event', session, { type: 'llm/retry-started', seq: 11, data: { retry: 2 } })
+  host.tick(silence - 1)
+  assert.equal(host.notices.length, 1)
+  host.tick(1)
+  assert.equal(host.notices.length, 2)
+  assert.equal(JSON.stringify(host.notices).includes('SECRET'), false)
+})
+
+for (const delay of ['beforeDispatch', 'beforeRunning']) {
+  test(`quiet time starts at matching activity ${delay}, not the start or an unrelated log`, async t => {
+    const host = silenceHost(t)
+    const { snapshot } = await host.start({ [delay](info) {
+      const { session } = host.agents.get(info.id)
+      host.tick(silence + 1)
+      host.emit('session/event', session, { type: 'tool/call', seq: 10, data: { name: 'read', arguments: 'SECRET' } })
+      host.tick(silence - 10)
+      host.emit('subagent/end', { ...info, runId: 'other' })
+      host.emit('session/event', { ...session }, { type: 'tool/call', seq: 11, data: { name: 'wrong' } })
+      host.emit('session/event', session, { type: 'tool/call', seq: 10, data: { name: 'replay' } })
+      host.emit('session/event', session, { type: 'user/message', seq: 11, data: { content: 'SECRET' } })
+      session.seq = 12
+      assert.equal(host.tracker.snapshot('s1').items[0].lastActivityAt, undefined)
+      assert.equal(host.notices.length, 0)
+    } })
+    host.tick(9)
+    assert.equal(host.notices.length, 0)
+    assert.equal(snapshot().toolName, 'read')
+    assert.equal(snapshot().lastActivityAt, Date.now() - silence + 1)
+    host.tick(1)
+    assert.equal(host.notices.length, 1)
+  })
+}
+
+test('idle at the deadline skips one notice but later activity in the same run rearms it', async t => {
+  const host = silenceHost(t)
+  const { child, info, snapshot } = await host.start()
+  child.status = 'idle'
+  host.tick(silence)
+  child.status = 'running'
+  host.emit('subagent/end', { ...info, runId: 'other' })
+  host.tick(silence)
+  assert.equal(host.notices.length, 0)
+  host.emit('agent/assistant-stream', { agent: child, frame: { type: 'chunk' } })
+  host.tick(silence - 1)
+  assert.equal(host.notices.length, 0)
+  host.tick(1)
+  assert.equal(host.notices.length, 1)
+  host.emit('subagent/end', info)
+  assert.equal(snapshot().lastActivityAt, undefined)
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+})
+
+test('installed DSH session publishes activity across ledger writes to the read-only progress route', {
+  skip: !process.env.DSH_HOST_ROOT && 'set DSH_HOST_ROOT to enable the installed-host probe',
+}, async t => {
+  const requireHost = createRequire(resolve(process.env.DSH_HOST_ROOT, 'package.json'))
+  const load = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
+  const { Context } = await load('cordis')
+  const { SessionDataService, ArraySessionData } = await load('dsh-session-data')
+  const { checkSessionLog } = await load('dsh-session')
+  class MemoryData extends SessionDataService {
+    async createData(header) {
+      return new ArraySessionData(checkSessionLog(header.id, header, undefined, undefined, 'snapshot'), this)
+    }
+  }
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await ctx.plugin(MemoryData)
+  await ctx.plugin((await load('dsh-session-store')).default)
+  const data = await ctx.sessionData.create('child', { parentSession: 's1', origin: 'subagent' })
+  const session = ctx.sessions.prepare(data, { mode: 'create' })
+  await data.flush()
+  const detach = ctx.sessions.enter(session)
+  t.after(async () => { detach(); await data.close() })
+  ctx.sessions.announce(session)
+  const host = silenceHost(t, {}, { ctx: { on: ctx.on.bind(ctx) }, emit: ctx.emit.bind(ctx) })
+  const { info } = await host.start({ session, beforeDispatch() {
+    host.tick(500)
+    session.append('model/selection', { provider: 'offline', model: 'early' })
+  } })
+  const handle = createProgressHandler(host.tracker)
+  const progress = async () => {
+    const response = await handle(new Request('http://localhost/api/dsh-auto-slim/progress?sessionId=s1'))
+    assert.equal(response.status, 200)
+    return (await response.json()).items[0]
+  }
+  host.tick(silence - 1)
+  assert.equal(host.notices.length, 0)
+  host.tick(1)
+  assert.equal(host.notices.length, 1)
+  const item = await progress()
+  assert.equal(item.model, 'early')
+  assert.equal(Date.now() - item.lastActivityAt, silence)
+  session.append('model/selection', { provider: 'offline', model: 'resume' })
+  assert.equal((await progress()).lastActivityAt, Date.now())
+  host.emit('subagent/end', info)
+  assert.equal((await progress()).lastActivityAt, undefined)
+})
+
+test('live child routes, stream chunks and tools reset silence without retaining payloads', async t => {
+  const host = silenceHost(t)
+  const { snapshot, session, child, taskId } = await host.start({ early: false })
+  host.tick(silence - 1)
+  host.emit('session/event', session, { type: 'request/header', seq: 10, data: { header: {
+    config: { model: 'test-model', provider: 'SECRET_PROVIDER' }, system: 'SECRET_SYSTEM',
+  } } })
+  host.tick(silence - 1)
+  host.emit('agent/assistant-stream', { agent: child, frame: { type: 'chunk', chunk: 'SECRET_BODY' } })
+  host.tick(silence - 1)
+  host.emit('session/event', session, { type: 'tool/call', seq: 11, data: { name: 'run_code', arguments: 'SECRET_ARGS' } })
+  host.tick(silence - 1)
+  host.emit('tools/result', { agent: child, name: 'read', arguments: 'SECRET_ARGS' }, { value: 'SECRET_RESULT' })
+  assert.deepEqual(snapshot(), {
+    id: taskId, role: 'fixer', stage: 'running', attempt: 1, lastActivityAt: Date.now(),
+    phase: 'tool', toolName: 'read', model: 'test-model',
+  })
+  host.tick(silence - 1)
+  assert.equal(host.notices.length, 0)
+  host.tick(1)
+  assert.equal(host.notices.length, 1)
+  assert.doesNotMatch(JSON.stringify(host.notices), /SECRET|test-model|read/)
+})
+
+test('wrong, replayed and late events cannot renew or stop a continuation or wake a replacement parent', async t => {
+  const host = silenceHost(t)
+  const first = await host.start()
+  host.emit('subagent/end', { ...first.info, stopReason: 'completed' })
+  assert.equal(await first.finish('succeeded'), true)
+  const next = await host.start({ runId: 'r2', continuation: true })
+  host.tick(silence - 1)
+  host.emit('subagent/start', first.info)
+  host.emit('subagent/end', { ...first.info, stopReason: 'error' })
+  host.emit('subagent/end', { ...next.info, parentSessionId: 'other', stopReason: 'error' })
+  host.emit('subagent/end', { ...next.info, provider: 'other', stopReason: 'error' })
+  host.emit('session/event', first.session, { type: 'tool/call', seq: 20, data: { name: 'old' } })
+  host.emit('session/event', next.session, { type: 'tool/call', seq: 9, data: { name: 'stale' } })
+  host.emit('session/event', next.session, { type: 'user/message', seq: 11, data: { content: 'SECRET' } })
+  host.emit('tools/result', { agent: first.child, name: 'old' })
+  assert.equal(next.snapshot().lastActivityAt, 1000)
+  host.tick(1)
+  assert.equal(host.notices.length, 1)
+  host.emit('session/event', next.session, { type: 'tool/call', seq: 12, data: { name: 'read' } })
+  host.agents.set('s1', { ...host.parent })
+  host.tick(silence)
+  assert.equal(host.notices.length, 1)
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+})
+
+test('end before dispatch, unverified pairs and council seats never arm a notice', async t => {
+  const host = silenceHost(t)
+  await host.start({ id: 'early-end', beforeDispatch: info => host.emit('subagent/end', { ...info, stopReason: 'aborted' }) })
+  await host.start({ id: 'failed-write', beforeDispatch({ id }) {
+    host.tracker.onLedgerEvent(state(digest(id), { type: 'attempt.write-failure', childId: id, state: 'dispatched' }))
+  } })
+  await host.start({ id: 'council', role: 'councillor-alpha' })
+  await host.start({ id: 'mismatch', beforeDispatch: () => { host.agents.get('mismatch').session.header.parentSession = 'other' } })
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+  host.tick(2 * silence)
+  assert.deepEqual(host.notices, [])
+})
+
+test('a new attempt releases an idle watch and session eviction releases a pending start', async t => {
+  const host = silenceHost(t, { maxSessions: 1 })
+  const { child, taskId } = await host.start()
+  child.status = 'idle'
+  host.tick(silence)
+  for (const name of activityHooks) assert.equal(host.count(name), 1)
+  host.tracker.onLedgerEvent(begin(taskId, { attempt: 2, attemptId: 'a2', continuation: true }))
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+  await host.start({ id: 'pending', beforeDispatch() {
+    for (const name of activityHooks) assert.equal(host.count(name), 1)
+    host.tracker.onProgress({ parentId: 'other', taskId: 't', role: 'fixer', stage: 'waiting' })
+  } })
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+  host.tick(silence)
+  assert.deepEqual(host.notices, [])
+})
+
+test('end, terminal ledger state, eviction and disposal release shared activity listeners and timers', async t => {
+  const host = silenceHost(t, { maxItems: 2, maxSessions: 1 })
+  const first = await host.start()
+  const second = await host.start({ id: 'second' })
+  for (const name of activityHooks) assert.equal(host.count(name), 1)
+  host.emit('subagent/end', { ...first.info, stopReason: 'aborted', lastAssistantMessage: 'SECRET' })
+  assert.equal(first.snapshot().lastActivityAt, undefined)
+  for (const name of activityHooks) assert.equal(host.count(name), 1)
+  assert.equal(await second.finish('failed'), true)
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+  const evicted = await host.start({ id: 'evicted' })
+  await host.start({ id: 'next' })
+  await host.start({ id: 'last' })
+  assert.equal(evicted.snapshot(), undefined)
+  host.tracker.onProgress({ parentId: 'other', taskId: 't', role: 'fixer', stage: 'waiting' })
+  for (const name of activityHooks) assert.equal(host.count(name), 0)
+  await host.start({ id: 'unload' })
+  host.tracker.dispose()
+  host.tracker.dispose()
+  for (const name of [...activityHooks, 'subagent/start', 'subagent/end']) assert.equal(host.count(name), 0)
+  const now = Date.now()
+  t.mock.timers.runAll()
+  assert.equal(Date.now(), now, 'no delayed callback survived cleanup')
+  assert.deepEqual(host.notices, [])
+})
 
 test('snapshot is session-isolated, read-only, and reports only real queue phases', () => {
   const host = createHostContext()

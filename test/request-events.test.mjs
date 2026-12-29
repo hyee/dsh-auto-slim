@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { watchRequests } from '../lib/request-events.js'
+import { watchChildActivity, watchRequests } from '../lib/request-events.js'
 
 function frozen(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -337,6 +337,60 @@ test('removes both listeners on explicit dispose and on fiber unload', () => {
   host2.stream({ provider: 'p', model: 'm' }, () => createStreamSpy())
   host2.sessionEvent({ id: 'session-log' }, modelSelection())
   assert.deepEqual(seen2, [])
+})
+
+test('child activity reads only route, tool and retry metadata without changing route evidence', () => {
+  const host = createHost()
+  const session = { id: 'child' }
+  const seen = []
+  const evidence = []
+  const off = watchRequests(host.ctx, record => evidence.push(record))
+  const stop = watchChildActivity(host.ctx, (target, activity, seq) => {
+    assert.equal(target, session)
+    seen.push({ ...activity, seq })
+  })
+  const options = { provider: 'p', model: 'm', sessionId: session.id, messages: ['SECRET'] }
+  const stream = createStreamSpy()
+  host.stream(options, () => stream)
+  host.ctx.agents = { currentInitiator: () => ({ session }) }
+  host.stream({ ...options, purpose: 'auxiliary' }, () => stream)
+  assert.equal(host.stream(options, () => stream), stream)
+  assert.equal(stream.iterated, 0)
+  host.sessionEvent(session, modelSelection())
+  host.sessionEvent(session, requestHeader())
+  host.sessionEvent(session, { type: 'tool/call', seq: 13, data: { name: 'read', arguments: 'SECRET' } })
+  host.sessionEvent(session, { type: 'tool/result', seq: 14, data: { message: { role: 'tool', content: 'SECRET' } } })
+  host.sessionEvent(session, { type: 'llm/retry', seq: 15, data: { retry: 1, failure: 'SECRET' } })
+  host.sessionEvent(session, { type: 'llm/retry-started', seq: 16, data: { retry: -1 } })
+  assert.deepEqual(seen, [
+    { phase: 'model', model: 'm', seq: undefined },
+    { phase: 'model', model: 'model-selection', seq: 11 },
+    { phase: 'model', model: 'model-header', seq: 12 },
+    { phase: 'tool', toolName: 'read', seq: 13 },
+    { phase: 'tool', seq: 14 },
+    { phase: 'retry', retryCount: 1, seq: 15 },
+  ])
+  assert.equal(evidence.length, 5)
+  assert.doesNotMatch(JSON.stringify(evidence), /SECRET/)
+  stop()
+  stop()
+  assert.equal(host.count('session/event'), 1)
+  off()
+  for (const name of host.names()) assert.equal(host.count(name), 0)
+})
+
+test('partial activity subscription rolls back without disturbing existing observers', () => {
+  const host = createHost()
+  const off = watchRequests(host.ctx, () => {})
+  const on = host.ctx.on
+  host.ctx.on = (name, listener) => {
+    if (name === 'tools/result') throw new Error('registration failed')
+    return on(name, listener)
+  }
+  assert.throws(() => watchChildActivity(host.ctx, () => {}), /registration failed/)
+  assert.equal(host.count('session/event'), 1)
+  assert.equal(host.count('llm/stream'), 1)
+  off()
 })
 
 test('validates its inputs', () => {

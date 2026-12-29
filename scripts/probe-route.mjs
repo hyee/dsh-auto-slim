@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { withActiveSettings } from './probe-config.mjs'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'probe-local'
 const MODEL_A = 'probe-a'
 const MODEL_B = 'probe-b'
@@ -207,7 +207,7 @@ export async function probeRoute(ctx, hostRequire) {
   const blocked = { nonLocal: 0, other: 0, samples: [] }
   const gates = []
   const gateQueue = []
-  let hostVersions = {}
+  const hostVersions = {}
   let sessionId
   let titlePinned = false
   let preflight = { catalog: {}, resolved: [] }
@@ -226,9 +226,14 @@ export async function probeRoute(ctx, hostRequire) {
   const configGuard = { initialMainEffort: null, forcedMainEffort: null, restoredMainEffort: null, restored: false }
 
   try {
-    hostVersions = { dsh: hostRequire('@deepseek-ai/dsh/package.json').version, dshLlm: hostRequire('@deepseek-ai/dsh-llm/package.json').version }
-    check(hostVersions.dsh === HOST_VERSION, `expected @deepseek-ai/dsh@${HOST_VERSION}, found ${hostVersions.dsh}`)
-    check(hostVersions.dshLlm === HOST_VERSION, `expected @deepseek-ai/dsh-llm@${HOST_VERSION}, found ${hostVersions.dshLlm}`)
+    const cli = hostRequire('@deepseek-ai/dsh/package.json')
+    hostVersions.dsh = cli?.version
+    assertHostManifest(cli)
+    const llmManifest = hostRequire('@deepseek-ai/dsh-llm/package.json')
+    hostVersions.dshLlm = llmManifest?.version
+    if (llmManifest?.name !== '@deepseek-ai/dsh-llm' || hostVersions.dshLlm !== hostVersions.dsh) {
+      throw new Error(`expected @deepseek-ai/dsh-llm@${hostVersions.dsh}, found ${llmManifest?.name}@${hostVersions.dshLlm}`)
+    }
 
     const llmModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const { LlmAdapter, createUserMessage, isAgentLoopRequest } = llmModule

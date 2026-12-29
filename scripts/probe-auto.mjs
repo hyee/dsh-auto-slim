@@ -3,8 +3,8 @@ import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { withActiveSettings } from './probe-config.mjs'
 import { createModelCheckHandler, MODEL_CHECK_PATH } from '../lib/model-check.js'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'auto-probe'
 const EXEC_MODEL = 'auto-exec'
 const JUDGE_A = 'judge-a'
@@ -186,7 +186,7 @@ export async function probeAuto(ctx, hostRequire) {
   const hostPreStepGate = { plain: null, rejected: null }
 
   try {
-    expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const llm = (typeof ctx.get === 'function' ? ctx.get('llm') : undefined) ?? ctx.llm
     const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : undefined) ?? ctx.agents

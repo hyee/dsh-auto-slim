@@ -60,7 +60,7 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 
 | 工具 | 用途 | 关键边界 |
 | --- | --- | --- |
-| `slim_auto_orchestrator` | 完整/旧版委派入口：向已有子代理追加或续跑、串行 `pipeline`、后台等待模式及旧式调用。 | 新普通任务优先使用 `slim_auto_delegate`。 |
+| `slim_auto_orchestrator` | 完整/旧版委派入口：追加、续跑、定向取消、串行 `pipeline`、后台等待模式、只读结果取回及旧式调用。 | 新普通任务优先使用 `slim_auto_delegate`。 |
 | `slim_auto_delegate` | 新建一个普通专家任务。 | 仅接受 `role`、`prompt` 和可选的 `scope`；写角色必须提供非空范围。 |
 | `slim_auto_resume` | 向同一父会话下已核实的空闲子代理发送增量。 | 保留原角色和原范围；运行中的子代理经 `slim_auto_orchestrator` 配合 `childId` 转向（steer）。 |
 | `slim_auto_task_status` | 只读查询单个任务或子代理。 | 使用回执中的精确 `id`；不启动、不重试、不轮询。 |
@@ -131,17 +131,22 @@ DSH 0.3.0-rc.4 缺少同层 PTC 派发 API：本地 Native 直调可用；auto-s
 - **新任务**：Native 用 `slim_auto_delegate({ role, prompt, scope? })`；PTC 在 `run_code` 里用 `tools.slim_auto_delegate`。仅接受这三个字段，`role` 忽略大小写和两端空白，`prompt` 必须自包含。`scope` 可为单个路径或路径数组，`fixer`/`designer` 必须给出非空范围。默认派发（包括只接受三字段的极简入口）在 `prompt` 的**首个非空行**写一条显式标题元数据：`任务标题：简短动宾标题` 或 `Title: Short task action`（大小写不敏感，接受半角/全角冒号及 `Task title`），完整任务紧随其后；流水线为每个阶段 `prompt` 各写一条。标题只写简短动宾动作，**不要写密钥、凭据、文件路径、URL、日志或任务正文**。插件只解析这一条显式标注行，经清理、明显不安全内容拒绝及按码点限长后作为子代理显示标签（例如 `fixer: 修复结算锁`），不额外调用模型；未标注、空白或明显不安全的标题只回退为角色名，不会摘取任务正文。子代理收到的原始 `prompt` 逐字不变，子代理/会话标识、角色、范围、匹配和账本语义均不变。旧入口的非空显式 `description` 仍优先于标题行（原有清理和角色前缀去重保持）；兼容只影响之后的新派发标题，**不会重命名当前或历史子会话**。追加、流水线或旧版调用仍走 `slim_auto_orchestrator`（PTC 用 `tools.slim_auto_orchestrator`）。只有旧入口显式 `intent: "spawn"` 才会忽略空 `childId`、空 `replaceMessageId` 和 `pipeline: []`；传真实子会话或流程仍报错。重复的参数错误按字段和形态归并：改写 `prompt` 不算修复，按 `field`/`nextAction` 改正后可立即再试。
 - **续跑与查状态**：若本轮提供 `slim_auto_resume({ childId, prompt })`，用它增量续跑同一父会话的已核实子代理，沿用角色和原范围，不新建子代理。前次明确失败时先检查已经修改的文件和其他副作用；运行中、已取消、投递或停止未核实的尝试均不续跑。只有原运行可核实，且必须持久化时其终态记录已写入，才返回 `settled`（已结算也可能是核实过的失败或取消，不是成功保证）。只有带窄核实证据的取消（ledger reason `aborted-verified`）才算已核实；仅有 `cancelled` 状态、旧记录（如 reason `aborted`/`cancelled`）或其它原因不报告 `settled`/`verified`，而是 `unreconciled`、`availability: blocked`，并保留 `ledger: cancelled`；这不授权重派、重试或续跑。**续跑尝试的已核实失败算已结算/已核实，但不可再续跑**；只有已核实失败的首派（且锁已释放、父子与角色匹配）才可续跑——失败核验与可续跑资格是两个独立事实。续跑中启动或终态记账遇瞬时写失败时，只对**同一次尝试**作有界补写（最多三轮启动事实修复，再试终态写入），**不重发消息、不新建尝试**；仍写不进则保持未核对并保留锁，不报告已结算。已核实的宿主终态不因调用方之后 abort 被改写为取消或触发回退；调用方 abort 只在能证明尚未发送时记为取消并回滚，消息一旦实际提交，其抛出的 `AbortError` 也不证明未投递。`pending`/`unreconciled` 只是待核对，不等于失败或已停止，不授权重派，也不自动解除锁，可按精确 id 查看只读进度中的当前阶段。按 `taskId` 查到该逻辑任务最新的尝试，按 `childId` 查到该子会话自己的尝试；较早的备选子会话可查到自身尝试，但不具备续跑资格。已结算不证明结算通知已送达，也不代表工作区副作用已经验收。缺结算通知时，可按回执原值调用一次 `slim_auto_task_status({ id })`：`id` 必填，是回执里的完整 `taskId` 或 `childId` 字符串（最多 512 字符，不加类型前缀、不裁剪空白、不接受占位符或额外参数）；旧的 `taskId`/`childId` 参数会被 `INVALID_ARGUMENT` 拒绝，`nextAction` 给出 `{"id":"..."}` 形态。同一字符串若同时是已登记子会话和逻辑任务 ID，按已登记子会话解释（不查询另一身份）；已登记归属为其他父会话、缺失、异常或无法核实，以及台账只有非本父会话证据时，统一返回未核实的 `unknown`，不泄露其他父会话信息。PTC 只走已核实的 `tools` 绑定。状态查询只读，不启动任务或代理，不轮询，也不解除积极策略或议会先行约束。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。`scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
-- **`childId` 继续工作**：
+- **按 `childId` 操作**：
 
 | 子会话状态 / `intent` | 行为与边界 |
 | --- | --- |
 | 正在运行（省略 `intent` 或 `'append'`） | **Steer** 排入 `next-step`，不新建 child/attempt/锁、不改模型强度；拒绝非空 `scope`；可用 `replaceMessageId` 替换同任务未投递旧 steer。显式 `append` 状态不符报 `CHILD_RUN_STATE_CHANGED`，不自动转为其他意图 |
+| 运行中，已确认无需结果（`'cancel'`） | 原主代理调用 `slim_auto_orchestrator({ intent: "cancel", childId, role })`（PTC 用本步已核实的 `tools.slim_auto_orchestrator`）。仅这三项，角色须匹配，不传 `prompt`、`scope` 等额外字段，空占位也拒绝。只针对一个普通子代理，不按角色批量取消，不适用于议会。 |
 | 已结束且确认空闲（省略或 `'continue'`） | **续派**只发增量并新建执行锁；须原父会话、同角色、同供应商/模型（换模型请新开），宿主支持改档 API 时强度可改；默认继承原 cwd 与范围（原范围非空时只能收窄） |
 | `'spawn'` | 强制新开普通首派，不得与 `childId`/`replaceMessageId`/`pipeline` 同用 |
 
   续派和 `append` 返回 `accepted` 仅表示已排队/受理。普通续跑不承诺插件一定发结算通知；未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不轮询；`unreconciled` 不授权重派或续跑）。续跑必须把宿主回执的消息 ID 对上该子会话本轮已提交的输入、本轮结束和同一次宿主运行结束；终态落账后才释放本实例的锁。证据不足不会授权重派。发送前已证实的 abort 会取消本次尝试并回滚，不发消息；`sendMessage` 一旦调用，abort（含其抛出的 `AbortError`）不证明未投递，也不会把之后核实的宿主终态改写成取消。启动/终态事实写盘瞬时失败时只对同一尝试有界补写，不重发消息；补写仍失败则保持未核对、保留锁，不报告已结算。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新后台诊断快照，不唤醒父模型。
 - **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
 - **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后**尝试**补一次 `subagent-settled` 结算通知（best effort，不保证送达）。旧入口 `waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样只尝试补一次。未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不是轮询依据；`unreconciled` 不授权重派）。预检/判断/启动不计入 10 秒；返回 `accepted` 后原工具 signal 中止不再杀后台子任务。**`accepted` 不是完成**；已结算也不等于通知已送达或工作区副作用已验收。普通首派容量已知满时先短暂排队，可取消，超时不启动；容量未知立即拒绝，不消耗判断预算。排队不是已启动。宿主重放同一调用时返回既有 `taskId` 和可核实状态，不派第二个子代理，也不按提示词相似性合并任务。没有硬执行超时保证。
+- **后台结果取回**：普通后台首派的完成通知最多内联 **65,536 个 UTF-16 码元**的最终正文，超限有明确截断标记。通知截断不代表模型输出耗尽；`max-tokens` 才是模型达到输出上限时的真实结束原因，取回不会改变它。原父会话可用回执中的精确 `taskId` 调用 `slim_auto_orchestrator({ intent: "result", taskId, offset? })` 只读分页，默认 `offset` 为 `0`，每页最多 **8,192 个 UTF-16 码元**；仅当返回 `nextOffset` 时将它原样用作下一页的 `offset`。PTC 用 `inspect(await tools.slim_auto_orchestrator({ intent: "result", taskId }))` 直接展示未修改的返回对象；程序可解构的 JSON 只有元数据，不含正文。取回不重跑任务，也不解除委派门控。缓存有界且不持久化；仅限同一次插件挂载内的原父会话读取，且原登记归属（claim）仍须可核实。缓存失效或正文未捕获时，到原来的子会话核对，不要盲目重派。
+- **定向取消与回收**：同一 `childId` 在一个 `runId` 下可能执行多轮。插件按当前任务、尝试、回执 `messageId` 对应的已提交输入和宿主仍开放的 `turn/start` 序号复核；已换轮、证据不足或重放则不发中断。`pending` 只表示已请求，不是终态或新委派，不解除门控。匹配真实结束事件并写入终态后，自动释放锁、写范围和容量一次；保留竞态中实际完成或失败的结果，不回滚已写文件，不重派已取消的工作。
+- **静默提醒**：本地普通子代理经核实运行后，连续 **10 分钟**未观测到活动，只尝试提醒原父会话一次。模型、工具或重试活动恢复后重新计时。前台 `pipeline` 阻塞时，主代理要到下一个模型步才可能读到提醒，不保证即时唤醒；只读进度快照仍可独立查看。静默不等于失败，不强杀、不自动放锁。
+- **模型连接或访问中断**：主代理仅在核实失败、确认锁已释放、检查残留写入及其他副作用并排除重复执行后，在原授权内自行重试，无需再次征询。这是主代理指引，不是后台自动重派。仅有传输报错、缺通知、投递不明或状态未核实均不能重试；不得绕过权限拒绝。
 - **热重载**：根会话会重新挂载工具；若宿主保留旧子会话，旧子仍保有原角色限制，插件撤回旧的 `slim_auto_feedback`。新实例不接管旧归属，也不会重建上一实例的范围锁；**跨实例的显式归属交接属于 P2 待办，不是现有功能**。卸载/热重载不证明旧运行已停止；重载后用原 `taskId` 核对状态，结果待核实时不要续跑或派发重叠工作。
 - **后台进度诊断**：通过 `/api/dsh-auto-slim/progress` 查看会话的只读进度快照，或用 `slim_auto_task_status({ id })` 查询单个任务或子会话。`running` 需台账运行写入与真实 `subagent/start` 对应。台账事实写失败会立即把对应进度降级（尚无子会话/启动证据记失败，否则记未核对并带固定原因）；只有之后收到**同一次尝试**（已有 `childId` 时还须同一 child）的持久终态事实、且降级原因是可恢复的持久化失败时，才恢复并显示终态；宿主启动事件、`admitted`、其它/旧尝试或硬存储故障都不恢复。`pending`/`unreconciled` 不是失败或已停止的结论；插件不会为待核对的首派发送 `subagent-settled` 或唤醒父模型。进度快照不结算任务、不解除锁，也不授权接管或重派。
 
@@ -270,12 +275,13 @@ npm test
 npm run test:regression
 npm run test:perf                         # 配置读取/失效语义，不是延迟基准
 npm run test:host -- --require-host --host "$DSH_HOST_ROOT"
-npm run test:host:migration -- --host "$DSH_HOST_ROOT"
+npm run test:host:migration -- --host '/path/to/dsh-0.3.0-rc.4-install-root'
 npm run check
 npm run check:release
 ```
 
 - **正式验收/CI 运行 `npm run check:release`**（自带 `--require-host`）：不加时若无宿主，`test:host` 打印 `SKIP` 且退出 0，`npm run check` 也会带 SKIP 通过。`--host` 优先于 `DSH_HOST_ROOT`；`--keep` 保留隔离临时 profile 供排查（勿上传发布）。
+- **烟测预检**：`run-host-test` 调用的 `smoke-host` 接受 `@deepseek-ai/dsh` CLI 包目录，或包含 `node_modules/@deepseek-ai/dsh` 的安装根目录；仅接受 `0.3.0-rc.4` 和 `0.4.0-rc.1`。本轮 `0.4.0-rc.1` 的隔离烟测通过两次，未在 `0.3.0-rc.4` 上跑烟测；这不代表运行中的 `4080` 已加载本工作区版本。独立的迁移探针仍要求 `0.3.0-rc.4` 安装根目录及同版本存储包。
 - `test:host` 依次运行宿主烟测与已安装宿主的 `slim_auto_read` 探针；烟测使用临时 profile 和本地内存模型，不调外部模型、不碰运行中的 `4080`；覆盖真实加载、PTC 工具面、原生/PTC 入口诊断、文件冲突拒写、路由和跨重启账本。迁移探针独立验证旧格式拒绝、离线迁移、重启零补判和回滚恢复。浏览器探针仅手动授权运行。
 - **历史实测记录（基线 `638686c`，当时另含文档与打包清单改动；宿主 `0.3.0-rc.4`）**：`--check` 通过；`npm test` 未设宿主根为 **999 过 / 1 跳过 / 0 败**，设 `DSH_HOST_ROOT` 为 **1000/1000 通过、0 跳过**；严格 `test:host` 与 `test:host:migration` 均 **PASS（退出 0）**。该记录不覆盖之后集成中的修复，也未在本次文档更新中重跑，不代表运行中的 `4080` 已加载本工作区版本。
 

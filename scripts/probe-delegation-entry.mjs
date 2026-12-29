@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { withActiveSettings } from './probe-config.mjs'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'delegation-entry-probe'
 const MODEL = 'delegation-entry-model'
 const CREATE_TIMEOUT_MS = 15_000
@@ -129,6 +129,31 @@ function quote(text) {
   return JSON.stringify(text)
 }
 
+export function matchesPtcSignature(systemText, version, name) {
+  const legacy = version === '0.3.0-rc.4'
+  const text = legacy ? systemText.match(/^interface ToolArgsMap \{\n((?:  .*\n)+)\}$/m)?.[1] : systemText
+  const signature = legacy
+    ? /^  (\w+): \{\n((?:    .*\n)+)  \}(?: & Record<string, JsonValue>)?;$/gm
+    : /^```ts\ntools\.(\w+): \(args: \{\n((?:  .*\n)+)\}\) => Promise</gm
+  const matches = [...(text ?? '').matchAll(signature)].filter(([, tool]) => tool === name)
+  if (matches.length !== 1) return false
+  const block = matches[0][2]
+  const fields = block.trimEnd().split('\n').map(line => line.trim()).filter(line => !/^\/\*\* .* \*\/$/.test(line))
+  if (name === 'slim_auto_delegate') {
+    return fields.length === 3 && fields.includes('role: string;') && fields.includes('prompt: string;')
+      && (fields.includes('scope?: string | string[];') || fields.includes('scope?: string[] | string;'))
+  }
+  if (name === 'slim_auto_workspace_status') {
+    return isDeepStrictEqual(fields, ['paths?: string[];']) && block.includes('relative literal paths')
+  }
+  return name === 'slim_auto_orchestrator' && isDeepStrictEqual(fields, [
+    'role?: string;', 'prompt?: string;', 'description?: string;', 'scope?: string[];',
+    'pipeline?: {', 'role: string;', 'prompt: string;', '}[];', 'childId?: string;',
+    'intent?: "spawn" | "append" | "continue" | "cancel" | "result";', 'taskId?: string;', 'offset?: number;',
+    'waitMode?: "background";', 'replaceMessageId?: string;', 'inheritContext?: boolean;',
+  ])
+}
+
 export async function probeDelegationEntry(ctx, hostRequire) {
   if (ctx === null || typeof ctx !== 'object' || typeof ctx.on !== 'function') {
     throw new TypeError('probeDelegationEntry: ctx must be a Cordis context exposing on()')
@@ -138,6 +163,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   }
 
   const failures = []
+  let hostVersion = null
   const scenarioResults = {}
   const expect = (condition, message) => {
     if (!condition) failures.push(message)
@@ -388,23 +414,16 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       label + ': slim_auto_delegate scope oneOf has no string branch: ' + JSON.stringify(branches))
     expect(branches.some(branch => branch?.type === 'array' && branch?.items?.type === 'string'),
       label + ': slim_auto_delegate scope oneOf has no string-array branch: ' + JSON.stringify(branches))
-    for (const key of ['childId', 'pipeline', 'intent', 'replaceMessageId', 'waitMode', 'inheritContext']) {
-      expect(properties[key] === undefined, label + ': slim_auto_delegate schema leaks legacy control field ' + key)
+    for (const key of ['childId', 'pipeline', 'intent', 'taskId', 'offset', 'replaceMessageId', 'waitMode', 'inheritContext', 'description']) {
+      expect(properties[key] === undefined, label + ': slim_auto_delegate schema leaks orchestrator field ' + key)
     }
   }
 
-  function checkSlimDelegateSdk(systemText, label) {
-    const match = systemText.match(/^  slim_auto_delegate: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
-    const block = match?.[1] ?? ''
-    expect(match !== null, label + ': PTC SDK did not declare slim_auto_delegate')
-    expect(/^    role: string;$/m.test(block), label + ': PTC slim_auto_delegate role is not required string')
-    expect(/^    prompt: string;$/m.test(block), label + ': PTC slim_auto_delegate prompt is not required string')
-    expect(/^    scope\?: (?:string \| string\[\]|string\[\] \| string);$/m.test(block),
-      label + ': PTC slim_auto_delegate scope is not optional string | string[]: ' + JSON.stringify(block))
-    for (const key of ['childId', 'pipeline', 'intent', 'replaceMessageId', 'waitMode', 'inheritContext']) {
-      expect(new RegExp('^    ' + key + '\\?:').test(block) === false,
-        label + ': PTC slim_auto_delegate SDK leaks legacy control field ' + key)
-    }
+  function invalidDelegateResultFields(prompt) {
+    return Object.entries({ intent: 'result', taskId: 'unrelated-task', offset: 0 }).map(([field, value]) => ({
+      name: 'slim-result-' + field, tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate',
+      field, args: { role: 'explorer', prompt, [field]: value },
+    }))
   }
 
   function checkWorkspaceStatusSchema(tool, label) {
@@ -433,17 +452,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     for (const key of ['command', 'cwd', 'workdir', 'host', 'shell']) {
       expect(properties[key] === undefined, label + ': slim_auto_workspace_status schema leaks input ' + key)
     }
-  }
-
-  function checkWorkspaceStatusSdk(systemText, label) {
-    const match = systemText.match(/^  slim_auto_workspace_status: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)
-    const block = match?.[1] ?? ''
-    expect(match !== null, label + ': PTC SDK did not declare slim_auto_workspace_status')
-    const fields = block.split('\n').filter(line => /^    [A-Za-z_$][A-Za-z0-9_$]*\??: /.test(line))
-    expect(isDeepStrictEqual(fields, ['    paths?: string[];']),
-      label + ': PTC slim_auto_workspace_status SDK must declare only optional paths: ' + JSON.stringify(block))
-    expect(block.includes('relative literal paths'),
-      label + ': PTC slim_auto_workspace_status SDK did not document literal relative paths: ' + JSON.stringify(block))
   }
 
   function checkWorkspaceStatusValue(host, label, requestedPaths) {
@@ -640,8 +648,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   }
 
   try {
-    const hostVersion = hostRequire('@deepseek-ai/dsh/package.json').version
-    expect(hostVersion === HOST_VERSION, 'host version ' + JSON.stringify(hostVersion) + ' !== ' + HOST_VERSION)
+    const manifest = hostRequire('@deepseek-ai/dsh/package.json')
+    hostVersion = manifest?.version ?? null
+    assertHostManifest(manifest)
 
     const llmModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)
     const toolsModule = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-tools')).href)
@@ -974,6 +983,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { name: 'slim-legacy-waitMode', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
         { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
         { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
+        ...invalidDelegateResultFields(invalidPrompt),
         {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'slim_auto_orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
@@ -1268,6 +1278,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         { name: 'slim-legacy-waitMode', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'waitMode', args: { role: 'explorer', prompt: invalidPrompt, waitMode: 'background' } },
         { name: 'slim-legacy-inheritContext', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'inheritContext', args: { role: 'explorer', prompt: invalidPrompt, inheritContext: false } },
         { name: 'slim-legacy-description', tool: 'slim_auto_delegate', outcome: 'invalid', entryName: 'slim_auto_delegate', field: 'description', args: { role: 'explorer', prompt: invalidPrompt, description: 'legacy label' } },
+        ...invalidDelegateResultFields(invalidPrompt),
         {
           name: 'legacy-spawn-elides-all-blank-placeholders', tool: 'slim_auto_orchestrator', outcome: 'spawn',
           args: { role: 'explorer', intent: 'spawn', prompt: childMarkerLegacy, childId: '   ', replaceMessageId: '\t', pipeline: [] },
@@ -1307,7 +1318,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(call.tools.length === 1 && call.tools[0] === 'run_code', 'ptc slim: real model tools are not PTC-only: ' + JSON.stringify(call.tools))
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
-          checkSlimDelegateSdk(systemText, 'ptc slim')
+          expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_delegate'),
+            'ptc slim: SDK must declare exactly required role and prompt strings and optional string | string[] scope')
           state.programCodes.push(suiteProgram)
           state.outerCallIds.push('de-ptc-slim-suite-' + randomUUID())
           yield* emitToolCall(state.outerCallIds[0], 'run_code', { code: suiteProgram, description: 'delegation-entry PTC slim suite' })
@@ -1604,8 +1616,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           const guardArgs = { role: 'explorer', intent: 'spawn', prompt: guardPrompt, description: guardDescription }
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
-          const binding = systemText.match(/^  slim_auto_orchestrator: \{([\s\S]*?)^  \}(?: & Record<string, JsonValue>)?;/m)?.[1] ?? ''
-          expect(binding.includes('childId?: string;') && binding.includes('pipeline?:'), 'ptc p2: actual SDK did not declare optional childId and pipeline')
+          expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_orchestrator'),
+            'ptc p2: SDK did not declare the expected optional orchestrator arguments and required pipeline stage fields')
           expect(systemText.includes('Minimal ordinary first dispatch'), 'ptc p2: model prompt lacked minimal dispatch guidance')
           const validArgs = { role: 'explorer', prompt: childMarker }
           const lines = [
@@ -2959,7 +2971,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
             'ptc workspace status: real model tools are not PTC-only: ' + JSON.stringify(call.tools))
           const systemText = options.messages.filter(message => message.role === 'system')
             .map(message => contentText(message.content)).join('\n')
-          checkWorkspaceStatusSdk(systemText, 'ptc workspace status')
+          expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_workspace_status'),
+            'ptc workspace status: SDK must declare only optional paths: string[] and document relative literal paths')
           state.outerCallId = 'de-ptc-workspace-status-' + randomUUID()
           yield* emitToolCall(state.outerCallId, 'run_code', { code, description: 'delegation-entry PTC workspace status' })
           return
@@ -3072,7 +3085,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
   return {
     pass: failures.length === 0,
     probe: 'delegation-entry',
-    hostVersion: HOST_VERSION,
+    hostVersion,
     scenarios: scenarioResults,
     counts: {
       evidence: observed.evidence.length,

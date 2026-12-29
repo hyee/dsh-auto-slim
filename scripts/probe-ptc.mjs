@@ -3,8 +3,8 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { assertHostManifest } from './host-versions.mjs'
 
-const HOST_VERSION = '0.3.0-rc.4'
 const MOCK_PROVIDER = 'ptc-compat-probe'
 const MODEL = 'ptc-compat-model'
 // rc.4 dsh-base registers read_image and skill, but no read_audio/read_video.
@@ -215,7 +215,7 @@ export async function probePtc(ctx, hostRequire) {
   let batch
 
   try {
-    expect(hostRequire('@deepseek-ai/dsh/package.json').version === HOST_VERSION, 'host version mismatch')
+    assertHostManifest(hostRequire('@deepseek-ai/dsh/package.json'))
     const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await import(
       pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href
     )
