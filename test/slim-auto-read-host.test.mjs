@@ -6,7 +6,11 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { defaultConfig } from '../lib/normalize-config.js'
+import { mountOrchestrator } from '../lib/orchestrator.js'
+import { restrictPtcSlimAutoRead } from '../lib/ptc-surface.js'
 import { createSlimAutoReadTool } from '../lib/slim-auto-read.js'
+import { createTaskRegistry } from '../lib/task-registry.js'
 
 const hostRoot = process.env.DSH_HOST_ROOT?.trim()
 const PROBE = 'slim_auto_read_probe'
@@ -612,5 +616,215 @@ test('native nested execute keeps host scope, policy, observation, cancellation 
     assert.equal(observations.length, 0)
   } finally {
     if (ctx !== undefined) await ctx.fiber.dispose()
+  }
+})
+
+test('official run_code batches authorized SDK reads; nested wrappers, denied and stale calls fail closed', {
+  skip: !hostRoot && 'set DSH_HOST_ROOT to enable the installed-host probe',
+  timeout: 60_000,
+}, async t => {
+  const host = createRequire(resolve(hostRoot, 'package.json'))
+  const load = name => import(pathToFileURL(host.resolve('@deepseek-ai/' + name)).href)
+  const { Context } = await load('cordis')
+  const { SessionDataService, ArraySessionData } = await load('dsh-session-data')
+  const { checkSessionLog } = await load('dsh-session')
+  const { ToolStep } = await load('dsh-tools/pipeline')
+  const { defineTool } = await load('dsh-tools')
+  const { PtcToolRegistry } = await load('dsh-tool-registry-ptc')
+  class MemoryData extends SessionDataService {
+    async createData(header) {
+      return new ArraySessionData(checkSessionLog(header.id, header, undefined, undefined, 'snapshot'), this)
+    }
+  }
+
+  const ctx = new Context()
+  const registry = createTaskRegistry()
+  t.after(() => ctx.fiber.dispose())
+  await ctx.plugin(MemoryData)
+  for (const name of ['session-store', 'session-projection', 'agent', 'system-prompt', 'tools', 'llm', 'agent-loop',
+    'fs-local', 'subprocess-local', 'working-directory', 'sandbox-local', 'sandbox-policy', 'ptc-runtime-node']) {
+    await ctx.plugin((await load('dsh-' + name)).default)
+  }
+  const program = new PtcToolRegistry(ctx, { name: 'run_code', host: 'bound' })
+  program.mountRoot()
+  const fs = ctx.plugin(await load('dsh-tool-fs'), { read: true, readImage: false, write: false, edit: false, applyPatch: false })
+  await fs
+  await ctx.plugin(await load('dsh-tool-fs-search'), { sampleOverCapGlobResults: false })
+  const wrapper = createSlimAutoReadTool({ defineTool, tools: ctx.tools })
+  ctx.tools.register(wrapper)
+  const unmount = mountOrchestrator(ctx, { current: defaultConfig }, {
+    defineTool, registry, getSlimAutoReadTool: () => wrapper, dispatcher: { execute: assert.fail },
+  })
+  ctx.effect(() => () => { unmount(); registry.dispose() })
+
+  const cwd = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const path = 'test/' + basename(fileURLToPath(import.meta.url))
+  const search = { path, pattern: ['needle', 'value', '9f3a'].join('-') }
+  const read = { file_path: path, limit: 1 }
+  const requests = [{ mode: 'read', path, limit: 1 }, { mode: 'search', ...search, context_lines: 1 }]
+  const selection = { provider: 'offline', model: 'offline' }
+  const parentId = 'ptc-parent'
+  const { agent: root } = await ctx.agents.create({ sessionId: parentId, agentOptions: selection, meta: { cwd } })
+  const child = async role => {
+    const task = registry.reserve({ role, parentId, prompt: role, cwd })
+    registry.claim(role, { role, parentId, taskId: task.id, selection })
+    return (await ctx.agents.create({ sessionId: role, agentOptions: selection, meta: { cwd, parentSession: parentId } })).agent
+  }
+  const observed = []
+  const reads = []
+  ctx.on('fs/observed', (_target, _observation, actor) => { reads.push(actor.agent) })
+  ctx.on('tools/result', (exec, result) => { observed.push({ exec, result }) })
+  const invoke = async (step, id, name, args, signal = AbortSignal.timeout(15_000)) => {
+    observed.length = reads.length = 0
+    const batch = await ctx.tools.execute({
+      agent: step.agent, toolStep: step, signal,
+      calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args) }],
+    })
+    return batch.results[0].result
+  }
+  const example = [
+    "if (typeof tools.read !== 'function' || typeof tools.grep !== 'function') throw new Error('Missing read or grep')",
+    "const files = ['README.md', 'README_en.md']",
+    "for (const file_path of files) await tools.read({ file_path, offset: 1, limit: 3 })",
+    "await tools.grep({ path: 'lib/slim-auto-read.js', pattern: '^export function createSlimAutoReadTool' })",
+    "inspect({ completedCalls: files.length + 1 })",
+  ].join('\n')
+  const run = (step, id, code = example, signal) => invoke(step, id, 'run_code', {
+    code, description: 'Batch two reads and one search',
+  }, signal)
+  const names = () => observed.map(({ exec }) => exec.name)
+  const completed = result => {
+    assert.equal(result.isError, false)
+    assert.ok(result.value.logs.join('').trim() === '{ completedCalls: 3 }')
+    assert.deepEqual(names(), ['read', 'read', 'grep', 'run_code'])
+  }
+  const rootStep = ToolStep.capture(ctx.tools, root)
+  const pinned = program.bindings(root, rootStep).find(d => d.name === 'read')
+  assert.ok(pinned)
+  assert.equal((await invoke(rootStep, 'direct', 'read', read)).error.info.code, 'UNKNOWN_TOOL')
+  const attempts = requests.map(request =>
+    `try { await tools.slim_auto_read(${JSON.stringify({ requests: [request] })}) } catch (e) { inspect(e.toolName, e.message) }`,
+  ).join('\n')
+  const checkUnavailable = async (step, id) => {
+    const nested = await run(step, id, attempts)
+    assert.equal(nested.isError, false)
+    assert.equal(nested.value.logs.join('').match(/slim_auto_read TOOL_CONTEXT_UNAVAILABLE:/g)?.length, 2)
+    assert.deepEqual(names(), [wrapper.name, wrapper.name, 'run_code'])
+    assert.ok(observed.slice(0, 2).every(({ exec, result }) => exec.definition === wrapper && result.isError))
+    assert.equal(reads.length, 0)
+  }
+  for (const agent of [root, await child('designer'), await child('fixer')]) {
+    const step = ToolStep.capture(ctx.tools, agent)
+    assert.equal(program.declaredBy(step), true)
+    assert.equal(step.declares(wrapper), false)
+    assert.match(program.renderSdk(step), /Inside run_code, do not call this wrapper: it is unavailable.*before starting.*stop on denial/)
+    const bindings = program.bindings(agent, step)
+    assert.ok(bindings.includes(wrapper))
+    completed(await run(step, 'batch-' + agent.session.id))
+    assert.deepEqual(reads, [agent, agent])
+    const parent = observed.at(-1).exec
+    for (const { exec, result } of observed.slice(0, -1)) {
+      assert.equal(exec.parent.token, parent.token)
+      assert.equal(exec.rootCallId, parent.callId)
+      assert.equal(exec.agent, agent)
+      assert.equal(exec.toolStep, step)
+      assert.equal(exec.definition, bindings.find(d => d.name === exec.name))
+      assert.equal(result.isError, false)
+    }
+    await checkUnavailable(step, 'nested-' + agent.session.id)
+
+    assert.equal(restrictPtcSlimAutoRead(agent, { name: wrapper.name }), undefined)
+    const lift = restrictPtcSlimAutoRead(agent, wrapper)
+    assert.equal(typeof lift, 'function')
+    const filtered = ToolStep.capture(ctx.tools, agent)
+    assert.doesNotMatch(program.renderSdk(filtered), /slim_auto_read/)
+    lift()
+    assert.ok(program.bindings(agent, ToolStep.capture(ctx.tools, agent)).includes(wrapper))
+    assert.ok(program.bindings(agent, step).includes(wrapper))
+    assert.ok(!program.bindings(agent, filtered).includes(wrapper))
+    completed(await run(filtered, 'filtered-' + agent.session.id))
+  }
+
+  const deny = root.ctx.tools.guard(exec => exec.name === 'read' ? { reason: 'Blocked by test guard' } : undefined)
+  assert.equal((await run(rootStep, 'blocked')).isError, true)
+  deny()
+  assert.deepEqual(names(), ['read', 'run_code'])
+  assert.match(observed[0].result.error.message, /Blocked by test guard/)
+  assert.equal(reads.length, 0)
+
+  const controller = new AbortController()
+  const cancel = root.ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name === 'read') controller.abort()
+    return next()
+  })
+  const aborted = await run(rootStep, 'cancelled', example, controller.signal)
+  cancel()
+  assert.equal(aborted.error.info.code, 'ABORTED')
+  assert.deepEqual(names(), ['read', 'run_code'])
+  assert.equal(observed[0].result.error.info.code, 'ABORTED_BEFORE_DISPATCH')
+  assert.equal(reads.length, 0)
+
+  for (const type of ['text', 'reasoning']) {
+    const content = [{ type, text: '[redacted]' }]
+    const off = root.ctx.on('tools/post-execute', (exec, _result, next) =>
+      exec.name === 'read' || exec.name === 'grep' ? { kind: 'accept', content } : next())
+    const id = 'masked-' + type
+    completed(await run(rootStep, id))
+    assert.ok(observed[0].result.value.lines[0].text.includes('dsh-auto-slim'))
+    assert.ok(observed[2].result.value.matches[0].lineNumber > 0)
+    const logged = root.session.snapshotEvents().filter(e => e.type === 'tool/ptc-dispatch' && e.data.rootCallId === id)
+    assert.deepEqual(logged.map(e => e.data.content), [content, content, content])
+    if (type === 'text') {
+      const rendered = await run(rootStep, 'projected', [
+        `inspect(await tools.read(${JSON.stringify(read)}))`,
+        `inspect(await tools.grep(${JSON.stringify(search)}))`,
+      ].join('\n'))
+      assert.equal(rendered.value.logs.join(''), '[redacted]\n[redacted]\n')
+    }
+    off()
+  }
+
+  const explorer = ToolStep.capture(ctx.tools, await child('explorer'))
+  assert.equal(program.declaredBy(explorer), false)
+  assert.equal(restrictPtcSlimAutoRead(explorer.agent, wrapper), undefined)
+  const combined = await invoke(explorer, 'combined', wrapper.name, { requests })
+  assert.equal(combined.isError, false, JSON.stringify(combined.content))
+  assert.match(combined.value.text, /host fixture: alpha/)
+  assert.match(combined.value.text, /Line 2:/)
+  assert.deepEqual(combined.value.summary, { requestCount: 2, errorCount: 0, unverifiedCount: 0, partial: false, complete: true })
+  assert.deepEqual(names(), ['read', 'grep', 'read', wrapper.name])
+
+  const stop = ctx.on('tools/post-execute', (exec, _result, next) => exec.name === 'grep'
+    ? { kind: 'accept', content: [{ type: 'text', text: '[redacted]' }] } : next())
+  const safe = await invoke(explorer, 'redacted', wrapper.name, { requests: [requests[1]] })
+  stop()
+  assert.deepEqual(names(), ['grep', wrapper.name])
+  assert.ok(safe.value.text.includes('[redacted]'))
+  assert.doesNotMatch(safe.value.text, /host fixture: alpha|host needle-value|inner-secret/)
+  assert.equal(safe.value.summary.complete, false)
+
+  // The live registration is not the binding pinned by the program's step.
+  for (const name of ['read', 'grep']) {
+    const lift = root.ctx.tools.restrict({ deny: [name] })
+    const denied = ToolStep.capture(ctx.tools, root)
+    assert.equal(program.bindings(root, denied).some(d => d.name === name), false)
+    lift()
+    assert.ok(ctx.tools.getRegistration(name, root))
+    await checkUnavailable(denied, 'wrapper-missing-' + name)
+    assert.equal((await run(denied, 'missing-' + name)).isError, true)
+    assert.deepEqual(names(), ['run_code'])
+    assert.equal(reads.length, 0)
+  }
+  await fs.dispose()
+  for (const id of ['withdrawn', 'replaced']) {
+    if (id === 'replaced') ctx.tools.register(defineTool({ name: 'read', description: 'Replacement', parameters: {},
+      output: { schema: { type: 'json' } }, execute: assert.fail }))
+    assert.notEqual(ctx.tools.getRegistration('read', root), pinned)
+    assert.ok(program.bindings(root, rootStep).includes(pinned))
+    await checkUnavailable(rootStep, 'wrapper-' + id)
+    assert.equal((await run(rootStep, id)).isError, true)
+    assert.deepEqual(names(), ['read', 'run_code'])
+    assert.equal(observed[0].result.error.info.code, 'UNKNOWN_TOOL')
+    assert.equal(reads.length, 0)
   }
 })

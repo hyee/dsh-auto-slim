@@ -141,6 +141,7 @@ test('tool declaration is a bounded local bound-host text tool', () => {
   const fixture = createFixture(() => { throw new Error('unused') })
   assert.equal(fixture.tool.name, 'slim_auto_read')
   assert.equal(fixture.tool.host, 'bound')
+  assert.match(fixture.tool.description, /^Inside run_code, do not call this wrapper: it is unavailable.*tools[.]read.*tools[.]grep.*sequentially.*stop on denial/)
   assert.equal(fixture.tool.parameters.requests.type, 'array')
   assert.equal(typeof fixture.tool.isConcurrencySafe, 'function')
   assert.equal(fixture.tool.isConcurrencySafe({ requests: [{ mode: 'read', path: 'a.txt' }] }), true)
@@ -1387,6 +1388,20 @@ test('a thrown host batch failure is propagated while partial contexts are forwa
   assert.deepEqual(fixture.deferred, [{ source: 'partial', text: 'keep partial context' }])
 })
 
+test('a parent token cannot authorize reads even if the step declares the wrapper and live tools exist', async () => {
+  const fixture = createFixture(assert.fail)
+  const lookups = []
+  fixture.tools.getRegistration = name => { lookups.push(name); return { name } }
+  fixture.replaceExec({ parent: { token: Symbol('program') } })
+  for (const requests of [[], [{ mode: 'read', path: 'a.txt' }]]) {
+    await assert.rejects(fixture.tool.execute({ requests }, fixture.exec()), {
+      code: 'TOOL_CONTEXT_UNAVAILABLE', message: /unavailable.*before starting.*stop on denial.*only completed call counts/,
+    })
+  }
+  assert.deepEqual(lookups, [])
+  assert.equal(fixture.calls.length, 0)
+})
+
 test('genuine PTC binding nesting, remote host, missing or mismatched Agent/ToolStep, and missing signal are rejected before launch', async () => {
   const args = { requests: [{ mode: 'read', path: 'a.txt' }] }
   const cases = [
@@ -1401,7 +1416,7 @@ test('genuine PTC binding nesting, remote host, missing or mismatched Agent/Tool
         parent: { token: Symbol('local-run-code-parent'), host: undefined },
         toolStep: runCodeStep,
       })
-    }, /synthetic Native root.*genuine PTC binding nesting \(exec\.parent\) is unavailable on this host/],
+    }, /TOOL_CONTEXT_UNAVAILABLE: .*cannot verify the read[/]grep bindings for this PTC step/],
     ['remote host', fixture => fixture.replaceExec({ host: { id: 'remote-host', cwd: '/remote' } }), /non-local/],
     ['no agent', fixture => fixture.replaceExec({ agent: undefined }), /Agent/],
     ['no ToolStep', fixture => fixture.replaceExec({ toolStep: undefined }), /ToolStep/],
