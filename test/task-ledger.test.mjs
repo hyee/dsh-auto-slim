@@ -2860,6 +2860,50 @@ test('guarded begin compares the effective exact attempt in the task chain befor
   assert.equal(recordOf(storage, taskId).attemptSeq, 3)
 })
 
+test('dependent begins share a succeeded prerequisite until its own write is queued', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const entered = deferredPromise()
+  const gate = deferredPromise()
+  t.after(async () => { gate.resolve(); await ledger.close() })
+  const parentId = 'parent'
+  const prerequisite = { taskId: 'A', parentId, role: 'explorer' }
+  const dependsOn = [{ taskId: 'A', attemptId: 'a1' }]
+  const first = { ok: true, attemptId: 'a1' }
+  assert.deepEqual(await ledger.beginAttempt({ ...prerequisite, requestId: 'initial' }), first)
+  for (const state of ['dispatched', 'running', 'succeeded']) {
+    assert.equal(await ledger.observe({ ...dependsOn[0], childId: 'child', state }), true)
+  }
+
+  const writes = []
+  storage.control.beforePut = (key, record) => {
+    writes.push([key, record.attempts.at(-1).state])
+    if (key !== 'B') return
+    entered.resolve()
+    return gate.promise
+  }
+  const consumer = { parentId, dependsOn, verifyDependencies: () => true }
+  assert.equal(ledger.checkDependencies(dependsOn, parentId, consumer.verifyDependencies), true)
+  const b = ledger.beginAttempt({ ...consumer, taskId: 'B' })
+  await entered.promise
+  let calls = 0
+  const verifyDependencies = () => { calls++; return true }
+  const ready = ledger.checkDependencies(dependsOn, parentId, verifyDependencies)
+  const preflight = { ready, calls }
+  const c = ledger.beginAttempt({ ...consumer, taskId: 'C', verifyDependencies })
+  const next = ledger.beginAttempt({ ...prerequisite, requestId: 'cont', continuation: true,
+    continuationChildId: 'child', expectedAttemptId: 'a1' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(recordOf(storage, 'A').attempts.at(-1).state, 'succeeded')
+  assert.equal(ledger.checkDependencies(dependsOn, parentId, consumer.verifyDependencies), false, 'a queued write is not ready')
+  gate.resolve()
+  assert.deepEqual(await Promise.all([b, c]), [first, first])
+  assert.deepEqual(await next, { ok: true, attemptId: 'a2' })
+  assert.deepEqual(writes, [['B', 'planned'], ['C', 'planned'], ['A', 'planned']])
+  assert.deepEqual(preflight, { ready: true, calls: 1 })
+  assert.equal(calls, 2, 'C must recheck its dependency before writing')
+})
+
 test('dependent begin waits for the prerequisite task chain and refuses without creating a record', async t => {
   const storage = createStorage()
   const ledger = createTaskLedger(ctxFor(storage))

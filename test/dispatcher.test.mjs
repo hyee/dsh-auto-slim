@@ -7407,6 +7407,45 @@ test('a continuation settles only on the exact returned message committed in its
     && event.attemptId === 'a2' && event.state === 'succeeded' && event.childId === childId))
 })
 
+for (const [scenario, message] of [
+  ['receipt first', { id: 'expected', turn: 3 }],
+  ['events first', { id: 'expected', turn: 3 }],
+  ['wrong ID', { id: 'other', turn: 2 }],
+  ['implicit turn', { id: 'expected' }],
+]) test(`continuation receipt turn matching: ${scenario}`, async t => {
+  const ledger = createRecordingLedger(t)
+  const env = environment({ config: writeConfig(), ledger, host: {
+    send() {
+      if (scenario === 'events first') finish(2, message)
+      return 'expected'
+    },
+  } })
+  t.after(() => env.dispatcher.dispose())
+  const { childId } = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Start.', scope: ['src'] })
+  const commit = committedSession(env.events, continuationSession(childId))
+  function finish(turn, input) {
+    const run = { childId, runId: `run-turn-${turn}` }
+    emitRun(env, 'subagent/start', run)
+    commit('turn/start', { turn })
+    commit('user/message', { role: 'user', content: [], ...input })
+    commit('turn/end', { turn, reason: { kind: 'completed' } })
+    emitRun(env, 'subagent/end', { ...run, stopReason: 'completed' })
+  }
+  const accepted = await env.dispatcher.execute(env.parent, { role: 'fixer', childId, prompt: 'Continue.', scope: ['src'] })
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(accepted.messageId, 'expected')
+  if (scenario !== 'events first') finish(2, message)
+  if (scenario !== 'implicit turn') {
+    await new Promise(setImmediate)
+    assert.equal(ledger.observes.at(-1).state, 'running')
+    expectScopeConflict(env.registry, ['src'], scenario)
+    finish(3, { id: accepted.messageId, turn: 3 })
+  }
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'matching message release')
+  assert.equal(ledger.observes.at(-1).state, 'succeeded')
+  expectScopeAvailable(env.registry, ['src'], scenario)
+})
+
 test('a bound continuation receipt survives 64 later messages in its turn', async t => {
   const ledger = createRecordingLedger(t)
   const env = environment({ ledger })
@@ -8299,7 +8338,7 @@ function dependencyEnvironment(t, options) {
   return { env, agents, ledger, storage }
 }
 
-async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed' } = {}) {
+async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed', lateEnd = false } = {}) {
   const started = deferred()
   const gate = deferred()
   let live, commit, events
@@ -8318,12 +8357,15 @@ async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'comp
       const messageId = 'initial-a'
       commit('turn/start', { turn: 1 })
       commit('user/message', { id: messageId, role: 'user', content: spec.prompt })
-      return { ...gatedActivationHost(gate).start(spec), messageId }
+      const activation = gatedActivationHost(gate).start(spec)
+      if (lateEnd) activation.dispose = () => { throw new Error('stop unconfirmed') }
+      return { ...activation, messageId }
     } },
   })
   const task = { role: 'explorer', prompt: 'Task A.' }
   const args = pipeline ? { pipeline: [task, { role: 'explorer', prompt: 'Use A.' }] } : task
-  const job = env.dispatcher.execute(env.parent, args, undefined, confirmedBackgroundExec('turns', 5000))
+  const dispatch = () => env.dispatcher.execute(env.parent, args, undefined, confirmedBackgroundExec('turns', 5000))
+  const job = dispatch()
   const { childId } = await withTimeout(started.promise, 'initial activation confirmed')
   if (followup) {
     live.inbox.nextTurn.push({ id: 'queued-b', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Task B.' }] })
@@ -8340,10 +8382,25 @@ async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'comp
   }
   const output = [{ type: 'text', text: followup ? 'foreign B answer' : 'steered A answer' }]
   live.setStatus('idle')
-  events.endEvent('completed', { lastAssistantMessage: output })
+  if (!lateEnd) events.endEvent('completed', { lastAssistantMessage: output })
   gate.resolve({ stopReason: 'completed', output })
-  return { env, ledger, result: await job }
+  return { env, ledger, result: await job, events, dispatch }
 }
+
+test('a late completed end cannot promote a max-tokens initial turn to a prerequisite', async t => {
+  const { env, ledger, result, events, dispatch } = await dispatchTurns(t, { firstReason: 'max-tokens', lateEnd: true })
+  const { taskId, attemptId, childId } = result
+  assert.equal(result.code, 'TASK_UNRECONCILED')
+  assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).state, 'unreconciled')
+  assert.ok(env.registry.inner.activeTaskIdOf(childId))
+  events.endEvent('completed')
+  await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'late end release')
+  const replay = await dispatch()
+  assert.equal(replay.status, 'duplicate')
+  const state = (await ledger.inspectTask(taskId)).task.attempts.at(-1).state
+  const ready = ledger.checkDependencies([{ taskId, attemptId }], env.parent.session.id, () => true)
+  assert.deepEqual({ state, ready, replay: replay.taskStatus }, { state: 'failed', ready: false, replay: 'failed' })
+})
 
 test('a same-turn append keeps the initial answer inside the wait budget', async t => {
   const { result } = await dispatchTurns(t, { followup: false })
@@ -10307,6 +10364,40 @@ test('cancel preserves target A failure when turn B completes in the same reside
   assert.deepEqual(env.registry.calls.finish.map(f => f.status), ['failed'])
 })
 
+for (const timing of ['immediate', 'late']) test(`cancel target A proof before B succeeds: ${timing} end`, async t => {
+  for (const proof of ['missing', 'missing both boundaries', 'wrong run', 'error', 'completed']) await t.test(proof, async t => {
+    const { env, parent, cancel, commit, events, gate, notices, last, ledger, receipt } = await runningForCancel(t, {
+      committed: true, ledgerOptions: { storageDomain: createTaskLedgerStorage().facility },
+    })
+    assert.equal((await cancel('stop-A')).status, 'pending')
+    if (proof === 'wrong run') events.startEvent({ runId: 'another-run' })
+    if (proof !== 'missing both boundaries') {
+      if (proof !== 'missing') commit('turn/end', { turn: 1, reason: { kind: proof === 'error' ? 'error' : 'completed' } })
+      commit('turn/start', { turn: 2 })
+      commit('user/message', { turn: 2, id: 'other-message' })
+    }
+    commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    events.endEvent('completed', { runId: 'another-run' })
+    const end = { lastAssistantMessage: [{ type: 'text', text: 'foreign B answer' }] }
+    if (timing === 'immediate') events.endEvent('completed', end)
+    gate.resolve({ stopReason: 'completed', output: [] })
+    if (timing === 'late') {
+      await waitFor(() => ledger.observes.at(-1)?.state === 'unreconciled', 'waiting for the matching end')
+      expectScopeConflict(env.registry, ['src/a.js'], 'wrong run')
+      assert.equal(notices.length, 0)
+      events.endEvent('completed', end)
+    }
+    await waitFor(() => notices.length === 1, 'targeted end')
+    expectScopeAvailable(env.registry, ['src/a.js'], 'verified end')
+    const { taskId, attemptId } = receipt
+    const state = (await last()).state
+    const ready = ledger.real.checkDependencies([{ taskId, attemptId }], parent.session.id, () => true)
+    const leaked = noticeText(notices[0]).includes('foreign B answer')
+    assert.deepEqual({ state, ready, leaked }, proof === 'completed'
+      ? { state: 'succeeded', ready: true, leaked: false } : { state: 'failed', ready: false, leaked: false })
+  })
+})
+
 test('cancel rejects a changed live turn boundary even if a session event was lost', async t => {
   const { agents, cancel, interrupts, events, gate } = await runningForCancel(t)
   agents.turnBoundaryOf = () => ({ openTurnStartSeq: 5 })
@@ -10410,18 +10501,45 @@ test('cancel no-op, wrong end and result alone keep protection until one late ve
   events.endEvent('invalid')
   gate.resolve({ stopReason: 'aborted' })
   await waitFor(() => ledger.observes.some(o => o.state === 'unreconciled'), 'unconfirmed result')
+  const replay = () => env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope: ['src/a.js'] },
+    undefined, confirmedBackgroundExec('first'))
+  assert.equal((await last()).state, 'unreconciled')
+  assert.equal((await replay()).code, 'TASK_UNRECONCILED', 'original receipt is sealed before the matching end')
   expectScopeConflict(env.registry, ['src/a.js'], 'unmatched targeted end')
   assert.equal(env.registry.calls.finish.length, 0)
   assert.equal(notices.length, 0)
   events.endEvent('aborted')
   events.endEvent('completed')
   await waitFor(() => notices.length === 1, 'verified late notification')
+  assert.equal((await last()).state, 'cancelled')
   assert.equal((await last()).verifiedCancellation, true)
+  const duplicate = await replay()
   expectScopeAvailable(env.registry, ['src/a.js'], 'verified targeted end')
   assert.deepEqual(env.registry.calls.finish.map(f => f.status), ['aborted'])
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(notices.length, 1)
   assert.equal(ledger.begins.length, 1)
   assert.equal((await cancel('after-end')).status, 'failed')
   assert.equal(interrupts.length, 1)
+  assert.deepEqual([duplicate.taskId, duplicate.attemptId, duplicate.childId], [taskId, receipt.attemptId, childId])
+  assert.deepEqual([duplicate.status, duplicate.code, duplicate.taskStatus, duplicate.priorCode],
+    ['duplicate', 'TASK_DUPLICATE', 'aborted', undefined])
+})
+
+test('cancel with an immediate aborted end and failed terminal write replays as unreconciled', async t => {
+  const { env, parent, cancel, events, gate, ledger, notices } = await runningForCancel(t, {
+    ledgerOptions: { async observe(input, real) { return input.state === 'cancelled' ? false : real.observe(input) } },
+  })
+  assert.equal((await cancel('abort')).status, 'pending')
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted' })
+  await waitFor(() => ledger.observes.some(o => o.state === 'cancelled'), 'cancellation write attempted')
+  const replay = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope: ['src/a.js'] },
+    undefined, confirmedBackgroundExec('first'))
+  expectScopeConflict(env.registry, ['src/a.js'], 'failed cancellation write')
+  assert.equal(notices.length, 0)
+  assert.deepEqual([replay.status, replay.code, replay.taskStatus, replay.priorCode],
+    ['duplicate', 'TASK_UNRECONCILED', 'unreconciled', 'TASK_LEDGER_PERSISTENCE'])
 })
 
 test('cancel uses the matching end received during the unreconciled write for both replay and notice', async t => {
