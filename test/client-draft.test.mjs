@@ -183,10 +183,39 @@ test('unrelated edits preserve omitted and customized permissions, including dur
   assert.equal(reverted.dirty.size, 0)
 })
 
+test('undefined permissions stay unconfigured through drafts, edits and saves', () => {
+  const source = freeze({ schemes: [
+    { id: 'default', memberPermissions: undefined },
+    { id: 'mixed', memberPermissions: { fixer: undefined, designer: [] } },
+  ] })
+  const base = freeze(draftOf(source))
+  assert.equal(Object.hasOwn(base.schemes[0], 'memberPermissions'), false)
+  assert.deepEqual(base.schemes[1].memberPermissions, { designer: [] })
+  assert.deepEqual(operations(base, base, new Set(), source), [])
+  const edit = updateDraft(base, base, new Set(), [[['enabled'], false]])
+  const schemes = operations(base, edit.value, edit.dirty, source)
+    .find(op => op.path[0] === 'schemes').value
+  assert.equal(Object.hasOwn(schemes.find(s => s.id === 'default'), 'memberPermissions'), false)
+  assert.deepEqual(schemes.find(s => s.id === 'mixed').memberPermissions, {
+    designer: { allow: [], deny: [] },
+  })
+  const direct = { ...base, schemes: [{ ...base.schemes[0], memberPermissions: undefined }] }
+  const savedDirect = operations(base, direct, new Set(['schemes']), source)[0].value[0]
+  assert.equal(Object.hasOwn(savedDirect, 'memberPermissions'), false)
+  const grouped = { ...base, schemes: [base.schemes[0], {
+    ...base.schemes[1], memberPermissions: { fixer: undefined, designer: [] },
+  }] }
+  assert.deepEqual(operations(base, grouped, new Set(['schemes']), source)[0].value[1].memberPermissions, {
+    designer: { allow: [], deny: [] },
+  })
+  const sparse = setMemberPermissions({ id: 'sparse', memberPermissions: { fixer: undefined } }, 'designer', ['git'])
+  assert.deepEqual(sparse.memberPermissions, { designer: { allow: ['git'], deny: [] } })
+})
+
 test('invalid permissions fail closed in inactive stored, projected and draft presets even for unrelated saves', () => {
   const base = freeze(draftOf({ schemes: [{ id: 'default' }, { id: 'b' }] }))
   const enabled = new Set(['enabled'])
-  for (const memberPermissions of [undefined, null, [], { other: [] }, { fixer: null }, { fixer: 'lookup' },
+  for (const memberPermissions of [null, [], { other: [] }, { fixer: null }, { fixer: 'lookup' },
     { fixer: [' git'] }, { designer: ['plugin:a#b#c'] }, { librarian: ['constructor'] },
     { readOnly: ['run_code'] }, { readOnly: ['plugin:p#slim_auto_read'] }]) {
     const bad = { ...base, schemes: [base.schemes[0], { ...base.schemes[1], memberPermissions }] }

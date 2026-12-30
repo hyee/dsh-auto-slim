@@ -24,12 +24,14 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     : host?.base?.schemes ?? raw.schemes ?? []
 
   function permissionsOf(scheme) {
-    if (Object.hasOwn(scheme, 'memberPermissions')) return validateMemberPermissions(scheme.memberPermissions)
+    if (scheme.memberPermissions === undefined) return {}
+    return validateMemberPermissions(scheme.memberPermissions)
   }
 
   function setMemberPermissions(scheme, group, ids) {
     validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
     const permissions = { ...permissionsOf(scheme) }
+    for (const existing of Object.keys(permissions)) if (permissions[existing] === undefined) delete permissions[existing]
     if (ids === undefined) delete permissions[group]
     else {
       const allow = allowedPermissionIds([...new Set(ids)])
@@ -200,10 +202,15 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
         specialists[role] = next
       }
       let next = specialists === scheme.specialists ? scheme : { ...scheme, specialists }
-      const permissions = Object.hasOwn(scheme, 'memberPermissions') ? permissionsOf(scheme) : undefined
-      if (permissions) {
+      if (Object.hasOwn(scheme, 'memberPermissions')) {
+        const permissions = permissionsOf(scheme)
         let cleaned = permissions
         for (const [group, value] of Object.entries(permissions)) {
+          if (value === undefined) {
+            if (cleaned === permissions) cleaned = { ...permissions }
+            delete cleaned[group]
+            continue
+          }
           const ids = memberPermissionAllowList(value)
           const filtered = allowedPermissionIds(ids)
           const allow = filtered.length === ids.length ? ids : filtered
@@ -213,7 +220,10 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
           if (cleaned === permissions) cleaned = { ...permissions }
           cleaned[group] = { allow, deny }
         }
-        if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
+        if (scheme.memberPermissions === undefined) {
+          next = { ...next }
+          delete next.memberPermissions
+        } else if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
       }
       return next
     })

@@ -832,6 +832,37 @@ test('member permissions start custom selections from fully granted defaults wit
   assert.ok(!host.find('input', 'legacy_tool').disabled)
 })
 
+test('undefined member permission groups render as inherited defaults and save without custom entries', async t => {
+  const config = defaultConfig()
+  const specialists = config.schemes[0].specialists
+  const host = fixture(t, {
+    ...config,
+    schemes: [
+      { id: 'default', specialists, memberPermissions: { fixer: undefined, designer: [] } },
+      { id: 'sparse', specialists, memberPermissions: undefined },
+    ],
+  })
+  host.render()
+  assert.equal(host.page().issues.length, 0)
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, memberTools)
+  host.scheme().memberPermissions = { fixer: undefined, designer: [] }
+  host.render()
+  host.change('Member', 'fixer')
+  assert.equal(host.find('input', 'platform_search').checked, true)
+  host.change('Member', 'designer')
+  assert.equal(host.find('input', 'platform_search').checked, false)
+  host.tab('general')
+  host.click('Enable delegation')
+  host.render()
+  await host.click('Save changes')
+  const schemes = host.writes[0].ops.find(op => op.path[0] === 'schemes').value
+  const saved = schemes.find(scheme => scheme.id === 'default')
+  assert.equal(Object.hasOwn(saved.memberPermissions, 'fixer'), false)
+  assert.deepEqual(saved.memberPermissions.designer, { allow: [], deny: [] })
+  assert.equal(Object.hasOwn(schemes.find(scheme => scheme.id === 'sparse'), 'memberPermissions'), false)
+})
+
 test('member permissions keep the last list and draft on refresh failure and retain hidden selections', async t => {
   const host = fixture(t)
   host.tab('memberPermissions')

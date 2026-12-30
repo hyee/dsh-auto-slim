@@ -247,7 +247,7 @@ test('session scheme work validates inactive choices without projecting trust, r
 
 test('invalid member permissions fail before mutation, including inactive and duplicate schemes', () => {
   for (const memberPermissions of [
-    undefined, null, [], 'all', { other: [] }, { fixer: null }, { designer: 'write' },
+    null, [], 'all', { other: [] }, { fixer: null }, { designer: 'write' },
     { readOnly: [1] }, { librarian: ['web search'] }, { fixer: ['plugin:docs#lookup#other'] },
     { fixer: ['run_code'] }, { designer: ['slim_auto_read'] }, { readOnly: ['constructor'] },
     { fixer: { allow: 'git' } }, { fixer: { allow: null } }, { fixer: { deny: [1] } },
@@ -261,6 +261,19 @@ test('invalid member permissions fail before mutation, including inactive and du
       assert.deepEqual(raw, before)
     }
   }
+})
+
+test('normalizeConfig treats undefined member permissions and group values as unconfigured', () => {
+  const config = normalizeConfig({ schemes: [
+    { id: 'default', memberPermissions: undefined },
+    { id: 'mixed', memberPermissions: { fixer: undefined, designer: ['send_message', 'git'] } },
+  ] })
+  const defaultScheme = config.schemes.find(scheme => scheme.id === 'default')
+  assert.equal(defaultScheme.memberPermissions, undefined)
+  assert.deepEqual(config.schemes.find(scheme => scheme.id === 'mixed').memberPermissions, {
+    designer: ['git'],
+  })
+  assert.equal(sessionSchemeWork({ id: 'probe', memberPermissions: undefined }, config).specialistsFirst, true)
 })
 
 test('normalizeConfig strips forced-denied member tools but keeps allowed ids and empty groups', () => {

@@ -80,9 +80,19 @@ test('per-group selections replace defaults without removing mandatory tools or 
   assert.deepEqual(memberToolSelection('librarian', scheme), new Set([...LIBRARIAN_READ_TOOLS, ...feedback]))
   assert.deepEqual(memberToolSelection('designer', scheme), new Set([...write, 'git', ...feedback]))
   assert.deepEqual(memberToolSelection('fixer', scheme), new Set([...write, ...feedback]))
-  for (const invalid of [null, undefined, { fixer: false }, { other: [] }, { fixer: ['run_code'] }]) {
+  for (const invalid of [null, { fixer: false }, { other: [] }, { fixer: ['run_code'] }]) {
     assert.throws(() => memberToolSelection('fixer', { memberPermissions: invalid }), TypeError)
   }
+})
+
+test('undefined member permissions inherit the tool_policy default per scheme and group', () => {
+  for (const scheme of [{}, { memberPermissions: undefined }, { memberPermissions: { fixer: undefined } }]) {
+    assert.equal(memberToolSelection('fixer', scheme), undefined)
+  }
+  assert.equal(memberToolSelection('fixer', { memberPermissions: { fixer: undefined, designer: [] } }), undefined)
+  const configured = memberToolSelection('designer', { memberPermissions: { fixer: undefined, designer: ['git'] } })
+  assert.equal(configured.has('git'), true)
+  assert.throws(() => memberToolSelection('fixer', { memberPermissions: { fixer: null } }), TypeError)
 })
 
 test('permission keys distinguish inheritance, ignore unrelated changes and require a valid active scheme', () => {

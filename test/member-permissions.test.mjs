@@ -20,9 +20,18 @@ test('cross-realm permissions accept plain objects but not arrays or custom prot
   for (const invalid of [array, custom]) assert.throws(() => validateMemberPermissions(invalid), TypeError)
 })
 
+test('undefined selections are treated as unconfigured groups while invalid values still fail', () => {
+  const sparse = { fixer: undefined, designer: [] }
+  assert.equal(validateMemberPermissions(sparse), sparse)
+  assert.deepEqual(validateMemberPermissions({ fixer: undefined }), { fixer: undefined })
+  for (const invalid of [{ fixer: undefined, designer: null }, { other: undefined }]) {
+    assert.throws(() => validateMemberPermissions(invalid), TypeError)
+  }
+})
+
 test('invalid permission objects, group keys and selections fail closed', () => {
   for (const invalid of [
-    undefined, null, [], false, 'readOnly', new Date(), { explorer: [] }, { fixer: undefined },
+    undefined, null, [], false, 'readOnly', new Date(), { explorer: [] },
     { readOnly: null }, { designer: 'git' }, { librarian: [1] }, { fixer: new Array(1) },
     { constructor: [] }, { prototype: [] }, { ['__proto__']: [] }, { [Symbol()]: [] },
   ]) assert.throws(() => validateMemberPermissions(invalid), TypeError)
