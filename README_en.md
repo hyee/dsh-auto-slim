@@ -10,16 +10,21 @@
 
 ## Purpose and lineage
 
-This plugin takes full advantage of the unique strengths and pricing of the user's existing models, delegating tasks through a clear division of labor to reduce context, save tokens, and cut costs.
+The plugin takes full advantage of the unique strengths and pricing of the user's existing models, delegating tasks through a clear division of labor to reduce context, save tokens, and cut costs.
+
+The plugin adds an "Auto Slim" option to the session's model list; when enabled, the plugin's features will take effect.
+
 See [LICENSE](LICENSE) for licensing. Full design, state machines, and precise boundaries are in **[DESIGN.md](DESIGN.md)**.
 
+Features include:
 - **Slim (specialist delegation)**: modeled on the role-division philosophy of [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim), it integrates roles for exploration, advice, design, implementation, observation, and document retrieval.
-  - It keeps the main model (Orchestrator) focused on planning, trade-offs, integration, and decisions, handing well-bounded, self-contained subtasks to subagents with different specialties.
+  - It keeps the main model (`Orchestrator`) focused on planning, trade-offs, integration, and decisions, handing well-bounded, self-contained subtasks to subagents with different specialties.
   - This not only helps reduce context bloat in the main session, but can also, depending on configuration, delegate mid- and low-difficulty tasks to cheaper models to save cost.
   - Able to configure the list of tools available to each member to adapt to various third-party plugins, or reduce tools to save tokens.
   - Settings UI: ![Slim delegation settings](docs/slim_auto_delegation_en.png)
 - **Council review**: runs only on explicit user request; several read-only seats (multiple different models) answer independently, then an independent synthesizer or the main model verifies and synthesizes. Multi-model review helps make use of differences among models to surface more potential issues.
 - **Auto Level**: chooses reasoning effort (`reasoningEffort`) for a given target model, changing only the tier and never the model; supports per-turn, per-step, or adaptive selection. Decisions come from local rules with no extra calls or from an optional judge model.
+- **slim_auto_read**：Combines multiple searches and targeted reads into a single operation, replacing read and grep in certain scenarios to reduce token consumption. Can be disabled individually.
 - **Token usage**: adds a dedicated tab to each session that on demand summarizes reported tokens, cache hit rate, and model/role/effort distribution for the current session and its real subagent session tree, and separately shows Auto suggestion summaries plus the token overhead and average duration of judge and task card calls; prices are not computed.
 
 ## Installation and UI entry points

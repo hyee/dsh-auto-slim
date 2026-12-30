@@ -781,6 +781,7 @@ test('routingPrompt states waitMode background semantics, the preflight boundary
 test('role prompts deliver the ordinary result in the final answer and reject direct human questions', () => {
   for (const role of ROLE_IDS) {
     const prompt = rolePrompt(role, 'Task')
+    assert.match(prompt, /enough evidence.*finish the task and required checks, report immediately without repeating searches, observation, or exploration/i)
     assert.match(prompt, /ordinary result is your final answer in this turn/i)
     assert.match(prompt, /which the host delivers to the caller/i)
     assert.match(prompt, /do not duplicate it through `slim_auto_feedback` or a messaging tool/i)
@@ -792,6 +793,7 @@ test('role prompts deliver the ordinary result in the final answer and reject di
     assert.match(prompt, /stop and report the actual conflict to the caller/i)
   }
   const routing = routingPrompt(defaultConfig())
+  assert.match(routing, /At handoffs and before waiting, reassess each running ordinary child.*if targeted cancellation is available, immediately cancel only those whose results are no longer needed/i)
   assert.match(routing, /a plugin child's ordinary result is its final answer in its own turn, delivered by the host/i)
   assert.match(routing, /Do not ask it to use a messaging tool for that result/i)
   assert.match(routing, /it should not ask the human user directly/i)

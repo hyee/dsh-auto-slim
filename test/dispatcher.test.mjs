@@ -3146,6 +3146,52 @@ test('B01: a completed scoped write-capable run reports observed out-of-scope wr
   })
 })
 
+test('B01: scopeAudit observes inner run_code tools only at PTC dispatch start', async () => {
+  let settledArgumentReads = 0
+  const env = environment({
+    config: makeConfig({ fixer: assignment() }),
+    host: {
+      start(spec, tools) {
+        tools.manual()
+        tools.startEvent()
+        tools.toolCall('run_code', 'outer')
+        const session = { id: spec.childId }
+        for (const [subCallId, name, args] of [
+          ['outer:ptc:1', 'pwsh', { command: 'npm test' }],
+          ['outer:ptc:2', 'edit', { file_path: 'other/outside.js' }],
+          ['outer:ptc:3', 'write', { file_path: 'src/inside.js' }],
+        ]) {
+          const call = { rootCallId: 'outer', parentCallId: 'outer', subCallId, name }
+          env.events.emit('session/event', session, { type: 'tool/ptc-dispatch-start', data: { ...call, arguments: args } })
+          env.events.emit('session/event', session, {
+            type: 'tool/ptc-dispatch',
+            data: {
+              ...call, isError: false, content: [],
+              get arguments() {
+                settledArgumentReads += 1
+                return args
+              },
+            },
+          })
+        }
+        tools.endEvent('completed')
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+  })
+
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'fixer', prompt: 'Edit only src.', scope: ['src'],
+  })
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.scopeAudit, {
+    outOfScopePaths: ['/repo/other/outside.js'],
+    ambiguousWriteTools: [],
+    shellTools: ['pwsh'],
+  })
+  assert.equal(settledArgumentReads, 0)
+})
+
 test('B01: in-scope observed write calls do not produce a scopeAudit notice', async () => {
   const env = environment({
     config: makeConfig({
@@ -10141,7 +10187,7 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   assert.equal(env.events.total(), 0)
 })
 
-async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, committed = false } = {}) {
+async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, committed = false } = {}) {
   const gate = deferred()
   const agents = createAgentsService()
   const interrupts = []
@@ -10150,7 +10196,8 @@ async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOpti
   const parent = agents.add({ ...createParent({ steer: m => notices.push(m) }), id: 'parent-1' })
   const ledger = createRecordingLedger(t, ledgerOptions)
   let live, events, commit
-  const env = environment({ parent, agents, ledger, onMessageProgress, config: writeConfig(), host: {
+  const config = role === 'fixer' ? writeConfig() : makeConfig({ [role]: assignment(), fixer: assignment() })
+  const env = environment({ parent, agents, ledger, onMessageProgress, config, host: {
     capacity,
     start(spec, tools) {
       events = tools
@@ -10174,12 +10221,13 @@ async function runningForCancel(t, { noStart = false, noTurn = false, ledgerOpti
   } })
   env.ctx.subagents.interrupt = (...args) => interrupts.push(args)
   t.after(() => env.dispatcher.dispose())
-  const receipt = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope: ['src/a.js'] },
+  const task = role === 'fixer' ? { role, prompt: 'Fix A.', scope: ['src/a.js'] } : { role, prompt: 'Read A.' }
+  const receipt = await env.dispatcher.execute(parent, task,
     undefined, noStart ? backgroundExec('first', 0) : confirmedBackgroundExec('first'))
   assert.equal(receipt.status, 'accepted')
   const { childId, taskId } = receipt
   const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
-    { intent: 'cancel', role: 'fixer', childId, ...patch }, undefined, EXEC_INFO.spawn(callId))
+    { intent: 'cancel', role, childId, ...patch }, undefined, EXEC_INFO.spawn(callId))
   const last = async () => (await ledger.real.inspectTask(taskId)).task.attempts.at(-1)
   return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit }
 }
@@ -10316,6 +10364,68 @@ test('cancel preserves teardown error when the activation result reports complet
   assert.equal((await last()).state, 'failed')
   assert.equal((await last()).resumableFailure, undefined)
   assert.deepEqual(env.registry.calls.finish.map(f => f.status), ['failed'])
+})
+
+test('cancel identifies the first dispatched message after a skill-catalog prelude', async t => {
+  const { env, live, cancel, interrupts, events, gate, notices, last } = await runningForCancel(t, { noTurn: true, committed: true })
+  const commit = committedSession(env.events, live.child.session)
+  commit('turn/start', { turn: 1 })
+  commit('user/message', { id: 'catalog', role: 'user', source: { kind: 'skill-catalog' } })
+  assert.equal((await cancel('catalog-only')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(interrupts.length, 0)
+  commit('user/message', { id: 'first-message', role: 'user', source: { kind: 'agent-message' } })
+  commit('user/message', { id: 'context', role: 'user', source: { kind: 'runtime-context' } })
+  const result = await cancel('stop-first')
+  assert.equal(result.status, 'pending', result.code)
+  assert.equal(interrupts.length, 1)
+  commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted' })
+  await waitFor(() => notices.length === 1, 'verified cancellation')
+  assert.equal((await last()).state, 'cancelled')
+})
+
+for (const role of ['explorer', 'observer', 'librarian']) test(`background fixer handoff reviews a running ${role} without cancelling it`, async t => {
+  const { env, parent, agents, live, receipt, cancel, interrupts, events, gate, notices, last } =
+    await runningForCancel(t, { role, noTurn: true, committed: true })
+  assert.doesNotMatch(receipt.message, /before waiting/i)
+  const commit = committedSession(env.events, live.child.session)
+  commit('turn/start', { turn: 1 })
+  commit('user/message', { id: 'catalog', role: 'user', source: { kind: 'skill-catalog' } })
+  commit('user/message', { id: 'first-message', role: 'user', source: { kind: 'agent-message' } })
+
+  const fixers = deferred()
+  env.ctx.subagents.startActivation = spec =>
+    createSubagents(env.events, spec.parent.session.id, gatedActivationHost(fixers)).api.startActivation(spec)
+  const spawn = async (owner, name) => {
+    const result = await env.dispatcher.execute(owner, { role: 'fixer', prompt: `Fix ${name}.`, scope: [`src/${name}.js`] },
+      undefined, confirmedBackgroundExec(name))
+    assert.equal(result.status, 'accepted', result.code)
+    return result
+  }
+  const handoff = await spawn(parent, 'handoff')
+  assert.equal(interrupts.length, 0)
+  const other = agents.add({ ...createParent({ id: 'other' }), id: 'other' })
+  const foreign = await spawn(other, 'foreign')
+  assert.doesNotMatch(foreign.message, /before waiting/i)
+  assert.ok(!foreign.message.includes(receipt.childId))
+  const result = await cancel('stop-first')
+  assert.equal(result.status, 'pending', result.code)
+  assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
+  const afterStop = await spawn(parent, 'after-stop')
+  assert.ok(!afterStop.message.includes(receipt.childId))
+  assert.ok(!afterStop.message.includes(foreign.childId))
+  commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted' })
+  await waitFor(() => notices.length === 1, 'verified read-only cancellation')
+  assert.equal((await last()).state, 'cancelled')
+  fixers.resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => env.events.total() === 0, 'remaining fixers settled')
+
+  assert.match(handoff.message, /before waiting/i)
+  assert.match(handoff.message, new RegExp(`\\b${role}\\b`))
+  assert.ok(handoff.message.includes(receipt.childId), handoff.message)
 })
 
 test('cancel rejects foreign and wrong-receipt first turn evidence', async t => {
