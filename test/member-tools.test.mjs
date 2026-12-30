@@ -139,7 +139,7 @@ test('refresh reads the most recent root without paths or stale entries', async 
   let entries = [{ name: 'write' }, { name: 'read' }]
   const recent = root('recent', { getAll: () => ['run_code'],
     selectBaseRoot: () => ({ getAll: () => [], bindings: () => entries }) }, { createdAt: 200 })
-  let agents = [recent, old]
+  let agents = [old, recent]
   const get = mount(() => agents)
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read', 'write'])
   assert.equal(oldReads, 0)
@@ -147,8 +147,6 @@ test('refresh reads the most recent root without paths or stale entries', async 
   const merged = await (await get()).json()
   assert.deepEqual(merged.tools.map(t => t.id), ['lookup', 'write'])
   assert.equal(merged.tools[0].grantId, 'plugin:user-trusted#lookup')
-  agents.reverse()
-  assert.deepEqual(await (await get()).json(), merged)
   entries = undefined
   await unavailable(await get())
   agents = [recent]
@@ -156,51 +154,31 @@ test('refresh reads the most recent root without paths or stale entries', async 
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['platform_search'])
 })
 
-test('catalog selects the root with the newest activity, breaking ties toward the later entry', async () => {
-  const reads = []
-  const tracked = (id, names, { createdAt, seq, eventAt } = {}) => {
-    const agent = root(id, { getAll() { reads.push(id); return names } },
-      Number.isFinite(createdAt) ? { createdAt } : {})
-    if (seq !== undefined) agent.session.seq = seq
-    if (eventAt !== undefined) agent.session.eventAt = eventAt
-    return agent
-  }
-  let agents = [
-    tracked('newer', ['read'], { createdAt: 300 }),
-    tracked('older', ['write'], { createdAt: 100 }),
+test('catalog takes the last registered root without inspecting earlier roots', async () => {
+  const calls = { oldest: 0, middle: 0, children: 0, last: 0 }
+  const tracked = (id, names, header = {}) => root(id, {
+    getAll() { calls[id]++; return names },
+  }, header)
+  const child = (id, header) => ({
+    session: { id, header: { id, ...header } },
+    ctx: { get: key => key === 'tools' ? { getAll() { calls.children++; return ['private'] } } : undefined },
+  })
+  const agents = [
+    tracked('oldest', ['write'], { createdAt: 900 }),
+    child('oldest-child', { origin: 'subagent' }),
+    tracked('middle', ['lookup'], { createdAt: 800 }),
+    child('middle-child', { delegationDepth: 1 }),
+    tracked('last', ['read'], { createdAt: 100 }),
+    child('tail-child', { parentSession: 'p' }),
   ]
+  agents[0].session.seq = 2
+  agents[0].session.eventAt = () => ({ time: 900 })
   const get = mount(() => agents)
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
-  assert.deepEqual(reads, ['newer'])
+  assert.deepEqual(calls, { oldest: 0, middle: 0, children: 0, last: 1 })
 
-  reads.length = 0
-  agents = [
-    tracked('older-event', ['write'], { createdAt: 900, seq: 2, eventAt: () => ({ time: 50 }) }),
-    tracked('newer-event', ['read'], { createdAt: 1, seq: 2, eventAt: index => index === 1 ? { time: 400 } : { time: 1 } }),
-  ]
-  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
-  assert.deepEqual(reads, ['newer-event'])
-
-  reads.length = 0
-  agents = [
-    tracked('event-fallback', ['read'], { createdAt: 200, seq: 1, eventAt: () => ({ time: NaN }) }),
-    tracked('created-fallback', ['write'], { createdAt: 100 }),
-  ]
-  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
-  assert.deepEqual(reads, ['event-fallback'])
-
-  reads.length = 0
-  agents = [
-    tracked('first', ['read'], { createdAt: 100 }),
-    tracked('second', ['write'], { createdAt: 100 }),
-  ]
-  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['write'])
-  assert.deepEqual(reads, ['second'])
-
-  reads.length = 0
-  agents = [tracked('first-missing', ['read']), tracked('second-missing', ['write'])]
-  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['write'])
-  assert.deepEqual(reads, ['second-missing'])
+  await noSession(await mount(() => [child('only-child', { origin: 'subagent' })])())
+  await noSession(await mount(() => [])())
 })
 
 test('missing and malformed catalogs fail closed without leaking host errors', async () => {

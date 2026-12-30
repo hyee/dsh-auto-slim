@@ -822,6 +822,14 @@ test('settings preserve sparse member permissions and reject invalid values befo
     assert.throws(() => Config(raw), /memberPermissions/)
     assert.deepEqual(raw, before)
   }
+
+  // The client rehydrates the serialized schema with new Schema(toJSON()), so the
+  // transform callback must not depend on module-scoped imports after rehydration.
+  const { default: Schema } = await import(LOCAL_SCHEMASTERY_URL)
+  const rehydrated = new Schema(Config.toJSON())
+  const parsedAgain = rehydrated({ schemes: [{ id: 'default', memberPermissions: choices }] })
+  assert.deepEqual(parsedAgain.schemes.get()[0].memberPermissions, choices)
+  assert.throws(() => rehydrated({ schemes: [{ id: 'inactive', memberPermissions: { fixer: ['run_code'] } }] }), /memberPermissions/)
 })
 
 test('settings schema adds role prompts without losing stored routing or validating stale independent config', {
