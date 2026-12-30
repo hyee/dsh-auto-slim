@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
       general: ['通用', 'General'], specialists: ['专家', 'Specialists'], other: ['其他', 'Other'],
       memberPermissions: ['成员权限', 'Member permissions'], member: ['成员', 'Member'],
       memberReadOnly: ['只读成员', 'Read-only members'], memberLibrarian: ['文件检索', 'File search'],
-      memberIntro: ['可为只读成员开放可信的第三方只读工具，也可取消其他成员用不到的工具，减少发送给模型的工具说明，节省输入 token。灰色勾选是最低权限，不能取消。勾选不等于启用工具，也不替代宿主授权。', 'Allow trusted third-party read-only tools for read-only members, or clear tools other members do not need to reduce tool descriptions sent to the model and save input tokens. Grey checked items are the minimum access and cannot be cleared. Checking a tool does not enable it or replace host authorization.'],
+      memberIntro: ['「只读成员」和「文件检索」可按工具名勾选第三方工具。不同会话的同名工具可能来自不同插件，无法保证只读，写入或外发数据的风险由你承担。可取消不需要的工具以减少工具说明和输入 token。灰色勾选是最低权限，不能取消。勾选不启用工具，也不替代宿主授权。', 'Read-only members and File search can check third-party tools by name. Same-named tools in different sessions may come from different plugins and cannot be verified read-only; you bear the risk of data being written or sent. Uncheck tools you do not need to reduce tool descriptions sent to the model and save input tokens. Grey checked items are the minimum access and cannot be cleared. Checking a tool does not enable it or replace host authorization.'],
       helpMember: ['切换到其他成员组，勾选按当前方案草稿回填，不保存。', 'Switch member group. Selections follow the current preset draft without saving.'],
       memberRequired: ['必选', 'Required'], memberRoleProhibited: ['角色禁止', 'Role prohibited'],
       memberLegacyGrant: ['当前按默认策略已获准，自定义后无法重新授予。', 'Currently granted by the default policy; it cannot be re-granted after customizing.'],
@@ -70,6 +70,9 @@ window.__ModuleLoader__.load({
       memberNone: ['无', 'None'],
       memberHidden: ['已隐藏 {0} 项已选工具，选择已保留。', '{0} selected tool(s) are hidden; selections are kept.'],
       memberConfirmFirst: ['从共同已选项开始，将收回以下仅部分角色获准或无法重新授予的权限：{0}。继续？', 'Starting from the common selection will revoke these partial or non-regrantable grants: {0}. Continue?'],
+      memberRiskNote: ['按工具名授权，不保证只读，可能写入或发送数据；风险自担。', 'Granted by tool name; not guaranteed read-only and may write or send data; use at your own risk.'],
+      memberRiskConfirm: ['按工具名授权第三方工具“{0}”给“{1}”？该授权适用于所有会话及将来的同名工具，仅在实际可用时生效（slim_auto* 始终除外）。无法核验来源或只读性质，它可能写入或发送数据；风险由你自行承担，且不替代宿主授权与审批。', 'Authorize third-party tool “{0}” for {1} by tool name? This applies to same-named tools in all sessions and added later, only when actually available (slim_auto* is always excluded). Its source and read-only behavior cannot be verified, so it may write or send data; you bear the risk, and host authorization and approval still apply.'],
+      helpMemberRisk: ['第三方工具：按工具名授权，适用于各会话及将来的同名工具，仅在实际可用时生效（slim_auto* 始终除外）。无法核验来源或只读性质，可能写入或发送数据；风险由你承担，且不替代宿主授权与审批。', 'Third-party tool: granted by tool name across sessions and for future tools with the same name, only when actually available (slim_auto* is always excluded). Its source and read-only behavior cannot be verified, so it may write or send data; you bear the risk, and host authorization and approval still apply.'],
       memberSourceBuiltin: ['内置工具', 'Built-in tools'], memberSourceUnknown: ['来源未验证', 'Unverified source'],
       memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
       memberToolsLoading: ['正在读取工具列表…', 'Loading tools…'],
@@ -556,6 +559,7 @@ window.__ModuleLoader__.load({
 .das.settings .member-tool-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,CanvasText)}
 .das.settings .member-tool-id{font-family:ui-monospace,monospace;font-size:12.5px;overflow-wrap:anywhere}
 .das.settings .member-tool .member-tag{font-size:11px;line-height:16px;padding:0 6px;border-radius:999px;background:var(--soft);color:var(--muted);white-space:nowrap}
+.das.settings .member-tool .member-tag.is-risk{color:var(--dsw-alias-state-error-primary,#c53d37)}
 .das.settings .member-tool-note{display:block;line-height:1.5}
 .das.settings .member-tool.is-mixed .member-tool-id{font-weight:550}
 .das.settings .member-tool-sources{display:grid;gap:10px}
@@ -1881,6 +1885,7 @@ window.__ModuleLoader__.load({
       const storedSet = new Set(stored)
       const roles = memberGroupRoles[group]
       const writeGroup = group === 'designer' || group === 'fixer'
+      const riskGroup = group === 'readOnly' || group === 'librarian'
       const trusted = new Set(config.externalToolPolicies)
       const serviceAllowed = (service, role) => {
         if (!trusted.has(service)) return false
@@ -1894,9 +1899,13 @@ window.__ModuleLoader__.load({
         if (tool.kind === 'mcp' && !writeGroup) return roles.filter(role => serviceAllowed(tool.service, role))
         return roles
       }
+      const grantIdOf = tool => tool.kind === 'unverified' && riskGroup && tool.selectable.includes(group)
+        && typeof tool.grantId === 'string' && tool.grantId === `plugin:user-trusted#${tool.id}`
+        && validMemberToolId(tool.grantId) ? tool.grantId : null
+      const storedKey = tool => tool.kind === 'unverified' ? grantIdOf(tool) : tool.id
       const canGrant = tool => {
+        if (tool.kind === 'unverified') return !!grantIdOf(tool)
         if (!validMemberToolId(tool.id)) return false
-        if (tool.kind === 'unverified') return false
         if (tool.kind === 'mcp') return trusted.has(tool.service) && roles.some(role => serviceAllowed(tool.service, role))
         return tool.selectable.includes(group)
       }
@@ -1911,34 +1920,29 @@ window.__ModuleLoader__.load({
         return `${fill(t('memberAllowed'), allowedText)} · ${fill(t('memberRestricted'), restrictedText)}`
       }
       const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
-      const optionalTools = list.filter(tool => !tool.required.includes(group) && canGrant(tool))
       function toggle(tool, checked) {
-        if (locked || tool.required.includes(group)) return false
-        if (custom) {
-          const selected = new Set(stored)
-          if (checked) selected.add(tool.id); else selected.delete(tool.id)
-          update([...selected])
-          return true
+        if (locked || tool.required.includes(group) || (checked && !canGrant(tool))) return false
+        const key = storedKey(tool)
+        if (checked && tool.kind === 'unverified'
+          && !window.confirm(fill(t('memberRiskConfirm'), tool.id, memberGroupLabel(t, group)))) return false
+        const selected = new Set(stored)
+        if (!custom) {
+          const dropped = []
+          for (const item of list) {
+            if (item.required.includes(group)) continue
+            const granted = inheritedRoles(item).length
+            if (!granted) continue
+            if (granted === roles.length && item.kind !== 'unverified' && canGrant(item)) selected.add(item.id)
+            else if (item !== tool) dropped.push(item.id)
+          }
+          if (dropped.length && !window.confirm(fill(t('memberConfirmFirst'), dropped.join(', ')))) return false
         }
-        const common = optionalTools.filter(item => inheritedRoles(item).length === roles.length).map(item => item.id)
-        const partial = optionalTools.filter(item => {
-          if (item.kind !== 'mcp' || writeGroup) return false
-          const granted = inheritedRoles(item).length
-          return granted > 0 && granted < roles.length
-        }).map(item => item.id)
-        const lost = list.filter(item => {
-          if (item.required.includes(group) || inheritedRoles(item).length === 0) return false
-          return !canGrant(item)
-        }).map(item => item.id)
-        const dropped = [...new Set([...lost, ...partial])]
-        if (dropped.length && !window.confirm(fill(t('memberConfirmFirst'), dropped.join(', ')))) return false
-        const selected = new Set(common)
-        if (checked) selected.add(tool.id); else selected.delete(tool.id)
+        if (checked) selected.add(key); else selected.delete(key)
         update([...selected])
         return true
       }
       const status = memberTools.status
-      const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id)).length : 0
+      const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id || id === grantIdOf(tool))).length : 0
       const sourceKey = tool => tool.kind === 'mcp' ? `mcp:${tool.service}` : tool.kind
       const sourceLabel = key => key === 'builtin' ? t('memberSourceBuiltin')
         : key === 'unverified' ? t('memberSourceUnknown') : fill(t('memberSourceMcp'), key.slice(4))
@@ -1953,22 +1957,27 @@ window.__ModuleLoader__.load({
         const granted = inheritedRoles(tool).length
         const inheritedChecked = required || granted === roles.length
         const mixed = !custom && !required && granted > 0 && granted < roles.length
-        const checked = required ? true : custom ? storedSet.has(tool.id) : inheritedChecked
+        const key = storedKey(tool)
+        const checked = required ? true : custom ? key !== null && storedSet.has(key) : inheritedChecked
         const grantable = canGrant(tool)
         const disabled = locked || required || (!grantable && !checked)
         const reason = required ? 'memberRequired'
           : !grantable ? (tool.kind === 'unverified' || (tool.kind === 'mcp' && !trusted.has(tool.service)) ? 'memberUnverified' : 'memberRoleProhibited')
             : null
+        const risky = tool.kind === 'unverified'
+        const tag = reason || (risky && grantable ? 'memberUnverified' : null)
         const note = mixed ? (restriction(tool) || fill(t('memberPartial'), inheritedRoles(tool).map(role => memberRoleLabel(t, role)).join(', ')))
           : custom && tool.kind === 'mcp' ? restriction(tool)
-            : !custom && checked && !grantable ? t('memberLegacyGrant') : ''
+            : !custom && checked && !grantable ? t('memberLegacyGrant')
+              : risky && grantable ? t('memberRiskNote') : ''
         return h('label', {
           key: tool.id,
-          className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}`,
+          className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}${risky ? ' is-risk' : ''}`,
         },
           h('input', {
             type: 'checkbox', 'aria-label': tool.id, checked,
             ...(mixed ? { 'aria-checked': 'mixed' } : {}),
+            ...(risky ? describe(t(grantable ? 'helpMemberRisk' : 'memberUnverified')) : {}),
             disabled,
             ref: node => { if (node) node.indeterminate = mixed },
             onChange: disabled ? undefined : event => {
@@ -1981,7 +1990,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'member-tool-main' },
             h('span', { className: 'member-tool-line' },
               h('span', { className: 'member-tool-id' }, tool.id),
-              reason && h('span', { className: 'member-tag' }, t(reason))),
+              tag && h('span', { className: `member-tag${risky ? ' is-risk' : ''}` }, t(tag))),
             note && h('small', { className: 'member-tool-note' }, note)))
       }
       return h('div', { className: 'panel stack member-permissions' },

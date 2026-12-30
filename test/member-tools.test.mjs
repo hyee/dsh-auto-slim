@@ -52,7 +52,10 @@ test('native catalog separates required, default and custom grants without seria
     const { id } = row
     if (id === 'mcp__my_docs__lookup') {
       assert.deepEqual(row, { id, kind: 'mcp', service: 'my_docs', required: [], defaults: all, selectable: all })
-    } else if (id.startsWith('mcp__') || id.startsWith('plugin_')) {
+    } else if (id === 'plugin_read_everything') {
+      assert.deepEqual(row, { id, kind: 'unverified', required: [], defaults: writers,
+        grantId: `plugin:user-trusted#${id}`, selectable: ['readOnly', 'librarian'] })
+    } else if (id.startsWith('mcp__')) {
       assert.deepEqual(row, { id, kind: 'unverified', required: [], defaults: writers, selectable: [] })
     } else {
       const defaults = id === 'read' ? all : /^(web|exa|platform)_/.test(id) ? research : writers
@@ -62,7 +65,7 @@ test('native catalog separates required, default and custom grants without seria
   }
 })
 
-test('inherited readers need matching visible and parent definitions and never become selectable', async () => {
+test('inherited readers require matching definitions and cannot bypass MCP restrictions', async () => {
   const name = 'read_mcp_resource'
   const host = { name }
   const local = { name, readOnly: true }
@@ -81,7 +84,7 @@ test('inherited readers need matching visible and parent definitions and never b
   assert.deepEqual(await (await get()).json(), { tools: [row] })
 
   binding = local
-  await unavailable(await get())
+  assert.deepEqual(await (await get()).json(), { tools: [row] })
   assert.deepEqual(await (await mount(() => [ptc])()).json(), { tools: [{ ...row, defaults: writers }] })
 })
 
@@ -123,19 +126,24 @@ test('GET requires a live, identifiable root; unrelated or unknown sessions are 
   assert.equal(reads, 0)
 })
 
-test('refresh compares whole filtered catalogs, never merges or serves stale results', async () => {
+test('refresh merges visible Native and PTC names across roots without paths or stale entries', async () => {
   const left = root('a', { getAll: () => ['read', 'write', 'subagent'] })
-  let entries = ['write', 'read']
-  const right = root('b', { getAll: () => entries })
+  let entries = [{ name: 'write' }, { name: 'read' }]
+  const right = root('b', { getAll: () => ['run_code'],
+    selectBaseRoot: () => ({ getAll: () => [], bindings: () => entries }) })
   let agents = [left, right]
   const get = mount(() => agents)
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read', 'write'])
-  entries = ['write', 'other']
-  await unavailable(await get())
+  entries = ['write', 'lookup', 'slim_auto_new', 'SLIM_AUTOcustom'].map(name => ({ name }))
+  const merged = await (await get()).json()
+  assert.deepEqual(merged.tools.map(t => t.id), ['lookup', 'read', 'write'])
+  assert.equal(merged.tools[0].grantId, 'plugin:user-trusted#lookup')
+  agents.reverse()
+  assert.deepEqual(await (await get()).json(), merged)
   entries = undefined
   await unavailable(await get())
   agents = [right]
-  entries = ['platform_search']
+  entries = [{ name: 'platform_search' }]
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['platform_search'])
 })
 

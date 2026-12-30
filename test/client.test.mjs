@@ -650,6 +650,8 @@ const memberTools = [
   { id: 'web_search', kind: 'builtin', required: ['librarian'], defaults: researchGroups, selectable: researchGroups },
   { id: 'platform_search', kind: 'builtin', required: [], defaults: researchGroups, selectable: researchGroups },
 ]
+const lookup = { id: 'lookup', kind: 'unverified', required: [], defaults: ['designer', 'fixer'],
+  grantId: 'plugin:user-trusted#lookup', selectable: ['readOnly', 'librarian'] }
 
 async function replyMemberTools(host, tools) {
   host.requests.at(-1).reply({ tools })
@@ -720,12 +722,64 @@ test('member permissions load once on entry and save independent group and prese
   assert.equal(Object.hasOwn(active(host.snapshot.value), 'memberPermissions'), false)
 })
 
+test('member permissions require consent by name for third-party grants but not removal', async t => {
+  const prompts = []
+  const host = fixture(t, defaultConfig(), { window: { confirm(text) { return prompts.push(text) === 2 } } })
+  host.tab('memberPermissions')
+  await replyMemberTools(host, [...memberTools, lookup])
+  setMemberTool(host, 'lookup', true)
+  assert.match(prompts[0], /lookup/)
+  assert.match(prompts[0], /name/i)
+  assert.match(prompts[0], /risk|consequence|responsib/i)
+  assert.equal(host.find('input', 'lookup').checked, false)
+  assert.equal(host.page().dirty, false)
+  assert.equal(host.writes.length, 0)
+
+  host.render('zh')
+  setMemberTool(host, 'lookup', true)
+  assert.match(prompts[1], /lookup/)
+  assert.match(prompts[1], /工具名|名称|同名|按名/)
+  assert.match(prompts[1], /风险|后果|责任/)
+  host.change('Member', 'librarian')
+  assert.equal(host.find('input', 'lookup').checked, false)
+  assert.ok(!host.find('input', 'lookup').disabled)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [lookup.grantId] })
+
+  const reloaded = fixture(t, host.snapshot.value, { window: { confirm: assert.fail } })
+  reloaded.tab('memberPermissions')
+  await replyMemberTools(reloaded, [...memberTools, lookup])
+  assert.ok(reloaded.find('input', 'lookup').checked)
+  setMemberTool(reloaded, 'lookup', false)
+  await reloaded.click('Save changes')
+  assert.deepEqual(active(reloaded.snapshot.value).memberPermissions, { readOnly: [] })
+})
+
+test('member permissions do not turn old IDs or inherited third-party defaults into explicit grants', async t => {
+  const readOnly = ['lookup', 'plugin:vendor#lookup']
+  const prompts = []
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { readOnly } }] },
+    { window: { confirm(message) { return prompts.push(message) === 2 } } })
+  host.tab('memberPermissions')
+  await replyMemberTools(host, [...memberTools, { ...lookup, defaults: memberGroups }])
+  assert.equal(host.find('input', 'lookup').checked, false)
+  host.change('Member', 'librarian')
+  assert.ok(host.find('input', 'lookup').checked)
+  setMemberTool(host, 'platform_search', false)
+  assert.match(prompts[0], /lookup/)
+  assert.equal(host.page().dirty, false)
+  setMemberTool(host, 'platform_search', false)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly, librarian: [] })
+})
+
 test('first writer edit confirms loss of inherited tools that cannot be granted again', async t => {
   const prompts = []
   const host = fixture(t, defaultConfig(), { window: { confirm(text) { return prompts.push(text) === 2 } } })
   host.tab('memberPermissions')
   await replyMemberTools(host, [...memberTools, { id: 'legacy_tool', kind: 'unverified',
     required: [], defaults: ['designer', 'fixer'], selectable: [] }])
+  assert.ok(host.find('input', 'legacy_tool').disabled)
   host.change('Member', 'fixer')
   assert.ok(host.find('input', 'legacy_tool').checked)
   setMemberTool(host, 'platform_search', false)

@@ -9999,6 +9999,37 @@ test('member permissions restrict Native and PTC declarations, guards and later 
   }
 })
 
+test('user-trusted third-party tools are granted by exact name only on the current read-only surface', () => {
+  const denied = ['write', 'git', 'pwsh', 'plugin_manager', 'send_agent_message', 'mcp__private__lookup', 'platform_search']
+  const grants = ['lookup', ...denied].map(name => `plugin:user-trusted#${name}`)
+  for (const ptc of [false, true]) {
+    for (const role of ['explorer', 'oracle', 'observer', 'councillor-alpha', 'council', 'librarian', 'fixer']) {
+      const config = makeConfig()
+      config.schemes[0].memberPermissions = { readOnly: grants, librarian: grants, fixer: grants }
+      const h = createHarness({ config, lookup: () => childRecord('parent', role) })
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', 'lookup', 'lookup_other', ...denied] })
+      const { agent, state } = child
+      h.emit('agent/created', { agent })
+      const writer = role === 'fixer'
+      const visible = (ptc && writer ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(t => t.name)
+      assert.equal(visible.includes('lookup'), !writer, role)
+      const guard = h.activeGuards(child)[0]
+      const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
+      assert.equal(check('lookup') === undefined, !writer)
+      if (!writer) for (const name of ['lookup_other', ...denied]) {
+        assert.ok(!visible.includes(name), name)
+        assert.equal(typeof check(name), 'string', name)
+      }
+      const original = state.globalRegistrations.get('lookup')
+      const replacement = { name: 'lookup' }
+      assert.equal(typeof check('lookup', replacement), 'string')
+      state.globalRegistrations.set('lookup', replacement)
+      assert.equal(typeof check('lookup', original), 'string')
+      h.dispose()
+    }
+  }
+})
+
 test('member selections cannot promote arbitrary names, bypass MCP policy or shadow verified readers', async () => {
   const lookup = 'mcp__docs__lookup'
   const options = ['web_search', 'platform_search', lookup, 'mcp__private__lookup', 'write', 'read_extension',
