@@ -57,6 +57,7 @@ function assertCompleteArgs(guidance) {
   assert.ok(guidance.includes('do not resend the same invalid arguments'))
   assert.ok(guidance.includes('or turn an explicit append or continuation into a new delegation'))
   assert.match(guidance, /only \{intent: "cancel", childId, role\}/)
+  assert.match(guidance, /pending cancellation is a request, not termination/)
   assert.ok(guidance.includes('without a new model call using only {intent: "result", taskId}'))
   assert.match(guidance, /offset: nextOffset only when nextOffset is present/)
   assert.match(guidance, /model output limit means no further text was generated/)
@@ -362,8 +363,13 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   let route = COMMUNICATION_ROUTES.NATIVE
   let routeThrows = false
   const routeCalls = []
+  const reviewRoutes = []
   const result = registerCommunicationContext(parent, {
     mode: 'parent',
+    runningTaskReview() {
+      reviewRoutes.push(route)
+      return `Review: ${route}`
+    },
     route: (...args) => {
       routeCalls.push(args)
       if (routeThrows) throw new Error('route unavailable')
@@ -378,6 +384,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   let guidance = guidanceOf(text, names)
   assert.ok(routeCalls.length >= 1)
   assert.equal(routeCalls[0].length, 0)
+  assert.ok(guidance.endsWith('\nReview: native'))
   assertParentCommon(guidance)
   assertCompleteArgs(guidance)
   assert.ok(guidance.includes('the native slim_auto_orchestrator tool'))
@@ -389,6 +396,8 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const ptcText = refreshedPtc.contexts.find(entry => entry.name === 'subagent:identity').text
   const ptcGuidance = guidanceOf(ptcText, names)
   assert.equal(identityPart(ptcText), identityHeader(names))
+  assert.ok(ptcGuidance.endsWith('\nReview: ptc'))
+  assert.ok(!ptcGuidance.includes('Review: native'))
   assertParentCommon(ptcGuidance)
   assertCompleteArgs(ptcGuidance)
   const inspectResult = 'inspect(await tools.slim_auto_orchestrator({intent: "result", taskId}))'
@@ -412,6 +421,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
     assert.ok(simpleGuidance.includes(expected))
     assert.ok(!simpleGuidance.includes(unavailable))
     assert.ok(!simpleGuidance.includes('slim_auto_orchestrator'))
+    assert.ok(!simpleGuidance.includes('Review:'))
     assert.ok(!simpleGuidance.includes('intent: "result"'))
     assert.ok(simpleGuidance.includes('complete prompt'))
   }
@@ -435,6 +445,8 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   route = COMMUNICATION_ROUTES.UNAVAILABLE
   const unavailableText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text
   assert.equal(unavailableText, fallbackText)
+  assert.ok(!unavailableText.includes('Review:'))
+  assert.deepEqual(reviewRoutes, ['native', 'ptc'])
 
   route = COMMUNICATION_ROUTES.NATIVE
   const definition = host.definitionsFor(parent)[0]

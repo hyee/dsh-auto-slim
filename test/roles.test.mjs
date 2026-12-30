@@ -417,7 +417,8 @@ test('routingPrompt covers D1-D5 scope, skill, ownership, failure, continuation,
   assert.match(prompt, /top-level `scope`/i)
 
   assert.match(prompt, /rejected with `SCOPE_CONFLICT` before dispatch/i)
-  assert.match(prompt, /advisory scope notices \(out-of-scope writes, ambiguous patch targets, or shell usage\)/i)
+  assert.match(prompt, /advisory scope notices for observed calls \(out-of-scope write targets, ambiguous targets, or shell calls\)/i)
+  assert.match(prompt, /Even denied calls can appear; a notice is not proof that files changed/i)
   assert.match(prompt, /`scope` does not block file writes or Shell\/terminal tools at runtime/i)
   assert.match(prompt, /enabled write-capable roles \(`designer`, `fixer`\) can edit code, write tests, and run assigned checks directly within the declared scope/i)
   assert.match(prompt, /removing that runtime block never authorizes edits or commands outside the scope/i)
@@ -793,7 +794,9 @@ test('role prompts deliver the ordinary result in the final answer and reject di
     assert.match(prompt, /stop and report the actual conflict to the caller/i)
   }
   const routing = routingPrompt(defaultConfig())
-  assert.match(routing, /At handoffs and before waiting, reassess each running ordinary child.*if targeted cancellation is available, immediately cancel only those whose results are no longer needed/i)
+  assert.match(routing, /After fast success or failure, at handoffs, on new evidence, before waiting and before final delivery, reassess each running ordinary child/i)
+  assert.match(routing, /what question or work remains\? Keep needed or uncertain tasks/i)
+  assert.match(routing, /if targeted cancellation is available, immediately cancel only those whose results are no longer needed using the exact `role` and `childId`, never based solely on role, elapsed time, or a new task starting/i)
   assert.match(routing, /a plugin child's ordinary result is its final answer in its own turn, delivered by the host/i)
   assert.match(routing, /Do not ask it to use a messaging tool for that result/i)
   assert.match(routing, /it should not ask the human user directly/i)

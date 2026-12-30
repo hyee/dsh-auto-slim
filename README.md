@@ -216,7 +216,7 @@ inspect({ completedCalls: files.length + 1 })
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。
   - 另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。
   - 拒绝不自动重试/合并/回滚，父会话会收到去重的纯元数据 `file_conflict` 通知，须释放后重读再写。
-  - `scopeAudit` 仅在写角色首派/已完成流水线段有非空范围且 `completed` 时按工具调用给出事后提醒。
+  - 仅当写角色声明了非空范围，且首派或流水线阶段的状态为 `completed` 时，结果才可能包含 `scopeAudit`。它只反映观察到的调用（可能被拒），不能证明工具已执行或文件已写入。
 - **按 `childId` 操作**：
 
 | 子会话状态 / `intent` | 行为与边界 |

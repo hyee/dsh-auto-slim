@@ -7,7 +7,7 @@ import { BACKGROUND_FINAL_TEXT_LIMIT, createDispatcher } from '../lib/dispatcher
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
-import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, stableTaskId, taskLedgerStorageKey } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
 import { createProgressTracker } from '../lib/progress.js'
@@ -447,11 +447,15 @@ function committedSession(events, session) {
   }
 }
 
+function initialMessage(id, senderSessionId = 'parent-1') {
+  return { id, role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId } }
+}
+
 function providerFailure(env, spec, tools, beforeEnd = () => {}, error = { status: 504 }) {
   const { child } = createLiveChildAgent(spec.childId, { parentId: env.parent.session.id })
   env.ctx.agents.add(child)
   const commit = committedSession(env.events, child.session)
-  const receipt = { id: 'receipt-' + spec.childId, role: 'user' }
+  const receipt = initialMessage('receipt-' + spec.childId, env.parent.session.id)
   tools.manual()
   tools.startEvent()
   commit('turn/start', { turn: 1 })
@@ -3191,6 +3195,46 @@ test('B01: scopeAudit observes inner run_code tools only at PTC dispatch start',
   })
   assert.equal(settledArgumentReads, 0)
 })
+
+for (const type of ['tool/call', 'tool/ptc-dispatch-start']) {
+  test(`B01: rejected ${type} reports unique attempted targets, not successful writes`, async () => {
+    const ptc = type === 'tool/ptc-dispatch-start'
+    const env = environment({
+      config: makeConfig({ fixer: assignment() }),
+      host: {
+        start(spec, tools) {
+          tools.manual()
+          tools.startEvent()
+          if (ptc) tools.toolCall('run_code', 'outer')
+          const session = { id: spec.childId }
+          for (const [callId, file_path] of [['outer:ptc:1', 'other/denied.js'], ['outer:ptc:2', 42]]) {
+            const args = { file_path, content: 'PRIVATE_BODY' }
+            const call = ptc
+              ? { rootCallId: 'outer', parentCallId: 'outer', subCallId: callId, name: 'write' }
+              : { turn: 1, step: 1, callId, name: 'write' }
+            const start = { type, data: { ...call, arguments: ptc ? args : JSON.stringify(args) } }
+            const content = [{ type: 'text', text: 'Denied' }]
+            const message = { id: `result-${callId}`, role: 'tool', toolCallId: callId, isError: true, content }
+            const end = ptc
+              ? { type: 'tool/ptc-dispatch', data: { ...call, arguments: args, isError: true, content } }
+              : { type: 'tool/result', data: { turn: 1, step: 1, message } }
+            for (const event of [start, start, end, end]) env.events.emit('session/event', session, event)
+            args.file_path = 'other/PRIVATE_MUTATION.js'
+          }
+          tools.endEvent('completed')
+          return settledActivation(spec.childId, 'No file was written.')
+        },
+      },
+    })
+    const result = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Edit src.', scope: ['src'] })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.text, 'No file was written.')
+    assert.deepEqual(result.scopeAudit, {
+      outOfScopePaths: ['/repo/other/denied.js'], ambiguousWriteTools: ['write'], shellTools: [],
+    })
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/)
+  })
+}
 
 test('B01: in-scope observed write calls do not produce a scopeAudit notice', async () => {
   const env = environment({
@@ -8384,7 +8428,7 @@ function dependencyEnvironment(t, options) {
   return { env, agents, ledger, storage }
 }
 
-async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed', lateEnd = false } = {}) {
+async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed', lateEnd = false, missingStart = false } = {}) {
   const started = deferred()
   const gate = deferred()
   let live, commit, events
@@ -8401,8 +8445,8 @@ async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'comp
       commit = committedSession(env.events, live.child.session)
       tools.startEvent()
       const messageId = 'initial-a'
-      commit('turn/start', { turn: 1 })
-      commit('user/message', { id: messageId, role: 'user', content: spec.prompt })
+      if (!missingStart) commit('turn/start', { turn: 1 })
+      commit('user/message', { ...initialMessage(messageId, env.parent.session.id), content: spec.prompt })
       const activation = gatedActivationHost(gate).start(spec)
       if (lateEnd) activation.dispose = () => { throw new Error('stop unconfirmed') }
       return { ...activation, messageId }
@@ -8461,6 +8505,15 @@ test('a queued turn cannot supply the initial answer inside the wait budget', as
   assert.doesNotMatch(result.text ?? '', /foreign B answer/)
 })
 
+test('a missing first turn start cannot promote a queued answer or satisfy dependencies', async t => {
+  const { env, ledger, result } = await dispatchTurns(t, { missingStart: true, firstReason: 'max-tokens' })
+  const { taskId, attemptId } = result
+  assert.doesNotMatch(JSON.stringify(result), /foreign B answer/)
+  assert.equal(result.code, 'COMPLETION_UNVERIFIED')
+  assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).state, 'failed')
+  assert.equal(ledger.checkDependencies([{ taskId, attemptId }], env.parent.session.id, () => true), false)
+})
+
 test('a queued turn cannot supply a pipeline stage result or the next stage prompt', async t => {
   const { env, result } = await dispatchTurns(t, { pipeline: true })
   assert.equal(result.stages[0].status, 'completed')
@@ -8488,17 +8541,16 @@ for (const [firstReason, stopReason] of [['max-tokens', 'max-tokens'], ['blocked
 
 test('background result belongs to one turn, not a queued followup in the same activation', async t => {
   for (const followup of [false, true]) {
-    const { env, parent, live, gate, events, notices, receipt, last } = await runningForCancel(t)
+    const { env, parent, live, gate, events, notices, receipt, last, commit } = await runningForCancel(t)
     const { taskId, childId } = receipt
     const steer = await env.dispatcher.execute(parent, { intent: 'append', role: 'fixer', childId, prompt: 'Same turn.' })
     assert.equal(steer.delivery, 'steer')
-    emitAdmittedUserMessage(env, live.child.session, steerMessageOf(live, steer.messageId))
-    const emit = (type, seq, data) => env.events.emit('session/event', live.child.session, { type, seq, data })
-    emit('turn/end', 901, { turn: 1, reason: { kind: 'completed' } })
+    commit('user/message', steerMessageOf(live, steer.messageId))
+    commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
     if (followup) {
-      emit('turn/start', 902, { turn: 2 })
-      emit('user/message', 903, { turn: 2, id: 'queued-followup' })
-      emit('turn/end', 904, { turn: 2, reason: { kind: 'completed' } })
+      commit('turn/start', { turn: 2 })
+      commit('user/message', { turn: 2, id: 'queued-followup' })
+      commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
     }
     const output = [{ type: 'text', text: followup ? 'foreign B answer' + 'b'.repeat(65536) : 'steered A answer' }]
     events.endEvent('completed', { lastAssistantMessage: output })
@@ -8520,6 +8572,35 @@ test('background result belongs to one turn, not a queued followup in the same a
     }
   }
 })
+
+for (const issue of ['duplicate', 'pending read', 'missing end', 'write refused']) {
+  test(`unverified first turn after background acceptance: ${issue}`, async t => {
+    const { env, parent, live, gate, events, notices, receipt, last, commit, first } = await runningForCancel(t, {
+      ledgerOptions: { observe: (input, real) => issue === 'write refused' && input.state === 'failed' ? false : real.observe(input) },
+    })
+    const pending = deferred()
+    try {
+      if (issue === 'pending read') live.child.session.readEvents = () => pending.promise
+      else commit('user/message', first)
+      commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      commit('turn/start', { turn: 2 })
+      commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+      const output = [{ type: 'text', text: 'foreign B answer' }]
+      if (issue !== 'missing end') events.endEvent('completed', { lastAssistantMessage: output })
+      gate.resolve({ stopReason: 'completed', output })
+      await waitFor(() => env.registry.calls.finish.length === 1, 'unverified first turn settles')
+      assert.equal(env.dispatcher.readBackgroundResult(parent, receipt.taskId), undefined)
+      await env.dispatcher.dispose()
+      if (issue !== 'write refused') assert.equal((await last()).state, 'failed')
+      if (issue === 'missing end' || issue === 'write refused') return assert.deepEqual(notices, [])
+      assert.equal(notices.length, 1)
+      assert.match(noticeText(notices[0]), /Code: COMPLETION_UNVERIFIED/)
+      assert.doesNotMatch(noticeText(notices[0]), /foreign B answer/)
+    } finally {
+      pending.resolve([])
+    }
+  })
+}
 
 test('a truncated background notice without a verifiable claim offers only the original child conversation', async t => {
   const gate = deferred()
@@ -10187,36 +10268,34 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   assert.equal(env.events.total(), 0)
 })
 
-async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, committed = false } = {}) {
+async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, beforeReceipt } = {}) {
   const gate = deferred()
   const agents = createAgentsService()
   const interrupts = []
   const notices = []
-  agents.turnBoundaryOf = () => ({ openTurnStartSeq: committed ? 0 : 2, lastTurn: 1 })
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: 0, lastTurn: 1 })
   const parent = agents.add({ ...createParent({ steer: m => notices.push(m) }), id: 'parent-1' })
   const ledger = createRecordingLedger(t, ledgerOptions)
   let live, events, commit
+  const first = initialMessage('first-message', parent.id)
+  const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
+    { intent: 'cancel', role, childId: live.child.id, ...patch }, undefined, EXEC_INFO.spawn(callId))
   const config = role === 'fixer' ? writeConfig() : makeConfig({ [role]: assignment(), fixer: assignment() })
   const env = environment({ parent, agents, ledger, onMessageProgress, config, host: {
     capacity,
-    start(spec, tools) {
+    async start(spec, tools) {
       events = tools
       tools.manual()
       live = createLiveChildAgent(spec.childId)
       agents.add(live.child)
+      commit = committedSession(env.events, live.child.session)
       if (!noStart) tools.startEvent()
-      const messageId = 'first-message'
       if (!noTurn) {
-        if (committed) {
-          commit = committedSession(env.events, live.child.session)
-          commit('turn/start', { turn: 1 })
-          commit('user/message', { id: messageId, role: 'user' })
-        } else {
-          env.events.emit('session/event', live.child.session, { type: 'turn/start', seq: 2, data: { turn: 1 } })
-          env.events.emit('session/event', live.child.session, { type: 'user/message', seq: 3, data: { id: messageId, turn: 1 } })
-        }
+        commit('turn/start', { turn: 1 })
+        commit('user/message', first)
       }
-      return { ...gatedActivationHost(gate).start(spec), messageId }
+      if (beforeReceipt) await beforeReceipt({ commit, first, cancel })
+      return { ...gatedActivationHost(gate).start(spec), messageId: first.id }
     },
   } })
   env.ctx.subagents.interrupt = (...args) => interrupts.push(args)
@@ -10225,18 +10304,15 @@ async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = f
   const receipt = await env.dispatcher.execute(parent, task,
     undefined, noStart ? backgroundExec('first', 0) : confirmedBackgroundExec('first'))
   assert.equal(receipt.status, 'accepted')
-  const { childId, taskId } = receipt
-  const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
-    { intent: 'cancel', role, childId, ...patch }, undefined, EXEC_INFO.spawn(callId))
-  const last = async () => (await ledger.real.inspectTask(taskId)).task.attempts.at(-1)
-  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit }
+  const last = async () => (await ledger.real.inspectTask(receipt.taskId)).task.attempts.at(-1)
+  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit, first }
 }
 
 test('classified background failure requires the committed turn and a durable terminal write', async t => {
-  for (const mode of ['denied', 'delivery-unknown', 'forged', 'other-turn', 'write-failed', 'result-rejected']) await t.test(mode, async t => {
+  for (const mode of ['denied', 'delivery-unknown', 'forged', 'other-turn', 'pending read', 'write-failed', 'result-rejected']) await t.test(mode, async t => {
     const { facility, control, records } = createTaskLedgerStorage()
     const { env, live, gate, events, last, notices, commit } = await runningForCancel(t, {
-      committed: true, ledgerOptions: { storageDomain: facility },
+      ledgerOptions: { storageDomain: facility },
     })
     if (mode === 'write-failed') control.failPut = (_key, record) => record.attempts.at(-1).state === 'failed'
       ? new Error('private storage error') : undefined
@@ -10244,12 +10320,14 @@ test('classified background failure requires the committed turn and a durable te
       ...(mode === 'delivery-unknown' ? { code: 'AMBIGUOUS_DELIVERY' } : {}),
       message: 'PRIVATE_PROVIDER_MESSAGE', requestId: 'PRIVATE_REQUEST_ID', traceId: 'PRIVATE_TRACE_ID' }
     const data = { turn: mode === 'other-turn' ? 2 : 1, reason: { kind: 'error', error } }
+    const pending = deferred()
+    if (mode === 'pending read') live.child.session.readEvents = () => pending.promise
     if (mode === 'forged') env.events.emit('session/event', live.child.session, { type: 'turn/end', seq: 2, data })
     else commit('turn/end', data)
     events.endEvent('error')
     if (mode === 'result-rejected') gate.reject(Object.assign(new Error(error.message), { code: 'PRIVATE_REJECTION_CODE' }))
     else gate.resolve({ output: [], stopReason: 'error' })
-    await waitFor(() => env.registry.calls.finish.length === 1, 'the failed attempt settles')
+    await waitFor(() => env.registry.calls.finish.length === 1, 'the failed attempt settles').finally(() => pending.resolve([]))
     await env.dispatcher.dispose()
     assert.equal(env.host.starts.length, 1)
     assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_/)
@@ -10270,7 +10348,7 @@ test('classified background failure requires the committed turn and a durable te
 test('only the current exact live child can acknowledge a committed steer receipt', async t => {
   const progress = []
   const { env, agents, live, events, gate, receipt, notices, commit } = await runningForCancel(t, {
-    committed: true, onMessageProgress: event => progress.push(event),
+    onMessageProgress: event => progress.push(event),
   })
   const { taskId, childId, attemptId } = receipt
   const lock = env.registry.inner.activeTaskIdOf(childId)
@@ -10341,10 +10419,10 @@ test('cancel targets only an exact live owner, ordinary role, active claim and p
 })
 
 test('cancel refuses a missing first turn and a turn already closed before the signal', async t => {
-  const { cancel, interrupts, env, live, events, gate } = await runningForCancel(t, { noTurn: true })
+  const { cancel, interrupts, commit, events, gate } = await runningForCancel(t, { noTurn: true })
   assert.equal((await cancel('before-turn')).status, 'failed')
-  env.events.emit('session/event', live.child.session, { type: 'turn/start', seq: 2, data: { turn: 1 } })
-  env.events.emit('session/event', live.child.session, { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } })
+  commit('turn/start', { turn: 1 })
+  commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
   assert.equal((await cancel('closed-turn')).status, 'failed')
   assert.equal(interrupts.length, 0)
   events.endEvent('completed')
@@ -10366,34 +10444,33 @@ test('cancel preserves teardown error when the activation result reports complet
   assert.deepEqual(env.registry.calls.finish.map(f => f.status), ['failed'])
 })
 
-test('cancel identifies the first dispatched message after a skill-catalog prelude', async t => {
-  const { env, live, cancel, interrupts, events, gate, notices, last } = await runningForCancel(t, { noTurn: true, committed: true })
-  const commit = committedSession(env.events, live.child.session)
-  commit('turn/start', { turn: 1 })
-  commit('user/message', { id: 'catalog', role: 'user', source: { kind: 'skill-catalog' } })
-  assert.equal((await cancel('catalog-only')).code, 'CHILD_RUN_STATE_CHANGED')
-  assert.equal(interrupts.length, 0)
-  commit('user/message', { id: 'first-message', role: 'user', source: { kind: 'agent-message' } })
-  commit('user/message', { id: 'context', role: 'user', source: { kind: 'runtime-context' } })
-  const result = await cancel('stop-first')
-  assert.equal(result.status, 'pending', result.code)
-  assert.equal(interrupts.length, 1)
-  commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
-  events.endEvent('aborted')
-  gate.resolve({ stopReason: 'aborted' })
-  await waitFor(() => notices.length === 1, 'verified cancellation')
-  assert.equal((await last()).state, 'cancelled')
-})
+for (const prelude of ['skill-catalog', 'time-context', 'plugin-context']) {
+  for (const order of ['message-first', 'receipt-first']) {
+    for (const role of ['fixer', 'explorer', 'observer', 'librarian']) {
+      test(`first-turn cancel: ${prelude}, ${order}, ${role}`, async t => {
+        let early
+        const deliver = async ({ commit, cancel, first }) => {
+          commit('turn/start', { turn: 1 })
+          commit('user/message', { id: 'prelude', role: 'user', source: { kind: prelude } })
+          if (order === 'receipt-first') early = await cancel('before-message')
+          commit('user/message', first)
+          if (order === 'message-first') early = await cancel('before-receipt')
+        }
+        const context = await runningForCancel(t, {
+          role, noTurn: true, beforeReceipt: order === 'message-first' ? deliver : undefined,
+        })
+        if (order === 'receipt-first') await deliver(context)
+        assert.equal(early.code, 'CHILD_RUN_STATE_CHANGED')
+        await checkFirstTurn(context, role)
+      })
+    }
+  }
+}
 
-for (const role of ['explorer', 'observer', 'librarian']) test(`background fixer handoff reviews a running ${role} without cancelling it`, async t => {
-  const { env, parent, agents, live, receipt, cancel, interrupts, events, gate, notices, last } =
-    await runningForCancel(t, { role, noTurn: true, committed: true })
+async function checkFirstTurn({ env, parent, agents, receipt, cancel, interrupts, events, gate, notices, last, commit }, role) {
   assert.doesNotMatch(receipt.message, /before waiting/i)
-  const commit = committedSession(env.events, live.child.session)
-  commit('turn/start', { turn: 1 })
-  commit('user/message', { id: 'catalog', role: 'user', source: { kind: 'skill-catalog' } })
-  commit('user/message', { id: 'first-message', role: 'user', source: { kind: 'agent-message' } })
-
+  assert.equal(interrupts.length, 0)
+  commit('user/message', { id: 'context', role: 'user', source: { kind: 'runtime-context' } })
   const fixers = deferred()
   env.ctx.subagents.startActivation = spec =>
     createSubagents(env.events, spec.parent.session.id, gatedActivationHost(fixers)).api.startActivation(spec)
@@ -10403,37 +10480,275 @@ for (const role of ['explorer', 'observer', 'librarian']) test(`background fixer
     assert.equal(result.status, 'accepted', result.code)
     return result
   }
-  const handoff = await spawn(parent, 'handoff')
-  assert.equal(interrupts.length, 0)
+  const handoff = role !== 'fixer' ? await spawn(parent, 'handoff') : undefined
   const other = agents.add({ ...createParent({ id: 'other' }), id: 'other' })
-  const foreign = await spawn(other, 'foreign')
-  assert.doesNotMatch(foreign.message, /before waiting/i)
-  assert.ok(!foreign.message.includes(receipt.childId))
+  const foreign = handoff && await spawn(other, 'foreign')
+  assert.equal(interrupts.length, 0)
   const result = await cancel('stop-first')
   assert.equal(result.status, 'pending', result.code)
   assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
-  const afterStop = await spawn(parent, 'after-stop')
-  assert.ok(!afterStop.message.includes(receipt.childId))
-  assert.ok(!afterStop.message.includes(foreign.childId))
+  if (handoff) {
+    assert.match(handoff.message, /before waiting/i)
+    assert.match(handoff.message, new RegExp(`\\b${role}\\b`))
+    assert.ok(handoff.message.includes(receipt.childId), handoff.message)
+    assert.doesNotMatch(foreign.message, /before waiting/i)
+    assert.ok(!foreign.message.includes(receipt.childId))
+    const afterStop = await spawn(parent, 'after-stop')
+    assert.ok(!afterStop.message.includes(receipt.childId))
+    assert.ok(!afterStop.message.includes(foreign.childId))
+  }
   commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
   events.endEvent('aborted')
   gate.resolve({ stopReason: 'aborted' })
-  await waitFor(() => notices.length === 1, 'verified read-only cancellation')
+  await waitFor(() => notices.length === 1, 'verified cancellation')
   assert.equal((await last()).state, 'cancelled')
   fixers.resolve({ stopReason: 'completed', output: [] })
   await waitFor(() => env.events.total() === 0, 'remaining fixers settled')
+  assert.equal(notices.filter(m => m.source.senderSessionId === receipt.childId).length, 1)
+  assert.equal(interrupts.length, 1)
+}
 
-  assert.match(handoff.message, /before waiting/i)
-  assert.match(handoff.message, new RegExp(`\\b${role}\\b`))
-  assert.ok(handoff.message.includes(receipt.childId), handoff.message)
+test('first-turn cancel ignores an earlier same-turn relay with another ID', async t => {
+  const context = await runningForCancel(t, { noTurn: true })
+  const { commit, cancel, first } = context
+  commit('turn/start', { turn: 1 })
+  commit('user/message', initialMessage('other-relay'))
+  assert.equal((await cancel('other-only')).code, 'CHILD_RUN_STATE_CHANGED')
+  commit('user/message', first)
+  await checkFirstTurn(context, 'fixer')
 })
 
+for (const count of [64, 65]) test(`first-turn cancel: ${count} pre-receipt candidates and replay`, async t => {
+  let start, message
+  const { env, live, cancel, interrupts, events, gate } = await runningForCancel(t, {
+    noTurn: true, beforeReceipt({ commit, first }) {
+      start = commit('turn/start', { turn: 1 })
+      for (let i = 1; i < count; i++) commit('user/message', initialMessage(`other-${i}`))
+      message = commit('user/message', first)
+    },
+  })
+  for (const event of [start, message]) env.events.emit('session/event', live.child.session, event)
+  const result = await cancel('after-replay')
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted' })
+  assert.deepEqual([result.status, interrupts.length], count === 64 ? ['pending', 1] : ['failed', 0])
+})
+
+for (const mode of ['immediate', 'pending', 'dispose', 'throwing metadata']) test(`first-turn cancel readback: ${mode}`, async t => {
+  const { env, live, commit, first, cancel, interrupts, events, gate } = await runningForCancel(t, { noTurn: true })
+  const pending = deferred()
+  try {
+    if (mode === 'throwing metadata') {
+      Object.defineProperty(live.child.session, 'firstLifecycleSeq', { get() { throw new Error('unreadable metadata') } })
+    } else if (mode !== 'immediate') live.child.session.readEvents = () => pending.promise
+    commit('turn/start', { turn: 1 })
+    commit('user/message', first)
+    const result = cancel('readback')
+    if (mode === 'dispose') await withTimeout(env.dispatcher.dispose(), 'dispose during readback')
+    const { status, code } = await withTimeout(result, 'cancel during readback')
+    if (mode === 'immediate') assert.deepEqual([status, interrupts.length], ['pending', 1])
+    else assert.deepEqual([code, interrupts.length], ['CHILD_RUN_STATE_CHANGED', 0])
+  } finally {
+    pending.resolve([])
+    events.endEvent('aborted')
+    gate.resolve({ stopReason: 'aborted' })
+  }
+})
+
+test('first-turn cancel refuses a turn change during message commit readback', async t => {
+  const { live, agents, commit, first, cancel, interrupts, events, gate } = await runningForCancel(t, { noTurn: true })
+  const pending = deferred()
+  const { readEvents } = live.child.session
+  live.child.session.readEvents = async (from, to) => {
+    if (from === 1) await pending.promise
+    return readEvents(from, to)
+  }
+  commit('turn/start', { turn: 1 })
+  commit('user/message', first)
+  const cancelling = cancel('pending-proof')
+  await new Promise(setImmediate)
+  commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const start = commit('turn/start', { turn: 2 })
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: start.seq, lastTurn: 2 })
+  pending.resolve()
+  const result = await cancelling
+  events.endEvent('completed')
+  gate.resolve({ stopReason: 'completed', output: [] })
+  assert.deepEqual([result.status, result.code, interrupts.length], ['failed', 'CHILD_RUN_STATE_CHANGED', 0])
+})
+
+const targetMessage = initialMessage('first-message')
+const wrongSender = initialMessage('first-message', 'other')
+for (const [issue, messages] of [
+  ['missing message', []],
+  ['missing source', [{ id: targetMessage.id, role: 'user' }]],
+  ['wrong source', [{ ...targetMessage, source: { kind: 'plugin-context' } }]],
+  ['wrong sender', [wrongSender]],
+  ['wrong form', [{ ...targetMessage, source: { ...targetMessage.source, form: 'notice' } }]],
+  ['wrong role', [{ ...targetMessage, role: 'assistant' }]],
+  ['wrong turn', [{ ...targetMessage, turn: 2 }]],
+  ['later turn', [targetMessage]],
+  ['duplicate id', [targetMessage, { ...targetMessage }]],
+  ['conflicting sender', [targetMessage, wrongSender]],
+  ['uncommitted message', [targetMessage]],
+  ['uncommitted start', [targetMessage]],
+]) test(`first-turn cancel refuses ${issue}`, async t => {
+  const { commit, cancel, live, agents, interrupts, gate, events } = await runningForCancel(t, { noTurn: true })
+  if (issue.startsWith('uncommitted')) {
+    const { readEvents } = live.child.session
+    const missing = issue === 'uncommitted start' ? 0 : 1
+    live.child.session.readEvents = (from, to) => from === missing ? [] : readEvents(from, to)
+  }
+  commit('turn/start', { turn: 1 })
+  if (issue === 'later turn') {
+    commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const start = commit('turn/start', { turn: 2 })
+    agents.turnBoundaryOf = () => ({ openTurnStartSeq: start.seq, lastTurn: 2 })
+  }
+  for (const message of messages) commit('user/message', message)
+  const result = await cancel('unproven')
+  events.endEvent('completed')
+  gate.resolve({ stopReason: 'completed', output: [] })
+  assert.deepEqual([result.status, result.code, interrupts.length], ['failed', 'CHILD_RUN_STATE_CHANGED', 0])
+})
+
+for (const fault of ['control', 'stale turn', 'corrupt', 'unknown-state']) test(`handoff reminder isolates B: ${fault}`, async t => {
+  const { facility, records } = createTaskLedgerStorage()
+  const { env, parent, agents, live, receipt, notices, interrupts, commit } = await runningForCancel(t, {
+    role: 'explorer', ledgerOptions: { storageDomain: facility },
+  })
+  commit('tool/ptc-dispatch-start', {
+    rootCallId: 'outer', parentCallId: 'outer', subCallId: 'outer:ptc:1', name: 'read', arguments: { file_path: 'src/a.js' },
+  })
+  const gate = deferred()
+  let fixer
+  env.ctx.subagents.startActivation = async spec => {
+    fixer = createLiveChildAgent(spec.childId)
+    agents.add(fixer.child)
+    emitRun(env, 'subagent/start', { childId: spec.childId, runId: 'run-b' })
+    return gatedActivationHost(gate).start(spec)
+  }
+  const table = facility.get().table('tasks')
+  const get = table.get
+  const keyA = taskLedgerStorageKey(receipt.taskId)
+  let reads = 0
+  const boundary = agents.turnBoundaryOf
+  agents.turnBoundaryOf = session => {
+    if (session === live.child.session) {
+      if (fault === 'stale turn') return { openTurnStartSeq: null }
+      // Arm only while reviewing A for B’s receipt, never during task settlement.
+      table.get = key => {
+        if (key === keyA && ++reads === 1) {
+          if (fault === 'corrupt') return {}
+          if (fault === 'unknown-state') throw Object.assign(new Error(fault), { code: fault })
+        }
+        return get(key)
+      }
+    }
+    return boundary(session)
+  }
+  const b = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix B.', scope: ['src/b.js'] },
+    undefined, confirmedBackgroundExec('handoff-b'))
+  agents.turnBoundaryOf = boundary
+  table.get = get
+  assert.equal(b.status, 'accepted', b.code)
+  assert.notEqual(b.taskId, receipt.taskId)
+  if (fault === 'control') assert.ok(b.message.includes(receipt.childId))
+  if (fault === 'stale turn') assert.ok(!b.message.includes(receipt.childId))
+  fixer.setStatus('idle')
+  emitRun(env, 'subagent/end', { childId: b.childId, runId: 'run-b', stopReason: 'completed' })
+  gate.resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => env.registry.calls.finish.length === 1, 'B settled')
+  const state = records.get(taskLedgerStorageKey(b.taskId)).attempts.at(-1).state
+  const next = await env.dispatcher.execute(parent, { intent: 'continue', role: 'fixer', childId: b.childId, prompt: 'Resume B.' },
+    undefined, EXEC_INFO.spawn('resume-b'))
+  assert.deepEqual({ reads, state, senders: notices.map(m => m.source.senderSessionId), resume: next.code ?? next.status, interrupts },
+    { reads: 0, state: 'succeeded', senders: [b.childId], resume: 'accepted', interrupts: [] })
+})
+
+for (const outcome of ['completed', 'error', 'other parent']) {
+  test(`P2: quick fixer handoff: ${outcome}`, async t => {
+    const { env, parent, agents, receipt, interrupts, notices, last, cancel, commit, events, gate } =
+      await runningForCancel(t, { role: 'explorer' })
+    const owner = outcome === 'other parent' ? agents.add({ ...createParent({ id: 'other' }), id: 'other' }) : parent
+    const failed = outcome === 'error'
+    const answer = 'I read A and found the missing check.'
+    env.ctx.subagents.startActivation = createSubagents(env.events, owner.session.id, {
+      start: spec => settledActivation(spec.childId, failed ? 'partial' : answer, failed ? 'error' : 'completed'),
+    }).api.startActivation
+    const b = await env.dispatcher.execute(owner, { role: 'fixer', prompt: 'Check A while fixing B.', scope: ['src/b.js'] },
+      undefined, backgroundExec('quick-b', 500))
+    assert.equal(b.status, failed ? 'failed' : 'completed', b.code)
+    assert.equal(b.text, failed ? undefined : answer)
+    assert.deepEqual(notices, [])
+    assert.deepEqual(interrupts, [])
+    if (owner !== parent) {
+      assert.ok(!b.message?.includes(receipt.childId))
+      assert.equal(env.dispatcher.runningTaskReview(owner), '')
+      return
+    }
+    const target = /(?<role>explorer) \(childId: (?<childId>[^)]+)\)/.exec(b.message)?.groups
+    assert.equal(target?.childId, receipt.childId, b.message ?? 'missing explorer review')
+    assert.ok(env.dispatcher.runningTaskReview(parent).includes(receipt.childId))
+    if (failed) {
+      assert.equal(b.code, 'CHILD_ERROR')
+      assert.match(b.message, /stopReason error/)
+      assert.equal((await last()).state, 'running')
+      return
+    }
+
+    const lock = env.registry.inner.activeTaskIdOf(receipt.childId)
+    assert.ok(lock)
+    assert.equal((await cancel('answered-by-fixer', parent, target)).status, 'pending')
+    assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
+    assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), lock)
+    assert.equal((await last()).state, 'running')
+    assert.deepEqual(notices, [])
+    commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+    events.endEvent('aborted')
+    gate.resolve({ stopReason: 'aborted' })
+    await waitFor(() => notices.length === 1, 'explorer cancellation confirmed')
+    assert.deepEqual(notices.map(m => m.source.senderSessionId), [receipt.childId])
+    assert.equal((await last()).state, 'cancelled')
+    assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
+    assert.equal(env.dispatcher.runningTaskReview(parent), '')
+    assert.equal(interrupts.length, 1)
+  })
+}
+
+for (const review of ['current', 'stale', 'throws']) {
+  test(`P2: settled fixer handoff: ${review}`, async t => {
+    const { env, parent, agents, live, receipt, interrupts, notices, ledger } = await runningForCancel(t, { role: 'explorer' })
+    const gate = deferred()
+    env.ctx.subagents.startActivation = createSubagents(env.events, parent.session.id, gatedActivationHost(gate)).api.startActivation
+    const b = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix B.', scope: ['src/b.js'] },
+      undefined, confirmedBackgroundExec('settle-b'))
+    assert.equal(b.status, 'accepted', b.code)
+    assert.ok(b.message.includes(receipt.childId))
+    const boundary = agents.turnBoundaryOf
+    agents.turnBoundaryOf = session => {
+      if (session !== live.child.session || review === 'current') return boundary(session)
+      if (review === 'throws') throw new Error('unavailable boundary')
+      return { openTurnStartSeq: null }
+    }
+    gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fixed B.' }] })
+    await waitFor(() => notices.length === 1, 'fixer settlement')
+    assert.deepEqual(notices.map(m => m.source.senderSessionId), [b.childId])
+    const text = noticeText(notices[0])
+    assert.match(text, /Final text:\nFixed B\./)
+    assert.equal(text.includes(receipt.childId), review === 'current', text)
+    assert.equal(env.dispatcher.readBackgroundResult(parent, b.taskId).text, 'Fixed B.')
+    assert.equal((await ledger.real.inspectTask(b.taskId)).task.attempts.at(-1).state, 'succeeded')
+    assert.deepEqual(interrupts, [])
+  })
+}
+
 test('cancel rejects foreign and wrong-receipt first turn evidence', async t => {
-  const { cancel, interrupts, env, live, events, gate } = await runningForCancel(t, { noTurn: true })
-  env.events.emit('session/event', live.child.session, { type: 'turn/start', seq: 2, data: { turn: 1 } })
-  env.events.emit('session/event', live.child.session, { type: 'user/message', seq: 3, data: { id: 'wrong', turn: 1 } })
+  const { cancel, interrupts, env, live, events, gate, commit, first } = await runningForCancel(t, { noTurn: true })
+  commit('turn/start', { turn: 1 })
+  commit('user/message', { ...first, id: 'wrong' })
   assert.equal((await cancel('wrong-message')).status, 'failed')
-  env.events.emit('session/event', { ...live.child.session }, { type: 'user/message', seq: 4, data: { id: 'first-message', turn: 1 } })
+  env.events.emit('session/event', { ...live.child.session }, { type: 'user/message', seq: 2, data: first })
   assert.equal((await cancel('foreign-message')).status, 'failed')
   assert.equal(interrupts.length, 0)
   events.endEvent('completed')
@@ -10477,7 +10792,7 @@ test('cancel preserves target A failure when turn B completes in the same reside
 for (const timing of ['immediate', 'late']) test(`cancel target A proof before B succeeds: ${timing} end`, async t => {
   for (const proof of ['missing', 'missing both boundaries', 'wrong run', 'error', 'completed']) await t.test(proof, async t => {
     const { env, parent, cancel, commit, events, gate, notices, last, ledger, receipt } = await runningForCancel(t, {
-      committed: true, ledgerOptions: { storageDomain: createTaskLedgerStorage().facility },
+      ledgerOptions: { storageDomain: createTaskLedgerStorage().facility },
     })
     assert.equal((await cancel('stop-A')).status, 'pending')
     if (proof === 'wrong run') events.startEvent({ runId: 'another-run' })

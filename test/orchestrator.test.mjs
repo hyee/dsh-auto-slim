@@ -210,6 +210,7 @@ function createHarness(options = {}) {
   })
 
   const dispatcher = {
+    runningTaskReview: options.runningTaskReview,
     readBackgroundResult: options.readBackgroundResult,
     acknowledgeSteer: options.acknowledgeSteer,
     async execute(parent, args, signal, call) {
@@ -714,6 +715,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.description, /SCOPE_CONFLICT/)
   assert.match(definition.description, /advisory `scopeAudit` notice/i)
   assert.match(definition.description, /Only a completed first dispatch \(or a completed pipeline stage\) of a write-capable role with a non-empty `scope`/i)
+  assert.ok(definition.description.includes('native `tool/call` and PTC `tool/ptc-dispatch-start` events, even if denied'))
   assert.match(definition.description, /not proof that files changed/i)
   assert.match(definition.description, /not emitted for empty scopes, read-only roles, failed\/aborted runs, or `accepted` continuation receipts/i)
   assert.match(definition.description, /not a completion report for an accepted continuation/i)
@@ -742,6 +744,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(scopeDescription, /SCOPE_CONFLICT/)
   assert.match(scopeDescription, /advisory `scopeAudit` notice/i)
   assert.match(scopeDescription, /Only a completed first dispatch \(or a completed pipeline stage\) of a write-capable role with a non-empty `scope`/i)
+  assert.match(scopeDescription, /observed calls, including possible denials/)
   assert.match(scopeDescription, /not proof that files changed/i)
   assert.match(scopeDescription, /not emitted for empty scopes, read-only roles, failed\/aborted runs, or `accepted` continuation receipts/i)
   assert.match(scopeDescription, /not a completion report for an accepted continuation/i)
@@ -2378,6 +2381,12 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(replay, /SCOPE_ESCALATION/)
   assert.doesNotMatch(replay, /Unrecognized delegation result/)
 
+  const pending = render({ status: 'pending', intent: 'cancel' })
+  assert.match(pending, /Cancellation requested; termination is not confirmed/)
+  assert.doesNotMatch(pending, /Unrecognized delegation result/)
+  assert.match(render({ status: 'pending', intent: 'append' }), /Unrecognized delegation result/)
+  assert.match(render({ status: 'mystery', intent: 'cancel' }), /Unrecognized delegation result/)
+
   const unknown = render({ status: 'mystery', extra: 7 })
   assert.match(unknown, /Unrecognized delegation result/)
   assert.match(unknown, /"extra": 7/)
@@ -2436,7 +2445,7 @@ test('render appends advisory scope audit findings without replacing the result 
   assert.match(audited, /Edited two files\./)
   assert.match(
     audited,
-    /Scope audit \(advisory, non-blocking\): out-of-scope write targets: \/repo\/other\/outside\.js; ambiguous write tool targets: apply_patch; shell\/terminal calls observed \(paths not inspected\): bash\. Review touched artifacts if needed\./,
+    /Scope audit \(advisory, non-blocking\): out-of-scope write targets: \/repo\/other\/outside\.js; ambiguous write tool targets: apply_patch; shell\/terminal calls observed \(paths not inspected\): bash\. Observed calls may include denied requests and are not proof that files changed\. Review touched artifacts if needed\./,
   )
   assert.doesNotMatch(audited, /"scopeAudit"/)
 
@@ -4181,8 +4190,20 @@ test('child communication contexts and pending listeners dispose on scope teardo
 })
 
 test('root feedback context observes owned slim_auto_orchestrator results without changing policy, the static section or tool results', async () => {
-  const h = createHarness({ contextApi: true, subagentsApi: true })
+  let review = ''
+  const parents = []
+  const h = createHarness({
+    contextApi: true,
+    subagentsApi: true,
+    runningTaskReview(parent) {
+      parents.push(parent)
+      if (review instanceof Error) throw review
+      return review
+    },
+  })
   const root = createRoot(h, 'root-1', { subagentNames: { self: 'lead' } })
+  const identity = h.activeContexts(root).find(entry => entry.name === 'subagent:identity')
+  const baseline = identity.text()
   const feedbackDef = h.activeContexts(root).find(entry => entry.name === DELEGATION_FEEDBACK_CONTEXT_NAME)
   assert.ok(feedbackDef)
   assert.equal(feedbackDef.order, 121)
@@ -4210,6 +4231,16 @@ test('root feedback context observes owned slim_auto_orchestrator results withou
   assert.match(notice, /call failed host input-schema validation/)
   assert.match(notice, /INVALID_ARGS/)
   assert.match(notice, /did not enter the Auto Slim plugin/)
+  review = 'Reassess explorer: child-1'
+  assert.equal(identity.text({ agent: {} }), `${baseline}\n${review}`)
+  assert.equal(parents.at(-1), root.agent)
+  review = 'Reassess observer: child-2'
+  assert.equal(identity.text(), `${baseline}\n${review}`)
+  for (review of ['', '  ', { stale: true }, new Error('snapshot unavailable')]) {
+    assert.equal(identity.text(), baseline)
+    assert.equal(feedbackDef.text(), notice)
+  }
+  assert.equal(root.state.contexts.length, 2)
   assert.equal(section.text(), sectionBefore, 'feedback never enters the static section')
   h.emit('tools/result', unentered, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })
   assert.equal(feedbackDef.text(), notice)
@@ -7920,6 +7951,7 @@ test('native guidance verifies slim_auto_delegate and slim_auto_orchestrator ind
 
   tools.get = useForeign({ [ORCHESTRATOR_TOOL_NAME]: foreignOrchestrator }, originalGet)
   text = section.text()
+  assert.match(text, /`scopeAudit` notice for observed calls.*Even denied calls can appear; a notice is not proof that files changed/)
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
   assert.match(text, /issue the separate `slim_auto_delegate` calls together/)
   assert.match(text, /default 10-second post-start window/)

@@ -238,7 +238,7 @@ In addition, if the verified current child turn is reported by the adapter as **
 - **`scope` and write coordination**: non-empty declared scopes, once resolved to physical paths, overlapping another active declared scope cause `SCOPE_CONFLICT` before dispatch; `scope` itself is not a sandbox and does not hard-block all writes or Shell at runtime.
   - A separate lease layer blocks only native `edit`/`write` `file_path` from active local `fixer`/`designer` (denied before writing if it hits another active declared scope or target lease; an allowed write takes a provisional lease without expanding permissions), and **does not cover** `apply_patch`, write aliases, Shell, MCP, parent sessions, or remote paths.
   - Denials are not auto-retried/merged/rolled back; the parent session receives a deduplicated, metadata-only `file_conflict` notice and must re-read before writing after release.
-  - `scopeAudit` gives post-run reminders per tool call only for write-role first dispatches/completed pipeline stages with a non-empty scope and `completed` status.
+  - Only a `completed` first dispatch or pipeline stage for a write-capable role with a non-empty scope may include `scopeAudit`. It reports observed calls, which may be denied, not whether a tool ran or wrote files.
 - **Operating by `childId`**:
 
 | Child session state / `intent` | Behavior and limits |
