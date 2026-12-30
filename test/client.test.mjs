@@ -681,6 +681,30 @@ function setMemberTool(host, id, checked) {
   host.render()
 }
 
+function memberGroupNode(host, label) {
+  const table = findNode(host.render(), n => n.tag === 'table' && hasClass(n, 'member-tool-table'))
+  const groups = findAllNodes(table, n => n.tag === 'tbody')
+  const labels = groups.map(node => textOf(findNode(node, n => n.tag === 'th')))
+  const group = groups[labels.indexOf(label)]
+  assert.ok(group, `missing member group ${label}; have ${labels.join(', ')}`)
+  return group
+}
+function memberGroupInput(host, label) {
+  return findNode(memberGroupNode(host, label), n => n.tag === 'input')
+}
+function memberGroupIndeterminate(input) {
+  const node = {}
+  input.ref(node)
+  return node.indeterminate
+}
+function setMemberGroup(host, label, checked) {
+  const input = memberGroupInput(host, label)
+  assert.equal(input.type, 'checkbox')
+  assert.ok(!input.disabled, label)
+  input.onChange({ target: { checked } })
+  host.render()
+}
+
 test('member permissions stay idle until refresh and save independent group and preset drafts', async t => {
   const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { fixer: [] } }, { id: 'B' }] })
   const initial = host.render()
@@ -1010,11 +1034,15 @@ test('member permissions render a compact table grouped by builtin tool and plug
     assert.equal(textOf(rows[0].children[0]), label)
     for (const row of rows.slice(1)) assert.equal(findAllNodes(row, n => n.tag === 'th').length, 0)
     const inputs = findAllNodes(groups[index], n => n.tag === 'input')
+    if (index > 0) {
+      const groupInput = inputs.shift()
+      assert.equal(groupInput['aria-label'], `Select or deselect all selectable tools in ${label}`)
+    }
     assert.deepEqual(inputs.map(input => input['aria-label']), ids)
-    for (const row of rows) {
+    for (const [rowIndex, row] of rows.entries()) {
       const cells = row.children.filter(child => child.tag === 'td')
       assert.ok(cells.length <= 2)
-      assert.ok(findAllNodes(row, n => n.tag === 'input').length <= 2)
+      assert.equal(findAllNodes(row, n => n.tag === 'input').length, cells.length + (rowIndex === 0 && index > 0 ? 1 : 0))
       for (const cell of cells) {
         assert.equal(cell.children.length, 1)
         const toolLabel = cell.children[0]
@@ -1034,6 +1062,166 @@ test('member permissions render a compact table grouped by builtin tool and plug
   assert.equal(zhLabels[0], '内置工具')
   for (const label of ['Neartoken', 'Mnemon', 'AgentTeams', 'MCP 服务 · docs', 'lookup']) assert.ok(zhLabels.includes(label), label)
   assert.doesNotMatch(readingView(zhPanel), /来源未验证|未知源|其他工具/)
+})
+
+test('member permission group checkboxes reflect tri-state selection and toggle inherited tools', async t => {
+  const extra = { id: 'lookup_extra', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const docs = { id: 'mcp__docs__lookup', kind: 'mcp', service: 'docs', required: [], defaults: ['designer', 'fixer'], selectable: [] }
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, lookup, extra, docs])
+  const builtin = memberGroupNode(host, 'Built-in tools')
+  assert.equal(findAllNodes(findNode(builtin, n => n.tag === 'th'), n => n.tag === 'input').length, 0)
+  const lookupBox = memberGroupInput(host, 'lookup')
+  assert.equal(lookupBox['aria-label'], 'Select or deselect all selectable tools in lookup')
+  assert.equal(lookupBox.checked, false)
+  assert.equal(lookupBox.disabled, false)
+  assert.equal(lookupBox['aria-checked'], undefined)
+  assert.equal(memberGroupIndeterminate(lookupBox), false)
+  assert.equal(textOf(findNode(memberGroupNode(host, 'lookup'), n => n.tag === 'th')), 'lookup')
+  const mcpBox = memberGroupInput(host, 'MCP service · docs')
+  assert.equal(mcpBox['aria-label'], 'Select or deselect all selectable tools in MCP service · docs')
+  assert.equal(mcpBox.checked, false)
+
+  host.change('Member', 'designer')
+  const inheritedBox = memberGroupInput(host, 'lookup')
+  assert.equal(inheritedBox.checked, false)
+  assert.equal(inheritedBox['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(inheritedBox), true)
+  assert.ok(host.find('input', 'lookup').checked)
+  assert.equal(host.find('input', 'lookup_extra').checked, false)
+  assert.ok(memberGroupInput(host, 'MCP service · docs').checked)
+  setMemberGroup(host, 'lookup', true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    designer: { allow: ['web_search', 'platform_search', 'lookup', 'mcp__docs__lookup', 'lookup_extra'], deny: [] },
+  })
+  const allBox = memberGroupInput(host, 'lookup')
+  assert.equal(allBox.checked, true)
+  assert.equal(allBox['aria-checked'], undefined)
+  assert.equal(memberGroupIndeterminate(allBox), false)
+  assert.ok(host.find('input', 'lookup').checked)
+  assert.ok(host.find('input', 'lookup_extra').checked)
+  setMemberGroup(host, 'lookup', false)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    designer: { allow: ['web_search', 'platform_search', 'mcp__docs__lookup'], deny: [] },
+  })
+  const clearedBox = memberGroupInput(host, 'lookup')
+  assert.equal(clearedBox.checked, false)
+  assert.equal(clearedBox['aria-checked'], undefined)
+
+  setMemberTool(host, 'lookup', true)
+  const partialBox = memberGroupInput(host, 'lookup')
+  assert.equal(partialBox.checked, false)
+  assert.equal(partialBox['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(partialBox), true)
+  setMemberGroup(host, 'lookup', true)
+  assert.ok(host.find('input', 'lookup_extra').checked)
+  assert.equal(memberGroupInput(host, 'lookup').checked, true)
+  setMemberGroup(host, 'lookup', false)
+
+  host.change('Member', 'readOnly')
+  assert.equal(memberGroupInput(host, 'lookup').checked, false)
+  setMemberGroup(host, 'lookup', true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: ['lookup', 'lookup_extra'], deny: [] },
+    designer: { allow: ['web_search', 'platform_search', 'mcp__docs__lookup'], deny: [] },
+  })
+  assert.equal(memberGroupInput(host, 'lookup').checked, true)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: ['lookup', 'lookup_extra'], deny: [] },
+    designer: { allow: ['web_search', 'platform_search', 'mcp__docs__lookup'], deny: [] },
+  })
+})
+
+test('member permission group checkboxes handle required, forced-denied, and locked tools', async t => {
+  const required = { id: 'slim_required', kind: 'unverified', required: ['readOnly'], defaults: ['readOnly'], selectable: [] }
+  const helper = { id: 'slim_helper', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const denied = { id: 'slim_auto_delegate', kind: 'unverified', required: [], defaults: memberGroups, selectable: [] }
+  const solo = { id: 'solo_required', kind: 'unverified', required: ['readOnly'], defaults: ['readOnly'], selectable: [] }
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, required, helper, denied, solo])
+  const box = memberGroupInput(host, 'slim')
+  assert.equal(box.checked, false)
+  assert.equal(box['aria-checked'], 'mixed')
+  assert.equal(box.disabled, false)
+  assert.equal(memberGroupIndeterminate(box), true)
+  assert.ok(host.find('input', 'slim_required').checked)
+  assert.equal(host.find('input', 'slim_required').disabled, true)
+  assert.equal(host.find('input', 'slim_auto_delegate').checked, false)
+  assert.equal(host.find('input', 'slim_auto_delegate').disabled, true)
+  assert.equal(host.find('input', 'slim_helper').checked, false)
+  setMemberGroup(host, 'slim', true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: ['slim_helper'], deny: [] },
+  })
+  const selectedBox = memberGroupInput(host, 'slim')
+  assert.equal(selectedBox.checked, true)
+  assert.equal(selectedBox['aria-checked'], undefined)
+  assert.equal(memberGroupIndeterminate(selectedBox), false)
+  assert.ok(host.find('input', 'slim_helper').checked)
+  assert.ok(host.find('input', 'slim_required').checked)
+  setMemberGroup(host, 'slim', false)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: [], deny: [] },
+  })
+  const partialBox = memberGroupInput(host, 'slim')
+  assert.equal(partialBox.checked, false)
+  assert.equal(partialBox['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(partialBox), true)
+  assert.ok(host.find('input', 'slim_required').checked)
+  const soloBox = memberGroupInput(host, 'solo')
+  assert.equal(soloBox.checked, false)
+  assert.equal(soloBox.disabled, true)
+  assert.equal(soloBox['aria-checked'], undefined)
+  assert.equal(soloBox.onChange, undefined)
+  assert.equal(memberGroupIndeterminate(soloBox), false)
+  assert.equal(host.find('input', 'solo_required').checked, true)
+  host.push({ writable: false })
+  const lockedBox = memberGroupInput(host, 'slim')
+  assert.equal(lockedBox.disabled, true)
+  assert.equal(lockedBox.onChange, undefined)
+  assert.equal(memberGroupIndeterminate(lockedBox), true)
+})
+
+test('member permission group checkboxes update custom allow lists and grant aliases without touching other selections', async t => {
+  const extra = { id: 'lookup_extra', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: {
+    readOnly: { allow: ['lookup', 'plugin:user-trusted#lookup', 'legacy_tool'], deny: [] },
+    designer: { allow: ['web_search'], deny: [] },
+  } }] })
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, lookup, extra])
+  const box = memberGroupInput(host, 'lookup')
+  assert.equal(box.checked, false)
+  assert.equal(box['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(box), true)
+  assert.ok(host.find('input', 'lookup').checked)
+  assert.equal(host.find('input', 'lookup_extra').checked, false)
+  setMemberGroup(host, 'lookup', true)
+  let permissions = structuredClone(host.scheme().memberPermissions)
+  assert.deepEqual(permissions.readOnly.allow.slice().sort(), ['legacy_tool', 'lookup', 'lookup_extra'])
+  assert.deepEqual(permissions.designer, { allow: ['web_search'], deny: [] })
+  const selectedBox = memberGroupInput(host, 'lookup')
+  assert.equal(selectedBox.checked, true)
+  assert.equal(selectedBox['aria-checked'], undefined)
+  assert.equal(memberGroupIndeterminate(selectedBox), false)
+  setMemberGroup(host, 'lookup', false)
+  permissions = structuredClone(host.scheme().memberPermissions)
+  assert.deepEqual(permissions.readOnly.allow, ['legacy_tool'])
+  assert.deepEqual(permissions.designer, { allow: ['web_search'], deny: [] })
+  const clearedBox = memberGroupInput(host, 'lookup')
+  assert.equal(clearedBox.checked, false)
+  assert.equal(clearedBox['aria-checked'], undefined)
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: ['legacy_tool'], deny: [] },
+    designer: { allow: ['web_search'], deny: [] },
+  })
 })
 
 

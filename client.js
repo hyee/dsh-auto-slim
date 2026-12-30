@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
       memberHidden: ['已隐藏 {0} 项已选工具，选择已保留。', '{0} selected tool(s) are hidden; selections are kept.'],
       memberSourceBuiltin: ['内置工具', 'Built-in tools'],
       memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
+      memberSelectGroup: ['选择或取消选择本组全部可选工具：{0}', 'Select or deselect all selectable tools in {0}'],
       memberToolsIdle: ['点击“刷新工具列表”读取当前会话的可用工具。', 'Click “Refresh tools” to load tools available in the current session.'],
       memberToolsNoSession: ['没有打开的会话，无法读取工具列表。请先打开一个会话再刷新。', 'No open session. Open a session before refreshing the tool list.'],
       memberToolsLoading: ['正在读取工具列表…', 'Loading tools…'],
@@ -1983,8 +1984,17 @@ window.__ModuleLoader__.load({
       }
       const isStored = tool => storedSet.has(tool.id) || (typeof tool.grantId === 'string' && storedSet.has(tool.grantId))
       const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
-      function toggle(tool, checked) {
-        if (isForcedDeniedMemberTool(tool.id) || locked || tool.required.includes(group)) return false
+      const groupSelected = tool => !isForcedDeniedMemberTool(tool.id) && (tool.required.includes(group)
+        || (custom ? isStored(tool) : inheritedRoles(tool).length === roles.length))
+      function groupSelection(items) {
+        const selectable = items.filter(tool => !isForcedDeniedMemberTool(tool.id))
+        const toggleable = selectable.filter(tool => !tool.required.includes(group))
+        const count = selectable.filter(groupSelected).length
+        const checked = toggleable.length > 0 && count === selectable.length
+        return { toggleable, checked, indeterminate: toggleable.length > 0 && count > 0 && !checked }
+      }
+      function applySelection(tools, checked) {
+        if (locked || !tools.length) return false
         const selected = new Set(stored)
         if (!custom) {
           for (const item of list) {
@@ -1992,9 +2002,16 @@ window.__ModuleLoader__.load({
             if (inheritedRoles(item).length === roles.length) selected.add(item.id)
           }
         }
-        if (checked) selected.add(tool.id); else selected.delete(tool.id)
-        if (typeof tool.grantId === 'string') selected.delete(tool.grantId)
+        for (const tool of tools) {
+          if (checked) selected.add(tool.id); else selected.delete(tool.id)
+          if (typeof tool.grantId === 'string') selected.delete(tool.grantId)
+        }
         update([...selected])
+        return true
+      }
+      function toggle(tool, checked) {
+        if (isForcedDeniedMemberTool(tool.id) || locked || tool.required.includes(group)) return false
+        applySelection([tool], checked)
         return true
       }
       const status = memberTools.status
@@ -2063,8 +2080,27 @@ window.__ModuleLoader__.load({
           groups.map(group => {
             const rows = []
             for (let index = 0; index < group.items.length; index += 2) rows.push(group.items.slice(index, index + 2))
+            const selection = group.key === 'builtin' ? null : groupSelection(group.items)
+            const groupDisabled = selection && (locked || !selection.toggleable.length)
             return h('tbody', { key: group.key }, rows.map((row, index) => h('tr', { key: `${group.key}:${index}` },
-              index === 0 && h('th', { scope: 'rowgroup', rowSpan: rows.length }, group.label),
+              index === 0 && h('th', { scope: 'rowgroup', rowSpan: rows.length },
+                selection
+                  ? h('label', { className: `member-tool${groupDisabled ? ' is-disabled' : ''}` },
+                    h('input', {
+                      type: 'checkbox', 'aria-label': fill(t('memberSelectGroup'), group.label),
+                      checked: selection.checked,
+                      ...(selection.indeterminate ? { 'aria-checked': 'mixed' } : {}),
+                      disabled: groupDisabled,
+                      ref: node => { if (node) node.indeterminate = selection.indeterminate },
+                      onChange: groupDisabled ? undefined : event => {
+                        if (!applySelection(selection.toggleable, event.target.checked)) {
+                          event.target.checked = selection.checked
+                          event.target.indeterminate = selection.indeterminate
+                        }
+                      },
+                    }),
+                    h('span', null, group.label))
+                  : group.label),
               row.map((tool, column) => h('td', { key: `${group.key}:${index * 2 + column}:${tool.id}` }, toolCell(tool))))))
           })))
     }
