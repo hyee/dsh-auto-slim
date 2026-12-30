@@ -30,6 +30,7 @@ import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
+import { isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
@@ -10238,15 +10239,22 @@ test('custom member selections allow selected names without MCP policy or anchor
 test('custom fixer member permissions start Native and PTC children by tool name without probing plugins or definitions', async () => {
   const selected = ['archive_history', 'cua', 'send_agent_message', 'exa_search', 'mcp__github__load_tools', 'not_installed_tool']
   const denied = ['send_message', 'list_agents', 'create_goal', 'subagent', 'ask_user_question']
+  const unselectedPlugins = ['agent_teams_status', 'agent_teams_create', 'mnemon_recall', 'mnemon_remember']
+  const unselected = ['unselected_tool', ...unselectedPlugins]
   const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh',
     'archive_history', 'cua', 'send_agent_message', 'exa_search', 'mcp__github__load_tools',
     'unselected_tool', ...denied]
   const config = makeConfig()
   config.schemes[0].memberPermissions = { fixer: [...selected, ...denied] }
+  const selection = memberToolSelection('fixer', config.schemes[0])
+  const expectedVisible = [...new Set([...hostTools, ...unselected])]
+    .filter(name => selection.has(name) && !isChildDeniedToolName(name))
+    .concat(REPORT_TO_PARENT_TOOL_NAME)
+    .sort()
   for (const ptc of [false, true]) {
     const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
     h.setSessionConfig('parent', config)
-    const child = h.addAgent({ parentId: 'parent', ptc, hostTools })
+    const child = h.addAgent({ parentId: 'parent', ptc, hostTools, ownTools: [...unselected, 'ask_user_question'] })
     const { agent, state } = child
     let admit
     agent.ctx.on = (event, callback) => {
@@ -10255,18 +10263,19 @@ test('custom fixer member permissions start Native and PTC children by tool name
       return () => { admit = undefined }
     }
     assert.doesNotThrow(() => h.emit('agent/created', { agent }), `fixer ${ptc ? 'PTC' : 'Native'}`)
-    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
-    for (const name of selected.filter(name => name !== 'not_installed_tool')) {
+    const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
+    const installedSelected = selected.filter(name => name !== 'not_installed_tool')
+    for (const name of installedSelected) {
       assert.ok(visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
     }
-    assert.ok(!visible.includes('not_installed_tool'))
-    assert.ok(!visible.includes('unselected_tool'))
-    for (const name of denied) assert.ok(!visible.includes(name), `${name} visible`)
+    for (const name of ['not_installed_tool', ...unselected, ...denied]) {
+      assert.ok(!visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
+    }
+    assert.deepEqual(visible.sort(), expectedVisible, `strict surface on ${ptc ? 'PTC' : 'Native'}`)
     const guard = h.activeGuards(child)[0]
     const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
-    for (const name of selected.filter(name => name !== 'not_installed_tool')) assert.equal(check(name), undefined, name)
-    assert.equal(typeof check('unselected_tool'), 'string')
-    assert.equal(typeof check('never_selected'), 'string')
+    for (const name of installedSelected) assert.equal(check(name), undefined, name)
+    for (const name of [...unselected, 'never_selected']) assert.equal(typeof check(name), 'string', name)
     for (const name of denied) assert.equal(typeof check(name), 'string', name)
     const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
     assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
@@ -10281,8 +10290,10 @@ test('custom fixer member permissions start Native and PTC children by tool name
     const child = h.addAgent({ parentId: 'parent', ptc, hostTools })
     const { agent, state } = child
     assert.doesNotThrow(() => h.emit('agent/created', { agent }), `designer ${ptc ? 'PTC' : 'Native'}`)
+    assert.equal(state.rootCalls.length, 0, `default designer ${ptc ? 'PTC' : 'Native'} must not install an isolating root`)
     const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
     assert.ok(visible.includes('unselected_tool'))
+    for (const name of denied) assert.ok(!visible.includes(name), `${name} visible on default designer ${ptc ? 'PTC' : 'Native'}`)
     const guard = h.activeGuards(child)[0]
     assert.equal(guard({ agent, name: 'unselected_tool', definition: state.globalRegistrations.get('unselected_tool') }), undefined)
     assert.equal(guard({ agent, name: 'archive_history', definition: state.globalRegistrations.get('archive_history') }), undefined)
@@ -10323,7 +10334,7 @@ test('PTC writer member verification unwraps bindings when getAll also returns o
   h.dispose()
 })
 
-test('custom fixer member permissions tolerate unselected visible tools and unreadable surfaces', async () => {
+test('custom fixer member permissions filter own-layer tools and tolerate unreadable surfaces or root installation failures', async () => {
   const selected = ['archive_history', 'cua', 'send_agent_message', 'exa_search']
   const unselected = ['unselected_tool', 'mnemon_recall', 'agent_teams_status']
   const denied = ['send_message', 'list_agents', 'create_goal', 'subagent', 'ask_user_question']
@@ -10331,6 +10342,11 @@ test('custom fixer member permissions tolerate unselected visible tools and unre
     ...selected, ...unselected, ...denied]
   const config = makeConfig()
   config.schemes[0].memberPermissions = { fixer: [...selected, ...denied] }
+  const selection = memberToolSelection('fixer', config.schemes[0])
+  const expectedVisible = [...new Set([...hostTools, ...unselected])]
+    .filter(name => selection.has(name) && !isChildDeniedToolName(name))
+    .concat(REPORT_TO_PARENT_TOOL_NAME)
+    .sort()
 
   for (const ptc of [false, true]) {
     const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
@@ -10356,9 +10372,12 @@ test('custom fixer member permissions tolerate unselected visible tools and unre
     }
     assert.doesNotThrow(() => h.emit('agent/created', { agent }), `fixer ${ptc ? 'PTC' : 'Native'}`)
     assert.equal(bindCalls, 0)
-    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
-    for (const name of unselected) assert.ok(visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
-    if (ptc) assert.ok(visible.includes('extra_binding'))
+    const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
+    for (const name of [...unselected, 'extra_binding', 'never_selected', ...denied]) {
+      assert.ok(!visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
+    }
+    for (const name of selected) assert.ok(visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
+    assert.deepEqual(visible.sort(), expectedVisible, `strict surface on ${ptc ? 'PTC' : 'Native'}`)
     const guard = h.activeGuards(child)[0]
     const call = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
     assert.equal(guard({ agent, name: 'run_code' }), undefined)
@@ -10402,6 +10421,31 @@ test('custom fixer member permissions tolerate unselected visible tools and unre
     assert.equal(guard({ agent, name: 'run_code' }), undefined)
     for (const name of selected) assert.equal(guard({ agent, name }), undefined, name)
     for (const name of [...unselected, 'never_selected', ...denied]) assert.equal(typeof guard({ agent, name }), 'string', name)
+    const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+    assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
+    assert.equal(typeof guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: { name: REPORT_TO_PARENT_TOOL_NAME } }), 'string')
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    h.dispose()
+  }
+
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+    h.setSessionConfig('parent', config)
+    const child = h.addAgent({ parentId: 'parent', ptc, hostTools, ownTools: [...unselected] })
+    const { agent, state } = child
+    agent.ctx.tools.setRoot = () => { throw new Error('root installation unavailable') }
+    let admit
+    agent.ctx.on = (event, callback) => {
+      assert.equal(event, 'agent/pre-step')
+      admit = callback
+      return () => { admit = undefined }
+    }
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `root failure on ${ptc ? 'PTC' : 'Native'}`)
+    assert.equal(state.liveRoot, undefined)
+    const guard = h.activeGuards(child)[0]
+    const call = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
+    for (const name of selected) assert.equal(call(name), undefined, name)
+    for (const name of [...unselected, 'never_selected', ...denied]) assert.equal(typeof call(name), 'string', name)
     const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
     assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
     assert.equal(typeof guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: { name: REPORT_TO_PARENT_TOOL_NAME } }), 'string')
