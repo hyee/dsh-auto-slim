@@ -10131,8 +10131,13 @@ test('member permissions restrict Native and PTC declarations, guards and later 
       assert.equal(call(REPORT_TO_PARENT_TOOL_NAME, report), undefined)
       assert.equal(typeof call(REPORT_TO_PARENT_TOOL_NAME, { name: REPORT_TO_PARENT_TOOL_NAME }), 'string')
       assert.equal(typeof call(SLIM_AUTO_READ_TOOL_NAME, { name: SLIM_AUTO_READ_TOOL_NAME }), 'string')
-      assert.equal(call('run_code', state.ptcRoot?.get('run_code')) === undefined, transport)
-      assert.equal(typeof call('run_code', { name: 'run_code' }), 'string')
+      if (writer) {
+        assert.equal(call('run_code', state.ptcRoot?.get('run_code')), undefined)
+        assert.equal(call('run_code', { name: 'run_code' }), undefined)
+      } else {
+        assert.equal(typeof call('run_code', state.ptcRoot?.get('run_code')), 'string')
+        assert.equal(typeof call('run_code', { name: 'run_code' }), 'string')
+      }
       assert.equal(typeof guard({ agent, name: 'run_code', parent: { name: 'run_code' } }), 'string')
       assert.deepEqual(visible().sort(), expected.sort(), role)
       h.setSessionConfig('parent', undefined)
@@ -10146,11 +10151,11 @@ test('member permissions restrict Native and PTC declarations, guards and later 
         assert.equal(call('run_code', { name: 'run_code', origin: program }), undefined)
         const original = state.ptcRoot.getAll
         state.ptcRoot.getAll = () => [{ name: 'run_code' }]
-        assert.equal((await step()).kind, 'reject')
+        assert.equal((await step()).kind, 'enter')
         state.ptcRoot.getAll = original
       }
       state.ownTools.push('late_local')
-      assert.equal((await step()).kind, state.liveRoot ? 'enter' : 'reject')
+      assert.equal((await step()).kind, 'enter')
       assert.equal(typeof call('late_local'), 'string')
       h.dispose()
     }
@@ -10316,6 +10321,174 @@ test('PTC writer member verification unwraps bindings when getAll also returns o
   assert.equal(typeof guard({ agent, name: 'unselected_tool', definition: state.globalRegistrations.get('unselected_tool') }), 'string')
   assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
   h.dispose()
+})
+
+test('custom fixer member permissions tolerate unselected visible tools and unreadable surfaces', async () => {
+  const selected = ['archive_history', 'cua', 'send_agent_message', 'exa_search']
+  const unselected = ['unselected_tool', 'mnemon_recall', 'agent_teams_status']
+  const denied = ['send_message', 'list_agents', 'create_goal', 'subagent', 'ask_user_question']
+  const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh',
+    ...selected, ...unselected, ...denied]
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { fixer: [...selected, ...denied] }
+
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+    let bindCalls = 0
+    h.registry.bindPermissionCheck = () => {
+      bindCalls += 1
+      return false
+    }
+    h.setSessionConfig('parent', config)
+    const child = h.addAgent({ id: 'custom-fixer', parentId: 'parent', ptc, hostTools, ownTools: [...unselected] })
+    const { agent, state } = child
+    if (ptc) {
+      const originalBindings = state.ptcRoot.bindings
+      state.ptcRoot.bindings = (scope, toolStep) => [
+        ...originalBindings.call(state.ptcRoot, scope, toolStep), { name: 'extra_binding' },
+      ]
+    }
+    let admit
+    agent.ctx.on = (event, callback) => {
+      assert.equal(event, 'agent/pre-step')
+      admit = callback
+      return () => { admit = undefined }
+    }
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `fixer ${ptc ? 'PTC' : 'Native'}`)
+    assert.equal(bindCalls, 0)
+    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+    for (const name of unselected) assert.ok(visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
+    if (ptc) assert.ok(visible.includes('extra_binding'))
+    const guard = h.activeGuards(child)[0]
+    const call = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
+    assert.equal(guard({ agent, name: 'run_code' }), undefined)
+    assert.equal(typeof guard({ agent, name: 'run_code', parent: { name: 'run_code' } }), 'string')
+    assert.equal(typeof guard({ agent, name: 'run_code', host: { name: 'run_code' } }), 'string')
+    for (const name of selected) {
+      assert.equal(call(name), undefined, name)
+      assert.equal(guard({ agent, name, definition: state.globalRegistrations.get(name), parent: { name: 'run_code' } }), undefined, name)
+    }
+    for (const name of [...unselected, 'extra_binding', 'never_selected', ...denied]) assert.equal(typeof call(name), 'string', name)
+    const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+    assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
+    assert.equal(typeof guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: { name: REPORT_TO_PARENT_TOOL_NAME } }), 'string')
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    if (ptc) state.ptcRoot.bindings = () => { throw new Error('PTC bindings unavailable') }
+    else agent.ctx.tools.getAll = () => null
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    h.dispose()
+  }
+
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+    let bindCalls = 0
+    h.registry.bindPermissionCheck = () => {
+      bindCalls += 1
+      return false
+    }
+    h.setSessionConfig('parent', config)
+    const child = h.addAgent({ id: 'custom-fixer-unreadable', parentId: 'parent', ptc, hostTools, ...(ptc ? { bindings: 'throw' } : {}) })
+    const { agent } = child
+    if (!ptc) agent.ctx.tools.getAll = () => null
+    let admit
+    agent.ctx.on = (event, callback) => {
+      assert.equal(event, 'agent/pre-step')
+      admit = callback
+      return () => { admit = undefined }
+    }
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `unreadable ${ptc ? 'PTC' : 'Native'}`)
+    assert.equal(bindCalls, 0)
+    const guard = h.activeGuards(child)[0]
+    assert.equal(guard({ agent, name: 'run_code' }), undefined)
+    for (const name of selected) assert.equal(guard({ agent, name }), undefined, name)
+    for (const name of [...unselected, 'never_selected', ...denied]) assert.equal(typeof guard({ agent, name }), 'string', name)
+    const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+    assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
+    assert.equal(typeof guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: { name: REPORT_TO_PARENT_TOOL_NAME } }), 'string')
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    h.dispose()
+  }
+})
+
+test('custom non-writer members tolerate unreadable surfaces and extra visible tools', async () => {
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { readOnly: ['lookup_extra'], librarian: ['lookup_extra'] }
+  for (const role of ['oracle', 'council', 'librarian']) {
+    for (const ptc of [false, true]) {
+      const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', role) })
+      let bindCalls = 0
+      h.registry.bindPermissionCheck = () => {
+        bindCalls += 1
+        return false
+      }
+      h.setSessionConfig('parent', config)
+      const child = h.addAgent({
+        parentId: 'parent', role, ptc,
+        hostTools: ['read', 'lookup_extra', 'unselected_tool'], ownTools: ['unselected_tool'],
+        ...(ptc ? { bindings: 'throw' } : { getAll: 'throw' }),
+      })
+      const { agent } = child
+      let admit
+      agent.ctx.on = (event, callback) => {
+        assert.equal(event, 'agent/pre-step')
+        admit = callback
+        return () => { admit = undefined }
+      }
+      assert.doesNotThrow(() => h.emit('agent/created', { agent }), `${role} ${ptc ? 'PTC' : 'Native'}`)
+      assert.equal(bindCalls, 0)
+      const guard = h.activeGuards(child)[0]
+      assert.equal(guard({ agent, name: 'read' }), undefined, role)
+      assert.equal(guard({ agent, name: 'lookup_extra' }), undefined, role)
+      assert.equal(typeof guard({ agent, name: 'unselected_tool' }), 'string', role)
+      assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter', role)
+      h.dispose()
+    }
+  }
+})
+
+test('default designer policy without memberPermissions keeps strict surface and permission checks', async () => {
+  const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh',
+    'unselected_tool', 'subagent', 'ask_user_question']
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'designer') })
+    let check
+    h.registry.bindPermissionCheck = (id, verify) => {
+      assert.equal(id, 'default-designer')
+      check = verify
+      return verify
+    }
+    h.setSessionConfig('parent', makeConfig())
+    const child = h.addAgent({ id: 'default-designer', parentId: 'parent', ptc, hostTools })
+    const { agent, state } = child
+    let admit
+    agent.ctx.on = (event, callback) => {
+      assert.equal(event, 'agent/pre-step')
+      admit = callback
+      return () => { admit = undefined }
+    }
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `designer ${ptc ? 'PTC' : 'Native'}`)
+    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+    assert.ok(visible.includes('unselected_tool'))
+    assert.ok(!visible.includes('subagent'))
+    assert.ok(!visible.includes('ask_user_question'))
+    const guard = h.activeGuards(child)[0]
+    const call = name => guard({ agent, name, definition: state.globalRegistrations.get(name) })
+    assert.equal(call('read'), undefined)
+    assert.equal(call('unselected_tool'), undefined)
+    assert.equal(typeof call('subagent'), 'string')
+    assert.equal(typeof call('ask_user_question'), 'string')
+    assert.equal(check(), true)
+    const original = state.globalRegistrations.get('read')
+    state.globalRegistrations.set('read', { name: 'read' })
+    assert.equal(check(), false)
+    state.globalRegistrations.set('read', original)
+    assert.equal(check(), true)
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    agent.ctx.tools.getAll = () => null
+    assert.equal(check(), false)
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'reject')
+    h.dispose()
+  }
 })
 
 test('child attachment refuses missing, invalid or changed effective member permissions instead of inheriting all tools', async () => {
