@@ -10288,6 +10288,36 @@ test('custom fixer member permissions start Native and PTC children by tool name
   }
 })
 
+test('PTC writer member verification unwraps bindings when getAll also returns own-layer tools', () => {
+  const selected = ['archive_history', 'cua', 'not_installed_tool']
+  const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'archive_history', 'cua', 'unselected_tool']
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { fixer: { allow: [...selected], deny: [] } }
+  const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+  h.setSessionConfig('parent', config)
+  const child = h.addAgent({ parentId: 'parent', ptc: true, hostTools })
+  const { agent, state } = child
+  const originalGetAll = agent.ctx.tools.getAll
+  agent.ctx.tools.getAll = scope => {
+    const base = originalGetAll(scope)
+    if (scope !== agent || !Array.isArray(base)) return base
+    const registered = state.toolRegistrations
+      .filter(entry => entry.active && typeof entry.tool?.name === 'string')
+      .map(entry => entry.tool)
+      .filter(tool => !base.some(entry => entry.name === tool.name))
+    return [...base, ...registered]
+  }
+  assert.doesNotThrow(() => h.emit('agent/created', { agent }))
+  const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+  assert.ok(agent.ctx.tools.getAll(agent).some(entry => entry.name === REPORT_TO_PARENT_TOOL_NAME))
+  const guard = h.activeGuards(child)[0]
+  assert.equal(guard({ agent, name: 'run_code', definition: state.ptcRoot.get('run_code', agent) }), undefined)
+  assert.equal(guard({ agent, name: 'archive_history', definition: state.globalRegistrations.get('archive_history'), parent: { name: 'run_code' } }), undefined)
+  assert.equal(typeof guard({ agent, name: 'unselected_tool', definition: state.globalRegistrations.get('unselected_tool') }), 'string')
+  assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
+  h.dispose()
+})
+
 test('child attachment refuses missing, invalid or changed effective member permissions instead of inheriting all tools', async () => {
   const { memberPermissionKey } = await import('../lib/tool-policy.js')
   const config = makeConfig()
