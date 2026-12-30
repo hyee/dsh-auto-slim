@@ -53,11 +53,12 @@ test('only exact delegated roles select a policy', () => {
 test('all read-only members, including every seat, share only their configured ceiling', () => {
   const roles = ['explorer', 'observer', 'oracle', 'council', ...COUNCIL_SEAT_IDS.map(id => `councillor-${id}`)]
   const selected = ['plugin:acme.docs#lookup', 'mcp__docs__lookup']
+  const feedback = ['slim_auto_feedback']
   for (const role of roles) {
     assert.equal(memberToolSelection(role, {}), undefined)
-    assert.deepEqual(memberToolSelection(role, { memberPermissions: { readOnly: [] } }), new Set(READ_TOOLS))
+    assert.deepEqual(memberToolSelection(role, { memberPermissions: { readOnly: [] } }), new Set([...READ_TOOLS, ...feedback]))
     assert.deepEqual(memberToolSelection(role, { memberPermissions: { readOnly: selected } }),
-      new Set([...READ_TOOLS, ...selected]), role)
+      new Set([...READ_TOOLS, ...selected, ...feedback]), role)
   }
   for (const role of ['readOnly', 'other', 'constructor', 'councillor-zeta', ['fixer']]) {
     assert.deepEqual(memberToolSelection(role, { memberPermissions: { readOnly: selected } }), new Set())
@@ -67,17 +68,18 @@ test('all read-only members, including every seat, share only their configured c
 test('per-group selections replace defaults without removing mandatory tools or changing inherited groups', () => {
   const research = [...READ_TOOLS, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch']
   const write = [...READ_TOOLS, 'bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const feedback = ['slim_auto_feedback']
   const memberPermissions = { librarian: [], fixer: [] }
   const scheme = { memberPermissions }
   assert.equal(memberToolSelection('designer', scheme), undefined)
   assert.equal(memberToolSelection('oracle', scheme), undefined)
-  assert.deepEqual(memberToolSelection('librarian', scheme), new Set(research))
-  assert.deepEqual(memberToolSelection('fixer', scheme), new Set(write))
+  assert.deepEqual(memberToolSelection('librarian', scheme), new Set([...research, ...feedback]))
+  assert.deepEqual(memberToolSelection('fixer', scheme), new Set([...write, ...feedback]))
   memberPermissions.librarian = ['platform_search']
   memberPermissions.designer = ['git']
-  assert.deepEqual(memberToolSelection('librarian', scheme), new Set(LIBRARIAN_READ_TOOLS))
-  assert.deepEqual(memberToolSelection('designer', scheme), new Set([...write, 'git']))
-  assert.deepEqual(memberToolSelection('fixer', scheme), new Set(write))
+  assert.deepEqual(memberToolSelection('librarian', scheme), new Set([...LIBRARIAN_READ_TOOLS, ...feedback]))
+  assert.deepEqual(memberToolSelection('designer', scheme), new Set([...write, 'git', ...feedback]))
+  assert.deepEqual(memberToolSelection('fixer', scheme), new Set([...write, ...feedback]))
   for (const invalid of [null, undefined, { fixer: false }, { other: [] }, { fixer: ['run_code'] }]) {
     assert.throws(() => memberToolSelection('fixer', { memberPermissions: invalid }), TypeError)
   }
@@ -145,5 +147,51 @@ test('only custom write selections track authorized bare MCP services', () => {
     assert.equal(key(), selected)
     delete config.externalToolPolicies.docs
     assert.notEqual(key(), selected)
+  }
+})
+
+test('forced-denied tools never enter a member selection while slim_auto_read stays mandatory', () => {
+  const denied = [
+    'subagent_oar', 'list_subagent_models', 'list_agents', 'wait_agent', 'interrupt_agent',
+    'send_message', 'session_send_message', 'orchestrator', 'slim_council',
+    'ask_user_question', 'present', 'todo_write', 'create_goal', 'get_goal', 'update_goal',
+  ]
+  const scheme = { memberPermissions: {
+    readOnly: ['lookup', ...denied, 'plugin:vendor#send_message'],
+    fixer: ['git', ...denied, 'plugin:vendor#todo_write'],
+    librarian: ['platform_search', ...denied, 'plugin:vendor#orchestrator'],
+  } }
+  const readOnly = memberToolSelection('explorer', scheme)
+  assert.deepEqual(readOnly, new Set([...READ_TOOLS, 'lookup', 'slim_auto_feedback']))
+  assert.equal(readOnly.has('slim_auto_read'), true)
+  assert.equal(readOnly.has('slim_auto_feedback'), true)
+  const writer = memberToolSelection('fixer', scheme)
+  assert.deepEqual(writer, new Set([...READ_TOOLS, 'bash', 'pwsh', 'write', 'edit', 'apply_patch', 'git', 'slim_auto_feedback']))
+  assert.equal(writer.has('slim_auto_read'), true)
+  assert.equal(writer.has('slim_auto_feedback'), true)
+  const librarian = memberToolSelection('librarian', scheme)
+  assert.deepEqual(librarian, new Set([...LIBRARIAN_READ_TOOLS, 'slim_auto_feedback']))
+  assert.equal(librarian.has('slim_auto_read'), true)
+  assert.equal(librarian.has('slim_auto_feedback'), true)
+  for (const selection of [readOnly, writer, librarian]) {
+    for (const id of denied) assert.equal(selection.has(id), false, id)
+    assert.equal(selection.has('plugin:vendor#send_message'), false)
+  }
+})
+
+test('slim_auto_feedback is mandatory for every member role with custom permissions', () => {
+  const roles = [
+    'explorer', 'oracle', 'observer', 'council', ...COUNCIL_SEAT_IDS.map(id => `councillor-${id}`),
+    'librarian', 'designer', 'fixer',
+  ]
+  const groupOf = role => ['librarian', 'designer', 'fixer'].includes(role) ? role : 'readOnly'
+  for (const role of roles) {
+    assert.equal(memberToolSelection(role, {}), undefined, role)
+    assert.equal(memberToolSelection(role, { memberPermissions: {} }), undefined, role)
+    for (const selection of [[], ['plugin:acme.docs#lookup']]) {
+      const result = memberToolSelection(role, { memberPermissions: { [groupOf(role)]: selection } })
+      assert.equal(result.has('slim_auto_feedback'), true, `${role} ${JSON.stringify(selection)}`)
+      assert.equal(result.has('slim_auto_read'), true, `${role} ${JSON.stringify(selection)}`)
+    }
   }
 })

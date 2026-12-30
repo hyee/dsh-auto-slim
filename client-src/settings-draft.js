@@ -1,10 +1,11 @@
-import { validateMemberPermissions } from '../lib/member-permissions.js'
+import { validateMemberPermissions, isForcedDeniedMemberTool } from '../lib/member-permissions.js'
 
 export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
   const list = value => Array.isArray(value) ? value : []
   const copyJson = value => JSON.parse(JSON.stringify(value))
   const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
   const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
+  const allowedPermissionIds = ids => ids.filter(id => !isForcedDeniedMemberTool(id))
 
   const work = {
     specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic', slimAutoRead: true,
@@ -27,7 +28,7 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
     const permissions = { ...permissionsOf(scheme) }
     if (ids === undefined) delete permissions[group]
-    else permissions[group] = [...new Set(ids)]
+    else permissions[group] = allowedPermissionIds([...new Set(ids)])
     const next = { ...scheme }
     if (Object.keys(permissions).length) next.memberPermissions = permissions
     else delete next.memberPermissions
@@ -191,7 +192,19 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
         if (specialists === scheme.specialists) specialists = { ...specialists }
         specialists[role] = next
       }
-      return specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+      let next = specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+      const permissions = Object.hasOwn(scheme, 'memberPermissions') ? permissionsOf(scheme) : undefined
+      if (permissions) {
+        let cleaned = permissions
+        for (const [group, ids] of Object.entries(permissions)) {
+          const allowed = allowedPermissionIds(ids)
+          if (allowed.length === ids.length) continue
+          if (cleaned === permissions) cleaned = { ...permissions }
+          cleaned[group] = allowed
+        }
+        if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
+      }
+      return next
     })
   }
 
@@ -202,15 +215,22 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     draft.schemes.forEach(permissionsOf)
     const schemes = storedSchemes(stored, host)
     const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
+    const hasForcedDenied = values => Array.isArray(values) && values.some(scheme =>
+      record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions)
+        .some(ids => Array.isArray(ids) && ids.some(id => isForcedDeniedMemberTool(id))))
+    const cleanup = !dirty.has('schemes') && (hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes))
     const changes = []
     for (const field of Object.keys(base)) {
-      if (!dirty.has(field) && !(field === 'schemes' && migrate)) continue
+      if (!dirty.has(field) && !(field === 'schemes' && (migrate || cleanup))) continue
       let value = draft[field]
       if (field === 'externalToolPolicies') {
         const retained = Object.entries(stored.externalToolPolicies ?? {}).filter(([, policy]) => policy !== 'read-only')
         value = Object.fromEntries([...retained, ...cleanIds(value).map(id => [id, 'read-only'])])
       }
-      if (field === 'schemes') value = schemesForSave(base, value, { schemes })
+      if (field === 'schemes') {
+        value = schemesForSave(base, value, { schemes })
+        if (cleanup && !migrate && sameValue(value, base.schemes)) continue
+      }
       assertJson(value)
       changes.push({ op: 'set', path: [field], value })
     }

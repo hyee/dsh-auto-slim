@@ -856,18 +856,65 @@ test('member permissions recompute MCP trust from the draft and edit partial gra
   assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [partial] })
 })
 
-test('member permissions render a compact four-column table grouped by source', async t => {
+test('member permissions force denied tools unchecked and disabled and strip them from stored state and saves', async t => {
+  const denied = { id: 'send_message', kind: 'builtin', required: memberGroups, defaults: memberGroups, selectable: memberGroups }
+  const auto = { id: 'slim_auto_delegate', kind: 'unverified', required: [], defaults: ['designer', 'fixer'], selectable: [] }
+  const question = { id: 'ask_user_question', kind: 'builtin', required: [], defaults: ['fixer'], selectable: ['fixer'] }
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: {
+    readOnly: ['lookup', 'send_message', 'orchestrator', 'plugin:vendor#send_message', 'legacy_tool'],
+    fixer: ['lookup', 'send_message', 'ask_user_question'],
+  } }] })
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, lookup, denied, auto, question])
+  assert.ok(host.find('input', 'lookup').checked)
+  const send = host.find('input', 'send_message')
+  assert.equal(send.checked, false)
+  assert.equal(send.disabled, true)
+  assert.equal(send['aria-checked'], undefined)
+  assert.equal(send.onChange, undefined)
+  const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(panel), /1 selected tool\(s\) are hidden; selections are kept\./)
+  host.change('Member', 'designer')
+  const inherited = host.find('input', 'slim_auto_delegate')
+  assert.equal(inherited.checked, false)
+  assert.equal(inherited.disabled, true)
+  assert.equal(inherited['aria-checked'], undefined)
+  host.change('Member', 'fixer')
+  assert.equal(host.find('input', 'slim_auto_delegate').checked, false)
+  assert.equal(host.find('input', 'slim_auto_delegate').disabled, true)
+  assert.equal(host.find('input', 'send_message').checked, false)
+  assert.equal(host.find('input', 'send_message').disabled, true)
+  assert.equal(host.find('input', 'send_message').onChange, undefined)
+  assert.equal(host.find('input', 'ask_user_question').checked, false)
+  assert.equal(host.find('input', 'ask_user_question').disabled, true)
+  assert.ok(host.find('input', 'lookup').checked)
+  host.tab('general')
+  host.click('Enable delegation')
+  host.render()
+  await host.click('Save changes')
+  assert.equal(host.writes.length, 1)
+  assert.deepEqual(host.writes[0].ops.map(op => op.path), [['enabled'], ['schemes']])
+  const savedSchemes = host.writes[0].ops.find(op => op.path[0] === 'schemes').value
+  assert.deepEqual(savedSchemes.find(scheme => scheme.id === 'default').memberPermissions, {
+    readOnly: ['lookup', 'legacy_tool'],
+    fixer: ['lookup'],
+  })
+})
+test('member permissions render a compact table grouped by builtin tool and plugin', async t => {
   const tableTools = [
-    { id: 'zeta', kind: 'unverified', required: [], defaults: [], selectable: [] },
+    { id: 'lookup', kind: 'unverified', required: [], defaults: [], selectable: [] },
     { id: 'mcp__b__tool', kind: 'mcp', service: 'b', required: [], defaults: [], selectable: [] },
+    { id: 'exa_search', kind: 'builtin', required: [], defaults: [], selectable: [] },
     { id: 'read', kind: 'builtin', required: memberGroups, defaults: memberGroups, selectable: memberGroups },
-    { id: 'mcp__a__x', kind: 'mcp', service: 'a', required: [], defaults: [], selectable: [] },
+    { id: 'mcp__docs__lookup', kind: 'mcp', service: 'docs', required: [], defaults: [], selectable: [] },
+    { id: 'mnemon_recall', kind: 'unverified', required: [], defaults: [], selectable: [] },
     { id: 'web_search', kind: 'builtin', required: ['librarian'], defaults: researchGroups, selectable: researchGroups },
-    { id: 'alpha', kind: 'unverified', required: [], defaults: [], selectable: [] },
-    { id: 'mcp__a__y', kind: 'mcp', service: 'a', required: [], defaults: [], selectable: [] },
+    { id: 'agent_teams_create', kind: 'unverified', required: [], defaults: [], selectable: [] },
+    { id: 'exa_fetch', kind: 'builtin', required: [], defaults: [], selectable: [] },
     { id: 'platform_search', kind: 'builtin', required: [], defaults: researchGroups, selectable: researchGroups },
-    { id: 'extra1', kind: 'builtin', required: [], defaults: [], selectable: [] },
-    { id: 'extra2', kind: 'builtin', required: [], defaults: [], selectable: [] },
+    { id: 'glob', kind: 'builtin', required: [], defaults: [], selectable: [] },
+    { id: 'mcp__docs__search', kind: 'mcp', service: 'docs', required: [], defaults: [], selectable: [] },
+    { id: 'grep', kind: 'builtin', required: [], defaults: [], selectable: [] },
   ]
   const host = fixture(t)
   host.tab('memberPermissions')
@@ -876,29 +923,34 @@ test('member permissions render a compact four-column table grouped by source', 
   const table = findNode(panel, n => n.tag === 'table')
   assert.ok(hasClass(table, 'member-tool-table'))
   const groups = findAllNodes(table, n => n.tag === 'tbody')
-  assert.equal(groups.length, 4)
+  const builtin = ['Built-in tools', ['read', 'web_search', 'platform_search', 'glob', 'grep']]
   const expected = [
-    ['Built-in tools', ['read', 'web_search', 'platform_search', 'extra1', 'extra2']],
-    ['MCP service · a', ['mcp__a__x', 'mcp__a__y']],
+    builtin,
+    ['Neartoken', ['exa_search', 'exa_fetch']],
+    ['Mnemon', ['mnemon_recall']],
+    ['AgentTeams', ['agent_teams_create']],
+    ['MCP service · docs', ['mcp__docs__lookup', 'mcp__docs__search']],
     ['MCP service · b', ['mcp__b__tool']],
-    ['Other tools', ['zeta', 'alpha']],
+    ['lookup', ['lookup']],
   ]
-  assert.deepEqual(groups.map(group => textOf(findNode(group, n => n.tag === 'th'))), expected.map(([label]) => label))
-  for (const [index, [label, ids]] of expected.entries()) {
+  const ordered = [builtin, ...expected.slice(1).sort(([a], [b]) => a.localeCompare(b))]
+  assert.equal(groups.length, ordered.length)
+  assert.deepEqual(groups.map(group => textOf(findNode(group, n => n.tag === 'th'))), ordered.map(([label]) => label))
+  for (const [index, [label, ids]] of ordered.entries()) {
     const rows = findAllNodes(groups[index], n => n.tag === 'tr')
-    assert.equal(rows.length, Math.ceil(ids.length / 3), label)
-    assert.ok(rows.length > 0 && rows.every(row => row.children.length <= 4), label)
+    assert.equal(rows.length, Math.ceil(ids.length / 2), label)
+    assert.ok(rows.length > 0 && rows.every(row => row.children.length <= 3), label)
     assert.equal(rows[0].children[0].tag, 'th')
     assert.equal(rows[0].children[0].scope, 'rowgroup')
-    assert.equal(rows[0].children[0].rowSpan, Math.ceil(ids.length / 3))
+    assert.equal(rows[0].children[0].rowSpan, Math.ceil(ids.length / 2))
     assert.equal(textOf(rows[0].children[0]), label)
     for (const row of rows.slice(1)) assert.equal(findAllNodes(row, n => n.tag === 'th').length, 0)
     const inputs = findAllNodes(groups[index], n => n.tag === 'input')
     assert.deepEqual(inputs.map(input => input['aria-label']), ids)
     for (const row of rows) {
       const cells = row.children.filter(child => child.tag === 'td')
-      assert.ok(cells.length <= 3)
-      assert.ok(findAllNodes(row, n => n.tag === 'input').length <= 3)
+      assert.ok(cells.length <= 2)
+      assert.ok(findAllNodes(row, n => n.tag === 'input').length <= 2)
       for (const cell of cells) {
         assert.equal(cell.children.length, 1)
         const toolLabel = cell.children[0]
@@ -914,11 +966,12 @@ test('member permissions render a compact four-column table grouped by source', 
   assert.equal(findAllNodes(panel, n => hasClass(n, 'member-tag') || hasClass(n, 'member-tool-note')
     || hasClass(n, 'member-tool-main') || hasClass(n, 'member-intro')).length, 0)
   const zhPanel = findNode(host.render('zh'), n => n.id === 'das-panel-memberPermissions')
-  assert.match(readingView(zhPanel), /内置工具/)
-  assert.match(readingView(zhPanel), /MCP 服务 · a/)
-  assert.match(readingView(zhPanel), /其他工具/)
-  assert.doesNotMatch(readingView(zhPanel), /来源未验证|未知源/)
+  const zhLabels = findAllNodes(zhPanel, n => n.tag === 'tbody').map(group => textOf(findNode(group, n => n.tag === 'th')))
+  assert.equal(zhLabels[0], '内置工具')
+  for (const label of ['Neartoken', 'Mnemon', 'AgentTeams', 'MCP 服务 · docs', 'lookup']) assert.ok(zhLabels.includes(label), label)
+  assert.doesNotMatch(readingView(zhPanel), /来源未验证|未知源|其他工具/)
 })
+
 
 test('member tools refresh shows the no-session reason and keeps the previous list', async t => {
   const host = fixture(t)
@@ -5155,10 +5208,10 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(schemeControl.gap, '8px')
   assert.equal(schemeControl.padding, '6px 8px')
   const schemeSelect = cssRule(rules, '.das.menu .scheme-control select')
-  assert.equal(schemeSelect.flex, '0 1 18rem')
-  assert.equal(schemeSelect.width, '18rem')
+  assert.equal(schemeSelect.flex, '0 1 13rem')
+  assert.equal(schemeSelect.width, '13rem')
   assert.equal(schemeSelect['min-width'], '0')
-  assert.equal(schemeSelect['max-width'], '18rem')
+  assert.equal(schemeSelect['max-width'], '13rem')
   assert.equal(schemeSelect['margin-top'], '0')
   assert.equal(schemeSelect['font-size'], '13px')
   assert.equal(schemeSelect['font-weight'], '400')

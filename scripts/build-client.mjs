@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { Script } from 'node:vm'
 import createSettingsDraft from '../client-src/settings-draft.js'
-import { validateMemberPermissions } from '../lib/member-permissions.js'
+import { isForcedDeniedMemberTool, validateMemberPermissions } from '../lib/member-permissions.js'
 
 const output = new URL('../client.js', import.meta.url)
 const begin = '    // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)'
@@ -12,7 +12,7 @@ function main(args) {
   const check = args.length === 1 && args[0] === '--check'
   if (args.length && !check) throw new Error('Usage: node scripts/build-client.mjs [--check]')
   const client = readFileSync(output, 'utf8')
-  const embedded = [validateMemberPermissions, createSettingsDraft]
+  const embedded = [validateMemberPermissions, isForcedDeniedMemberTool, createSettingsDraft]
     .map(fn => fn.toString().replace(/\r\n/g, '\n')).join('\n\n')
   if (!/^function createSettingsDraft\(/m.test(embedded)) throw new Error('Expected a self-contained createSettingsDraft default export')
 

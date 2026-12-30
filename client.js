@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
       memberReadOnly: ['只读成员', 'Read-only members'], memberLibrarian: ['文件检索', 'File search'],
       helpMember: ['切换到其他成员组，勾选按当前方案草稿回填，不保存。', 'Switch member group. Selections follow the current preset draft without saving.'],
       memberHidden: ['已隐藏 {0} 项已选工具，选择已保留。', '{0} selected tool(s) are hidden; selections are kept.'],
-      memberSourceBuiltin: ['内置工具', 'Built-in tools'], memberSourceOther: ['其他工具', 'Other tools'],
+      memberSourceBuiltin: ['内置工具', 'Built-in tools'],
       memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
       memberToolsIdle: ['点击“刷新工具列表”读取当前会话的可用工具。', 'Click “Refresh tools” to load tools available in the current session.'],
       memberToolsNoSession: ['没有打开的会话，无法读取工具列表。请先打开一个会话再刷新。', 'No open session. Open a session before refreshing the tool list.'],
@@ -472,7 +472,7 @@ window.__ModuleLoader__.load({
 .das .model-check [data-check-status=passed]{color:var(--dsw-alias-state-success-primary,#258778)}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 .das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}
-.das.menu .scheme-control{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;font-size:12px;color:var(--muted)}.das.menu .scheme-control select{flex:0 1 18rem;width:18rem;min-width:0;max-width:18rem;margin-top:0;font-size:13px;font-weight:400;min-height:32px;padding:5px 8px;text-overflow:ellipsis}
+.das.menu .scheme-control{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;font-size:12px;color:var(--muted)}.das.menu .scheme-control select{flex:0 1 13rem;width:13rem;min-width:0;max-width:13rem;margin-top:0;font-size:13px;font-weight:400;min-height:32px;padding:5px 8px;text-overflow:ellipsis}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
@@ -754,6 +754,8 @@ window.__ModuleLoader__.load({
         if (plugin && !safePart(plugin[1])) return false
         let name = plugin?.[2] ?? id
         if (!safePart(name)) return false
+        // Forced-denied ids are accepted structurally so old configs can be loaded and safely stripped on normalize/save.
+        if (isForcedDeniedMemberTool(id)) return true
         if (/^mcp__/i.test(name)) {
           const parts = name.split('__')
           if (parts.length !== 3 || name.includes('___') || !safePart(parts[1]) || !safePart(parts[2])) return false
@@ -775,11 +777,24 @@ window.__ModuleLoader__.load({
       return value
     }
 
+    function isForcedDeniedMemberTool(id) {
+      if (typeof id !== 'string' || !id) return false
+      const name = id.slice(id.lastIndexOf('#') + 1).toLowerCase()
+      if (name === 'slim_auto_read' || name === 'slim_auto_feedback') return false
+      if (name.startsWith('slim_auto_')) return true
+      return [
+        'subagent_oar', 'list_subagent_models', 'list_agents', 'wait_agent', 'interrupt_agent',
+        'send_message', 'session_send_message', 'orchestrator', 'slim_council',
+        'ask_user_question', 'present', 'todo_write', 'create_goal', 'get_goal', 'update_goal',
+      ].includes(name)
+    }
+
     function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
       const list = value => Array.isArray(value) ? value : []
       const copyJson = value => JSON.parse(JSON.stringify(value))
       const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
       const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
+      const allowedPermissionIds = ids => ids.filter(id => !isForcedDeniedMemberTool(id))
 
       const work = {
         specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic', slimAutoRead: true,
@@ -802,7 +817,7 @@ window.__ModuleLoader__.load({
         validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
         const permissions = { ...permissionsOf(scheme) }
         if (ids === undefined) delete permissions[group]
-        else permissions[group] = [...new Set(ids)]
+        else permissions[group] = allowedPermissionIds([...new Set(ids)])
         const next = { ...scheme }
         if (Object.keys(permissions).length) next.memberPermissions = permissions
         else delete next.memberPermissions
@@ -966,7 +981,19 @@ window.__ModuleLoader__.load({
             if (specialists === scheme.specialists) specialists = { ...specialists }
             specialists[role] = next
           }
-          return specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+          let next = specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+          const permissions = Object.hasOwn(scheme, 'memberPermissions') ? permissionsOf(scheme) : undefined
+          if (permissions) {
+            let cleaned = permissions
+            for (const [group, ids] of Object.entries(permissions)) {
+              const allowed = allowedPermissionIds(ids)
+              if (allowed.length === ids.length) continue
+              if (cleaned === permissions) cleaned = { ...permissions }
+              cleaned[group] = allowed
+            }
+            if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
+          }
+          return next
         })
       }
 
@@ -977,15 +1004,22 @@ window.__ModuleLoader__.load({
         draft.schemes.forEach(permissionsOf)
         const schemes = storedSchemes(stored, host)
         const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
+        const hasForcedDenied = values => Array.isArray(values) && values.some(scheme =>
+          record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions)
+            .some(ids => Array.isArray(ids) && ids.some(id => isForcedDeniedMemberTool(id))))
+        const cleanup = !dirty.has('schemes') && (hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes))
         const changes = []
         for (const field of Object.keys(base)) {
-          if (!dirty.has(field) && !(field === 'schemes' && migrate)) continue
+          if (!dirty.has(field) && !(field === 'schemes' && (migrate || cleanup))) continue
           let value = draft[field]
           if (field === 'externalToolPolicies') {
             const retained = Object.entries(stored.externalToolPolicies ?? {}).filter(([, policy]) => policy !== 'read-only')
             value = Object.fromEntries([...retained, ...cleanIds(value).map(id => [id, 'read-only'])])
           }
-          if (field === 'schemes') value = schemesForSave(base, value, { schemes })
+          if (field === 'schemes') {
+            value = schemesForSave(base, value, { schemes })
+            if (cleanup && !migrate && sameValue(value, base.schemes)) continue
+          }
           assertJson(value)
           changes.push({ op: 'set', path: [field], value })
         }
@@ -1848,6 +1882,23 @@ window.__ModuleLoader__.load({
     }
     const memberGroupLabel = (t, group) => group === 'readOnly' ? t('memberReadOnly')
       : group === 'librarian' ? t('memberLibrarian') : t(group)
+    const MEMBER_BUILTIN_TOOLS = new Set(['read', 'glob', 'grep', 'read_image', 'read_audio', 'read_video',
+      'document_render', 'document_convert', 'document_recalculate', 'skill', 'web_search', 'web_fetch', 'platform_search',
+      'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'cua', 'job_kill', 'job_list', 'job_output',
+      'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'plugin_manager', 'todo_write',
+      'ask_user_question', 'present', 'create_goal', 'get_goal', 'update_goal', 'schedule_create', 'schedule_list',
+      'schedule_view', 'schedule_edit', 'list_agents', 'wait_agent', 'interrupt_agent', 'list_subagent_models', 'send_message'])
+    const MEMBER_PLUGIN_GROUPS = [
+      { match: id => id.startsWith('agent_teams_'), key: 'agent-teams', label: 'AgentTeams' },
+      { match: id => id.startsWith('archive_'), key: 'archive-manager', label: 'Archive Manager' },
+      { match: id => id === 'boost', key: 'boost', label: 'Boost' },
+      { match: id => ['list_peer_agents', 'send_agent_message', 'check_delivery'].includes(id), key: 'agent-message', label: 'Agent Message' },
+      { match: id => id === 'remote_list_hosts', key: 'harness-remote', label: 'Remote' },
+      { match: id => ['dsh_market_pro', 'dsh_mcp_pro', 'dsh_skills_pro'].includes(id), key: 'market-pro', label: 'Market Pro' },
+      { match: id => id === 'live_compact_context', key: 'live-compact', label: 'Live Compact' },
+      { match: id => id.startsWith('mnemon_'), key: 'mnemon', label: 'Mnemon' },
+      { match: id => id.startsWith('exa_'), key: 'neartoken', label: 'Neartoken' },
+    ]
     function MemberPermissions({ t, page, actions, scheme, config, editScheme, locked }) {
       const [group, setGroup] = React.useState('readOnly')
       const memberTools = page.memberTools
@@ -1856,7 +1907,7 @@ window.__ModuleLoader__.load({
       const list = loaded ? tools : []
       const permissions = scheme.memberPermissions
       const custom = !!(permissions && Object.hasOwn(permissions, group))
-      const stored = custom ? permissions[group] : []
+      const stored = custom ? permissions[group].filter(id => !isForcedDeniedMemberTool(id)) : []
       const storedSet = new Set(stored)
       const roles = memberGroupRoles[group]
       const writeGroup = group === 'designer' || group === 'fixer'
@@ -1876,7 +1927,7 @@ window.__ModuleLoader__.load({
       const isStored = tool => storedSet.has(tool.id) || (typeof tool.grantId === 'string' && storedSet.has(tool.grantId))
       const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
       function toggle(tool, checked) {
-        if (locked || tool.required.includes(group)) return false
+        if (isForcedDeniedMemberTool(tool.id) || locked || tool.required.includes(group)) return false
         const selected = new Set(stored)
         if (!custom) {
           for (const item of list) {
@@ -1891,24 +1942,30 @@ window.__ModuleLoader__.load({
       }
       const status = memberTools.status
       const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id || id === tool.grantId)).length : 0
-      const sourceKey = tool => tool.kind === 'mcp' ? `mcp:${tool.service}` : tool.kind
-      const sourceLabel = key => key === 'builtin' ? t('memberSourceBuiltin')
-        : key === 'unverified' ? t('memberSourceOther') : fill(t('memberSourceMcp'), key.slice(4))
-      const sources = new Map()
-      for (const tool of list) {
-        const key = sourceKey(tool)
-        if (!sources.has(key)) sources.set(key, [])
-        sources.get(key).push(tool)
+      const groupOf = tool => {
+        if (tool.kind === 'mcp' && tool.service) return { key: `mcp:${tool.service}`, label: fill(t('memberSourceMcp'), tool.service) }
+        const rule = MEMBER_PLUGIN_GROUPS.find(item => item.match(tool.id))
+        if (rule) return { key: rule.key, label: rule.label }
+        if (MEMBER_BUILTIN_TOOLS.has(tool.id)) return { key: 'builtin', label: t('memberSourceBuiltin') }
+        const prefix = tool.id.split('_')[0] || tool.id
+        return { key: `plugin:${prefix}`, label: prefix }
       }
-      const sourceOrder = key => key === 'builtin' ? 0 : key.startsWith('mcp:') ? 1 : 2
-      const groups = [...sources].sort(([a], [b]) => sourceOrder(a) - sourceOrder(b) || (a < b ? -1 : a > b ? 1 : 0))
+      const groupsMap = new Map()
+      for (const tool of list) {
+        const { key, label } = groupOf(tool)
+        if (!groupsMap.has(key)) groupsMap.set(key, { key, label, items: [] })
+        groupsMap.get(key).items.push(tool)
+      }
+      const groups = [...groupsMap.values()].sort((a, b) =>
+        (a.key === 'builtin' ? 0 : 1) - (b.key === 'builtin' ? 0 : 1) || a.label.localeCompare(b.label))
       const toolCell = tool => {
-        const required = tool.required.includes(group)
+        const forcedDenied = isForcedDeniedMemberTool(tool.id)
+        const required = !forcedDenied && tool.required.includes(group)
         const granted = inheritedRoles(tool).length
         const inheritedChecked = required || granted === roles.length
-        const mixed = !custom && !required && granted > 0 && granted < roles.length
-        const checked = required ? true : custom ? isStored(tool) : inheritedChecked
-        const disabled = locked || required
+        const mixed = !forcedDenied && !custom && !required && granted > 0 && granted < roles.length
+        const checked = forcedDenied ? false : required ? true : custom ? isStored(tool) : inheritedChecked
+        const disabled = forcedDenied || locked || required
         return h('label', {
           key: tool.id,
           className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}`,
@@ -1946,12 +2003,12 @@ window.__ModuleLoader__.load({
         status === 'ready' && !list.length && h('p', { className: 'note' }, t('memberToolsEmpty')),
         hidden > 0 && h('p', { className: 'note member-hidden', role: 'status' }, fill(t('memberHidden'), hidden)),
         groups.length > 0 && h('table', { className: 'member-tool-table' },
-          groups.map(([key, items]) => {
+          groups.map(group => {
             const rows = []
-            for (let index = 0; index < items.length; index += 3) rows.push(items.slice(index, index + 3))
-            return h('tbody', { key }, rows.map((row, index) => h('tr', { key: `${key}:${index}` },
-              index === 0 && h('th', { scope: 'rowgroup', rowSpan: rows.length }, sourceLabel(key)),
-              row.map(tool => h('td', { key: tool.id }, toolCell(tool))))))
+            for (let index = 0; index < group.items.length; index += 2) rows.push(group.items.slice(index, index + 2))
+            return h('tbody', { key: group.key }, rows.map((row, index) => h('tr', { key: `${group.key}:${index}` },
+              index === 0 && h('th', { scope: 'rowgroup', rowSpan: rows.length }, group.label),
+              row.map((tool, column) => h('td', { key: `${group.key}:${index * 2 + column}:${tool.id}` }, toolCell(tool))))))
           })))
     }
     const tabs = ['general', 'specialists', 'council', 'memberPermissions', 'other']

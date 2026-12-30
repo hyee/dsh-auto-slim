@@ -11,7 +11,7 @@ import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
 import { createProgressTracker } from '../lib/progress.js'
-import { ROLE_IDS, rolePrompt } from '../lib/roles.js'
+import { buildChildPermissionTableGuidance, ROLE_IDS, rolePrompt, withChildPermissionTableGuidance } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
 const CWD = '/repo'
@@ -772,7 +772,7 @@ test('first dispatch pre-claims the generated child, forwards the role prompt, a
   assert.equal(spec.childId, result.childId)
   assert.equal(spec.provider, 'spawn')
   assert.equal(spec.parent, env.parent)
-  assert.deepEqual(spec.prompt, [{ type: 'text', text: rolePrompt('explorer', 'Inspect the parser.') }])
+  assert.deepEqual(spec.prompt, [{ type: 'text', text: withChildPermissionTableGuidance(rolePrompt('explorer', 'Inspect the parser.')) }])
   assert.equal(spec.prompt[0].text.includes('parser recon'), false)
   assert.equal(spec.label, 'explorer: parser recon')
   assert.deepEqual(spec.agentOptions, result.selection)
@@ -881,7 +881,7 @@ test('explicit prompt title metadata restores role-plus-task labels without chan
     assert.equal(spec.label, entry.expected, `case ${index}`)
     assert.deepEqual(
       spec.prompt,
-      [{ type: 'text', text: rolePrompt(entry.role, entry.prompt, '', scope) }],
+      [{ type: 'text', text: withChildPermissionTableGuidance(rolePrompt(entry.role, entry.prompt, '', scope)) }],
       `case ${index}: child receives the raw prompt verbatim`,
     )
     assert.equal(spec.prompt[0].text.includes(entry.prompt), true, `case ${index}`)
@@ -1040,7 +1040,7 @@ test('unlabelled, unsafe, and non-leading title lookalikes fall back to role-onl
     }
     assert.deepEqual(
       spec.prompt,
-      [{ type: 'text', text: rolePrompt(entry.role, entry.prompt, '', scope) }],
+      [{ type: 'text', text: withChildPermissionTableGuidance(rolePrompt(entry.role, entry.prompt, '', scope)) }],
       `case ${index}: raw prompt preserved`,
     )
   }
@@ -2442,7 +2442,7 @@ test('first dispatch renders only its role custom guidance and records a pre-reg
   const spec = env.host.starts[0]
   assert.deepEqual(spec.prompt, [{
     type: 'text',
-    text: rolePrompt('explorer', 'Inspect the parser.', 'EXPLORER_CUSTOM_GUIDANCE'),
+    text: withChildPermissionTableGuidance(rolePrompt('explorer', 'Inspect the parser.', 'EXPLORER_CUSTOM_GUIDANCE')),
   }])
   assert.equal(spec.prompt[0].text.includes('EXPLORER_CUSTOM_GUIDANCE'), true)
   assert.equal(spec.prompt[0].text.includes('FIXER_CUSTOM_GUIDANCE'), false)
@@ -2570,6 +2570,75 @@ test('continuation passes the current role guidance without resending the origin
   assert.equal(sent.includes('OLD_ROLE_GUIDANCE'), false)
   assert.equal(sent.includes('ORIGINAL_FULL_TASK'), false)
   assert.match(sent, /cannot override host permissions/i)
+  assert.equal(sent.includes('Session-start tool permissions table'), false)
+})
+
+test('permission table guidance is prepended only to new spawn and pipeline prompts, not continuation or steer increments', async (t) => {
+  const requiredTitle = '## Session-start tool permissions table (diagnostic)'
+  const env = environment({
+    config: makeConfig({
+      explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
+      fixer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'low' }),
+    }),
+    host: {
+      start(spec) {
+        return settledActivation(spec.childId, `done:${spec.childId}`)
+      },
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+
+  const spawned = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Spawn body.' })
+  assert.equal(spawned.status, 'completed')
+  assert.equal(env.host.starts.length, 1)
+  const spawnPrompt = env.host.starts[0].prompt[0].text
+  assert.ok(spawnPrompt.startsWith(buildChildPermissionTableGuidance()))
+  assert.ok(spawnPrompt.includes(requiredTitle))
+  assert.ok(spawnPrompt.includes('Spawn body.'))
+  for (const token of ['内置工具', 'Each plugin', 'MCP · <service>', 'slim_auto_feedback', 'final Handoff']) {
+    assert.ok(spawnPrompt.includes(token), `spawn prompt missing guidance token: ${token}`)
+  }
+
+  const pipeline = await env.dispatcher.execute(env.parent, {
+    pipeline: [
+      { role: 'explorer', prompt: 'PIPELINE_ONE_TASK' },
+      { role: 'fixer', prompt: 'PIPELINE_TWO_TASK' },
+    ],
+  })
+  assert.equal(pipeline.status, 'completed')
+  assert.equal(env.host.starts.length, 3)
+  for (const spec of env.host.starts.slice(1)) {
+    const text = spec.prompt[0].text
+    assert.ok(text.startsWith(buildChildPermissionTableGuidance()))
+    assert.ok(text.includes(requiredTitle))
+  }
+
+  const continued = await env.dispatcher.execute(env.parent, {
+    role: 'explorer',
+    childId: spawned.childId,
+    prompt: 'CONTINUE_INCREMENT',
+  })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(env.host.sends.length, 1)
+  const continueText = env.host.sends[0].content[0].text
+  assert.equal(continueText.includes(requiredTitle), false)
+  assert.ok(continueText.includes('CONTINUE_INCREMENT'))
+
+  const context = await setupSteerable(t, { callId: 'permission-guidance-steer' })
+  t.after(() => context.env.dispatcher.dispose())
+  assert.ok(context.env.host.starts[0].prompt[0].text.startsWith(buildChildPermissionTableGuidance()))
+  const appended = await context.env.dispatcher.execute(context.env.parent, {
+    role: 'explorer',
+    childId: context.childId,
+    prompt: 'APPEND_INCREMENT',
+    intent: 'append',
+  })
+  assert.equal(appended.status, 'accepted')
+  assert.equal(context.live.sent.length, 1)
+  const appendText = context.live.sent[0].message.content[0].text
+  assert.equal(appendText.includes(requiredTitle), false)
+  assert.ok(appendText.includes('APPEND_INCREMENT'))
+  await finishSteerable(context)
 })
 
 function guardWrite(registry, agentId, file, header = {}) {
@@ -11340,6 +11409,7 @@ test('replaying a running-child steer cannot resend it or turn it into an idle c
   const run = () => env.dispatcher.execute(env.parent, args, undefined, info)
   const sent = await run()
   assert.equal(sent.delivery, 'steer')
+  assert.equal(live.sent[0].message.content[0].text.includes('Session-start tool permissions table'), false)
   assert.equal((await run()).code, 'TASK_DUPLICATE')
   assert.equal(live.sent.length, 1)
   emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.shift())
@@ -11530,6 +11600,7 @@ test('pending steer tracking caps at 256 before host send or replace, retains qu
   assert.deepEqual(live.removeCalls, [first.messageId, ...queuedIds, accepted.messageId])
   assert.deepEqual(live.removed, [...queuedIds, accepted.messageId])
   assert.deepEqual(live.inbox.nextStep.map(message => message.id), [first.messageId])
+  assert.equal(live.inbox.nextStep[0].content[0].text.includes('Session-start tool permissions table'), false)
   assert.equal(progress.length, beforeFull.progress + 1 + 256)
   assert.deepEqual(progress.slice(-256).map(event => event.state), Array(256).fill('not_delivered'))
   assert.deepEqual(
@@ -13119,6 +13190,7 @@ test('a verified failed child may resume cold only with its exact stored direct-
   assert.equal(reads, 2)
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.host.sends.length, 1)
+  assert.equal(env.host.sends[0].content[0].text.includes('Session-start tool permissions table'), false)
 })
 
 test('explicit continue still requires an exact idle live Agent when present and rejects an unverified cold fallback', async (t) => {

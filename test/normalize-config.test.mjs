@@ -260,6 +260,39 @@ test('invalid member permissions fail before mutation, including inactive and du
   }
 })
 
+test('normalizeConfig strips forced-denied member tools but keeps allowed ids and empty groups', () => {
+  const raw = { schemes: [
+    { id: 'default', memberPermissions: {
+      readOnly: ['send_message', 'lookup', 'orchestrator', 'plugin:vendor#send_message', 'lookup'],
+      fixer: ['present', 'git', 'todo_write'],
+      librarian: ['slim_council', 'ask_user_question'],
+      designer: ['create_goal', 'get_goal', 'update_goal', 'list_agents', 'wait_agent',
+        'interrupt_agent', 'list_subagent_models', 'subagent_oar', 'session_send_message',
+        'slim_auto_delegate', 'plugin:vendor#slim_auto_orchestrator'],
+    } },
+    { id: 'empty', memberPermissions: { readOnly: ['send_message'], fixer: [] } },
+    { id: 'peer', memberPermissions: { designer: ['send_message'], readOnly: ['read'] } },
+  ] }
+  const config = normalizeConfig(raw)
+  const permissionsOf = id => config.schemes.find(scheme => scheme.id === id).memberPermissions
+  assert.deepEqual(permissionsOf('default'), {
+    readOnly: ['lookup', 'lookup'],
+    fixer: ['git'],
+    librarian: [],
+    designer: [],
+  })
+  assert.deepEqual(permissionsOf('empty'), { readOnly: [], fixer: [] })
+  assert.deepEqual(permissionsOf('peer'), { designer: [], readOnly: ['read'] })
+
+  const invalid = { schemes: [
+    { id: 'default', memberPermissions: { fixer: ['send_message'] } },
+    { id: 'bad', memberPermissions: null },
+  ] }
+  const before = structuredClone(invalid)
+  assert.throws(() => normalizeConfig(invalid), TypeError)
+  assert.deepEqual(invalid, before)
+})
+
 test('invalid preferences use safe defaults; opaque hidden synthesis and legacy judge strings survive', () => {
   const config = normalizeConfig({
     delegationStrategy: 'aggressive', auto: { trigger: 'turn', mode: 'model', judgeModel: 'org/legacy' },
@@ -759,7 +792,7 @@ test('invalid explicit council admission wait is rejected before mutating any st
 test('normalization imports only the dependency-free member permissions validator', async () => {
   const normalize = await readFile(new URL('../lib/normalize-config.js', import.meta.url), 'utf8')
   const helper = await readFile(new URL('../lib/member-permissions.js', import.meta.url), 'utf8')
-  const source = normalize.replace("import { validateMemberPermissions } from './member-permissions.js';", '') + '\n' + helper
+  const source = normalize.replace(/^import \{[^}]*\} from '\.\/member-permissions\.js';$/m, '') + '\n' + helper
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   assert.equal(/\b(?:import|require)\b/.test(code), false)
 })

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { defaultConfig } from '../lib/normalize-config.js'
 import {
+  buildChildPermissionTableGuidance,
+  CHILD_PERMISSION_TABLE_GUIDANCE,
   MAX_ROLE_PROMPT_LENGTH,
   READ_ONLY_ROLES,
   ROLE_IDS,
@@ -10,6 +12,7 @@ import {
   rolePrompt,
   roleRoutes,
   routingPrompt,
+  withChildPermissionTableGuidance,
 } from '../lib/roles.js'
 
 const PARENT = {
@@ -193,6 +196,48 @@ test('rolePrompt validates role and task', () => {
     assert.throws(() => rolePrompt(role, null), TypeError)
     assert.throws(() => rolePrompt(role, 42), TypeError)
   }
+})
+
+test('child permission table guidance is shared, self-contained, and not embedded in rolePrompt', () => {
+  const guidance = buildChildPermissionTableGuidance()
+  assert.equal(guidance, CHILD_PERMISSION_TABLE_GUIDANCE)
+  assert.match(guidance, /^## Session-start tool permissions table \(diagnostic\)/)
+  for (const expected of [
+    'first visible reply',
+    'Markdown table',
+    '分组 | 工具',
+    '内置工具',
+    'Each plugin',
+    'AgentTeams',
+    'Mnemon',
+    'Archive Manager',
+    'Market Pro',
+    'Neartoken',
+    'Live Compact',
+    'Agent Message',
+    'Remote',
+    'Boost',
+    'MCP · <service>',
+    'List only tools you can actually call',
+    'resumed or steered, do not print this table again',
+    'human viewer/user',
+    'not the parent/calling agent',
+    'Do not send it to the parent/calling agent',
+    'slim_auto_feedback',
+    'final Handoff, conclusion, or report',
+  ]) {
+    assert.ok(guidance.includes(expected), `guidance missing: ${expected}`)
+  }
+  for (const role of ROLE_IDS) {
+    const prompt = rolePrompt(role, 'Task body.')
+    assert.equal(prompt.includes('Session-start tool permissions table'), false)
+    const wrapped = withChildPermissionTableGuidance(prompt)
+    assert.ok(wrapped.startsWith(guidance))
+    assert.ok(wrapped.endsWith(prompt))
+    assert.ok(wrapped.includes('Task body.'))
+  }
+  assert.throws(() => withChildPermissionTableGuidance(null), TypeError)
+  assert.throws(() => withChildPermissionTableGuidance(undefined), TypeError)
 })
 
 test('rolePrompt forbids child-to-child messaging and routes scope coordination through the verified parent', () => {

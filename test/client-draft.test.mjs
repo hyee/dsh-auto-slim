@@ -192,3 +192,45 @@ test('invalid permissions fail closed in inactive stored, projected and draft pr
   assert.throws(() => setMemberPermissions(base.schemes[0], 'readOnly', ['bad id']), TypeError)
   assert.throws(() => setMemberPermissions(base.schemes[0], 'designer', 'git'), TypeError)
 })
+
+test('setMemberPermissions drops forced-denied ids while keeping empty groups and removal', () => {
+  const scheme = { id: 'default' }
+  const next = setMemberPermissions(scheme, 'fixer', [
+    'git', 'send_message', 'orchestrator', 'git', 'present', 'create_goal', 'todo_write',
+    'plugin:vendor#send_message', 'plugin:vendor#ok', 'slim_auto_delegate',
+  ])
+  assert.deepEqual(next.memberPermissions, { fixer: ['git', 'plugin:vendor#ok'] })
+  assert.equal(Object.hasOwn(scheme, 'memberPermissions'), false)
+  const empty = setMemberPermissions({ memberPermissions: { fixer: ['git'] } }, 'readOnly',
+    ['send_message', 'orchestrator', 'plugin:vendor#todo_write'])
+  assert.deepEqual(empty.memberPermissions, { fixer: ['git'], readOnly: [] })
+  const removed = setMemberPermissions(empty, 'readOnly', undefined)
+  assert.deepEqual(removed.memberPermissions, { fixer: ['git'] })
+  assert.equal(Object.hasOwn(setMemberPermissions(removed, 'fixer', undefined), 'memberPermissions'), false)
+})
+
+test('saving an unrelated edit strips forced-denied ids from existing permissions without extra fields', () => {
+  const source = { schemes: [
+    { id: 'default', memberPermissions: {
+      readOnly: ['lookup', 'send_message', 'orchestrator', 'plugin:vendor#send_message'],
+      fixer: ['git', 'present', 'todo_write', 'slim_auto_delegate'],
+    } },
+    { id: 'b', memberPermissions: { designer: ['send_message', 'plugin:vendor#slim_auto_council'], librarian: [] } },
+  ] }
+  const base = freeze(draftOf(source))
+  assert.deepEqual(operations(base, base, new Set(), source), [])
+  const edit = updateDraft(base, base, new Set(), [[['enabled'], false]])
+  assert.deepEqual([...edit.dirty], ['enabled'])
+  const saved = operations(base, edit.value, edit.dirty, source)
+  assert.deepEqual(saved.map(op => [op.op, ...op.path]), [['set', 'enabled'], ['set', 'schemes']])
+  const savedSchemes = saved.find(op => op.path[0] === 'schemes').value
+  assert.deepEqual(savedSchemes.map(scheme => scheme.memberPermissions), [
+    { readOnly: ['lookup'], fixer: ['git'] },
+    { designer: [], librarian: [] },
+  ])
+  const cleanedBase = freeze(draftOf({ schemes: savedSchemes }))
+  const enabled = updateDraft(cleanedBase, cleanedBase, new Set(), [[['enabled'], false]])
+  assert.deepEqual(operations(cleanedBase, enabled.value, enabled.dirty, { schemes: savedSchemes }), [
+    { op: 'set', path: ['enabled'], value: false },
+  ])
+})

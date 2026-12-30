@@ -4,6 +4,7 @@ import { createCouncil, isInternalSelection } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { mountOrchestrator } from '../lib/orchestrator.js'
 import { createTaskLedger } from '../lib/task-ledger.js'
+import { buildChildPermissionTableGuidance } from '../lib/roles.js'
 
 const CWD = '/repo'
 
@@ -479,6 +480,7 @@ test('main mode completes seats with verified events, ignores the independent sy
   assert.match(result.instructions, /no independent synthesizer was started for this council/)
   assert.equal(result.instructions.includes('independent Council synthesizer'), false)
   assert.equal(result.instructions.includes('only the host `read`'), false)
+  assert.equal(result.instructions.includes('Session-start tool permissions table'), false)
 
   assert.equal(env.host.starts.length, 2)
   const promptsBySeat = new Map()
@@ -488,6 +490,9 @@ test('main mode completes seats with verified events, ignores the independent sy
     assert.equal(spec.delivery, 'caller')
     assert.equal(spec.maxDepth, 1)
     const text = spec.prompt[0].text
+    assert.ok(text.startsWith('You are Council seat '), `seat ${spec.label} prompt keeps the seat intro first`)
+    assert.ok(text.includes(buildChildPermissionTableGuidance()), `seat ${spec.label} prompt must include permission guidance`)
+    assert.match(text, /## Session-start tool permissions table \(diagnostic\)/)
     if (text.includes('Council seat alpha')) promptsBySeat.set('alpha', text)
     else promptsBySeat.set('beta', text)
   }
@@ -658,6 +663,8 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.equal(synthSpec.childId, result.synthesizer.childId)
   assert.equal(synthSpec.label, 'council-synthesis')
   const synthPrompt = synthSpec.prompt[0].text
+  assert.ok(synthPrompt.startsWith(buildChildPermissionTableGuidance()))
+  assert.match(synthPrompt, /## Session-start tool permissions table \(diagnostic\)/)
   assert.ok(synthPrompt.includes('ALPHA ANALYSIS'))
   assert.ok(synthPrompt.includes('BETA ANALYSIS'))
   assert.ok(synthPrompt.includes('GAMMA ANALYSIS'))
@@ -666,7 +673,7 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.ok(synthPrompt.includes('SYNTH GUIDE'))
   assert.match(synthPrompt, /Agreement by multiple seats is not proof/i)
   assert.match(synthPrompt, /same-model correlation/i)
-  assert.equal(synthPrompt.split('\n', 1)[0], 'You are the independent Council synthesizer (role: `council`).')
+  assert.ok(synthPrompt.includes('You are the independent Council synthesizer (role: `council`).'))
   for (const name of ['read_image', 'read_audio', 'read_video', 'office', 'document_render', 'document_convert', 'document_recalculate']) {
     assert.ok(synthPrompt.includes(name), `missing tool guidance: ${name}`)
   }
@@ -1123,6 +1130,7 @@ test('independent mode synthesizes with one valid seat, preserves failures, and 
   assert.equal(beta.status, 'completed')
   assert.equal(env.host.starts.length, 4)
   const synthPrompt = env.host.starts[3].prompt[0].text
+  assert.ok(synthPrompt.startsWith(buildChildPermissionTableGuidance()))
   assert.ok(synthPrompt.includes('BETA ANALYSIS'))
   assert.match(synthPrompt, /Only one valid seat result is available/i)
   assert.match(synthPrompt, /present it as a single opinion, not a council consensus/)
@@ -1130,7 +1138,7 @@ test('independent mode synthesizes with one valid seat, preserves failures, and 
   assert.match(synthPrompt, /Consensus Level: unanimous \| majority \| split/)
   assert.match(synthPrompt, /Your final assistant message must be the complete, visible report text/)
   assert.match(synthPrompt, /No verified analysis/i)
-  assert.equal(synthPrompt.split('\n', 1)[0], 'You are the independent Council synthesizer (role: `council`).')
+  assert.ok(synthPrompt.includes('You are the independent Council synthesizer (role: `council`).'))
   assert.match(synthPrompt, /Your access is read-only:/)
   assert.ok(synthPrompt.includes('failed alpha'))
   assert.match(synthPrompt, /Raw output of this failed or unverified attempt/i)

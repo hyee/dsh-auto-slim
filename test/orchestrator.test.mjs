@@ -33,6 +33,7 @@ import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
+import { buildChildPermissionTableGuidance } from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
@@ -9003,6 +9004,7 @@ test('slim_auto_task_status settles a non-resumable first dispatch only with mat
   for (const [stopReason, matching] of [['max-tokens', true], ['refusal', true], ['max-tokens', false]]) {
     await t.test(matching ? stopReason : 'mismatched end run', async t => {
       const registry = createTaskRegistry()
+      const starts = []
       const h = createHarness({
         lookup: registry.lookup, identityOf: registry.identityOf, activeTaskIdOf: registry.activeTaskIdOf,
       })
@@ -9019,7 +9021,9 @@ test('slim_auto_task_status settles a non-resumable first dispatch only with mat
       h.ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
       h.ctx.subagents = {
         capacityOf: () => ({ running: 0, limit: 1 }),
-        async startActivation({ parent, childId, provider }) {
+        async startActivation(spec) {
+          starts.push(spec)
+          const { parent, childId, provider } = spec
           const event = { id: childId, parentSessionId: parent.session.id, provider, local: true, runId: 'run-1' }
           h.emit('subagent/start', event)
           h.emit('subagent/end', { ...event, stopReason, runId: matching ? event.runId : 'other-run' })
@@ -9032,6 +9036,9 @@ test('slim_auto_task_status settles a non-resumable first dispatch only with mat
         { role: 'explorer', prompt: 'Inspect the fixture.' }, { ...exec, callId: 'first-dispatch' },
       )
       const { taskId, childId, attemptId } = receipt
+      assert.equal(starts.length, 1)
+      assert.ok(starts[0].prompt[0].text.startsWith(buildChildPermissionTableGuidance()))
+      assert.match(starts[0].prompt[0].text, /## Session-start tool permissions table \(diagnostic\)/)
       assert.deepEqual([receipt.code, receipt.stopReason, attemptId], ['CHILD_NOT_COMPLETED', stopReason, 'a1'])
       assert.equal(registry.activeTaskIdOf(childId), undefined)
       const tool = taskStatusTool(h, root)
