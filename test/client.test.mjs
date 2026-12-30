@@ -734,13 +734,14 @@ test('member permissions stay idle until refresh and save independent group and 
   assert.equal(host.writes.length, 0)
   await host.click('Save changes')
   assert.deepEqual(host.snapshot.value.schemes.map(s => s.memberPermissions), [
-    { fixer: [], librarian: [] }, { designer: ['web_search'] },
+    { fixer: { allow: [], deny: [] }, librarian: { allow: [], deny: [] } },
+    { designer: { allow: ['web_search'], deny: [] } },
   ])
   host.render()
   host.click('Restore group defaults')
   host.render()
   assert.ok(host.find('input', 'platform_search').checked)
-  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: [] })
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: { allow: [], deny: [] } })
   host.change('Member', 'fixer')
   host.click('Restore group defaults')
   host.render()
@@ -764,7 +765,9 @@ test('member permissions check unverified tools directly by name without confirm
   assert.equal(host.find('input', 'vendor_tool').checked, true)
   assert.equal(host.writes.length, 0)
   await host.click('Save changes')
-  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: ['lookup', 'vendor_tool'] })
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: ['lookup', 'vendor_tool'], deny: [] },
+  })
 })
 
 test('member permissions read stored ids and legacy grant IDs, hide unknown entries, and clear both keys on removal', async t => {
@@ -775,7 +778,9 @@ test('member permissions read stored ids and legacy grant IDs, hide unknown entr
     assert.ok(host.find('input', 'lookup').checked, stored[0])
     setMemberTool(host, 'lookup', false)
     await host.click('Save changes')
-    assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [] }, stored[0])
+    assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+      readOnly: { allow: [], deny: [] },
+    }, stored[0])
   }
   const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: {
     readOnly: ['lookup', 'plugin:user-trusted#lookup', 'plugin:vendor#lookup'],
@@ -785,6 +790,28 @@ test('member permissions read stored ids and legacy grant IDs, hide unknown entr
   assert.ok(host.find('input', 'lookup').checked)
   const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
   assert.match(readingView(panel), /1 selected tool\(s\) are hidden; selections are kept\./)
+})
+
+test('member permissions read object allow lists and enforce deny precedence in the UI and saves', async t => {
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: {
+    readOnly: { allow: ['lookup'], deny: [] },
+    fixer: { allow: ['lookup', 'git'], deny: ['lookup'] },
+  } }] })
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, lookup, {
+    id: 'git', kind: 'unverified', required: [], defaults: [], selectable: [],
+  }])
+  assert.ok(host.find('input', 'lookup').checked)
+  host.change('Member', 'fixer')
+  assert.equal(host.find('input', 'lookup').checked, false)
+  assert.ok(host.find('input', 'git').checked)
+  setMemberTool(host, 'lookup', true)
+  assert.ok(host.find('input', 'lookup').checked)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: ['lookup'], deny: [] },
+    fixer: { allow: ['git', 'lookup'], deny: [] },
+  })
 })
 
 test('member permissions start custom selections from fully granted defaults without confirmation', async t => {
@@ -798,7 +825,9 @@ test('member permissions start custom selections from fully granted defaults wit
   assert.ok(host.find('input', 'legacy_tool').checked)
   setMemberTool(host, 'platform_search', false)
   assert.equal(prompts.length, 0)
-  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: ['web_search', 'legacy_tool'] })
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    fixer: { allow: ['web_search', 'legacy_tool'], deny: [] },
+  })
   assert.ok(host.find('input', 'legacy_tool').checked)
   assert.ok(!host.find('input', 'legacy_tool').disabled)
 })
@@ -826,7 +855,7 @@ test('member permissions keep the last list and draft on refresh failure and ret
   await replyMemberTools(host, memberTools)
   assert.ok(host.find('input', 'web_search').checked)
   await host.click('Save changes')
-  assert.deepEqual(active(host.snapshot.value).memberPermissions.designer.slice().sort(), ['platform_search', 'web_search'])
+  assert.deepEqual(active(host.snapshot.value).memberPermissions.designer.allow.slice().sort(), ['platform_search', 'web_search'])
 })
 
 test('member permissions recompute MCP trust from the draft and edit partial grants without confirmation', async t => {
@@ -850,10 +879,14 @@ test('member permissions recompute MCP trust from the draft and edit partial gra
   assert.ok(host.find('input', partial).checked)
   assert.ok(host.find('input', common).checked)
   assert.equal(host.find('input', partial)['aria-checked'], undefined)
-  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { readOnly: [common, partial] })
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: [common, partial], deny: [] },
+  })
   setMemberTool(host, common, false)
   await host.click('Save changes')
-  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [partial] })
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: [partial], deny: [] },
+  })
 })
 
 test('member permissions force denied tools unchecked and disabled and strip them from stored state and saves', async t => {
@@ -896,8 +929,8 @@ test('member permissions force denied tools unchecked and disabled and strip the
   assert.deepEqual(host.writes[0].ops.map(op => op.path), [['enabled'], ['schemes']])
   const savedSchemes = host.writes[0].ops.find(op => op.path[0] === 'schemes').value
   assert.deepEqual(savedSchemes.find(scheme => scheme.id === 'default').memberPermissions, {
-    readOnly: ['lookup', 'legacy_tool'],
-    fixer: ['lookup'],
+    readOnly: { allow: ['lookup', 'legacy_tool'], deny: [] },
+    fixer: { allow: ['lookup'], deny: [] },
   })
 })
 test('member permissions render a compact table grouped by builtin tool and plugin', async t => {

@@ -136,18 +136,17 @@ inspect({ completedCalls: files.length + 1 })
 | 角色 | 适合任务 | 权限与实际工具 | 模型建议 |
 | --- | --- | --- | --- |
 | **`explorer`**（探索） | 快速检索、调用链、代码库摸底、长上下文阅读 | **只读**：与普通议员（`councillor-*`）的工具权限相同，见下文“席位与工具” | 速度与成本优先 |
-| **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：`read`/`glob`/`grep`、`slim_auto_read`（仅插件自有定义）、`slim_auto_feedback`、获准只读 MCP | 能力优先 |
+| **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：`read`/`glob`/`grep`、`slim_auto_read`、`slim_auto_feedback`、获准只读 MCP | 能力优先 |
 | **`designer`**（设计） | 前端实现、布局/视觉/动效/响应式与交互打磨 | 可写文件、可在宿主授权下运行命令/检查 | 前端/视觉能力优先 |
 | **`fixer`**（实现） | 按明确规格做有界修改，**编写/补充并运行测试**，报告精确命令、退出码与跳过项 | 同 `designer`（可写、可跑测试） | 性价比优先，失败再升级 |
 | **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `oracle`；无 Shell 或附件转发 | 视觉能力优先 |
-| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：与普通议员（`councillor-*`）相比，仅多五项检索工具：`web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`（由另一插件提供，沿用其授权）。均须宿主提供且允许使用 | 性价比优先 |
+| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：与普通议员（`councillor-*`）相比，仅多五项检索工具：`web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`；均须宿主提供且允许使用 | 性价比优先 |
 
 - **权限基准**：`explorer`、`oracle`、`observer`、五个席位和独立合成器 `council` 共用同一份静态只读清单，`librarian` 仅多上表五项检索工具。
   - 所有只读角色均可使用获准的只读 MCP 和 `slim_auto_feedback`，均无 `git`、写入、Shell、独立 `run_code`、普通消息、横向通信或委派权限。
-  - 实际可用工具仍须通过宿主授权和来源校验，独立合成器仅可核对已引用的来源。
-- **所有只读角色**（含五个席位和独立合成器）均可按需加载宿主提供的任意技能，只信任宿主已核实的 `skill` 工具定义。
-  - 宿主校验名称、判断可用性并处理加载失败。
-  - 加载技能不改变宿主、模型或角色权限，不自动放行附带工具、其他 `read_*` 工具、写入、Shell、执行、联网、MCP、消息或委派。
+  - 实际可用工具仍受宿主授权和角色权限限制；独立合成器仅可核对已引用的来源。
+ - **所有只读角色**（含五个席位和独立合成器）均可按需加载宿主提供的任意技能。
+  - 加载技能不会改变角色权限，也不会额外放行工具。
   - 读取 Office 文档或 PDF 仍须先加载 `office`。
 - **所有普通角色按宿主能力读取媒体与文档**：宿主提供对应工具时可用 `read_image`/`read_audio`（`read_video` 仅在宿主提供时可用）；Office 文档和 PDF 先加载 `skill({name:'office'})`，再用 `document_render`/`document_convert`/`document_recalculate`。只读角色不得覆盖源文件或持久保存临时输出；`designer`/`fixer` 现有写权限不变。
 
@@ -277,7 +276,7 @@ inspect({ completedCalls: files.length + 1 })
   - 销毁所属会话或停止宿主也会取消任务。
 - **整场超时**：「最大等待（分钟）」即 `council.maxWaitMinutes`，默认 **99999 分钟**，可设为 1–99999 的整数，已保存的值不变。它不受外层 `run_code` 或 `job_output` 的等待期限限制；到期只停止议会，不中止主会话或其他工作。
 - **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。
-  - 各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；各席可通过宿主核实的 `skill` 按需加载技能，按上述规则使用只读 MCP，并通过 `slim_auto_feedback` 仅向本任务经核实的父会话反馈。
+  - 各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；各席可按需加载技能并使用获准的只读 MCP，并通过 `slim_auto_feedback` 向本任务的父会话反馈。
   - **其余只读工具限于宿主提供的 `read`/`glob`/`grep`/`read_image`/`read_audio`（仅宿主存在时可用 `read_video`）、经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有的只读批量包装器 `slim_auto_read`**（定义信任见上文「插件提供的工具」）。
   - 无 `git`、Shell、写入、独立 `run_code`、普通消息、横向通信或委派权限。
 - **模型**：每套方案单独配置议会，席位和独立合成器没有 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
@@ -288,7 +287,7 @@ inspect({ completedCalls: files.length + 1 })
 
 | 模式 | 行为 |
 | --- | --- |
-| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。仅核对**已引用**的来源，为此可通过宿主核实的 `skill` 按需加载技能，并按上述规则使用只读 MCP。`slim_auto_feedback` 仅可向本任务经核实的父会话反馈。其余核对工具限于宿主核实的 `read`/`grep`/`glob`、宿主提供的 `read_image`/`read_audio`（仅宿主存在时可用 `read_video`）及经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有的只读批量包装器 `slim_auto_read`（仅限批量读取和检索这些来源）。加载技能或使用 `slim_auto_read` 均不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/LSP/普通消息/横向通信/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
+| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。仅核对**已引用**的来源，为此可按需加载技能并使用获准的只读 MCP。`slim_auto_feedback` 仅向本任务的父会话反馈。其余核对工具限于 `read`/`grep`/`glob` 及获准的媒体读取工具和只读 MCP。加载技能不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/LSP/普通消息/横向通信/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
 | **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `slim_auto_orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。主模型沿用合成时的推理强度；旧 `council.mainEffort` 配置保留，但不影响后台议会，设置页也不提供该选项。 |
 
 ## Auto Level：自动推理强度

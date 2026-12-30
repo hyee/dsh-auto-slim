@@ -794,20 +794,28 @@ test('settings preserve sparse member permissions and decode through host schema
   skip: LOCAL_SCHEMASTERY_URL === undefined ? 'local host @deepseek-ai/schemastery not found' : false,
 }, async () => {
   const { Config } = await loadRealSettingsSchema()
-  const choices = { readOnly: ['plugin:acme.docs#lookup'], librarian: ['platform_search'], designer: ['mcp__docs__lookup'] }
+  const choices = {
+    readOnly: { allow: ['plugin:acme.docs#lookup'], deny: ['web_search'] },
+    librarian: { allow: ['platform_search'], deny: [] },
+    designer: { allow: ['mcp__docs__lookup'] },
+    fixer: { allow: [], deny: ['git'] },
+  }
+  const legacyChoices = { readOnly: ['plugin:acme.docs#lookup'], fixer: [] }
   const parsed = Config({ schemes: [
     { id: 'default' },
     { id: 'limited', memberPermissions: { fixer: [] } },
     { id: 'custom', memberPermissions: choices },
+    { id: 'legacy', memberPermissions: legacyChoices },
   ] })
   assert.equal(Object.hasOwn(Config({}).schemes.get()[0], 'memberPermissions'), false)
   const saved = Config.simplify(parsed)
   for (const config of [parsed, Config(saved)]) {
     assert.equal(Object.hasOwn(config, 'memberPermissions'), false)
-    const [legacy, limited, custom] = config.schemes.get()
-    assert.equal(Object.hasOwn(legacy, 'memberPermissions'), false)
+    const [bare, limited, custom, legacy] = config.schemes.get()
+    assert.equal(Object.hasOwn(bare, 'memberPermissions'), false)
     assert.deepEqual(limited.memberPermissions, { fixer: [] })
     assert.deepEqual(custom.memberPermissions, choices)
+    assert.deepEqual(legacy.memberPermissions, legacyChoices)
   }
 
   // Host plainSchema() re-serializes every volatile field via new z(schema.toJSON())
@@ -830,12 +838,17 @@ test('settings preserve sparse member permissions and decode through host schema
         specialists: { fixer: { enabled: true, model: 'inherit', effort: 'max', prompt: '', fallbacks: [], externalTools: 'all' } },
         council: { enabled: true, useMain: true, seats: {}, synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' } },
       },
+      {
+        id: 'preset-legacy', name: 'Legacy', memberPermissions: legacyChoices,
+        specialists: {}, council: { enabled: true, useMain: false, seats: {}, synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' } },
+      },
     ],
   }
   const decoded = rehydrated(stored)
-  const [independent, preset] = decoded.schemes.get()
+  const [independent, preset, legacy] = decoded.schemes.get()
   assert.equal(Object.hasOwn(independent, 'memberPermissions'), false)
   assert.deepEqual(preset.memberPermissions, choices)
+  assert.deepEqual(legacy.memberPermissions, legacyChoices)
   assert.equal(independent.council.useMain, false)
   assert.equal(preset.council.useMain, true)
   assert.equal(Object.hasOwn(rehydrated({}).schemes.get()[0], 'memberPermissions'), false)

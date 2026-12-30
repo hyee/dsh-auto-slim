@@ -195,3 +195,54 @@ test('slim_auto_feedback is mandatory for every member role with custom permissi
     }
   }
 })
+
+test('allow/deny objects match legacy arrays, let deny win, and never remove mandatory or forbidden tools', () => {
+  const legacy = { memberPermissions: { fixer: ['lookup', 'git'] } }
+  const modern = { memberPermissions: { fixer: { allow: ['lookup', 'git'], deny: [] } } }
+  assert.deepEqual(memberToolSelection('fixer', modern), memberToolSelection('fixer', legacy))
+  assert.deepEqual(
+    memberToolSelection('explorer', { memberPermissions: { readOnly: { allow: ['lookup'], deny: [] } } }),
+    memberToolSelection('explorer', { memberPermissions: { readOnly: ['lookup'] } }))
+  assert.equal(memberToolSelection('fixer', modern).has('read'), true)
+  assert.equal(memberToolSelection('fixer', modern).has('lookup'), true)
+
+  const denied = memberToolSelection('fixer', {
+    memberPermissions: { fixer: { allow: ['lookup', 'git'], deny: ['git'] } },
+  })
+  assert.equal(denied.has('git'), false)
+  assert.equal(denied.has('lookup'), true)
+
+  const writeMinimum = ['bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const protectedIds = [...READ_TOOLS, ...writeMinimum, 'slim_auto_feedback']
+  const protectedSelection = memberToolSelection('fixer', { memberPermissions: { fixer: {
+    allow: ['lookup', 'send_message', 'slim_auto_delegate'],
+    deny: [
+      ...protectedIds.filter(id => id !== 'slim_auto_read' && id !== 'slim_auto_feedback'),
+      'lookup', 'send_message', 'slim_auto_delegate',
+    ],
+  } } })
+  assert.deepEqual(protectedSelection, new Set(protectedIds))
+  for (const id of ['lookup', 'send_message', 'slim_auto_delegate']) assert.equal(protectedSelection.has(id), false, id)
+
+  const readOnly = memberToolSelection('explorer', { memberPermissions: { readOnly: {
+    allow: ['lookup', 'send_message'],
+    deny: [...READ_TOOLS.filter(id => id !== 'slim_auto_read'), 'lookup', 'send_message'],
+  } } })
+  assert.deepEqual(readOnly, new Set([...READ_TOOLS, 'slim_auto_feedback']))
+  for (const id of ['slim_auto_read', 'slim_auto_feedback']) {
+    assert.throws(() => memberToolSelection('fixer', { memberPermissions: { fixer: { deny: [id] } } }), TypeError)
+  }
+
+  const librarian = memberToolSelection('librarian', { memberPermissions: { librarian: {
+    allow: ['lookup'], deny: ['platform_search', 'lookup', 'web_search'],
+  } } })
+  assert.deepEqual(librarian, new Set([
+    ...LIBRARIAN_READ_TOOLS.filter(id => id !== 'platform_search'), 'slim_auto_feedback',
+  ]))
+  assert.equal(librarian.has('platform_search'), false)
+
+  assert.equal(memberToolSelection('fixer', { memberPermissions: { designer: { allow: [], deny: [] } } }), undefined)
+  assert.equal(memberToolSelection('fixer', { memberPermissions: {} }), undefined)
+  assert.deepEqual(memberToolSelection('fixer', { memberPermissions: { fixer: { deny: ['lookup'] } } }),
+    new Set([...READ_TOOLS, ...writeMinimum, 'slim_auto_feedback']))
+})

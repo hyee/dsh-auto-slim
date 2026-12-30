@@ -1,4 +1,7 @@
-import { validateMemberPermissions, isForcedDeniedMemberTool } from '../lib/member-permissions.js'
+import {
+  validateMemberPermissions, isForcedDeniedMemberTool,
+  memberPermissionAllowList, memberPermissionDenyList,
+} from '../lib/member-permissions.js'
 
 export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
   const list = value => Array.isArray(value) ? value : []
@@ -28,7 +31,11 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
     const permissions = { ...permissionsOf(scheme) }
     if (ids === undefined) delete permissions[group]
-    else permissions[group] = allowedPermissionIds([...new Set(ids)])
+    else {
+      const allow = allowedPermissionIds([...new Set(ids)])
+      const deny = memberPermissionDenyList(permissions[group]).filter(id => !allow.includes(id))
+      permissions[group] = { allow, deny }
+    }
     const next = { ...scheme }
     if (Object.keys(permissions).length) next.memberPermissions = permissions
     else delete next.memberPermissions
@@ -196,11 +203,15 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
       const permissions = Object.hasOwn(scheme, 'memberPermissions') ? permissionsOf(scheme) : undefined
       if (permissions) {
         let cleaned = permissions
-        for (const [group, ids] of Object.entries(permissions)) {
-          const allowed = allowedPermissionIds(ids)
-          if (allowed.length === ids.length) continue
+        for (const [group, value] of Object.entries(permissions)) {
+          const ids = memberPermissionAllowList(value)
+          const filtered = allowedPermissionIds(ids)
+          const allow = filtered.length === ids.length ? ids : filtered
+          const deny = memberPermissionDenyList(value)
+          const normalized = !Array.isArray(value) && Object.hasOwn(value, 'allow') && Object.hasOwn(value, 'deny')
+          if (normalized && allow === ids) continue
           if (cleaned === permissions) cleaned = { ...permissions }
-          cleaned[group] = allowed
+          cleaned[group] = { allow, deny }
         }
         if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
       }
@@ -215,10 +226,15 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     draft.schemes.forEach(permissionsOf)
     const schemes = storedSchemes(stored, host)
     const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
+    const groupAllow = value => memberPermissionAllowList(value)
     const hasForcedDenied = values => Array.isArray(values) && values.some(scheme =>
       record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions)
-        .some(ids => Array.isArray(ids) && ids.some(id => isForcedDeniedMemberTool(id))))
-    const cleanup = !dirty.has('schemes') && (hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes))
+        .some(value => groupAllow(value).some(id => isForcedDeniedMemberTool(id))))
+    const hasLegacy = values => Array.isArray(values) && values.some(scheme =>
+      record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions).some(Array.isArray))
+    const cleanup = !dirty.has('schemes') && (
+      hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes) ||
+      hasLegacy(base.schemes) || hasLegacy(draft.schemes))
     const changes = []
     for (const field of Object.keys(base)) {
       if (!dirty.has(field) && !(field === 'schemes' && (migrate || cleanup))) continue

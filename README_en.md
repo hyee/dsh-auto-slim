@@ -136,7 +136,7 @@ Model priority is a **suggestion for choosing roles and configuring models**; th
 | Role | Best for | Permissions and actual tools | Model suggestion |
 | --- | --- | --- | --- |
 | **`explorer`** (exploration) | Fast search, call chains, codebase recon, long-context reading | **Read-only**: same tool permissions as an ordinary councillor (`councillor-*`); see “Seats and tools” below | Speed and cost first |
-| **`oracle`** (advisor) | Architecture trade-offs, deep root causes, risk review, analysis of repeated failures (not routine checks) | **Read-only**: `read`/`glob`/`grep`, `slim_auto_read` (plugin-owned definition only), `slim_auto_feedback`, approved read-only MCP | Capability first |
+| **`oracle`** (advisor) | Architecture trade-offs, deep root causes, risk review, analysis of repeated failures (not routine checks) | **Read-only**: `read`/`glob`/`grep`, `slim_auto_read`, `slim_auto_feedback`, approved read-only MCP | Capability first |
 | **`designer`** (design) | Frontend implementation, layout/visual/motion/responsive and interaction polish | Can edit files, and can run commands/checks under host authorization | Frontend/visual capability first |
 | **`fixer`** (implementation) | Bounded edits from a clear spec, **writing/supplementing and running tests**, reporting exact commands, exit codes, and skips | Same as `designer` (can write and run tests) | Cost-performance first; escalate on failure |
 | **`observer`** (observation) | Screenshot/chart/PDF/OCR-oriented analysis | **Read-only**: same as `oracle`; no Shell or attachment forwarding | Visual capability first |
@@ -144,10 +144,9 @@ Model priority is a **suggestion for choosing roles and configuring models**; th
 
 - **Permission baseline**: `explorer`, `oracle`, `observer`, the five seats, and the independent synthesizer `council` share the same static read-only list; `librarian` adds only the five research tools in the table above.
   - All read-only roles may use approved read-only MCP and `slim_auto_feedback`, and none has `git`, write, Shell, standalone `run_code`, ordinary messaging, peer communication, or delegation permissions.
-  - Actually available tools must still pass host authorization and origin verification; the independent synthesizer may only verify already-cited sources.
-- **All read-only roles** (including the five seats and the independent synthesizer) may load any skill provided by the host on demand and trust only the host-verified `skill` tool definition.
-  - The host validates names, determines availability, and handles load failures.
-  - Loading a skill does not change host, model, or role permissions, and does not automatically allow bundled tools, other `read_*` tools, writes, Shell, execution, network access, MCP, messaging, or delegation.
+  - Available tools remain subject to host authorization and role limits; the independent synthesizer may only verify already-cited sources.
+ - **All read-only roles** (including the five seats and the independent synthesizer) may load any skill provided by the host on demand.
+  - Loading a skill does not change role permissions or grant additional tools.
   - Reading Office documents or PDFs still requires loading `office` first.
 - **All ordinary roles read media and documents according to host capabilities**: when the host provides the tools, `read_image`/`read_audio` are available (`read_video` only when the host provides it); for Office documents and PDFs, load `skill({name:'office'})` first, then use `document_render`/`document_convert`/`document_recalculate`. Read-only roles must not overwrite source files or persist temporary output; the existing write permissions of `designer`/`fixer` are unchanged.
 
@@ -167,11 +166,9 @@ Shared rules:
   - `acknowledged` confirms receipt only; it neither wakes, dispatches work, unlocks a gate, nor proves task settlement.
   - Receipts from old attempts, expired receipts, messages that never entered input, or a task that has gone offline cannot be used to acknowledge or execute; do not resend after receiving a refusal.
 - Each role/seat/synthesizer may carry up to **8,000 characters** of additional prompt guidance, appended after the built-in rules; it is **advisory only and grants no permissions**. Leave blank for defaults; do not write secrets.
-- **All read-only roles may use approved read-only MCP**: the host must allow it, and the global `externalToolPolicies` must explicitly mark the service as `read-only`.
-  - Read-only specialists must also satisfy their respective `externalTools` restrictions; seats and the independent synthesizer have no separate selector and are verified according to global trust and host authorization.
-  - Preserve existing configuration and allowlists.
-  - Access is denied when the service is untrusted, has unclear attribution, or has revoked authorization; read-only authorization does not allow writes and does not change web research or write-role permissions.
-  - **When the conditions above are met, the plugin allows all of the service's unambiguously attributable `mcp__<service>__<tool>` tools: the bare part after `mcp__` must have exactly one `__` separator (overlapping positions also count), both sides must be non-empty, and the service must be an own `'read-only'` key in `externalToolPolicies`; a missing separator, multiple separators, overlapping separators, or an empty service name/tool name is always rejected**, without regard to `get_`/`delete_` prefixes—add only services whose entire toolset is genuinely read-only to the global trusted list (an empty list means read-only roles have no MCP).
+ - **All read-only roles may use approved read-only MCP**: the host must allow it, and the service must be marked as trusted read-only in the global settings.
+   - Read-only specialists may use only MCP services allowed for their role; seats and the independent synthesizer use the global trust list.
+   - Access is denied when the service is untrusted, has unclear attribution, or has revoked authorization; read-only access does not allow writes and does not change web research or write-role permissions.
 
 ### Models, effort, fallbacks, and schemes
 

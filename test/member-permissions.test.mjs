@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { isForcedDeniedMemberTool, validateMemberPermissions } from '../lib/member-permissions.js'
+import {
+  isForcedDeniedMemberTool, memberPermissionAllowList, memberPermissionDenyList,
+  validateMemberPermissions,
+} from '../lib/member-permissions.js'
 
 test('valid permissions are returned unchanged, including absent groups and empty selections', () => {
   const value = Object.freeze({
@@ -70,4 +73,48 @@ test('forced-denied identifiers validate structurally so they can be stripped im
   for (const id of ['bad slim_auto_delegate', 'plugin:bad vendor#slim_auto_delegate']) {
     assert.throws(() => validateMemberPermissions({ fixer: [id] }), TypeError, id)
   }
+})
+
+test('allow/deny permission objects validate, allow omitted lists and preserve forced-denied ids for cleanup', () => {
+  const value = Object.freeze({
+    readOnly: Object.freeze({ allow: Object.freeze(['lookup', 'send_message']), deny: Object.freeze(['orchestrator', 'lookup']) }),
+    librarian: Object.freeze({ allow: Object.freeze([]) }),
+    designer: Object.freeze({ deny: Object.freeze(['plugin:vendor#todo_write']) }),
+    fixer: Object.freeze({ allow: Object.freeze([]), deny: Object.freeze([]) }),
+  })
+  for (const valid of [value, { fixer: {} }]) assert.equal(validateMemberPermissions(valid), valid)
+  for (const invalid of [
+    { fixer: { allow: 'git' } }, { fixer: { allow: null } }, { fixer: { deny: undefined } },
+    { fixer: { allow: ['run_code'] } }, { fixer: { deny: ['slim_auto_read'] } },
+    { fixer: { allow: ['bad id'] } }, { fixer: { allow: [1] } },
+    { fixer: { allow: [], deny: ['plugin:bad vendor#ok'] } },
+    { fixer: { allow: [], plugin: [] } }, { fixer: { allow: [], builtin: [] } },
+    { fixer: { allow: [], source: [] } }, { fixer: { allow: [], kind: [] } },
+    { fixer: { allow: [], [Symbol()]: [] } }, { fixer: new Date() },
+  ]) assert.throws(() => validateMemberPermissions(invalid), TypeError)
+})
+
+test('permission list helpers read legacy arrays and object allow/deny lists', () => {
+  const legacy = ['git', 'lookup']
+  const deny = ['lookup']
+  const object = { allow: ['git'], deny }
+  assert.equal(memberPermissionAllowList(legacy), legacy)
+  assert.equal(memberPermissionDenyList(legacy).length, 0)
+  assert.equal(memberPermissionAllowList(object), object.allow)
+  assert.equal(memberPermissionDenyList(object), deny)
+  for (const value of [{}, { allow: ['git'] }, { deny: ['lookup'] }, null, undefined, 'git', 1]) {
+    if (value?.allow === undefined) assert.deepEqual(memberPermissionAllowList(value), [])
+    if (value?.deny === undefined) assert.deepEqual(memberPermissionDenyList(value), [])
+  }
+})
+
+test('permission list helpers are self-contained for client embedding', () => {
+  const allow = runInNewContext(`(${memberPermissionAllowList.toString()})`)
+  const deny = runInNewContext(`(${memberPermissionDenyList.toString()})`)
+  assert.deepEqual([...allow({ allow: ['git'], deny: ['lookup'] })], ['git'])
+  assert.deepEqual([...allow(['legacy'])], ['legacy'])
+  assert.deepEqual([...deny({ allow: ['git'], deny: ['lookup'] })], ['lookup'])
+  assert.deepEqual([...deny(['legacy'])], [])
+  assert.deepEqual([...allow(null)], [])
+  assert.deepEqual([...deny({})], [])
 })

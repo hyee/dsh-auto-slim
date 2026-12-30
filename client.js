@@ -748,6 +748,13 @@ window.__ModuleLoader__.load({
 
       const safePart = part => part && !/[\s:#\x00-\x1f\x7f]/.test(part)
         && part !== 'prototype' && !Object.hasOwn(Object.prototype, part)
+      const isPlainObject = item => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+        const itemProto = Object.getPrototypeOf(item)
+        if (itemProto === null) return true
+        const ctor = Object.getOwnPropertyDescriptor(itemProto, 'constructor')?.value
+        return Object.getPrototypeOf(itemProto) === null && ctor?.name === 'Object' && ctor.prototype === itemProto
+      }
       function validTool(id) {
         if (typeof id !== 'string') return false
         const plugin = /^plugin:([^:#]+)#([^:#]+)$/.exec(id)
@@ -768,10 +775,25 @@ window.__ModuleLoader__.load({
         if (!['readOnly', 'librarian', 'designer', 'fixer'].includes(group)) {
           throw new TypeError('Unknown memberPermissions group')
         }
-        const ids = value[group]
-        if (!Array.isArray(ids)) throw new TypeError(`memberPermissions.${group} must be an array`)
-        for (const id of ids) {
-          if (!validTool(id)) throw new TypeError(`Invalid tool identifier in memberPermissions.${group}`)
+        const selection = value[group]
+        if (!Array.isArray(selection) && !isPlainObject(selection)) {
+          throw new TypeError(`memberPermissions.${group} must be an array or an allow/deny object`)
+        }
+        if (Array.isArray(selection)) {
+          for (const id of selection) {
+            if (!validTool(id)) throw new TypeError(`Invalid tool identifier in memberPermissions.${group}`)
+          }
+          continue
+        }
+        for (const key of Reflect.ownKeys(selection)) {
+          if (key !== 'allow' && key !== 'deny') {
+            throw new TypeError(`Unknown key in memberPermissions.${group}`)
+          }
+          const ids = selection[key]
+          if (!Array.isArray(ids)) throw new TypeError(`memberPermissions.${group}.${key} must be an array`)
+          for (const id of ids) {
+            if (!validTool(id)) throw new TypeError(`Invalid tool identifier in memberPermissions.${group}.${key}`)
+          }
         }
       }
       return value
@@ -787,6 +809,15 @@ window.__ModuleLoader__.load({
         'send_message', 'session_send_message', 'orchestrator', 'slim_council',
         'ask_user_question', 'present', 'todo_write', 'create_goal', 'get_goal', 'update_goal',
       ].includes(name)
+    }
+
+    function memberPermissionAllowList(value) {
+      if (Array.isArray(value)) return value
+      return value && typeof value === 'object' && Array.isArray(value.allow) ? value.allow : []
+    }
+
+    function memberPermissionDenyList(value) {
+      return value && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.deny) ? value.deny : []
     }
 
     function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
@@ -817,7 +848,11 @@ window.__ModuleLoader__.load({
         validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
         const permissions = { ...permissionsOf(scheme) }
         if (ids === undefined) delete permissions[group]
-        else permissions[group] = allowedPermissionIds([...new Set(ids)])
+        else {
+          const allow = allowedPermissionIds([...new Set(ids)])
+          const deny = memberPermissionDenyList(permissions[group]).filter(id => !allow.includes(id))
+          permissions[group] = { allow, deny }
+        }
         const next = { ...scheme }
         if (Object.keys(permissions).length) next.memberPermissions = permissions
         else delete next.memberPermissions
@@ -985,11 +1020,15 @@ window.__ModuleLoader__.load({
           const permissions = Object.hasOwn(scheme, 'memberPermissions') ? permissionsOf(scheme) : undefined
           if (permissions) {
             let cleaned = permissions
-            for (const [group, ids] of Object.entries(permissions)) {
-              const allowed = allowedPermissionIds(ids)
-              if (allowed.length === ids.length) continue
+            for (const [group, value] of Object.entries(permissions)) {
+              const ids = memberPermissionAllowList(value)
+              const filtered = allowedPermissionIds(ids)
+              const allow = filtered.length === ids.length ? ids : filtered
+              const deny = memberPermissionDenyList(value)
+              const normalized = !Array.isArray(value) && Object.hasOwn(value, 'allow') && Object.hasOwn(value, 'deny')
+              if (normalized && allow === ids) continue
               if (cleaned === permissions) cleaned = { ...permissions }
-              cleaned[group] = allowed
+              cleaned[group] = { allow, deny }
             }
             if (cleaned !== permissions) next = { ...next, memberPermissions: cleaned }
           }
@@ -1004,10 +1043,15 @@ window.__ModuleLoader__.load({
         draft.schemes.forEach(permissionsOf)
         const schemes = storedSchemes(stored, host)
         const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
+        const groupAllow = value => memberPermissionAllowList(value)
         const hasForcedDenied = values => Array.isArray(values) && values.some(scheme =>
           record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions)
-            .some(ids => Array.isArray(ids) && ids.some(id => isForcedDeniedMemberTool(id))))
-        const cleanup = !dirty.has('schemes') && (hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes))
+            .some(value => groupAllow(value).some(id => isForcedDeniedMemberTool(id))))
+        const hasLegacy = values => Array.isArray(values) && values.some(scheme =>
+          record(scheme?.memberPermissions) && Object.values(scheme.memberPermissions).some(Array.isArray))
+        const cleanup = !dirty.has('schemes') && (
+          hasForcedDenied(base.schemes) || hasForcedDenied(draft.schemes) ||
+          hasLegacy(base.schemes) || hasLegacy(draft.schemes))
         const changes = []
         for (const field of Object.keys(base)) {
           if (!dirty.has(field) && !(field === 'schemes' && (migrate || cleanup))) continue
@@ -1907,7 +1951,9 @@ window.__ModuleLoader__.load({
       const list = loaded ? tools : []
       const permissions = scheme.memberPermissions
       const custom = !!(permissions && Object.hasOwn(permissions, group))
-      const stored = custom ? permissions[group].filter(id => !isForcedDeniedMemberTool(id)) : []
+      const denied = new Set(custom ? memberPermissionDenyList(permissions[group]) : [])
+      const stored = custom ? memberPermissionAllowList(permissions[group])
+        .filter(id => !denied.has(id) && !isForcedDeniedMemberTool(id)) : []
       const storedSet = new Set(stored)
       const roles = memberGroupRoles[group]
       const writeGroup = group === 'designer' || group === 'fixer'

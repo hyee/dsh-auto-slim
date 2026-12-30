@@ -250,6 +250,9 @@ test('invalid member permissions fail before mutation, including inactive and du
     undefined, null, [], 'all', { other: [] }, { fixer: null }, { designer: 'write' },
     { readOnly: [1] }, { librarian: ['web search'] }, { fixer: ['plugin:docs#lookup#other'] },
     { fixer: ['run_code'] }, { designer: ['slim_auto_read'] }, { readOnly: ['constructor'] },
+    { fixer: { allow: 'git' } }, { fixer: { allow: null } }, { fixer: { deny: [1] } },
+    { fixer: { allow: ['run_code'] } }, { fixer: { allow: [], deny: ['bad id'] } },
+    { fixer: { allow: [], source: [] } }, { fixer: { allow: [], builtin: [] } },
   ]) {
     for (const id of ['inactive', 'default']) {
       const raw = { schemes: [{ id: 'default' }, { id, memberPermissions }] }
@@ -291,6 +294,28 @@ test('normalizeConfig strips forced-denied member tools but keeps allowed ids an
   const before = structuredClone(invalid)
   assert.throws(() => normalizeConfig(invalid), TypeError)
   assert.deepEqual(invalid, before)
+})
+
+test('normalizeConfig filters forced-denied ids from allow lists while preserving deny lists and group keys', () => {
+  const raw = { schemes: [{ id: 'default', memberPermissions: {
+    readOnly: {
+      allow: ['lookup', 'send_message', 'slim_auto_delegate', 'lookup'],
+      deny: ['orchestrator', 'plugin:vendor#send_message', 'lookup'],
+    },
+    fixer: { allow: ['git', 'present'], deny: ['git', 'todo_write'] },
+    librarian: {},
+    designer: { deny: ['send_message'] },
+  } }] }
+  const config = normalizeConfig(raw)
+  assert.deepEqual(config.schemes[0].memberPermissions, {
+    readOnly: {
+      allow: ['lookup', 'lookup'],
+      deny: ['orchestrator', 'plugin:vendor#send_message', 'lookup'],
+    },
+    fixer: { allow: ['git'], deny: ['git', 'todo_write'] },
+    librarian: {},
+    designer: { deny: ['send_message'] },
+  })
 })
 
 test('invalid preferences use safe defaults; opaque hidden synthesis and legacy judge strings survive', () => {

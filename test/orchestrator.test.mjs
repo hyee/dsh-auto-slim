@@ -10157,8 +10157,8 @@ test('member permissions restrict Native and PTC declarations, guards and later 
   }
 })
 
-test('user-trusted third-party tools are granted by exact name only on the current read-only surface', () => {
-  const denied = ['write', 'git', 'pwsh', 'plugin_manager', 'send_agent_message', 'mcp__private__lookup', 'platform_search']
+test('user-trusted custom grants allow matching read-only names without definition checks', () => {
+  const denied = ['git', 'plugin_manager', 'send_agent_message', 'mcp__private__lookup', 'cua', 'archive_history']
   const grants = ['lookup', ...denied].map(name => `plugin:user-trusted#${name}`)
   for (const ptc of [false, true]) {
     for (const role of ['explorer', 'oracle', 'observer', 'councillor-alpha', 'council', 'librarian', 'fixer']) {
@@ -10174,21 +10174,18 @@ test('user-trusted third-party tools are granted by exact name only on the curre
       const guard = h.activeGuards(child)[0]
       const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
       assert.equal(check('lookup') === undefined, !writer)
-      if (!writer) for (const name of ['lookup_other', ...denied]) {
+      const replacement = { name: 'lookup' }
+      assert.equal(check('lookup', replacement) === undefined, !writer, role)
+      for (const name of ['lookup_other', ...denied]) {
         assert.ok(!visible.includes(name), name)
         assert.equal(typeof check(name), 'string', name)
       }
-      const original = state.globalRegistrations.get('lookup')
-      const replacement = { name: 'lookup' }
-      assert.equal(typeof check('lookup', replacement), 'string')
-      state.globalRegistrations.set('lookup', replacement)
-      assert.equal(typeof check('lookup', original), 'string')
       h.dispose()
     }
   }
 })
 
-test('member selections cannot promote arbitrary names, bypass MCP policy or shadow verified readers', async () => {
+test('custom member selections allow selected names without MCP policy or anchor checks', async () => {
   const lookup = 'mcp__docs__lookup'
   const options = ['web_search', 'platform_search', lookup, 'mcp__private__lookup', 'write', 'read_extension',
     'plugin:vendor#read_extension', 'lookup', 'ask_user_question']
@@ -10210,28 +10207,84 @@ test('member selections cannot promote arbitrary names, bypass MCP policy or sha
       const visible = () => (ptc && writer ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
       const guard = h.activeGuards(child)[0]
       const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
-      const expected = ['read', REPORT_TO_PARENT_TOOL_NAME]
-      if (writer) expected.push('write')
-      if (writer || role === 'librarian') expected.push('web_search', 'platform_search')
-      if (!Object.hasOwn(assignments, role)) expected.push(lookup)
-      assert.deepEqual(visible().sort(), expected.sort(), role)
-      for (const name of hostTools) assert.equal(check(name) === undefined, expected.includes(name), `${role}: ${name}`)
-      for (const name of [lookup, 'platform_search']) assert.equal(typeof check(name, { name }), 'string')
+      const selectedHostNames = hostTools.filter(name => name !== 'ask_user_question' && name !== 'mcp__docs__other')
       if (role === 'council') {
-        const read = state.globalRegistrations.get('read')
-        state.scopeShadows.set('read', { name: 'read' })
-        assert.equal(typeof check('read', read), 'string')
-        assert.ok(!visible().includes('read'))
+        assert.ok(visible().includes(REPORT_TO_PARENT_TOOL_NAME), role)
+        assert.ok(visible().every(name => name === REPORT_TO_PARENT_TOOL_NAME || selectedHostNames.includes(name)), role)
+      } else {
+        assert.deepEqual(visible().sort(), [...selectedHostNames, REPORT_TO_PARENT_TOOL_NAME].sort(), role)
       }
-      h.setConfig(makeConfig({ policies: { docs: 'read-only', private: 'read-only' },
-        assignments: { oracle: { externalTools: [] }, fixer: { externalTools: [] } } }))
-      assert.equal(typeof check('mcp__private__lookup'), 'string')
-      assert.equal(check(lookup) === undefined, ['councillor-alpha', 'council', 'librarian'].includes(role))
+      for (const name of hostTools) {
+        const allowed = name !== 'ask_user_question' && name !== 'mcp__docs__other'
+        assert.equal(check(name) === undefined, allowed, `${role}: ${name}`)
+      }
+      h.setConfig(makeConfig({ policies: { docs: 'write', private: 'write' } }))
+      assert.equal(check(lookup), undefined)
+      assert.equal(check('mcp__private__lookup'), undefined)
+      assert.equal(typeof check('mcp__docs__other'), 'string')
       h.setConfig(makeConfig())
-      assert.equal(typeof check(lookup), 'string')
-      if (visible().includes(lookup)) assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'reject')
+      assert.equal(check(lookup), undefined)
+      assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
       h.dispose()
     }
+  }
+})
+
+test('custom fixer member permissions start Native and PTC children by tool name without probing plugins or definitions', async () => {
+  const selected = ['archive_history', 'cua', 'send_agent_message', 'exa_search', 'mcp__github__load_tools', 'not_installed_tool']
+  const denied = ['send_message', 'list_agents', 'create_goal', 'subagent', 'ask_user_question']
+  const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh',
+    'archive_history', 'cua', 'send_agent_message', 'exa_search', 'mcp__github__load_tools',
+    'unselected_tool', ...denied]
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { fixer: [...selected, ...denied] }
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+    h.setSessionConfig('parent', config)
+    const child = h.addAgent({ parentId: 'parent', ptc, hostTools })
+    const { agent, state } = child
+    let admit
+    agent.ctx.on = (event, callback) => {
+      assert.equal(event, 'agent/pre-step')
+      admit = callback
+      return () => { admit = undefined }
+    }
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `fixer ${ptc ? 'PTC' : 'Native'}`)
+    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+    for (const name of selected.filter(name => name !== 'not_installed_tool')) {
+      assert.ok(visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
+    }
+    assert.ok(!visible.includes('not_installed_tool'))
+    assert.ok(!visible.includes('unselected_tool'))
+    for (const name of denied) assert.ok(!visible.includes(name), `${name} visible`)
+    const guard = h.activeGuards(child)[0]
+    const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
+    for (const name of selected.filter(name => name !== 'not_installed_tool')) assert.equal(check(name), undefined, name)
+    assert.equal(typeof check('unselected_tool'), 'string')
+    assert.equal(typeof check('never_selected'), 'string')
+    for (const name of denied) assert.equal(typeof check(name), 'string', name)
+    const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+    assert.equal(guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: report }), undefined)
+    assert.equal(typeof guard({ agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: { name: REPORT_TO_PARENT_TOOL_NAME } }), 'string')
+    assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+    h.dispose()
+  }
+
+  for (const ptc of [false, true]) {
+    const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'designer') })
+    h.setSessionConfig('parent', config)
+    const child = h.addAgent({ parentId: 'parent', ptc, hostTools })
+    const { agent, state } = child
+    assert.doesNotThrow(() => h.emit('agent/created', { agent }), `designer ${ptc ? 'PTC' : 'Native'}`)
+    const visible = (ptc ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+    assert.ok(visible.includes('unselected_tool'))
+    const guard = h.activeGuards(child)[0]
+    assert.equal(guard({ agent, name: 'unselected_tool', definition: state.globalRegistrations.get('unselected_tool') }), undefined)
+    assert.equal(guard({ agent, name: 'archive_history', definition: state.globalRegistrations.get('archive_history') }), undefined)
+    for (const name of denied) {
+      assert.equal(typeof guard({ agent, name, definition: state.globalRegistrations.get(name) }), 'string', name)
+    }
+    h.dispose()
   }
 })
 
