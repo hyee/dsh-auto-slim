@@ -117,8 +117,9 @@ export const defineTool = state.defineTool
 
 const TASK_REGISTRY_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
-export function createTaskRegistry() {
+export function createTaskRegistry(ctx, getPermissionKey) {
   state.events.push('createTaskRegistry')
+  state.calls.createTaskRegistry = { ctx, getPermissionKey }
   if (state.failOn === 'createTaskRegistry') throw new Error('createTaskRegistry failed')
   const registry = {
     dispose() {
@@ -773,7 +774,11 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(mainCouncil.payload.synthesizer.kind, 'any')
   assert.deepEqual(mainCouncil.payload.seats.defaultValue, expectedCouncil.seats)
 
-  const assignmentShape = fields.schemes.payload.payload.specialists.payload.payload
+  assert.equal(fields.schemes.kind, 'transform')
+  const schemes = fields.schemes.payload
+  assert.equal(schemes.kind, 'array')
+  const schemeShape = schemes.payload.payload
+  const assignmentShape = schemeShape.specialists.payload.payload
   assert.equal(assignmentShape.prompt.kind, 'string')
   assert.equal(assignmentShape.prompt.defaultValue, '')
   assert.equal(Object.fromEntries(assignmentShape.prompt.calls).max, 8000)
@@ -785,6 +790,38 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(synthesizerShape.prompt.kind, 'string')
   assert.equal(synthesizerShape.prompt.defaultValue, '')
   assert.equal(Object.fromEntries(synthesizerShape.prompt.calls).max, 8000)
+})
+
+test('settings preserve sparse member permissions and reject invalid values before save', {
+  skip: LOCAL_SCHEMASTERY_URL === undefined ? 'local host @deepseek-ai/schemastery not found' : false,
+}, async () => {
+  const { Config } = await loadRealSettingsSchema()
+  const choices = { readOnly: ['plugin:acme.docs#lookup'], librarian: ['platform_search'], designer: ['mcp__docs__lookup'] }
+  const parsed = Config({ schemes: [
+    { id: 'default', extension: { keep: true } },
+    { id: 'limited', memberPermissions: { fixer: [] } },
+    { id: 'custom', memberPermissions: choices },
+  ] })
+  assert.equal(Object.hasOwn(Config({}).schemes.get()[0], 'memberPermissions'), false)
+  const saved = Config.simplify(parsed)
+  for (const config of [parsed, Config(saved)]) {
+    assert.equal(Object.hasOwn(config, 'memberPermissions'), false)
+    const [legacy, limited, custom] = config.schemes.get()
+    assert.equal(Object.hasOwn(legacy, 'memberPermissions'), false)
+    assert.deepEqual(legacy.extension, { keep: true })
+    assert.deepEqual(limited.memberPermissions, { fixer: [] })
+    assert.deepEqual(custom.memberPermissions, choices)
+  }
+
+  for (const memberPermissions of [
+    undefined, null, [], 'all', { unknown: [] }, { fixer: null }, { fixer: [null] },
+    JSON.parse('{"__proto__":[]}'), { designer: ['run_code'] },
+  ]) {
+    const raw = { schemes: [{ id: 'default' }, { id: 'inactive', memberPermissions }] }
+    const before = structuredClone(raw)
+    assert.throws(() => Config(raw), /memberPermissions/)
+    assert.deepEqual(raw, before)
+  }
 })
 
 test('settings schema adds role prompts without losing stored routing or validating stale independent config', {
@@ -1148,12 +1185,13 @@ test('slim_auto_read follows the viewing session and its parent without touching
   const host = createEntryContext()
   let source
   host.tools.include = registry => { source = registry; return () => { source = undefined } }
-  const dispose = await hostEntry.apply(host.ctx, {})
+  let enabled = true
+  const dispose = await hostEntry.apply(host.ctx, { enabled: { get: () => enabled } })
   t.after(dispose)
   const { createSessionSettings } = await import('../lib/session-settings.js')
   const settings = createSessionSettings(stubState.sessions.store)
   t.after(() => settings.disposeSessions())
-  stubState.sessions.getSession = settings.getSession
+  stubState.sessions.effectiveConfig = settings.effectiveConfig
   const a = { id: 'agent-a', session: { id: 'a' } }
   const b = { session: { id: 'b' } }
   const child = { session: { id: 'child', header: { parentSession: 'a', origin: 'subagent' } } }
@@ -1174,8 +1212,92 @@ test('slim_auto_read follows the viewing session and its parent without touching
   settings.setSession('child', { enabled: false })
   assert.equal(isEnabled(child), false)
   assert.equal(isEnabled(a), true)
+  enabled = false
+  host.fire('loader/volatile-update', [['enabled']])
+  assert.equal(isEnabled(b), false)
+  assert.equal(isEnabled({ session: { id: 'sibling', header: { parentSession: 'a' } } }), true)
   await dispose()
   assert.equal(isEnabled(a), false)
+})
+
+test('scoped slim_auto_read uses each session or parent scheme even when the global route is off', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  let source
+  host.tools.include = registry => { source = registry; return () => { source = undefined } }
+  let enabled = false
+  t.after(await hostEntry.apply(host.ctx, {
+    enabled: { get: () => enabled },
+    activeScheme: 'off',
+    schemes: [
+      { id: 'off', slimAutoRead: false },
+      { id: 'small', slimAutoReadMaxRequests: 1, slimAutoReadMaxReadLines: 9,
+        slimAutoReadMaxOutputBytes: 2048, slimAutoReadAlignReadLimit: false, slimAutoReadSpill: true },
+      { id: 'large', slimAutoReadMaxRequests: 6 },
+    ],
+  }))
+  const { sessions } = stubState
+  const { schemes } = sessions.store.current()
+  const a = { session: { id: 'a' } }
+  const b = { session: { header: { id: 'b' } } }
+  const child = { session: { id: 'child', header: { parentSession: 'a' } } }
+  const selected = new Map([['a', 'small'], ['b', 'large']])
+  sessions.effectiveConfig = id => selected.has(id)
+    ? { ...schemes.find(s => s.id === selected.get(id)), enabled: true }
+    : sessions.store.current()
+  const { getSlimAutoReadTool } = stubState.calls.mountOrchestrator.deps
+  const { getOptions, isEnabled } = stubState.calls.createSlimAutoReadTool
+  const tool = getSlimAutoReadTool(a)
+  assert.ok(tool)
+  assert.deepEqual(getOptions(a), {
+    maxRequests: 1, maxReadLines: 9, maxOutputBytes: 2048, alignReadLimit: false, spill: true,
+  })
+  assert.deepEqual(getOptions(child), getOptions(a))
+  assert.equal(getOptions(b).maxRequests, 6)
+  for (enabled of [false, true]) {
+    host.fire('loader/volatile-update', [['enabled']])
+    assert.deepEqual(source.getAll(), [tool], 'unscoped restrictable catalogue includes locally enabled tools')
+    assert.equal(source.get('slim_auto_read'), undefined)
+    assert.equal(isEnabled(), false)
+    assert.equal(getSlimAutoReadTool(), undefined)
+    assert.deepEqual(source.getAll({ id: 'other' }), [])
+    assert.equal(source.get('slim_auto_read', child), tool)
+    assert.equal(isEnabled(child), true)
+  }
+  selected.set('a', 'off')
+  assert.equal(getSlimAutoReadTool(a), undefined)
+  assert.equal(isEnabled(child), false)
+  assert.deepEqual(source.getAll(child), [])
+  assert.deepEqual(source.getAll(b), [tool])
+  host.tools.getAll = () => ['run_code']
+  host.fire('agent/created', { agent: b })
+  assert.deepEqual(source.getAll(b), [])
+  assert.equal(source.get('slim_auto_read', b), undefined)
+})
+
+test('registered child read budgets and permission keys use the snapshot, subject to live parent disable', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  t.after(await hostEntry.apply(host.ctx, { slimAutoReadMaxRequests: 6 }))
+  const { sessions, registry, calls } = stubState
+  const { getOptions, isEnabled } = calls.createSlimAutoReadTool
+  const { getPermissionKey } = calls.createTaskRegistry
+  const live = sessions.store.current()
+  const pinned = { ...live, slimAutoReadMaxRequests: 1 }
+  const child = { session: { id: 'child', header: { parentSession: 'a' } } }
+  const record = { parentId: 'a', permissionConfig: pinned }
+  registry.lookup = id => id === 'child' ? record : undefined
+  assert.equal(getOptions(child).maxRequests, 1)
+  assert.equal(getOptions({ session: { id: 'child', header: { parentSession: 'b' } } }).maxRequests, 6)
+  record.permissionConfig = { ...pinned, slimAutoRead: false }
+  assert.equal(isEnabled(child), false)
+  assert.notEqual(getPermissionKey('a', 'council', record.permissionConfig), getPermissionKey('a', 'council'))
+  record.permissionConfig = pinned
+  assert.equal(isEnabled(child), true)
+  sessions.effectiveConfig = () => ({ ...live, enabled: false })
+  assert.equal(isEnabled(child), false)
 })
 
 test('slim_auto_read commits one snapshot per volatile update without duplicate registrations', async () => {
@@ -1681,7 +1803,7 @@ test('a rejected promise returned by ctx.emit is handled, not left as an unhandl
   await dispose()
 })
 
-test('host apply registers the usage, session and progress routes only through the optional connection service', async () => {
+test('host apply registers routes only through the optional connection service', async () => {
   resetStubState()
   const hostEntry = await loadHostEntry()
   const host = createEntryContext()
@@ -1712,9 +1834,26 @@ test('host apply registers the usage, session and progress routes only through t
   const check = child.routes.find(route => route.path === '/api/dsh-auto-slim/model-check')
   assert.deepEqual(check.methods, ['POST'])
   assert.equal(typeof check.fetch, 'function')
-  assert.equal(child.effects.length, 4)
+
+  const members = child.routes.find(route => route.path === '/api/dsh-auto-slim/member-tools')
+  assert.deepEqual(members.methods, ['GET'])
+  const memberRequest = new Request('http://localhost' + members.path)
+  host.tools.getAll = () => [{ name: 'read', description: 'private' }]
+  const unavailable = await members.fetch(memberRequest)
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(await unavailable.json(), { error: 'unavailable' })
+
+  host.ctx.agents = { list: () => [{ session: { id: 'session-1', header: {} }, ctx: host.ctx }] }
+  const catalog = await members.fetch(memberRequest)
+  assert.equal(catalog.status, 200)
+  const groups = ['readOnly', 'librarian', 'designer', 'fixer']
+  assert.deepEqual(await catalog.json(), {
+    tools: [{ id: 'read', kind: 'builtin', required: groups, defaults: groups, selectable: groups }],
+  })
+
+  assert.equal(child.effects.length, 5)
   for (const cleanup of child.effects) await cleanup?.()
-  assert.equal(child.disposedRoutes(), 2)
+  assert.equal(child.disposedRoutes(), 3)
   assert.equal(stubState.events.includes('sessionApi.dispose'), true)
   assert.equal(stubState.events.includes('progressApi.dispose'), true)
   await dispose()

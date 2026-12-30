@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { activeSchemeOf, normalizeConfig } from '../lib/normalize-config.js'
 import {
   SESSION_API_MAX_BODY_BYTES,
   SESSION_API_PATH,
@@ -135,13 +136,13 @@ test('isolates session switches and effort, keeps disabled values, and forces dy
   assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'dynamic' })
 
   assert.deepEqual(settings.setSession('A', { mainEffort: 'max' }), { enabled: true, mainEffort: 'max' })
-  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'max' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'high' })
   assert.equal(base.current(), globalBefore)
   assert.equal(base.revision(), 0)
 
   base.update({ mainEffort: 'low' })
-  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'max' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'low' })
 })
 
@@ -283,7 +284,7 @@ test('manual takeover survives tuning and global defaults until this session exp
   off()
 })
 
-test('explicit session writes take over a manual state and survive only their own scope', () => {
+test('only explicit effort or a transition to enabled takes over a manual state', () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
   const settings = createSessionSettings(base)
 
@@ -293,8 +294,8 @@ test('explicit session writes take over a manual state and survive only their ow
   assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'high' })
 
   settings.setManual('B')
-  assert.deepEqual(settings.setSession('B', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
-  assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.setSession('B', { enabled: true }), { enabled: true, mainEffort: 'follow' })
+  assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'follow' })
 
   settings.setManual('C')
   assert.deepEqual(settings.setSession('C', { enabled: false }), { enabled: false, mainEffort: 'follow' })
@@ -925,6 +926,173 @@ function createStorageFacility(options = {}) {
   }
   return { facility, records, stats }
 }
+
+function schemeStore() {
+  return createBaseStore(normalizeConfig({
+    externalToolPolicies: { docs: 'read-only' },
+    schemes: [
+      { id: 'default', name: 'Base', mainEffort: 'high' },
+      {
+        id: 'code', name: 'Coding', mainEffort: 'low', delegationStrategy: 'aggressive',
+        specialists: { fixer: { enabled: false } }, memberPermissions: { fixer: [] },
+        slimAutoRead: false, council: { enabled: false }, auto: { mode: 'model' },
+        enabled: false, externalToolPolicies: {}, schemes: [], private: 'secret',
+      },
+      { id: 'broken', name: 'Bad', auto: { timeoutMs: 1 } },
+    ],
+  }))
+}
+
+function postSession(handler, id, patch) {
+  return handler(request(`${SESSION_API_PATH}?sessionId=${id}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+  }))
+}
+
+test('scheme selection isolates work, preserves manual effort and only resumes Auto when enabling', () => {
+  const base = schemeStore()
+  const global = base.current()
+  const settings = createSessionSettings(base)
+  const patches = []
+  settings.subscribeSession((id, view, patch) => patches.push(patch))
+  const previous = settings.effectiveConfig('a')
+  assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'high')
+  assert.equal(settings.setSession('b', { schemeId: null }).enabled, false)
+  const code = settings.effectiveConfig('a')
+  assert.equal(code.enabled, true)
+  assert.equal(code.activeScheme, 'code')
+  assert.equal(code.mainEffort, 'high')
+  assert.equal(code.delegationStrategy, 'aggressive')
+  assert.equal(code.slimAutoRead, false)
+  assert.equal(code.council.enabled, false)
+  assert.equal(code.auto.mode, 'model')
+  assert.equal(activeSchemeOf(code).specialists.fixer.enabled, false)
+  assert.deepEqual(activeSchemeOf(code).memberPermissions, { fixer: [] })
+  assert.equal(code.externalToolPolicies, global.externalToolPolicies)
+  assert.equal(code.schemes, global.schemes)
+  assert.equal(code.private, undefined)
+  assert.equal(previous.activeScheme, 'default')
+  assert.equal(previous.council.enabled, true)
+  assert.equal(settings.effectiveConfig('b').enabled, false)
+  assert.deepEqual(settings.effectiveConfig('c'), global)
+  assert.equal(base.current(), global)
+  assert.equal(base.revision(), 0)
+
+  settings.setSession('a', { mainEffort: 'max' })
+  assert.equal(settings.setSession('a', { schemeId: 'default' }).mainEffort, 'max')
+  settings.setManual('a')
+  assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'follow')
+  assert.deepEqual(patches.at(-1), { schemeId: 'code' })
+  settings.setSession('a', { schemeId: null })
+  assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'dynamic')
+  assert.deepEqual(patches.at(-1), { schemeId: 'code', enabled: true })
+})
+
+test('HTTP exposes only valid scheme labels and restores stable IDs, disabled and legacy rows', async t => {
+  const base = schemeStore()
+  const storage = createStorageFacility()
+  const first = createSessionSettings(base, { storageDomain: storage.facility })
+  await first.ready()
+  const handler = createSessionHandler(first)
+  const schemes = [{ id: 'default', name: 'Base' }, { id: 'code', name: 'Coding' }]
+  const initial = await handler(request(`${SESSION_API_PATH}?sessionId=a`))
+  assert.deepEqual(await initial.json(), { enabled: true, mainEffort: 'high', schemeId: 'default', schemes })
+  for (const patch of [{ schemeId: 2 }, { schemeId: '' }, { schemeId: ' ' }, { schemeId: 'code', enabled: true },
+    { schemeId: 'missing' }, { schemeId: 'broken' }]) {
+    const invalid = await postSession(handler, 'a', patch)
+    assert.equal(invalid.status, 400)
+  }
+  assert.equal(storage.stats.puts, 0)
+  const chosen = await postSession(handler, 'a', { schemeId: 'code' })
+  assert.deepEqual(await chosen.json(), { enabled: true, mainEffort: 'high', schemeId: 'code', schemes })
+  const off = await postSession(handler, 'b', { schemeId: null })
+  assert.deepEqual(await off.json(), { enabled: false, mainEffort: 'high', schemeId: null, schemes })
+  assert.equal(storage.stats.puts, 2)
+  assert.equal(storage.records.get('a').enabled, true)
+  assert.equal(storage.records.get('a').schemeId, 'code')
+  assert.equal(storage.records.get('b').enabled, false)
+  assert.equal(storage.records.get('b').schemeId, null)
+  first.setManual('a')
+  await first.disposeSessions()
+
+  storage.records.set('on', { schema: 1, sessionId: 'on', enabled: true })
+  storage.records.set('off', { schema: 1, sessionId: 'off', enabled: false })
+  const [original, code] = base.current().schemes
+  const renamed = { ...code, name: 'Renamed' }
+  base.update({ enabled: false, schemes: [original, renamed] })
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  t.after(() => settings.disposeSessions())
+  const get = async () => (await createSessionHandler(settings)(request(`${SESSION_API_PATH}?sessionId=a`))).json()
+  assert.deepEqual(await get(), { enabled: true, mainEffort: 'follow', schemeId: 'code',
+    schemes: [schemes[0], { id: 'code', name: 'Renamed' }] })
+  assert.equal(settings.getSession('c').schemeId, null)
+  assert.equal(settings.getSession('on').schemeId, 'default')
+  base.update({ enabled: true, activeScheme: 'code' })
+  assert.equal(settings.getSession('on').schemeId, 'code')
+  assert.equal(settings.getSession('off').enabled, false)
+  assert.equal(settings.getSession('b').enabled, false)
+  assert.equal(settings.getSession('c').schemeId, 'code')
+
+  for (const saved of [[original], [original, { ...code, slimAutoReadMaxRequests: 0 }]]) {
+    base.update({ activeScheme: 'default', schemes: saved })
+    assert.deepEqual(await get(), { enabled: false, mainEffort: 'follow', schemeId: null, schemeInvalid: true, schemes: [schemes[0]] })
+    assert.equal(settings.effectiveConfig('a').enabled, false)
+    assert.equal(activeSchemeOf(settings.effectiveConfig('a')), null)
+    assert.equal(settings.effectiveConfig('c').enabled, true)
+  }
+  const cleared = await postSession(createSessionHandler(settings), 'a', { schemeId: null })
+  assert.deepEqual(await cleared.json(), { enabled: false, mainEffort: 'follow', schemeId: null, schemes: [schemes[0]] })
+})
+
+test('an unreadable session cannot inherit a wider global scheme while storage recovers', async t => {
+  let unavailable = true
+  const storage = createStorageFacility({
+    beforeGet({ key }) {
+      if (key === 'a' && unavailable) throw new Error('read failed')
+    },
+  })
+  storage.records.set('a', { schema: 1, sessionId: 'a', enabled: true, schemeId: 'code' })
+  const settings = createSessionSettings(schemeStore(), { storageDomain: storage.facility })
+  await settings.ready()
+  t.after(() => settings.disposeSessions())
+  const blocked = settings.effectiveConfig('a')
+  assert.equal(blocked.enabled, false)
+  assert.equal(activeSchemeOf(blocked), null)
+  assert.equal(settings.getSession('a').schemeInvalid, true)
+  assert.equal(settings.getSession('b').schemeId, 'default')
+  unavailable = false
+  assert.equal(settings.getSession('a').schemeId, 'code')
+  assert.equal(storage.stats.puts, 0)
+})
+
+test('failed and invalidated scheme writes leave the last confirmed choice on disk', async () => {
+  const base = schemeStore()
+  const options = {
+    beforePut({ value }) {
+      if (value.schemeId === 'code') base.update({ schemes: [base.current().schemes[0]] })
+    },
+  }
+  const storage = createStorageFacility(options)
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  const handler = createSessionHandler(settings)
+  await settings.setSessionPersisted('a', { schemeId: null })
+  const previous = storage.records.get('a')
+  const seen = []
+  settings.subscribeSession(id => seen.push(id))
+  options.failPut = true
+  assert.equal((await postSession(handler, 'a', { schemeId: 'code' })).status, 500)
+  assert.deepEqual(storage.records.get('a'), previous)
+  options.failPut = false
+  const invalid = await postSession(handler, 'a', { schemeId: 'code' })
+  assert.equal(invalid.status, 400)
+  assert.deepEqual(await invalid.json(), { error: 'invalid_scheme' })
+  assert.deepEqual(storage.records.get('a'), previous)
+  assert.equal(settings.getSession('a').enabled, false)
+  assert.deepEqual(seen, [])
+  await settings.disposeSessions()
+})
 
 test('setManual loads a cold durable row and preserves its overrides when persisting', async () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })

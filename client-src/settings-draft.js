@@ -1,3 +1,5 @@
+import { validateMemberPermissions } from '../lib/member-permissions.js'
+
 export default function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
   const list = value => Array.isArray(value) ? value : []
   const copyJson = value => JSON.parse(JSON.stringify(value))
@@ -17,7 +19,23 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
   const storedSchemes = (raw, host) => Object.hasOwn(host?.user ?? {}, 'schemes') ? host.user.schemes
     : host?.base?.schemes ?? raw.schemes ?? []
 
+  function permissionsOf(scheme) {
+    if (Object.hasOwn(scheme, 'memberPermissions')) return validateMemberPermissions(scheme.memberPermissions)
+  }
+
+  function setMemberPermissions(scheme, group, ids) {
+    validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
+    const permissions = { ...permissionsOf(scheme) }
+    if (ids === undefined) delete permissions[group]
+    else permissions[group] = [...new Set(ids)]
+    const next = { ...scheme }
+    if (Object.keys(permissions).length) next.memberPermissions = permissions
+    else delete next.memberPermissions
+    return next
+  }
+
   function completeScheme(source, raw = {}) {
+    permissionsOf(source)
     const scheme = { ...source, specialists: { ...source.specialists } }
     for (const [key, fallback] of Object.entries(work)) scheme[key] = source[key] ?? raw[key] ?? fallback
     if (!strategies.includes(scheme.delegationStrategy)) scheme.delegationStrategy = work.delegationStrategy
@@ -54,6 +72,10 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
   function projectionIssue(raw, host) {
     const schemes = storedSchemes(raw, host)
     if (!Array.isArray(schemes) || (raw.schemes !== undefined && !Array.isArray(raw.schemes))) return 'unsafeSchemes'
+    try {
+      schemes.forEach(permissionsOf)
+      if (raw.schemes !== schemes) raw.schemes?.forEach(permissionsOf)
+    } catch { return 'unsafeSchemes' }
     const expression = v => isContainer(v) && (Object.hasOwn(v, '__jsExpr') || Object.values(v).some(expression))
     if (expression(schemes)) return 'unsafeSchemes'
     const seen = new Set()
@@ -177,6 +199,7 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     if (!dirty.size) return []
     const issue = projectionIssue(stored, host)
     if (issue) throw new TypeError(issue)
+    draft.schemes.forEach(permissionsOf)
     const schemes = storedSchemes(stored, host)
     const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
     const changes = []
@@ -194,5 +217,5 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
     return changes
   }
 
-  return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, operations }
+  return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations }
 }

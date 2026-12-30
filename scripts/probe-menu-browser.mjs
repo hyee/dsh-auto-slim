@@ -8,9 +8,8 @@ const endpoint = '/api/dsh-auto-slim/session'
 export const hero = '[data-conversation-variant="main"][data-content-phase="hero"][data-conversation-session]:visible'
 const trigger = `${hero} [data-composer-card] button[aria-haspopup="menu"]:has([data-model-id])`
 const menu = '[data-model-menu] .das.menu'
-const toggle = `${menu} button[role="switch"]`
 const detail = `${menu} button[data-model-menu-pane="auto-slim-effort"]`
-const picker = `${menu} select`
+const picker = `${menu} .pane select`
 export const newSession = 'button:is([aria-label="新建会话"],[aria-label="New session"]):visible'
 const policy = ['dynamic', 'default', 'follow']
 const report = { ok: false, stage: 'input', gets: 0, posts: 0, usage: 0, restored: false }
@@ -86,7 +85,7 @@ async function diagnostics(page) {
     heroPhase: '[data-content-phase="hero"]', sessionNodes: '[data-conversation-session]', mainNodes: '[data-conversation-variant="main"]',
     workspaceButtons: '[data-row-key^="workspace:"] button[aria-keyshortcuts]', modelButtons: '[data-composer-card] button:has([data-model-id])',
     heroes: hero, composers: '[data-composer-card]:visible', triggers: trigger, menus: '[data-model-menu]:visible',
-    switches: toggle, entries: detail, pickers: picker, alerts: `${menu} [role=alert]` })) {
+    selects: `${menu} select`, entries: detail, pickers: picker, alerts: `${menu} [role=alert]` })) {
     report[key] = await page.locator(selector).count()
   }
 }
@@ -125,13 +124,14 @@ async function probe(page, url) {
   await page.locator(trigger).waitFor()
   async function verifyBlank() {
     check(session === await id())
-    report.tokenTab = await page.getByRole('tab', { name: /^(?:Token 用量|Tokens)$/i }).count() > 0
+    report.tokenTab = await page.getByRole('tab', { name: /^(?:Token 用量|Token Usages)$/i }).count() > 0
     check(!report.tokenTab && report.usage === 0)
   }
   await verifyBlank()
   report.blank = true
 
   const button = page.locator(trigger)
+  const scheme = page.locator(menu).getByRole('combobox', { name: 'Auto Slim', exact: true }).and(page.locator('select:enabled'))
   const options = page.locator(`${picker}:enabled`)
   let changed = false
   async function exchange(action, patch) {
@@ -147,33 +147,40 @@ async function probe(page, url) {
         action(),
       ])
       check(response.ok() && !response.fromServiceWorker())
-      const { enabled, mainEffort } = await response.json()
+      const { enabled, mainEffort, schemes, schemeId, schemeInvalid } = await response.json()
       check(typeof enabled === 'boolean' && typeof mainEffort === 'string' && mainEffort)
+      check(Array.isArray(schemes) && schemes.every(({ id, name }) => typeof id === 'string' && id.trim() && typeof name === 'string'))
+      check(enabled ? schemes.some(s => s.id === schemeId) : schemeId === null)
       if (patch) {
         check(response.request().postData() === JSON.stringify(patch))
-        check(patch.enabled === undefined || enabled === patch.enabled)
+        check(patch.schemeId === undefined || schemeId === patch.schemeId)
         check(patch.mainEffort === undefined || mainEffort === patch.mainEffort)
         report.posts++
       } else report.gets++
-      return { enabled, mainEffort }
+      return { enabled, mainEffort, schemes, schemeId, schemeInvalid }
     } finally {
       allowedPatch = undefined
     }
   }
-  const waitSwitch = enabled => page.locator(`${toggle}:enabled[aria-checked="${enabled}"]`).waitFor()
+  async function verifyScheme({ schemeId, schemes }) {
+    const { value, rows } = await scheme.evaluate(select => ({ value: select.value,
+      rows: Array.from(select.options, option => ({ id: option.value, name: option.text, disabled: option.disabled })) }))
+    check(value === (schemeId ?? '') && rows.length === schemes.length + 1)
+    check(rows[0].id === '' && rows[0].name && rows.every(row => !row.disabled))
+    check(schemes.every(({ id, name }, i) => rows[i + 1].id === id && rows[i + 1].name === (name.trim() || id)))
+  }
   async function open() {
     if (await button.getAttribute('aria-expanded') === 'true') {
       await button.click()
       await page.locator('[data-model-menu]').waitFor({ state: 'hidden' })
     }
     const state = await exchange(() => button.click())
-    await waitSwitch(state.enabled)
+    await verifyScheme(state)
     return state
   }
-  async function switchTo(enabled) {
-    const state = await exchange(() => page.locator(toggle).click(), { enabled })
-    await waitSwitch(enabled)
-    if (enabled) check(state.mainEffort === 'dynamic')
+  async function switchTo(schemeId) {
+    const state = await exchange(() => scheme.selectOption({ value: schemeId ?? '' }), { schemeId })
+    await verifyScheme(state)
     return state
   }
   async function pane(expected) {
@@ -191,18 +198,20 @@ async function probe(page, url) {
   }
   report.stage = 'initial-get'
   const original = await open()
+  report.stage = 'restore-preflight'
+  check(!original.schemeInvalid && original.schemes.length)
+  const first = original.schemeId ?? original.schemes[0].id
   if (!policy.includes(original.mainEffort)) {
-    report.stage = 'restore-preflight'
     check(original.enabled)
     await pane(original.mainEffort)
     check(await options.locator('option:checked:enabled').count() === 1)
     const again = await open()
-    check(again.enabled && again.mainEffort === original.mainEffort)
+    check(again.schemeId === original.schemeId && again.mainEffort === original.mainEffort)
   }
   try {
-    report.stage = 'toggle'
-    if (original.enabled) await switchTo(false)
-    await switchTo(true)
+    report.stage = 'enable-scheme'
+    if (original.enabled) await switchTo(null)
+    check((await switchTo(first)).mainEffort === 'dynamic')
     report.stage = 'dynamic-pane'
     await pane('dynamic')
     report.auto = true
@@ -214,7 +223,13 @@ async function probe(page, url) {
     report.manual = !!manual
     report.stage = 'reopen'
     const saved = await open()
-    check(saved.enabled && saved.mainEffort === target)
+    check(saved.schemeId === first && saved.mainEffort === target)
+    const other = saved.schemes.find(s => s.id !== first)
+    if (other) {
+      report.stage = 'switch-scheme'
+      check((await switchTo(other.id)).mainEffort === target)
+      report.switched = true
+    }
     await pane(target)
     report.reopened = true
     report.stage = 'reselect-auto'
@@ -226,15 +241,17 @@ async function probe(page, url) {
       const previousStage = report.stage
       report.stage = 'restore'
       let current = await open()
-      if (!current.enabled && (original.enabled || current.mainEffort !== original.mainEffort)) current = await switchTo(true)
+      if ((original.enabled && current.schemeId !== original.schemeId) || (!current.enabled && current.mainEffort !== original.mainEffort)) {
+        current = await switchTo(first)
+      }
       if (current.mainEffort !== original.mainEffort) {
         await pane(current.mainEffort)
         await choose(original.mainEffort)
         current = await open()
       }
-      if (!original.enabled && current.enabled) await switchTo(false)
+      if (!original.enabled && current.enabled) await switchTo(null)
       const restored = await open()
-      check(restored.enabled === original.enabled && restored.mainEffort === original.mainEffort)
+      check(restored.schemeId === original.schemeId && restored.mainEffort === original.mainEffort && !restored.schemeInvalid)
       if (original.enabled) await pane(original.mainEffort)
       report.restored = true
       report.stage = previousStage

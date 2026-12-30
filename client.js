@@ -15,6 +15,11 @@ window.__ModuleLoader__.load({
     const defaultAdmissionWaitMs = 30000
     const maxAdmissionWaitMs = 2147483647
     const councilWaitMinutes = 99999
+    const memberGroups = ['readOnly', 'librarian', 'designer', 'fixer']
+    const memberGroupRoles = {
+      readOnly: ['explorer', 'oracle', 'observer', 'council', ...seats.map(id => `councillor-${id}`)],
+      librarian: ['librarian'], designer: ['designer'], fixer: ['fixer'],
+    }
     const labels = {
       nav: ['Slim委派', 'Slim Delegation'], enabled: ['启用专家委派', 'Enable delegation'],
       first: ['专家优先', 'Prefer specialists'], strategy: ['委派策略', 'Strategy'],
@@ -53,6 +58,28 @@ window.__ModuleLoader__.load({
       helpLocalTimeout: ['这里设置等待判断结果的时间。当前使用本地规则，无需等待判断模型。', 'Set how long to wait for the judge. Local rules do not need this timeout.'],
       helpLocalFailure: ['这里选择判断失败后的替代方式。当前使用本地规则，不会调用判断模型。', 'Select a fallback if judging fails. Local rules do not call a judge.'],
       general: ['通用', 'General'], specialists: ['专家', 'Specialists'], other: ['其他', 'Other'],
+      memberPermissions: ['成员权限', 'Member permissions'], member: ['成员', 'Member'],
+      memberReadOnly: ['只读成员', 'Read-only members'], memberLibrarian: ['文件检索', 'File search'],
+      memberIntro: ['可为只读成员开放可信的第三方只读工具，也可取消其他成员用不到的工具，减少发送给模型的工具说明，节省输入 token。灰色勾选是最低权限，不能取消。勾选不等于启用工具，也不替代宿主授权。', 'Allow trusted third-party read-only tools for read-only members, or clear tools other members do not need to reduce tool descriptions sent to the model and save input tokens. Grey checked items are the minimum access and cannot be cleared. Checking a tool does not enable it or replace host authorization.'],
+      helpMember: ['切换到其他成员组，勾选按当前方案草稿回填，不保存。', 'Switch member group. Selections follow the current preset draft without saving.'],
+      memberRequired: ['必选', 'Required'], memberRoleProhibited: ['角色禁止', 'Role prohibited'],
+      memberLegacyGrant: ['当前按默认策略已获准，自定义后无法重新授予。', 'Currently granted by the default policy; it cannot be re-granted after customizing.'],
+      memberUnverified: ['来源未验证', 'Source not verified'],
+      memberPartial: ['仅部分角色获准：{0}', 'Allowed for only some roles: {0}'],
+      memberAllowed: ['实际获准：{0}', 'Allowed: {0}'], memberRestricted: ['受限：{0}', 'Restricted: {0}'],
+      memberNone: ['无', 'None'],
+      memberHidden: ['已隐藏 {0} 项已选工具，选择已保留。', '{0} selected tool(s) are hidden; selections are kept.'],
+      memberConfirmFirst: ['从共同已选项开始，将收回以下仅部分角色获准或无法重新授予的权限：{0}。继续？', 'Starting from the common selection will revoke these partial or non-regrantable grants: {0}. Continue?'],
+      memberSourceBuiltin: ['内置工具', 'Built-in tools'], memberSourceUnknown: ['来源未验证', 'Unverified source'],
+      memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
+      memberToolsLoading: ['正在读取工具列表…', 'Loading tools…'],
+      memberToolsError: ['无法读取工具列表，请重试。', 'Could not load tools. Please retry.'],
+      memberToolsRefreshError: ['刷新失败，仍显示上次的工具列表。请重试。', 'Refresh failed; showing the last tool list. Please retry.'],
+      memberToolsEmpty: ['当前没有已启用且可见的工具。', 'No enabled, visible tools.'],
+      restoreGroupDefaults: ['恢复本组默认', 'Restore group defaults'], refreshTools: ['刷新工具列表', 'Refresh tools'],
+      helpRestoreGroup: ['只移除本组自定义设置，保存后重新跟随默认策略，不影响其他组。', 'Remove this group\u2019s customization so it follows the default policy after saving. Other groups are unchanged.'],
+      helpRefreshTools: ['重新读取已启用且可见的工具，不执行工具或加载技能。', 'Reload enabled, visible tools without running tools or loading skills.'],
+      councillorSeat: ['议员席位', 'Council seat'],
       shared: ['所有方案共享', 'Shared by all presets'],
       editing: ['编辑中：{0}', 'Editing: {0}'], active: ['生效中：{0}', 'In use: {0}'],
       helpTabs: ['方向键切换标签；Home、End 跳至首尾。切换不保存。', 'Use arrows or Home and End to switch tabs without saving.'],
@@ -176,6 +203,8 @@ window.__ModuleLoader__.load({
       sessionFailed: ['无法读取当前会话设置。', 'Could not load session settings.'],
       sessionWriteUnconfirmed: ['保存结果未确认，请重新读取设置。', 'Save outcome unconfirmed. Reload session settings.'],
       toggleFailed: ['未能确认更改，请重试。', 'Could not confirm the change. Try again.'],
+      schemeOff: ['关闭', 'Off'],
+      schemeInvalid: ['所选方案已失效，请重新选择方案或关闭。', 'The selected preset is no longer available. Choose another preset or turn it off.'],
       effortRejected: ['当前模型不支持新选的强度，已保留原设置。', 'This model doesn’t support the new level. Your previous setting is unchanged.'],
       effortUnavailable: ['暂时无法验证此强度，已保留原设置。请稍后重试。', 'Could not verify this level. Your previous setting is unchanged. Try again later.'],
       effortFailed: ['未能应用所选强度，请检查模型或改选其他档位。', 'Could not apply this level. Check the model or choose another level.'],
@@ -289,7 +318,7 @@ window.__ModuleLoader__.load({
       modelCheck_outputBudget: ['样本用完输出额度，未能判定是否可用', 'The sample exhausted its output budget; availability was not determined'],
       modelCheck_invalidJudgement: ['判断模型未返回有效档位（未使用回退）', 'The judge did not return a valid effort (no fallback used)'],
       modelCheck_incompleteConfiguration: ['供应商或模型未填完整', 'Provider or model selection is incomplete'],
-      usage: ['Token 用量', 'Tokens'], usageTitle: ['会话 Token 用量', 'Session token usage'],
+      usage: ['Token 用量', 'Token Usages'], usageTitle: ['会话 Token 用量', 'Session token usage'],
       usageRefresh: ['刷新用量', 'Refresh usage'], usageLoading: ['正在读取用量…', 'Loading usage…'],
       usageFailed: ['无法读取会话用量，请重试。', 'Could not load usage. Try again.'],
       staleAt: ['刷新失败，仍显示 {0} 的数据。', 'Refresh failed. Showing data from {0}.'],
@@ -449,6 +478,7 @@ window.__ModuleLoader__.load({
 .das .model-check [data-check-status=passed]{color:var(--dsw-alias-state-success-primary,#258778)}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
 .das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
+.das.menu .scheme-control{display:grid;gap:4px;padding:6px 8px;font-size:12px;color:var(--muted)}.das.menu .scheme-control select{margin-top:0;font-size:13px;font-weight:400;min-height:32px;padding:5px 8px}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
@@ -511,6 +541,28 @@ window.__ModuleLoader__.load({
 .das.settings .switch{min-height:30px;padding:3px 2px;font-size:13px;line-height:20px}
 .das.settings .switch i{width:36px;height:20px;padding:2px;border-radius:10px}
 .das.settings .switch i:after{width:16px;height:16px}
+.das.settings .member-intro{max-width:76ch}
+.das.settings .member-toolbar{gap:6px 10px;align-items:center}
+.das.settings .member-toolbar .member-group{display:grid;grid-template-columns:max-content minmax(0,12rem);align-items:center;gap:8px}
+.das.settings .member-toolbar .member-group select{margin-top:0}
+.das.settings .member-toolbar>.grow{flex:1 1 auto}
+.das.settings .member-tools{display:grid;gap:2px}
+.das.settings .member-tool{display:flex;align-items:flex-start;gap:9px;padding:7px 8px;border-radius:9px;color:inherit;cursor:pointer}
+.das.settings .member-tool:hover{background:var(--dsw-alias-interactive-bg-hover,var(--soft))}
+.das.settings .member-tool.is-disabled{cursor:not-allowed}
+.das.settings .member-tool.is-disabled:hover{background:transparent}
+.das.settings .member-tool input[type=checkbox]{display:block;width:17px;height:17px;min-height:0;margin:1px 0 0;padding:0;flex:none;accent-color:var(--accent)}
+.das.settings .member-tool-main{display:grid;gap:2px;min-width:0}
+.das.settings .member-tool-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,CanvasText)}
+.das.settings .member-tool-id{font-family:ui-monospace,monospace;font-size:12.5px;overflow-wrap:anywhere}
+.das.settings .member-tool .member-tag{font-size:11px;line-height:16px;padding:0 6px;border-radius:999px;background:var(--soft);color:var(--muted);white-space:nowrap}
+.das.settings .member-tool-note{display:block;line-height:1.5}
+.das.settings .member-tool.is-mixed .member-tool-id{font-weight:550}
+.das.settings .member-tool-sources{display:grid;gap:10px}
+.das.settings .member-tool-group{display:grid;gap:2px}
+.das.settings .member-tool-source{margin:0;padding:0 8px;font-size:11px;line-height:18px;font-weight:600;letter-spacing:.02em;color:var(--muted)}
+@media(prefers-reduced-motion:no-preference){.das.settings .member-tool{transition:background .12s ease-out}}
+@container (max-width:375px){.das.settings .member-toolbar .member-group{flex-basis:100%;grid-template-columns:max-content minmax(0,1fr)}.das.settings .member-toolbar>.grow{display:none}}
 .das.settings .switch[aria-checked=true] i:after{transform:translateX(16px)}
 .das.settings button:not(:disabled):hover,.das.settings summary:hover{box-shadow:none}
 .das.settings :where(button:not(.switch):not(.role-toggle):not(:disabled):hover,.switch:not(:disabled):hover,.role-toggle:hover){background:var(--dsw-alias-interactive-bg-hover,var(--soft))}
@@ -694,6 +746,47 @@ window.__ModuleLoader__.load({
     const title = (s, t) => s.name || (s.id === 'default' ? t('factory') : s.id)
 
     // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)
+    function validateMemberPermissions(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError('memberPermissions must be an object')
+      }
+      const proto = Object.getPrototypeOf(value)
+      if (proto !== null) {
+        const ctor = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value
+        if (Object.getPrototypeOf(proto) !== null || ctor?.name !== 'Object' || ctor.prototype !== proto) {
+          throw new TypeError('memberPermissions must be a plain object')
+        }
+      }
+
+      const safePart = part => part && !/[\s:#\x00-\x1f\x7f]/.test(part)
+        && part !== 'prototype' && !Object.hasOwn(Object.prototype, part)
+      function validTool(id) {
+        if (typeof id !== 'string') return false
+        const plugin = /^plugin:([^:#]+)#([^:#]+)$/.exec(id)
+        if (plugin && !safePart(plugin[1])) return false
+        let name = plugin?.[2] ?? id
+        if (!safePart(name)) return false
+        if (/^mcp__/i.test(name)) {
+          const parts = name.split('__')
+          if (parts.length !== 3 || name.includes('___') || !safePart(parts[1]) || !safePart(parts[2])) return false
+          name = parts[2]
+        }
+        return !/^(run_code$|slim_auto)/i.test(name)
+      }
+
+      for (const group of Reflect.ownKeys(value)) {
+        if (!['readOnly', 'librarian', 'designer', 'fixer'].includes(group)) {
+          throw new TypeError('Unknown memberPermissions group')
+        }
+        const ids = value[group]
+        if (!Array.isArray(ids)) throw new TypeError(`memberPermissions.${group} must be an array`)
+        for (const id of ids) {
+          if (!validTool(id)) throw new TypeError(`Invalid tool identifier in memberPermissions.${group}`)
+        }
+      }
+      return value
+    }
+
     function createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes = 99999 }) {
       const list = value => Array.isArray(value) ? value : []
       const copyJson = value => JSON.parse(JSON.stringify(value))
@@ -713,7 +806,23 @@ window.__ModuleLoader__.load({
       const storedSchemes = (raw, host) => Object.hasOwn(host?.user ?? {}, 'schemes') ? host.user.schemes
         : host?.base?.schemes ?? raw.schemes ?? []
 
+      function permissionsOf(scheme) {
+        if (Object.hasOwn(scheme, 'memberPermissions')) return validateMemberPermissions(scheme.memberPermissions)
+      }
+
+      function setMemberPermissions(scheme, group, ids) {
+        validateMemberPermissions({ [group]: ids === undefined ? [] : ids })
+        const permissions = { ...permissionsOf(scheme) }
+        if (ids === undefined) delete permissions[group]
+        else permissions[group] = [...new Set(ids)]
+        const next = { ...scheme }
+        if (Object.keys(permissions).length) next.memberPermissions = permissions
+        else delete next.memberPermissions
+        return next
+      }
+
       function completeScheme(source, raw = {}) {
+        permissionsOf(source)
         const scheme = { ...source, specialists: { ...source.specialists } }
         for (const [key, fallback] of Object.entries(work)) scheme[key] = source[key] ?? raw[key] ?? fallback
         if (!strategies.includes(scheme.delegationStrategy)) scheme.delegationStrategy = work.delegationStrategy
@@ -750,6 +859,10 @@ window.__ModuleLoader__.load({
       function projectionIssue(raw, host) {
         const schemes = storedSchemes(raw, host)
         if (!Array.isArray(schemes) || (raw.schemes !== undefined && !Array.isArray(raw.schemes))) return 'unsafeSchemes'
+        try {
+          schemes.forEach(permissionsOf)
+          if (raw.schemes !== schemes) raw.schemes?.forEach(permissionsOf)
+        } catch { return 'unsafeSchemes' }
         const expression = v => isContainer(v) && (Object.hasOwn(v, '__jsExpr') || Object.values(v).some(expression))
         if (expression(schemes)) return 'unsafeSchemes'
         const seen = new Set()
@@ -873,6 +986,7 @@ window.__ModuleLoader__.load({
         if (!dirty.size) return []
         const issue = projectionIssue(stored, host)
         if (issue) throw new TypeError(issue)
+        draft.schemes.forEach(permissionsOf)
         const schemes = storedSchemes(stored, host)
         const migrate = !schemes.some(s => s.id === 'default') || schemes.some(incomplete)
         const changes = []
@@ -890,9 +1004,9 @@ window.__ModuleLoader__.load({
         return changes
       }
 
-      return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, operations }
+      return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations }
     }
-    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })
+    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })
     // END GENERATED settings-draft
 
     function preview(text) {
@@ -1069,6 +1183,25 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
+    function validMemberCatalog(tools) {
+      if (!Array.isArray(tools)) return null
+      const seen = new Set()
+      const valid = []
+      for (const tool of tools) {
+        if (!tool || typeof tool !== 'object' || typeof tool.id !== 'string' || !tool.id) return null
+        if (!['builtin', 'mcp', 'unverified'].includes(tool.kind)) return null
+        if (!['required', 'defaults', 'selectable'].every(key => Array.isArray(tool[key]) && tool[key].every(group => memberGroups.includes(group)))) return null
+        if (tool.kind === 'mcp' && (typeof tool.service !== 'string' || !tool.service)) return null
+        if (seen.has(tool.id)) return null
+        seen.add(tool.id)
+        valid.push(tool)
+      }
+      return valid
+    }
+    function validMemberToolId(id) {
+      try { validateMemberPermissions({ readOnly: [id] }); return true } catch { return false }
+    }
+
     function controller(ctx) {
       const form = ctx.configForms.get(ns)
       const listeners = new Set()
@@ -1078,10 +1211,48 @@ window.__ModuleLoader__.load({
       let dirtyFields = new Set(), projectedHost, projection, projectionError, nextId = 1
       const created = new Map()
       let modelCheck, pendingCheck
+      let memberTools = { status: 'idle', tools: undefined }
+      let memberToolsRequest = 0, memberToolsController
       function clearModelCheck() {
         const active = pendingCheck
         pendingCheck = modelCheck = undefined
         if (active) { clearTimeout(active.timer); active.controller.abort() }
+      }
+      function clearMemberTools() {
+        ++memberToolsRequest
+        if (memberToolsController) memberToolsController.abort()
+        memberToolsController = undefined
+        memberTools = { status: 'idle', tools: undefined }
+      }
+      function loadMemberTools() {
+        if (disposed || memberTools.status === 'loading') return
+        const id = ++memberToolsRequest
+        const previous = memberTools.tools
+        if (memberToolsController) memberToolsController.abort()
+        const pending = typeof AbortController === 'function' ? new AbortController() : undefined
+        memberToolsController = pending
+        memberTools = { status: 'loading', tools: previous }
+        publish()
+        void (async () => {
+          let next
+          try {
+            const response = await fetch('api/dsh-auto-slim/member-tools', {
+              ...(pending ? { signal: pending.signal } : {}), mode: 'same-origin', cache: 'no-store',
+            })
+            if (id !== memberToolsRequest || disposed) return
+            if (!response.ok) throw new Error()
+            const body = await response.json()
+            const tools = validMemberCatalog(body?.tools)
+            if (!tools) throw new Error()
+            next = { status: 'ready', tools }
+          } catch {
+            next = { status: 'error', tools: previous }
+          }
+          if (id !== memberToolsRequest || disposed) return
+          memberToolsController = undefined
+          memberTools = next
+          publish()
+        })()
       }
 
       function publish() {
@@ -1099,6 +1270,7 @@ window.__ModuleLoader__.load({
         snapshot = {
           modelCheck, active: config && schemeOf(projection),
           config, revision: draft ? revision : host.revision, epoch, catalog, saving, notice,
+          memberTools,
           status: ready ? 'ready' : waiting ? 'loading' : host.status === 'unavailable' ? 'unavailable' : 'loading',
           writable: !!(ready && host.writable && !projectionError), conflict, dirty: !!draft,
           checkPlan: config && modelCheckPlan(config),
@@ -1231,6 +1403,7 @@ window.__ModuleLoader__.load({
       }
       function reset() {
         clearModelCheck()
+        clearMemberTools()
         ++epoch
         ++request
         saving = wanted = false
@@ -1244,6 +1417,8 @@ window.__ModuleLoader__.load({
       const actions = {
         edit, addScheme, save, load, checkModels, cancelModelCheck,
         ensureCatalog() { if (catalog.status === 'idle') void load() },
+        ensureMemberTools() { if (memberTools.status === 'idle') loadMemberTools() },
+        refreshMemberTools() { loadMemberTools() },
         discard(view, message) {
           if (!saving && view.epoch === epoch && view.config === draft && window.confirm(message)) { clearModelCheck(); clear(); publish() }
         },
@@ -1262,12 +1437,20 @@ window.__ModuleLoader__.load({
         if (!draft && snapshot.revision !== form.getSnapshot().revision && notice === 'saved') notice = undefined
         publish()
       }), ctx.on('connection/reset', reset)]
+      try {
+        const stopToolsChange = ctx.on('tools/change', () => {
+          if (memberTools.status === 'idle') return
+          clearMemberTools()
+          publish()
+        })
+        if (typeof stopToolsChange === 'function') off.push(stopToolsChange)
+      } catch { }
       for (const event of ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']) {
         off.push(ctx.remote.$on(event, () => { if (wanted) void load() }))
       }
       return {
         inject: () => ({ hooks: { page }, actions }),
-        dispose() { disposed = true; ++request; clearModelCheck(); for (const stop of off) stop(); listeners.clear() },
+        dispose() { disposed = true; ++request; clearModelCheck(); clearMemberTools(); for (const stop of off) stop(); listeners.clear() },
       }
     }
 
@@ -1282,12 +1465,12 @@ window.__ModuleLoader__.load({
     const toggle = (name, checked, onClick, show, hint, disabled) => button(
       h(React.Fragment, null, show && name, h('i', { 'aria-hidden': true })), disabled ? undefined : onClick,
       { className: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': checked, disabled, ...describe(hint) })
-    function select(label, value, choices, change, disabled = false, { retained = value, labelClass = 'grow', ...props } = {}) {
+    function select(label, value, choices, change, disabled = false, { retained = value, labelClass = 'grow', allowEmpty = false, ...props } = {}) {
       const unknown = !choices.some(([id]) => id === value)
       return h('label', { className: labelClass }, label,
         h('select', { value, disabled, onChange: disabled ? undefined : e => change(e.target.value), ...props },
           unknown && h('option', { value, disabled: true, title: props['aria-description'] }, retained),
-          choices.map(([id, text, title = props['aria-description']]) => h('option', { key: id, value: id, disabled: id === '', title }, text))))
+          choices.map(([id, text, title = props['aria-description']]) => h('option', { key: id, value: id, disabled: !allowEmpty && id === '', title }, text))))
     }
     const ids = (t, value, change, hint) => h('label', null, t('ids'), h('textarea', {
       ...describe(hint),
@@ -1682,7 +1865,148 @@ window.__ModuleLoader__.load({
             onChange: slimReadDisabled ? undefined : e => edit([field], inputNumber(e.target.value)),
           })))))
     }
-    const tabs = ['general', 'specialists', 'council', 'other']
+    const memberGroupLabel = (t, group) => group === 'readOnly' ? t('memberReadOnly')
+      : group === 'librarian' ? t('memberLibrarian') : t(group)
+    const memberRoleLabel = (t, role) => role === 'council' ? t('council')
+      : role.startsWith('councillor-') ? `${t('councillorSeat')} ${role.slice('councillor-'.length)}` : t(role)
+    function MemberPermissions({ t, page, actions, scheme, config, editScheme, locked }) {
+      const [group, setGroup] = React.useState('readOnly')
+      const memberTools = page.memberTools
+      const tools = memberTools.tools
+      const loaded = Array.isArray(tools)
+      const list = loaded ? tools : []
+      const permissions = scheme.memberPermissions
+      const custom = !!(permissions && Object.hasOwn(permissions, group))
+      const stored = custom ? permissions[group] : []
+      const storedSet = new Set(stored)
+      const roles = memberGroupRoles[group]
+      const writeGroup = group === 'designer' || group === 'fixer'
+      const trusted = new Set(config.externalToolPolicies)
+      const serviceAllowed = (service, role) => {
+        if (!trusted.has(service)) return false
+        if (role === 'council' || role.startsWith('councillor-')) return true
+        const externalTools = scheme.specialists?.[role]?.externalTools
+        return externalTools === 'all' || (Array.isArray(externalTools) && externalTools.includes(service))
+      }
+      const inheritedRoles = tool => {
+        if (tool.required.includes(group)) return roles
+        if (!tool.defaults.includes(group)) return []
+        if (tool.kind === 'mcp' && !writeGroup) return roles.filter(role => serviceAllowed(tool.service, role))
+        return roles
+      }
+      const canGrant = tool => {
+        if (!validMemberToolId(tool.id)) return false
+        if (tool.kind === 'unverified') return false
+        if (tool.kind === 'mcp') return trusted.has(tool.service) && roles.some(role => serviceAllowed(tool.service, role))
+        return tool.selectable.includes(group)
+      }
+      const restriction = tool => {
+        if (tool.kind !== 'mcp') return ''
+        if (writeGroup && !custom) return ''
+        const allowed = roles.filter(role => serviceAllowed(tool.service, role))
+        if (allowed.length === roles.length) return ''
+        const reason = !trusted.has(tool.service) ? t('memberUnverified') : t('memberRoleProhibited')
+        const allowedText = allowed.length ? allowed.map(role => memberRoleLabel(t, role)).join(', ') : t('memberNone')
+        const restrictedText = `${roles.filter(role => !allowed.includes(role)).map(role => memberRoleLabel(t, role)).join(', ')} (${reason})`
+        return `${fill(t('memberAllowed'), allowedText)} · ${fill(t('memberRestricted'), restrictedText)}`
+      }
+      const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
+      const optionalTools = list.filter(tool => !tool.required.includes(group) && canGrant(tool))
+      function toggle(tool, checked) {
+        if (locked || tool.required.includes(group)) return false
+        if (custom) {
+          const selected = new Set(stored)
+          if (checked) selected.add(tool.id); else selected.delete(tool.id)
+          update([...selected])
+          return true
+        }
+        const common = optionalTools.filter(item => inheritedRoles(item).length === roles.length).map(item => item.id)
+        const partial = optionalTools.filter(item => {
+          if (item.kind !== 'mcp' || writeGroup) return false
+          const granted = inheritedRoles(item).length
+          return granted > 0 && granted < roles.length
+        }).map(item => item.id)
+        const lost = list.filter(item => {
+          if (item.required.includes(group) || inheritedRoles(item).length === 0) return false
+          return !canGrant(item)
+        }).map(item => item.id)
+        const dropped = [...new Set([...lost, ...partial])]
+        if (dropped.length && !window.confirm(fill(t('memberConfirmFirst'), dropped.join(', ')))) return false
+        const selected = new Set(common)
+        if (checked) selected.add(tool.id); else selected.delete(tool.id)
+        update([...selected])
+        return true
+      }
+      const status = memberTools.status
+      const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id)).length : 0
+      const sourceKey = tool => tool.kind === 'mcp' ? `mcp:${tool.service}` : tool.kind
+      const sourceLabel = key => key === 'builtin' ? t('memberSourceBuiltin')
+        : key === 'unverified' ? t('memberSourceUnknown') : fill(t('memberSourceMcp'), key.slice(4))
+      const sources = new Map()
+      for (const tool of list) {
+        const key = sourceKey(tool)
+        if (!sources.has(key)) sources.set(key, [])
+        sources.get(key).push(tool)
+      }
+      const toolRow = tool => {
+        const required = tool.required.includes(group)
+        const granted = inheritedRoles(tool).length
+        const inheritedChecked = required || granted === roles.length
+        const mixed = !custom && !required && granted > 0 && granted < roles.length
+        const checked = required ? true : custom ? storedSet.has(tool.id) : inheritedChecked
+        const grantable = canGrant(tool)
+        const disabled = locked || required || (!grantable && !checked)
+        const reason = required ? 'memberRequired'
+          : !grantable ? (tool.kind === 'unverified' || (tool.kind === 'mcp' && !trusted.has(tool.service)) ? 'memberUnverified' : 'memberRoleProhibited')
+            : null
+        const note = mixed ? (restriction(tool) || fill(t('memberPartial'), inheritedRoles(tool).map(role => memberRoleLabel(t, role)).join(', ')))
+          : custom && tool.kind === 'mcp' ? restriction(tool)
+            : !custom && checked && !grantable ? t('memberLegacyGrant') : ''
+        return h('label', {
+          key: tool.id,
+          className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}`,
+        },
+          h('input', {
+            type: 'checkbox', 'aria-label': tool.id, checked,
+            ...(mixed ? { 'aria-checked': 'mixed' } : {}),
+            disabled,
+            ref: node => { if (node) node.indeterminate = mixed },
+            onChange: disabled ? undefined : event => {
+              if (toggle(tool, event.target.checked) === false) {
+                event.target.checked = checked
+                event.target.indeterminate = mixed
+              }
+            },
+          }),
+          h('span', { className: 'member-tool-main' },
+            h('span', { className: 'member-tool-line' },
+              h('span', { className: 'member-tool-id' }, tool.id),
+              reason && h('span', { className: 'member-tag' }, t(reason))),
+            note && h('small', { className: 'member-tool-note' }, note)))
+      }
+      return h('div', { className: 'panel stack member-permissions' },
+        h('p', { className: 'note member-intro' }, t('memberIntro')),
+        h('div', { className: 'row member-toolbar' },
+          select(t('member'), group, memberGroups.map(key => [key, memberGroupLabel(t, key)]), value => setGroup(value), locked,
+            { labelClass: 'member-group', ...describe(t('helpMember')) }),
+          h('span', { className: 'grow' }),
+          button(t('restoreGroupDefaults'), () => update(undefined), {
+            disabled: locked || !custom, ...describe(t('helpRestoreGroup')),
+          }),
+          button(t('refreshTools'), actions.refreshMemberTools, {
+            disabled: status === 'loading', ...describe(t('helpRefreshTools')),
+          })),
+        status === 'loading' && h('p', { className: 'note', role: 'status' }, t('memberToolsLoading')),
+        status === 'error' && h('p', { className: 'error', role: 'alert' },
+          t(loaded ? 'memberToolsRefreshError' : 'memberToolsError')),
+        status === 'ready' && !list.length && h('p', { className: 'note' }, t('memberToolsEmpty')),
+        hidden > 0 && h('p', { className: 'note member-hidden', role: 'status' }, fill(t('memberHidden'), hidden)),
+        sources.size > 0 && h('div', { className: 'member-tool-sources' }, [...sources].map(([key, items]) =>
+          h('section', { key, className: 'member-tool-group' },
+            h('h4', { className: 'member-tool-source' }, sourceLabel(key)),
+            h('div', { className: 'member-tools' }, items.map(toolRow))))))
+    }
+    const tabs = ['general', 'specialists', 'council', 'memberPermissions', 'other']
     function Delegation({ t, page, actions, hint }) {
       const [tab, setTab] = React.useState('general')
       const [open, setOpen] = React.useState(null)
@@ -1713,6 +2037,11 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (needsCatalog) actions.ensureCatalog()
       }, [needsCatalog, catalog.status, actions])
+      const needsMemberTools = tab === 'memberPermissions'
+      const memberToolsStatus = page.memberTools.status
+      React.useEffect(() => {
+        if (needsMemberTools) actions.ensureMemberTools()
+      }, [needsMemberTools, memberToolsStatus, actions])
       const issue = issues[0]
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
         [issue.scheme && title(issue.scheme, t), t(issue.tab), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
@@ -1798,6 +2127,7 @@ window.__ModuleLoader__.load({
               issue: issues.find(item => item.scheme === scheme && item.role === role), expanded: open === role, expand: () => setOpen(open === role ? null : role) })))),
         panel('council', h(Council, { key: scheme.id, t, catalog, council, edit: editScheme, editMany: editSchemeMany,
           issues: issues.filter(item => item.scheme === scheme) })),
+        panel('memberPermissions', h(MemberPermissions, { t, page, actions, scheme, config, editScheme, locked })),
         panel('other', h(SlimRead, { t, enabled: config.enabled, config: scheme, edit: editScheme, locked }),
           h(EffortSettings, { key: scheme.id, t, catalog, config: scheme, edit: editScheme, load: actions.ensureCatalog })),
         h('footer', { className: 'stack', ref: measureFooter },
@@ -1882,10 +2212,30 @@ window.__ModuleLoader__.load({
             if (patch?.mainEffort && result?.error === 'effort_unavailable') error = 'effortUnavailable'
             throw new Error()
           }
-          const { enabled, mainEffort, effortStatus } = result
+          const { enabled, mainEffort, effortStatus, schemes, schemeId, schemeInvalid } = result
           if (typeof enabled !== 'boolean' || typeof mainEffort !== 'string' || !mainEffort ||
-            (patch?.enabled !== undefined && enabled !== patch.enabled) || (patch?.mainEffort && mainEffort !== patch.mainEffort)) throw new Error()
-          if (!pending.signal.aborted) publish({ epoch, value: { enabled, mainEffort, effortStatus } })
+            (patch?.enabled !== undefined && enabled !== patch.enabled) || (patch?.mainEffort && mainEffort !== patch.mainEffort) ||
+            (patch?.schemeId !== undefined && schemeId !== patch.schemeId)) throw new Error()
+          const value = { enabled, mainEffort, effortStatus }
+          if (schemes !== undefined) {
+            if (!Array.isArray(schemes) || schemeId === undefined ||
+              (schemeId !== null && (typeof schemeId !== 'string' || schemeId === '')) ||
+              (schemeInvalid !== undefined && typeof schemeInvalid !== 'boolean')) throw new Error()
+            const list = [], seen = new Set()
+            for (const scheme of schemes) {
+              if (!scheme || typeof scheme !== 'object' || Array.isArray(scheme) ||
+                typeof scheme.id !== 'string' || scheme.id === '' || seen.has(scheme.id) ||
+                (scheme.name !== undefined && scheme.name !== null && typeof scheme.name !== 'string')) throw new Error()
+              seen.add(scheme.id)
+              list.push({ id: scheme.id, name: typeof scheme.name === 'string' ? scheme.name : '' })
+            }
+            if (enabled !== (schemeId !== null) || (schemeId !== null && !seen.has(schemeId)) ||
+              (schemeInvalid === true && schemeId !== null)) throw new Error()
+            value.schemes = list
+            value.schemeId = schemeId
+            if (schemeInvalid === true) value.schemeInvalid = true
+          }
+          if (!pending.signal.aborted) publish({ epoch, value })
         } catch {
           if (active !== pending || (pending.signal.aborted && !expired)) return
           if (expired && patch) {
@@ -1957,7 +2307,8 @@ window.__ModuleLoader__.load({
       const catalogIssue = !model && (directory.routable === null ? catalogError(directory) : 'missing')
       const application = value.effortStatus === 'failed' ? 'effortFailed' : value.effortStatus === 'pending' && 'effortPending'
       const unavailable = !level && (catalogIssue || 'unsupported')
-      const issue = error || (value.enabled && (application || unavailable))
+      const schemeMode = Array.isArray(value.schemes)
+      const issue = error || (value.schemeInvalid && 'schemeInvalid') || (value.enabled && (application || unavailable))
       const feedback = issue && (issue === 'catalogLoading' || issue === 'effortPending'
         ? h('small', { role: 'status' }, t(issue))
         : h('p', { className: 'error', role: 'alert' }, t(issue)))
@@ -1969,6 +2320,19 @@ window.__ModuleLoader__.load({
           note(t(value.mainEffort === 'follow' ? 'followManual' : 'sessionHint')),
           !issue && (catalogIssue ? note(t(catalogIssue)) : !levels(model).length && note(t('noLevels'))),
           view.busy && h('small', { role: 'status' }, t(view.busy)), feedback))
+      }
+      if (schemeMode) {
+        const schemes = [['', t('schemeOff')], ...value.schemes.map(s => [s.id, s.name.trim() ? s.name : s.id])]
+        return h('div', { className: 'das menu' },
+          select('Auto Slim', value.schemeId ?? '', schemes, schemeId => {
+            const next = schemeId === '' ? null : schemeId
+            if (next === value.schemeId) return
+            return save({ schemeId: next })
+          }, blocked, { labelClass: 'scheme-control', allowEmpty: true }),
+          value.enabled && button(`${t('thinking')} · ${retained}  ›`,
+            () => openPane({ key: effortPane, title }),
+            { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: blocked }),
+          feedback)
       }
       return h('div', { className: 'das menu' },
         button(h(React.Fragment, null,

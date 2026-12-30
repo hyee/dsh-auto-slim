@@ -11,7 +11,7 @@ function defaultConfig() {
   raw.schemes = raw.schemes.map(({ id, name, specialists }) => ({ id, name, specialists }))
   return raw
 }
-const active = config => config.schemes.find(s => s.id === config.activeScheme)
+const active = config => config.schemes.find(s => s.id === (config.activeScheme ?? 'default'))
 function checkSchemeSave(host, revision, expected) {
   const write = host.writes.at(-1)
   assert.equal(write.revision, revision)
@@ -140,7 +140,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
         usePage: selector => selector(injected.hooks.page.getSnapshot()),
         useSlimOptions: selector => selector(injected.hooks.slimOptions.getSnapshot()),
         useSlimDirectory: selector => selector(injected.hooks.slimDirectory.getSnapshot()) })
-      return nodes.find(n => detail ? n.tag === 'select' : n.role === 'switch')
+      return nodes.find(n => n.tag === 'select' || (!detail && n.role === 'switch'))
     },
     prompt(id, value) {
       host.find('textarea', `${id} · Additional instructions`).onChange({ target: { value } })
@@ -184,12 +184,13 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
     },
   }
   const modelsService = { catalog() { calls++; return host.catalog() } }
+  let labelLanguage = 'zh'
   plugin.apply({
     effect(fn) { effects.push(fn()) }, on,
     get(name) { return name === modelsKey ? modelsService : undefined },
     locale: {
       register(ns, dicts) { assert.equal(ns, 'auto-slim'); dictionaries = dicts; return () => {} },
-      bind: () => key => dictionaries.zh[key],
+      bind: () => key => dictionaries[labelLanguage][key],
     },
     slots: {
       inject(name, register) { slotInjections.push(name); register() },
@@ -222,6 +223,9 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   assert.equal(pane.options.key, 'auto-slim-effort')
   assert.equal(usage.options.name, 'conversation.view')
   assert.equal(usage.options.label(), 'Token 用量')
+  labelLanguage = 'en'
+  assert.equal(usage.options.label(), 'Token Usages')
+  labelLanguage = 'zh'
   assert.equal(dock.options.name, 'conversation.composer.dock')
   assert.equal(dock.options.id, 'auto-slim')
   assert.equal(dock.options.locale, 'auto-slim')
@@ -597,14 +601,14 @@ test('cancelling model checks aborts the request and ignores late results', asyn
   assert.equal(host.page().modelCheck.state, 'cancelled')
 })
 
-test('four linked tabs support roving focus and keep a single request and draft across views', async t => {
+test('five linked tabs support roving focus and keep a single request and draft across views', async t => {
   const host = fixture(t)
   const view = host.render()
   const items = findAllNodes(view, node => node.role === 'tab')
   const panels = findAllNodes(view, node => node.role === 'tabpanel')
-  assert.deepEqual(items.map(textOf), ['General', 'Specialists 6/6', 'Council 3/5', 'Other'])
-  assert.deepEqual(items.map(item => item.tabIndex), [0, -1, -1, -1])
-  assert.deepEqual(panels.map(panel => panel.hidden), [false, true, true, true])
+  assert.deepEqual(items.map(textOf), ['General', 'Specialists 6/6', 'Council 3/5', 'Member permissions', 'Other'])
+  assert.deepEqual(items.map(item => item.tabIndex), [0, -1, -1, -1, -1])
+  assert.deepEqual(panels.map(panel => panel.hidden), [false, true, true, true, true])
   for (const [index, item] of items.entries()) {
     assert.equal(item['aria-controls'], panels[index].id)
     assert.equal(panels[index]['aria-labelledby'], item.id)
@@ -620,7 +624,7 @@ test('four linked tabs support roving focus and keep a single request and draft 
   const pending = host.click('Test models')
   let at = 0
   const parentElement = { children: items.map((_, i) => ({ focus() { at = i } })) }
-  for (const [key, expected] of [['ArrowLeft', 3], ['ArrowRight', 0], ['End', 3], ['Home', 0], ['ArrowRight', 1]]) {
+  for (const [key, expected] of [['ArrowLeft', 4], ['ArrowRight', 0], ['End', 4], ['Home', 0], ['ArrowRight', 1]]) {
     items[at].onKeyDown({ key, preventDefault() {}, currentTarget: { parentElement } })
     const tree = host.render()
     assert.equal(at, expected)
@@ -637,6 +641,151 @@ test('four linked tabs support roving focus and keep a single request and draft 
   await pending
   assert.equal(host.page().modelCheck, undefined)
   assert.equal(host.writes.length, 0)
+})
+
+const memberGroups = ['readOnly', 'librarian', 'designer', 'fixer']
+const researchGroups = memberGroups.slice(1)
+const memberTools = [
+  { id: 'read', kind: 'builtin', required: memberGroups, defaults: memberGroups, selectable: memberGroups },
+  { id: 'web_search', kind: 'builtin', required: ['librarian'], defaults: researchGroups, selectable: researchGroups },
+  { id: 'platform_search', kind: 'builtin', required: [], defaults: researchGroups, selectable: researchGroups },
+]
+
+async function replyMemberTools(host, tools) {
+  host.requests.at(-1).reply({ tools })
+  await setImmediate()
+  return host.render()
+}
+
+function setMemberTool(host, id, checked) {
+  const input = host.find('input', id)
+  assert.equal(input.type, 'checkbox')
+  assert.ok(!input.disabled, id)
+  input.onChange({ target: { checked } })
+  host.render()
+}
+
+test('member permissions load once on entry and save independent group and preset drafts', async t => {
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { fixer: [] } }, { id: 'B' }] })
+  host.tab('specialists')
+  assert.equal(host.requests.length, 0)
+  host.tab('memberPermissions')
+  assert.deepEqual(host.requests.map(r => [r.url, r.init?.method ?? 'GET']), [['api/dsh-auto-slim/member-tools', 'GET']])
+  await replyMemberTools(host, memberTools)
+  const zh = host.render('zh')
+  assert.equal(textOf(findNode(zh, n => n.id === 'das-tab-memberPermissions')), '成员权限')
+  const member = host.find('label', '成员').children[1]
+  assert.equal(member.value, 'readOnly')
+  assert.deepEqual(member.children.map(o => o.value), memberGroups)
+  host.find('button', '恢复本组默认')
+  host.find('button', '刷新工具列表')
+  host.render()
+  const read = host.find('input', 'read')
+  assert.ok(read.checked && read.disabled)
+  host.change('Member', 'librarian')
+  assert.ok(host.find('input', 'web_search').disabled)
+  assert.ok(host.find('input', 'platform_search').checked)
+  assert.equal(host.page().dirty, false)
+  setMemberTool(host, 'platform_search', false)
+  host.change('Member', 'designer')
+  assert.ok(host.find('input', 'platform_search').checked)
+  host.tab('general')
+  host.change('Active preset', 'B')
+  host.tab('memberPermissions')
+  host.change('Member', 'librarian')
+  assert.ok(host.find('input', 'platform_search').checked)
+  host.change('Member', 'designer')
+  setMemberTool(host, 'platform_search', false)
+  host.tab('general')
+  host.change('Active preset', 'default')
+  host.tab('memberPermissions')
+  host.change('Member', 'librarian')
+  assert.equal(host.find('input', 'platform_search').checked, false)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(host.snapshot.value.schemes.map(s => s.memberPermissions), [
+    { fixer: [], librarian: [] }, { designer: ['web_search'] },
+  ])
+  host.render()
+  host.click('Restore group defaults')
+  host.render()
+  assert.ok(host.find('input', 'platform_search').checked)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: [] })
+  host.change('Member', 'fixer')
+  host.click('Restore group defaults')
+  host.render()
+  await host.click('Save changes')
+  assert.equal(Object.hasOwn(host.snapshot.value, 'activeScheme'), false)
+  assert.equal(Object.hasOwn(active(host.snapshot.value), 'memberPermissions'), false)
+})
+
+test('first writer edit confirms loss of inherited tools that cannot be granted again', async t => {
+  const prompts = []
+  const host = fixture(t, defaultConfig(), { window: { confirm(text) { return prompts.push(text) === 2 } } })
+  host.tab('memberPermissions')
+  await replyMemberTools(host, [...memberTools, { id: 'legacy_tool', kind: 'unverified',
+    required: [], defaults: ['designer', 'fixer'], selectable: [] }])
+  host.change('Member', 'fixer')
+  assert.ok(host.find('input', 'legacy_tool').checked)
+  setMemberTool(host, 'platform_search', false)
+  assert.match(prompts[0], /legacy_tool/)
+  assert.equal(host.page().dirty, false)
+  setMemberTool(host, 'platform_search', false)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: ['web_search'] })
+  assert.ok(host.find('input', 'legacy_tool').disabled)
+})
+
+test('member permissions keep the last list and draft on refresh failure and retain hidden selections', async t => {
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  await replyMemberTools(host, memberTools)
+  host.change('Member', 'designer')
+  setMemberTool(host, 'platform_search', false)
+  host.click('Refresh tools')
+  host.requests[1].fail({}, 503)
+  await setImmediate()
+  const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(panel), /failed|unavailable|could not|unable|retry/i)
+  assert.equal(host.find('input', 'platform_search').checked, false)
+  assert.ok(host.find('input', 'web_search').checked)
+  host.click('Refresh tools')
+  const hidden = await replyMemberTools(host, memberTools.filter(tool => tool.id !== 'web_search'))
+  assert.equal(findAllNodes(hidden, n => n['aria-label'] === 'web_search').length, 0)
+  setMemberTool(host, 'platform_search', true)
+  host.click('Refresh tools')
+  await replyMemberTools(host, memberTools)
+  assert.ok(host.find('input', 'web_search').checked)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions.designer.slice().sort(), ['platform_search', 'web_search'])
+})
+
+test('member permissions recompute MCP trust from the draft and confirm partial grants before editing', async t => {
+  const confirmations = []
+  const host = fixture(t, { schemes: [{ id: 'default', specialists: { explorer: { externalTools: ['books'] } } }] },
+    { window: { confirm(message) { confirmations.push(message); return confirmations.length > 1 } } })
+  host.tab('memberPermissions')
+  await replyMemberTools(host, ['docs', 'books'].map(service => ({
+    id: `mcp__${service}__lookup`, kind: 'mcp', service, required: [], defaults: memberGroups, selectable: memberGroups,
+  })))
+  const partial = 'mcp__docs__lookup', common = 'mcp__books__lookup'
+  assert.equal(host.find('input', partial).checked, false)
+  host.tab('general')
+  host.change('Service IDs, one per line', 'docs\nbooks')
+  host.tab('memberPermissions')
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.find('input', partial)['aria-checked'], 'mixed')
+  assert.ok(host.find('input', common).checked)
+  setMemberTool(host, common, false)
+  assert.match(confirmations[0], /mcp__docs__lookup/)
+  assert.equal(Object.hasOwn(host.scheme(), 'memberPermissions'), false)
+  assert.ok(host.find('input', common).checked)
+  setMemberTool(host, common, false)
+  assert.equal(confirmations.length, 2)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { readOnly: [] })
+  setMemberTool(host, partial, true)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [partial] })
 })
 
 test('settings put core controls first and keep diagnostics, policies and role details one disclosure away', t => {
@@ -2255,6 +2404,89 @@ test('empty and new presets provide exactly six ordinary specialists, with indep
   assert.deepEqual(Object.keys(created.specialists), specialists)
   assert.equal(initial.specialists.librarian.enabled, true)
   assert.equal(created.specialists.librarian.enabled, false)
+})
+
+test('session presets use saved IDs, reflect renamed choices and restore the confirmed selection on failure', async t => {
+  const host = fixture(t)
+  host.render()
+  host.click('New')
+  const draft = host.page().config.activeScheme
+  const schemes = [{ id: 's1', name: 'Coding' }, { id: 's2', name: 'Review' }]
+  const initial = { enabled: true, mainEffort: 'high', schemes, schemeId: 's1' }
+  host.menu('A')
+  host.requests[0].reply(initial)
+  await setImmediate()
+  const control = host.menu('A')
+  assert.equal(control.tag, 'select')
+  assert.equal(control['aria-label'] ?? textOf(host.find('label').children[0]), 'Auto Slim')
+  assert.equal(findAllNodes(host.menuView, n => n.role === 'switch').length, 0)
+  assert.equal(control.value, 's1')
+  assert.deepEqual(control.children.map(o => o.value), ['', 's1', 's2'])
+  assert.match(textOf(control.children[0]), /^(Off|Disabled)$/i)
+  assert.deepEqual(control.children.slice(1).map(textOf), ['Coding', 'Review'])
+  assert.ok(control.children.every(o => !o.disabled))
+  assert.ok(host.menu('A', false, true).disabled)
+
+  const switching = control.onChange({ target: { value: 's2' } })
+  assert.ok(host.menu('A').disabled)
+  host.requests[1].reply({ ...initial, schemeId: 's2', schemes: [schemes[0], { id: 's2', name: 'Audit' }] })
+  await switching
+  const renamed = host.menu('A')
+  assert.equal(renamed.value, 's2')
+  assert.equal(textOf(renamed.children[2]), 'Audit')
+  host.find('button', 'Thinking level · High  ›')
+
+  const failed = renamed.onChange({ target: { value: 's1' } })
+  host.requests[2].fail({ error: 'write_failed' })
+  await failed
+  assert.equal(host.menu('A').value, 's2')
+  const error = textOf(findNode(host.menuView, n => n.role === 'alert'))
+  assert.match(error, /could not|failed|try again/i)
+  assert.ok(host.failures.at(-1).includes(error))
+
+  const closing = host.menu('A').onChange({ target: { value: '' } })
+  host.requests[3].reply({ ...initial, enabled: false, schemeId: null })
+  await closing
+  const off = host.menu('A')
+  assert.equal(off.value, '')
+  assert.equal(findAllNodes(host.menuView, n => n.role === 'alert').length, 0)
+  assert.doesNotMatch(textOf(host.menuView), /Thinking level/)
+  host.menu('B')
+  await off.onChange({ target: { value: 's2' } })
+  host.requests[4].reply(initial)
+  await setImmediate()
+  assert.equal(host.menu('B').value, 's1')
+  assert.deepEqual(host.requests.map(({ url, init }) => [url, init.method, init.body && JSON.parse(init.body)]), [
+    ['api/dsh-auto-slim/session?sessionId=A', 'GET', undefined],
+    ['api/dsh-auto-slim/session?sessionId=A', 'POST', { schemeId: 's2' }],
+    ['api/dsh-auto-slim/session?sessionId=A', 'POST', { schemeId: 's1' }],
+    ['api/dsh-auto-slim/session?sessionId=A', 'POST', { schemeId: null }],
+    ['api/dsh-auto-slim/session?sessionId=B', 'GET', undefined],
+  ])
+  assert.equal(host.page().config.activeScheme, draft)
+  assert.equal(host.page().dirty, true)
+  assert.equal(host.writes.length, 0)
+})
+
+test('an invalid session preset stays off until a valid saved preset is selected', async t => {
+  const host = fixture(t)
+  const schemes = [{ id: 's1', name: 'Coding' }]
+  host.menu('A')
+  host.requests[0].reply({ enabled: false, mainEffort: 'follow', schemes, schemeId: null, schemeInvalid: true })
+  await setImmediate()
+  const off = host.menu('A')
+  assert.equal(off.value, '')
+  assert.match(textOf(findNode(host.menuView, n => n.role === 'alert')), /choose|select/i)
+  assert.doesNotMatch(textOf(host.menuView), /Thinking level/)
+  assert.equal(host.requests.length, 1)
+  const enabling = off.onChange({ target: { value: 's1' } })
+  assert.deepEqual(JSON.parse(host.requests[1].init.body), { schemeId: 's1' })
+  host.requests[1].reply({ enabled: true, mainEffort: 'dynamic', schemes, schemeId: 's1' })
+  await enabling
+  assert.equal(host.menu('A').value, 's1')
+  host.find('button', 'Thinking level · Auto  ›')
+  assert.equal(findAllNodes(host.menuView, n => n.role === 'alert').length, 0)
+  assert.equal(host.writes.length, 0)
 })
 
 test('model menu only changes the addressed session, leaves defaults and unsaved drafts intact', async t => {

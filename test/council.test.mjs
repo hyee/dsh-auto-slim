@@ -764,6 +764,28 @@ test('each execute reads the configuration snapshot exactly once', async () => {
   assert.deepEqual(result.seats.map(entry => entry.selection.model), ['m1', 'm2'])
 })
 
+test('queued seats and independent synthesis claim the opening permission snapshot', async () => {
+  const opening = { ...councilSnapshot(), slimAutoRead: false }
+  let current = opening
+  const env = environment({
+    store: { effectiveConfig: () => current },
+    host: {
+      limit: 1,
+      start(spec) {
+        current = { ...opening, slimAutoRead: true }
+        return settledActivation(spec.childId, 'ok')
+      },
+    },
+  })
+  const result = await env.council.execute(env.parent, { question: 'pinned permissions' })
+  assert.equal(result.status, 'completed')
+  assert.equal(env.registry.calls.claim.length, 4)
+  for (const { childId } of env.registry.calls.claim) {
+    assert.equal(env.registry.inner.lookup(childId).permissionConfig, opening)
+  }
+  assert.doesNotMatch(JSON.stringify(result), /permissionConfig/)
+})
+
 test('capacity bounds seat batches and a fully occupied tree records admission-timeout start failures without spawning', async () => {
   const batched = environment({
     config: councilSnapshot({ useMain: true, synthesizer: null }),

@@ -113,7 +113,7 @@ async function probe(page, url) {
   report.dockEntry = await page.locator(`${dockSlot} [data-plugin*="dsh-auto-slim"]`).count()
   report.progressMounted = await page.locator(progress).count()
   report.progressRows = await page.locator(progressRows).count()
-  report.tokenTab = await page.getByRole('tab', { name: /^(?:Token 用量|Tokens)$/i }).count()
+  report.tokenTab = await page.getByRole('tab', { name: /^(?:Token 用量|Token Usages)$/i }).count()
   report.conversationView = await page.locator(viewSlot).count()
   report.usageMounted = await page.locator(usage).count()
   report.coverageMounted = await page.locator(coverage).count()

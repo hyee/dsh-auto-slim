@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs'
 import { Script } from 'node:vm'
+import createSettingsDraft from '../client-src/settings-draft.js'
+import { validateMemberPermissions } from '../lib/member-permissions.js'
 
-const input = new URL('../client-src/settings-draft.js', import.meta.url)
 const output = new URL('../client.js', import.meta.url)
 const begin = '    // BEGIN GENERATED settings-draft (node scripts/build-client.mjs)'
 const end = '    // END GENERATED settings-draft'
@@ -11,9 +12,9 @@ function main(args) {
   const check = args.length === 1 && args[0] === '--check'
   if (args.length && !check) throw new Error('Usage: node scripts/build-client.mjs [--check]')
   const client = readFileSync(output, 'utf8')
-  const source = readFileSync(input, 'utf8').replace(/\r\n/g, '\n').trimEnd()
-  const embedded = source.replace(/^export default function createSettingsDraft\(/m, 'function createSettingsDraft(')
-  if (source === embedded) throw new Error('Expected a self-contained createSettingsDraft default export')
+  const embedded = [validateMemberPermissions, createSettingsDraft]
+    .map(fn => fn.toString().replace(/\r\n/g, '\n')).join('\n\n')
+  if (!/^function createSettingsDraft\(/m.test(embedded)) throw new Error('Expected a self-contained createSettingsDraft default export')
 
   const start = client.indexOf(begin), finish = client.indexOf(end)
   if (start < 0 || finish <= start || client.lastIndexOf(begin) !== start || client.lastIndexOf(end) !== finish) {
@@ -23,7 +24,7 @@ function main(args) {
   const block = [
     begin,
     ...embedded.split('\n').map(line => line ? `    ${line}` : ''),
-    '    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })',
+    '    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })',
     end,
   ].join(eol)
   const next = client.slice(0, start) + block + client.slice(finish + end.length)

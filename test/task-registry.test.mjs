@@ -1620,6 +1620,103 @@ test('reserve rejects invalid logical identity metadata without retaining a lock
   assert.equal(probe.finish('completed'), true)
 })
 
+test('resume and rollback retain the original, non-serialized permission snapshot', () => {
+  const permissionConfig = { tools: 'private-tools' }
+  let live = { tools: 'different' }
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
+    (parentId, role, config = live) => `${parentId}/${role}/${config.tools}`)
+  const task = reserveFor(registry)
+  const ownership = claimFor(registry, task, 'child-1', { permissionConfig })
+  task.finish('completed')
+  const input = { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' }
+  assert.equal(ownership.permissionKey, 'parent-1/fixer/private-tools')
+  assert.equal(ownership.permissionConfig, permissionConfig)
+  assert.equal(Object.isFrozen(ownership), true)
+  assert.doesNotMatch(JSON.stringify(ownership), /private-tools/)
+
+  assert.throws(() => registry.resume('child-1', input), { code: 'CHILD_PERMISSIONS_CHANGED' })
+  live = permissionConfig
+  const second = registry.resume('child-1', input)
+  const previous = registry.lookup('child-1')
+  assert.equal(previous.permissionKey, ownership.permissionKey)
+  assert.equal(previous.permissionConfig, permissionConfig)
+  assert.doesNotMatch(JSON.stringify(previous), /private-tools/)
+  assert.equal(second.finish('completed'), true)
+  const third = registry.resume('child-1', input)
+  assert.equal(registry.lookup('child-1').permissionKey, ownership.permissionKey)
+  assert.equal(registry.lookup('child-1').permissionConfig, permissionConfig)
+  assert.doesNotMatch(JSON.stringify(third), /private-tools/)
+  assert.equal(third.rollback(), true)
+  assert.equal(registry.lookup('child-1'), previous)
+})
+
+test('resume verifies the first bound tool baseline without consuming a task on failure', () => {
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => 'same-key')
+  const { ownership } = endedChildForResume(registry)
+  const resume = () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' })
+  let result
+  registry.bindPermissionCheck('child-1', () => {
+    if (result instanceof Error) throw result
+    return result
+  })
+  registry.bindPermissionCheck('child-1', () => true)
+  assert.equal(registry.bindPermissionCheck('child-1', () => true, {}), false)
+  for (result of [false, 1, new Error('private-tool-details')]) {
+    assert.throws(resume, { code: 'CHILD_PERMISSIONS_UNVERIFIABLE', message: /dispatch a new task/ })
+    assert.equal(registry.lookup('child-1'), ownership)
+    assert.equal(registry.activeTaskIdOf('child-1'), undefined)
+  }
+  result = true
+  const resumed = resume()
+  assert.equal(resumed.id, 'task-2')
+  resumed.finish('completed')
+  result = false
+  assert.throws(resume, { code: 'CHILD_PERMISSIONS_UNVERIFIABLE' })
+})
+
+test('changed or unverifiable permissions refuse resume without exposing keys or consuming a task', () => {
+  let key = 'private-original'
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => {
+    if (key instanceof Error) throw key
+    return key
+  })
+  const { ownership } = endedChildForResume(registry)
+  const identity = registry.identityOf('child-1')
+  const resume = () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' })
+  for (const [value, code] of [
+    ['private-changed', 'CHILD_PERMISSIONS_CHANGED'],
+    [undefined, 'CHILD_PERMISSIONS_UNVERIFIABLE'],
+    [new Error('private-lookup-failure'), 'CHILD_PERMISSIONS_UNVERIFIABLE'],
+  ]) {
+    key = value
+    assert.throws(resume, error => {
+      assert.equal(error.code, code)
+      assert.match(error.message, /dispatch a new task/)
+      assert.doesNotMatch(error.message, /private-/)
+      return true
+    })
+    assert.equal(registry.lookup('child-1'), ownership)
+    assert.equal(registry.identityOf('child-1'), identity)
+    assert.equal(registry.activeTaskIdOf('child-1'), undefined)
+  }
+  key = 'private-original'
+  const resumed = resume()
+  assert.equal(resumed.id, 'task-2')
+  assert.equal(resumed.finish('completed'), true)
+})
+
+test('resume cannot establish a missing permission snapshot retroactively', () => {
+  let key
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => key)
+  const { ownership } = endedChildForResume(registry)
+  key = 'now-verifiable'
+  assert.throws(
+    () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' }),
+    { code: 'CHILD_PERMISSIONS_UNVERIFIABLE', message: /dispatch a new task/ },
+  )
+  assert.equal(registry.lookup('child-1'), ownership)
+})
+
 test('B01: resume re-registers a continuation with inherited scope and keeps the child identity', () => {
   const registry = createTaskRegistry()
   const { task: original, ownership: originalOwnership } = endedChildForResume(registry)

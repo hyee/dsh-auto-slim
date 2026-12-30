@@ -9,6 +9,7 @@ import {
   activeSchemeOf,
   defaultConfig,
   normalizeConfig,
+  sessionSchemeWork,
 } from '../lib/normalize-config.js'
 import * as upstream from '../upstream/config.js'
 
@@ -192,6 +193,7 @@ test('sparse schemes inherit each member but never splice routes or project priv
   const legacyRoute = { provider: 'before', model: 'old', temperature: 1.5 }
   const scheme = {
     id: 'review', enabled: true, activeScheme: 'foreign', schemes: [], externalToolPolicies: { other: 'read-only' },
+    memberPermissions: { fixer: [] },
     specialists: { oracle: { externalTools: [], fallbacks: [] } },
     auto: { trigger: 'step', judgeModel: { provider: 'new', model: 'judge', temperature: 0 }, taskCard: false },
     council: {
@@ -213,6 +215,9 @@ test('sparse schemes inherit each member but never splice routes or project priv
   assert.deepEqual(config.externalToolPolicies, { docs: 'read-only' })
   assert.deepEqual(config.schemes.map(s => s.id), ['default', 'review'])
   assert.equal(activeSchemeOf(config), scheme)
+  assert.equal(Object.hasOwn(config, 'memberPermissions'), false)
+  assert.equal(Object.hasOwn(config.schemes[0], 'memberPermissions'), false)
+  assert.deepEqual(scheme.memberPermissions, { fixer: [] })
   assert.equal(config.slimAutoRead, true)
   assert.deepEqual(scheme.specialists.oracle.externalTools, [])
   assert.deepEqual(scheme.specialists.oracle.fallbacks, [])
@@ -225,6 +230,34 @@ test('sparse schemes inherit each member but never splice routes or project priv
   assert.deepEqual(config.council.synthesizer.model, { provider: 'new', model: 'synth', temperature: null })
   assert.deepEqual(config.schemes[0].council.seats.alpha.model, legacyRoute)
   assert.equal(config.schemes[0].auto.taskCard, true)
+})
+
+test('session scheme work validates inactive choices without projecting trust, routing or extensions', () => {
+  const config = deepFreeze(normalizeConfig({ schemes: [
+    { id: 'other', memberPermissions: { fixer: [] }, externalToolPolicies: {}, enabled: false, extra: 1 },
+    { id: 'broken', council: { maxWaitMinutes: 0 } },
+  ] }))
+  const [, other, broken] = config.schemes
+  const work = sessionSchemeWork(other, config)
+  assert.deepEqual(work, DEFAULT_WORK)
+  assert.equal(work.council, other.council)
+  assert.throws(() => sessionSchemeWork(broken, config), /maxWaitMinutes/)
+  assert.throws(() => sessionSchemeWork({ ...other, memberPermissions: null }, config), /memberPermissions/)
+})
+
+test('invalid member permissions fail before mutation, including inactive and duplicate schemes', () => {
+  for (const memberPermissions of [
+    undefined, null, [], 'all', { other: [] }, { fixer: null }, { designer: 'write' },
+    { readOnly: [1] }, { librarian: ['web search'] }, { fixer: ['plugin:docs#lookup#other'] },
+    { fixer: ['run_code'] }, { designer: ['slim_auto_read'] }, { readOnly: ['constructor'] },
+  ]) {
+    for (const id of ['inactive', 'default']) {
+      const raw = { schemes: [{ id: 'default' }, { id, memberPermissions }] }
+      const before = structuredClone(raw)
+      assert.throws(() => normalizeConfig(raw), TypeError)
+      assert.deepEqual(raw, before)
+    }
+  }
 })
 
 test('invalid preferences use safe defaults; opaque hidden synthesis and legacy judge strings survive', () => {
@@ -723,8 +756,10 @@ test('invalid explicit council admission wait is rejected before mutating any st
   }
 })
 
-test('lib/normalize-config.js has no imports (host- and upstream-independent)', async () => {
-  const source = await readFile(new URL('../lib/normalize-config.js', import.meta.url), 'utf8')
+test('normalization imports only the dependency-free member permissions validator', async () => {
+  const normalize = await readFile(new URL('../lib/normalize-config.js', import.meta.url), 'utf8')
+  const helper = await readFile(new URL('../lib/member-permissions.js', import.meta.url), 'utf8')
+  const source = normalize.replace("import { validateMemberPermissions } from './member-permissions.js';", '') + '\n' + helper
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   assert.equal(/\b(?:import|require)\b/.test(code), false)
 })

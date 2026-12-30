@@ -4406,28 +4406,42 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
   const requireHost = createRequire(resolvePath(process.env.DSH_HOST_ROOT, 'package.json'))
   const { PtcToolRegistry } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tool-registry-ptc')))
   const { defineTool } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tools')))
-  const program = new PtcToolRegistry({ on() {}, effect() {} }, { name: 'run_code', runtime: { language: 'typescript' } })
-  const h = createHarness({ lookup: () => childRecord('parent', 'fixer') })
   const hostTools = ['read', 'todo_write', 'schedule_read', 'plugin_manager']
   const hostDefinitions = Object.fromEntries([...hostTools, 'schedule_new'].map(name => [name, defineTool({
     name, description: `fixture:${name}`, parameters: {}, output: { schema: { type: 'json' } },
     async execute() { throw new Error('only model declarations are inspected') },
   })]))
-  const { agent, state } = h.addAgent({ parentId: 'parent', ptc: true, hostTools, hostDefinitions })
-  const tools = agent.ctx.tools
-  program.include(tools.registrations)
-  tools.selectBaseRoot = () => program
-  tools.getAll = () => program.getAll()
-  h.emit('agent/created', { agent })
-  const sdk = () => program.renderSdk({ agent, declarations: tools.getAll(agent) })
-  assert.match(sdk(), /fixture:read/)
-  assert.match(sdk(), /fixture:plugin_manager/)
-  assert.doesNotMatch(sdk(), /todo_write|schedule_read/)
-  state.allTools.push('schedule_new')
-  h.emit('tools/change')
-  await settleMicrotasks()
-  assert.doesNotMatch(sdk(), /schedule_new|todo_write|schedule_read/)
-  h.dispose()
+  for (const restricted of [false, true]) {
+    const program = new PtcToolRegistry({ on() {}, effect() {} }, { name: 'run_code', runtime: { language: 'typescript' } })
+    const config = makeConfig()
+    if (restricted) config.schemes[0].memberPermissions = { fixer: [] }
+    const h = createHarness({ config, lookup: () => childRecord('parent', 'fixer') })
+    const child = h.addAgent({ parentId: 'parent', ptc: true, hostTools, hostDefinitions })
+    const { agent, state } = child
+    const tools = agent.ctx.tools
+    program.include(tools.registrations)
+    tools.selectBaseRoot = () => program
+    tools.getAll = () => program.getAll()
+    h.emit('agent/created', { agent })
+    const sdk = () => program.renderSdk({ agent, declarations: tools.getAll(agent) })
+    const declarations = sdk()
+    assert.match(declarations, /fixture:read/)
+    assert.match(declarations, /slim_auto_feedback/)
+    if (restricted) assert.doesNotMatch(declarations, /plugin_manager/)
+    else assert.match(declarations, /fixture:plugin_manager/)
+    assert.doesNotMatch(declarations, /todo_write|schedule_read/)
+    const guard = h.activeGuards(child)[0]
+    assert.equal(guard({ agent, name: 'run_code', definition: program.get('run_code') }), undefined)
+    for (const name of ['read', REPORT_TO_PARENT_TOOL_NAME]) {
+      const definition = program.bindings(agent).find(tool => tool.name === name)
+      assert.equal(guard({ agent, name, definition, parent: { name: 'run_code' } }), undefined)
+    }
+    state.allTools.push('schedule_new')
+    h.emit('tools/change')
+    await settleMicrotasks()
+    assert.doesNotMatch(sdk(), /schedule_new|todo_write|schedule_read/)
+    h.dispose()
+  }
 })
 
 test('managed children hide and reject parent tools on Native and PTC without changing the root or native siblings', async () => {
@@ -9913,5 +9927,198 @@ test('narrow tool same-name conflicts remove only the conflicting entry', () => 
     assert.equal(names.includes(SLIM_AUTO_DELEGATE_TOOL_NAME), true, name)
     assert.equal(h.warnings.some(message => message.includes('foreign or unverified ' + name)), true, name)
     h.dispose()
+  }
+})
+
+test('member permissions restrict Native and PTC declarations, guards and later steps across all groups', async () => {
+  const research = ['web_search', 'web_fetch', 'exa_search', 'exa_fetch']
+  const write = ['bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const mcp = 'mcp__docs__lookup'
+  const hostTools = [...TRUSTED_READ_TOOLS, ...write, ...research, 'platform_search', mcp,
+    'read_extension', 'plugin:vendor#read_extension', 'lookup', 'plugin_manager', 'ask_user_question']
+  const hostDefinitions = Object.fromEntries(hostTools.map(name => [name, { name }]))
+  const config = makeConfig({ policies: { docs: 'read-only' } })
+  config.schemes[0].memberPermissions = { fixer: [], designer: [], librarian: [], readOnly: [] }
+  for (const ptc of [false, true]) {
+    for (const role of [...ROLE_LIST, ...COUNCIL_SEATS, 'council']) {
+      const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', role),
+        getSlimAutoReadTool: () => hostDefinitions[SLIM_AUTO_READ_TOOL_NAME] })
+      h.setSessionConfig('parent', config)
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools, hostDefinitions })
+      const { agent, state } = child
+      let admit
+      agent.ctx.on = (event, callback) => {
+        assert.equal(event, 'agent/pre-step')
+        admit = callback
+        return () => { admit = undefined }
+      }
+      h.emit('agent/created', { agent })
+      assert.equal(h.effectiveConfigCalls[0], 'parent')
+      const writer = role === 'designer' || role === 'fixer'
+      const transport = ptc && writer
+      const expected = [...TRUSTED_READ_TOOLS, ...(writer ? write : role === 'librarian' ? research : []), REPORT_TO_PARENT_TOOL_NAME]
+      const visible = () => (transport ? state.ptcRoot.bindings(agent, { agent }) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+      const guard = h.activeGuards(child)[0]
+      const call = (name, definition = hostDefinitions[name]) => guard({ agent, name, definition })
+      const report = h.activeTools(child)[0].tool
+      assert.equal(call(REPORT_TO_PARENT_TOOL_NAME, report), undefined)
+      assert.equal(typeof call(REPORT_TO_PARENT_TOOL_NAME, { name: REPORT_TO_PARENT_TOOL_NAME }), 'string')
+      assert.equal(typeof call(SLIM_AUTO_READ_TOOL_NAME, { name: SLIM_AUTO_READ_TOOL_NAME }), 'string')
+      assert.equal(call('run_code', state.ptcRoot?.get('run_code')) === undefined, transport)
+      assert.equal(typeof call('run_code', { name: 'run_code' }), 'string')
+      assert.equal(typeof guard({ agent, name: 'run_code', parent: { name: 'run_code' } }), 'string')
+      assert.deepEqual(visible().sort(), expected.sort(), role)
+      h.setSessionConfig('parent', undefined)
+      state.allTools.push('late_read')
+      for (const name of state.allTools) assert.equal(call(name) === undefined, expected.includes(name), `${role}: ${name}`)
+      assert.deepEqual(visible().sort(), expected, role)
+      const step = () => admit({ agent }, () => ({ kind: 'enter' }))
+      assert.equal((await step()).kind, 'enter')
+      if (transport) {
+        const program = state.ptcRoot.get('run_code')
+        assert.equal(call('run_code', { name: 'run_code', origin: program }), undefined)
+        const original = state.ptcRoot.getAll
+        state.ptcRoot.getAll = () => [{ name: 'run_code' }]
+        assert.equal((await step()).kind, 'reject')
+        state.ptcRoot.getAll = original
+      }
+      state.ownTools.push('late_local')
+      assert.equal((await step()).kind, state.liveRoot ? 'enter' : 'reject')
+      assert.equal(typeof call('late_local'), 'string')
+      h.dispose()
+    }
+  }
+})
+
+test('member selections cannot promote arbitrary names, bypass MCP policy or shadow verified readers', async () => {
+  const lookup = 'mcp__docs__lookup'
+  const options = ['web_search', 'platform_search', lookup, 'mcp__private__lookup', 'write', 'read_extension',
+    'plugin:vendor#read_extension', 'lookup', 'ask_user_question']
+  const hostTools = ['read', ...options, 'mcp__docs__other']
+  for (const ptc of [false, true]) {
+    for (const role of ['oracle', 'explorer', 'councillor-alpha', 'council', 'librarian', 'designer', 'fixer']) {
+      const assignments = { explorer: { externalTools: [] }, designer: { externalTools: [] } }
+      const config = makeConfig({ policies: { docs: 'read-only', private: 'write' }, assignments })
+      config.schemes[0].memberPermissions = { readOnly: options, librarian: options, fixer: options, designer: options }
+      const record = childRecord('parent', role)
+      Object.defineProperty(record, 'permissionConfig', { value: config })
+      const h = createHarness({ config, lookup: () => record })
+      const child = h.addAgent({ parentId: 'parent', hostTools, ptc })
+      const { agent, state } = child
+      let admit
+      agent.ctx.on = (_, callback) => { admit = callback }
+      h.emit('agent/created', { agent })
+      const writer = role === 'fixer' || role === 'designer'
+      const visible = () => (ptc && writer ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+      const guard = h.activeGuards(child)[0]
+      const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
+      const expected = ['read', REPORT_TO_PARENT_TOOL_NAME]
+      if (writer) expected.push('write')
+      if (writer || role === 'librarian') expected.push('web_search', 'platform_search')
+      if (!Object.hasOwn(assignments, role)) expected.push(lookup)
+      assert.deepEqual(visible().sort(), expected.sort(), role)
+      for (const name of hostTools) assert.equal(check(name) === undefined, expected.includes(name), `${role}: ${name}`)
+      for (const name of [lookup, 'platform_search']) assert.equal(typeof check(name, { name }), 'string')
+      if (role === 'council') {
+        const read = state.globalRegistrations.get('read')
+        state.scopeShadows.set('read', { name: 'read' })
+        assert.equal(typeof check('read', read), 'string')
+        assert.ok(!visible().includes('read'))
+      }
+      h.setConfig(makeConfig({ policies: { docs: 'read-only', private: 'read-only' },
+        assignments: { oracle: { externalTools: [] }, fixer: { externalTools: [] } } }))
+      assert.equal(typeof check('mcp__private__lookup'), 'string')
+      assert.equal(check(lookup) === undefined, ['councillor-alpha', 'council', 'librarian'].includes(role))
+      h.setConfig(makeConfig())
+      assert.equal(typeof check(lookup), 'string')
+      if (visible().includes(lookup)) assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'reject')
+      h.dispose()
+    }
+  }
+})
+
+test('child attachment refuses missing, invalid or changed effective member permissions instead of inheriting all tools', async () => {
+  const { memberPermissionKey } = await import('../lib/tool-policy.js')
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { fixer: [] }
+  const permissionKey = memberPermissionKey(config, 'fixer')
+  const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer', { permissionKey }) })
+  const attach = () => h.emit('agent/created', h.addAgent({ parentId: 'parent' }))
+  assert.throws(attach, /member permissions/)
+  h.setSessionConfig('parent', config)
+  assert.doesNotThrow(attach)
+  config.schemes[0].memberPermissions.fixer = null
+  assert.throws(attach, /memberPermissions/)
+  h.setConfigError(new Error('cannot resolve session'))
+  assert.throws(attach, /cannot resolve session/)
+  h.dispose()
+  const missing = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
+  for (const value of [undefined, null, { activeScheme: 'absent', schemes: [] }]) {
+    missing.store.effectiveConfig = () => value
+    assert.throws(() => missing.emit('agent/created', missing.addAgent({ parentId: 'parent' })), /member permissions/)
+  }
+  missing.dispose()
+})
+
+test('late council members keep the meeting permission snapshot after a parent scheme switch', async () => {
+  const { memberPermissionKey } = await import('../lib/tool-policy.js')
+  const lookup = 'mcp__docs__lookup'
+  const meeting = makeConfig({ policies: { docs: 'read-only' } })
+  meeting.schemes[0].memberPermissions = { readOnly: [] }
+  const broader = makeConfig({ policies: { docs: 'read-only' } })
+  broader.activeScheme = 'broader'
+  broader.schemes[0].id = broader.activeScheme
+  for (const ptc of [false, true]) {
+    for (const role of ['councillor-alpha', 'council']) {
+      const record = childRecord('parent', role, { permissionKey: memberPermissionKey(meeting, role) })
+      Object.defineProperty(record, 'permissionConfig', { value: meeting })
+      const h = createHarness({ config: meeting, sessionApi: true, lookup: () => record })
+      h.setSessionConfig('parent', broader)
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', lookup, 'read_extension'] })
+      const { agent, state } = child
+      h.emit('agent/created', { agent })
+      assert.deepEqual(agent.ctx.tools.getAll(agent).map(tool => tool.name).sort(), ['read', REPORT_TO_PARENT_TOOL_NAME])
+      const guard = h.activeGuards(child)[0]
+      for (const name of [lookup, 'read_extension']) {
+        assert.equal(typeof guard({ agent, name, definition: state.globalRegistrations.get(name) }), 'string')
+      }
+      h.dispose()
+    }
+  }
+})
+
+test('resume checks compare live Native and PTC sources, not wrappers or feedback', () => {
+  for (const ptc of [false, true]) {
+    for (const role of ['fixer', 'oracle']) {
+      const h = createHarness({ lookup: () => childRecord('parent', role) })
+      let check
+      h.registry.bindPermissionCheck = (id, verify) => {
+        assert.equal(id, 'child')
+        check = verify
+      }
+      const child = h.addAgent({ id: 'child', parentId: 'parent', ptc, hostTools: ['read', 'grep'], hostOriginCopies: true })
+      const { agent, state } = child
+      h.emit('agent/created', { agent })
+      assert.equal(check(), true)
+      state.allTools.reverse()
+      h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).active = false
+      assert.equal(check(), true)
+      const read = state.globalRegistrations.get('read')
+      state.globalRegistrations.set('read', { name: 'read' })
+      assert.equal(check(), false)
+      check.detach(agent)
+      assert.equal(check(), true) // The retired scope must not stand in for the next Agent.
+      assert.equal(check(agent), false)
+      state.globalRegistrations.set('read', read)
+      assert.equal(check(agent), true)
+      assert.equal(check(), true)
+      state.globalRegistrations.delete('read')
+      assert.equal(check(), false)
+      state.globalRegistrations.set('read', read)
+      if (ptc && role === 'fixer') state.ptcRoot.bindings = () => { throw new Error('unavailable') }
+      else agent.ctx.tools.getAll = () => { throw new Error('unavailable') }
+      assert.equal(check(), false)
+      h.dispose()
+    }
   }
 })

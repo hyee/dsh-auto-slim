@@ -5,7 +5,8 @@ import createSettingsDraft from '../client-src/settings-draft.js'
 const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
 const strategies = ['conservative', 'balanced', 'aggressive']
 const seats = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
-const { draftOf, updateDraft, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs: 30000 })
+const { completeScheme, draftOf, projectionIssue, updateDraft, setMemberPermissions, operations } =
+  createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs: 30000 })
 
 function freeze(value) {
   if (value && typeof value === 'object') {
@@ -121,4 +122,73 @@ test('all three decision timings round-trip through drafts and saves', () => {
     assert.equal(saved.length, 1)
     assert.equal(saved[0].value[0].auto.trigger, trigger)
   }
+})
+
+test('group edits preserve minimum vs inheritance across preset switches, cloning, saving and reset', () => {
+  const source = freeze({ schemes: [{ id: 'default' }, { id: 'b', memberPermissions: { librarian: ['platform_search'] } }] })
+  const base = freeze(draftOf(source))
+  const copy = completeScheme({ ...base.schemes[1], id: 'copy' })
+  assert.notEqual(copy.memberPermissions.librarian, base.schemes[1].memberPermissions.librarian)
+  const ids = ['mcp__docs__lookup', 'plugin:acme.docs#lookup', 'mcp__docs__lookup']
+  const edit = updateDraft(base, base, new Set(), [
+    [['schemes', 0], s => setMemberPermissions(s, 'fixer', [])],
+    [['activeScheme'], 'b'],
+    [['schemes', 1], s => setMemberPermissions(s, 'readOnly', ids)],
+    [['schemes', 1], s => setMemberPermissions(s, 'designer', ['lookup'])],
+    [['schemes', 1], s => setMemberPermissions(s, 'librarian', [])],
+    [['activeScheme'], 'default'],
+  ])
+  ids.length = 0
+  assert.equal(Object.hasOwn(base.schemes[0], 'memberPermissions'), false)
+  assert.deepEqual([...edit.dirty], ['schemes'])
+  const saved = operations(base, edit.value, edit.dirty, source)[0].value
+  const loaded = freeze(draftOf({ schemes: saved }))
+  assert.deepEqual(loaded.schemes[0].memberPermissions, { fixer: [] })
+  assert.deepEqual(loaded.schemes[1].memberPermissions, {
+    librarian: [], readOnly: ['mcp__docs__lookup', 'plugin:acme.docs#lookup'], designer: ['lookup'],
+  })
+  const reset = updateDraft(loaded, loaded, new Set(), [
+    [['schemes', 0], s => setMemberPermissions(s, 'fixer', undefined)],
+    [['schemes', 1], s => setMemberPermissions(s, 'readOnly', undefined)],
+  ])
+  const restored = operations(loaded, reset.value, reset.dirty, { schemes: saved })[0].value
+  assert.equal(Object.hasOwn(restored[0], 'memberPermissions'), false)
+  assert.deepEqual(restored[1].memberPermissions, { librarian: [], designer: ['lookup'] })
+  assert.deepEqual(loaded.schemes[0].memberPermissions, { fixer: [] })
+})
+
+test('unrelated edits preserve omitted and customized permissions, including during migration', () => {
+  const source = { schemes: [{ id: 'default' }, { id: 'b', memberPermissions: { fixer: [], librarian: ['lookup'] } }] }
+  const base = freeze(draftOf(source))
+  const edit = updateDraft(base, base, new Set(), [[['enabled'], false]])
+  const saved = operations(base, edit.value, edit.dirty, source)[1].value
+  assert.equal(Object.hasOwn(saved[0], 'memberPermissions'), false)
+  assert.deepEqual(saved[1].memberPermissions, source.schemes[1].memberPermissions)
+  assert.deepEqual(operations(base, edit.value, edit.dirty, base), [{ op: 'set', path: ['enabled'], value: false }])
+  const reverted = updateDraft(base, base, new Set(), [
+    [['schemes', 0], s => setMemberPermissions(s, 'designer', [])],
+    [['schemes', 0], s => setMemberPermissions(s, 'designer', undefined)],
+  ])
+  assert.equal(reverted.value, base)
+  assert.equal(reverted.dirty.size, 0)
+})
+
+test('invalid permissions fail closed in inactive stored, projected and draft presets even for unrelated saves', () => {
+  const base = freeze(draftOf({ schemes: [{ id: 'default' }, { id: 'b' }] }))
+  const enabled = new Set(['enabled'])
+  for (const memberPermissions of [undefined, null, [], { other: [] }, { fixer: null }, { fixer: 'lookup' },
+    { fixer: [' git'] }, { designer: ['plugin:a#b#c'] }, { librarian: ['constructor'] },
+    { readOnly: ['run_code'] }, { readOnly: ['plugin:p#slim_auto_read'] }]) {
+    const bad = { ...base, schemes: [base.schemes[0], { ...base.schemes[1], memberPermissions }] }
+    assert.equal(projectionIssue(base, { user: bad }), 'unsafeSchemes')
+    assert.equal(projectionIssue(bad, { user: base }), 'unsafeSchemes')
+    assert.throws(() => draftOf(bad), TypeError)
+    assert.throws(() => operations(base, base, enabled, base, { user: bad }), /unsafeSchemes/)
+    assert.throws(() => operations(base, bad, enabled, base), TypeError)
+    assert.throws(() => operations(base, bad, new Set(['schemes']), base), TypeError)
+    assert.throws(() => setMemberPermissions(bad.schemes[1], 'fixer', undefined), TypeError)
+  }
+  assert.throws(() => setMemberPermissions(base.schemes[0], '__proto__', undefined), TypeError)
+  assert.throws(() => setMemberPermissions(base.schemes[0], 'readOnly', ['bad id']), TypeError)
+  assert.throws(() => setMemberPermissions(base.schemes[0], 'designer', 'git'), TypeError)
 })

@@ -2477,6 +2477,9 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         expect(typeof state.childId === 'string' && state.childId.length > 0, 'stale: background receipt lacks childId')
         expect(typeof state.taskId === 'string' && state.taskId.length > 0, 'stale: background receipt lacks taskId')
         expect(startsForParent(sessionId, startIndex).length === 1, 'stale: initial background spawn did not start exactly once')
+        // A confirmed start can precede the first model activity timestamp.
+        await waitFor(() => childToolCalls.some(entry => entry.marker === childMarker),
+          FLOW_TIMEOUT_MS, 'stale: child reached the held model call')
         const preSnapshot = await progressTracker.snapshot(sessionId)
         progressBefore = preSnapshot.items
         expect(progressBefore.some(item => item.stage === 'running'), 'stale: background task is not visibly running before disable: ' + JSON.stringify(progressBefore))

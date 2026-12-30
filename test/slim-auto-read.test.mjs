@@ -1811,6 +1811,7 @@ test('budget truncation after preview proof renders visible preview rows and nev
 test('budget options are read live per execute, defaulted when invalid, and clamped to hard bounds', async () => {
   const rows = Array.from({ length: 6 }, (_, index) => ({ number: index + 1, text: `line ${index + 1}` }))
   let options = { maxRequests: 1, maxReadLines: 2, alignReadLimit: false }
+  let optionsAgent
   let throwOptions = false
   const fixture = createFixture(input => ({
     results: input.calls.map(call => {
@@ -1828,7 +1829,8 @@ test('budget options are read live per execute, defaulted when invalid, and clam
     additionalContexts: [],
     concluded: false,
   }), {
-    getOptions: () => {
+    getOptions: agent => {
+      optionsAgent = agent
       if (throwOptions) throw new Error('settings unavailable')
       return options
     },
@@ -1846,6 +1848,7 @@ test('budget options are read live per execute, defaulted when invalid, and clam
   }
 
   await invalid({ requests: [read, read] }, /requests must contain 1 to 1 items/)
+  assert.equal(optionsAgent, fixture.agent)
   await invalid({ requests: [{ ...read, limit: 3 }] }, /requests\[0\]\.limit must be between 1 and 2/)
   let result = await fixture.tool.execute({ requests: [read] }, fixture.exec())
   let output = fixture.output(result)
