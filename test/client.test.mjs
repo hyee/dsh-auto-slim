@@ -661,6 +661,8 @@ const memberTools = [
 ]
 const lookup = { id: 'lookup', kind: 'unverified', required: [], defaults: ['designer', 'fixer'],
   grantId: 'plugin:user-trusted#lookup', selectable: ['readOnly', 'librarian'] }
+const terminalTools = ['bash', 'cmd', 'pwsh'].map(id =>
+  ({ id, kind: 'builtin', required: memberGroups, defaults: memberGroups, selectable: memberGroups }))
 
 async function replyMemberTools(host, tools) {
   host.requests.at(-1).reply({ tools })
@@ -717,7 +719,7 @@ test('member permissions stay idle until refresh and save independent group and 
   assert.equal(host.requests.length, 0, 'entering member permissions does not load tools')
   assert.equal(host.page().memberTools.status, 'idle')
   assert.match(readingView(findNode(idle, n => n.id === 'das-panel-memberPermissions')),
-    /Click “Refresh tools” to load tools available in the current session\./)
+    /Click “Refresh tools” to load tools available in the most recently opened main session\./)
   host.click('Refresh tools')
   assert.equal(host.requests.length, 1)
   assert.deepEqual(host.requests.map(r => [r.url, r.init?.method ?? 'GET']), [['api/dsh-auto-slim/member-tools', 'GET']])
@@ -792,6 +794,34 @@ test('member permissions check unverified tools directly by name without confirm
   assert.deepEqual(active(host.snapshot.value).memberPermissions, {
     readOnly: { allow: ['lookup', 'vendor_tool'], deny: [] },
   })
+})
+
+test('member permissions skip unpublishable tools while keeping valid unverified tools selectable', async t => {
+  const invalid = { id: 'mcp__docs__get__page', kind: 'unverified', required: [], defaults: memberGroups, selectable: [] }
+  const sibling = { id: 'mcp_lookup', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const vendor = { id: 'vendor_tool', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [...memberTools, invalid, sibling, vendor])
+  const blocked = host.find('input', invalid.id)
+  assert.equal(blocked.checked, false)
+  assert.equal(blocked.disabled, true)
+  assert.equal(blocked.onChange, undefined)
+  assert.equal(blocked['aria-checked'], undefined)
+  assert.ok(!host.find('input', sibling.id).disabled)
+  assert.ok(!host.find('input', vendor.id).disabled)
+  setMemberTool(host, vendor.id, true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: ['vendor_tool'], deny: [] },
+  })
+  assert.equal(host.find('input', invalid.id).checked, false)
+  setMemberGroup(host, 'mcp', true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: ['vendor_tool', 'mcp_lookup'], deny: [] },
+  })
+  assert.equal(host.find('input', invalid.id).checked, false)
+  assert.equal(host.find('input', invalid.id).disabled, true)
+  assert.equal(host.requests.length, 1)
 })
 
 test('member permissions read stored ids and legacy grant IDs, hide unknown entries, and clear both keys on removal', async t => {
@@ -1221,6 +1251,93 @@ test('member permission group checkboxes update custom allow lists and grant ali
   assert.deepEqual(active(host.snapshot.value).memberPermissions, {
     readOnly: { allow: ['legacy_tool'], deny: [] },
     designer: { allow: ['web_search'], deny: [] },
+  })
+})
+
+test('member permission group checkbox is mixed for a single partially inherited tool', async t => {
+  const host = fixture(t, {
+    schemes: [{ id: 'default', specialists: { explorer: { externalTools: ['books'] } } }],
+    externalToolPolicies: { docs: 'read-only', books: 'read-only' },
+  })
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, [{
+    id: 'mcp__docs__lookup', kind: 'mcp', service: 'docs',
+    required: [], defaults: memberGroups, selectable: memberGroups,
+  }])
+  const child = host.find('input', 'mcp__docs__lookup')
+  assert.equal(child.checked, false)
+  assert.equal(child['aria-checked'], 'mixed')
+  const group = memberGroupInput(host, 'MCP service · docs')
+  assert.equal(group.checked, false)
+  assert.equal(group['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(group), true)
+  assert.equal(host.requests.length, 1)
+
+  setMemberGroup(host, 'MCP service · docs', true)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: ['mcp__docs__lookup'], deny: [] },
+  })
+  const all = memberGroupInput(host, 'MCP service · docs')
+  assert.equal(all.checked, true)
+  assert.equal(all['aria-checked'], undefined)
+  assert.equal(memberGroupIndeterminate(all), false)
+
+  setMemberGroup(host, 'MCP service · docs', false)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), {
+    readOnly: { allow: [], deny: [] },
+  })
+  assert.equal(memberGroupInput(host, 'MCP service · docs')['aria-checked'], undefined)
+  assert.equal(host.requests.length, 1)
+})
+
+test('required terminal tools stay on in every member group without refreshing or rewriting custom denies', async t => {
+  const extra = { id: 'lookup_extra', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  const host = fixture(t, { schemes: [
+    { id: 'default', memberPermissions: { readOnly: { allow: ['lookup_extra'], deny: ['bash', 'cmd', 'pwsh'] } } },
+    { id: 'B' },
+  ] })
+  host.tab('memberPermissions')
+  assert.equal(host.requests.length, 0)
+  assert.match(readingView(findNode(host.render(), n => n.id === 'das-panel-memberPermissions')),
+    /Terminal tools provided by the host \(bash, cmd, pwsh\) are always on for every member\./)
+  await refreshMemberTools(host, [...memberTools, ...terminalTools, lookup, extra])
+  const builtin = memberGroupNode(host, 'Built-in tools')
+  for (const id of ['bash', 'cmd', 'pwsh']) {
+    const input = findNode(builtin, n => n.tag === 'input' && n['aria-label'] === id)
+    assert.equal(input.checked, true)
+    assert.equal(input.disabled, true)
+    assert.equal(input.onChange, undefined)
+    assert.notEqual(input['aria-checked'], 'mixed')
+  }
+  for (const group of ['librarian', 'designer', 'fixer', 'readOnly']) {
+    host.change('Member', group)
+    for (const id of ['bash', 'cmd', 'pwsh']) {
+      const input = host.find('input', id)
+      assert.equal(input.checked, true, `${group}:${id}`)
+      assert.equal(input.disabled, true, `${group}:${id}`)
+    }
+    assert.equal(host.requests.length, 1)
+  }
+  assert.match(readingView(findNode(host.render('zh'), n => n.id === 'das-panel-memberPermissions')),
+    /宿主提供的终端工具（bash、cmd、pwsh）对所有成员始终启用。/)
+
+  setMemberGroup(host, 'lookup', true)
+  let permissions = structuredClone(host.scheme().memberPermissions)
+  assert.deepEqual(permissions.readOnly.allow, ['lookup_extra', 'lookup'])
+  assert.deepEqual(permissions.readOnly.deny, ['bash', 'cmd', 'pwsh'])
+  setMemberGroup(host, 'lookup', false)
+  permissions = structuredClone(host.scheme().memberPermissions)
+  assert.deepEqual(permissions.readOnly.allow, [])
+  assert.deepEqual(permissions.readOnly.deny, ['bash', 'cmd', 'pwsh'])
+  assert.equal(memberGroupInput(host, 'lookup')['aria-checked'], undefined)
+  assert.equal(host.requests.length, 1)
+
+  host.change('Member', 'fixer')
+  setMemberGroup(host, 'lookup', true)
+  await host.click('Save changes')
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, {
+    readOnly: { allow: [], deny: ['bash', 'cmd', 'pwsh'] },
+    fixer: { allow: ['web_search', 'platform_search', 'lookup', 'lookup_extra'], deny: [] },
   })
 })
 
@@ -2008,6 +2125,19 @@ test('settings explain every specialist, role-level access, prompts and each fal
   assert.equal(host.writes.length, 0)
 })
 
+test('read-only role guidance lists the forced terminals and keeps write tools unavailable', t => {
+  const host = fixture(t)
+  const rows = descendants(host.render()).filter(node => node['aria-expanded'] === false && hasClass(node, 'role-toggle'))
+  rows[0].onClick()
+  host.render()
+  const zh = textOf(host.render('zh'))
+  assert.match(zh, /只读：可查文件、使用 bash、cmd 和 pwsh 终端.*不可使用写入工具或运行 run_code/)
+  assert.doesNotMatch(zh, /不可写入、运行 Shell/)
+  const en = textOf(host.render('en'))
+  assert.match(en, /Read only: inspect files, use bash, cmd, and pwsh terminals.*No write tools or run_code/)
+  assert.doesNotMatch(en, /No writes, shell commands/)
+})
+
 test('expanded settings keep disclosure titles out of field labels while preserving counts, help and controls', t => {
   const count = (text, value) => text.split(value).length - 1
   const openReading = node => typeof node !== 'object' ? String(node)
@@ -2149,26 +2279,26 @@ test('council clarifies independent permissions, startup failures and which sett
   const zh = report('zh')
   assert.doesNotMatch(zh, /须同时开启总开关|默认使用全部已启用席位|等待超时、有席位未启动/)
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
-  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*按全局“可信只读服务”与宿主授权使用只读 MCP.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
+  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*bash、cmd、pwsh.*按全局“可信只读服务”与宿主授权使用只读 MCP.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
-  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob.*插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
+  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
   assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
   assert.doesNotMatch(zh, /只能用宿主的 read/)
   assert.doesNotMatch(zh, /不使用 MCP|仅最终答复|不能使用 MCP/)
   const en = report('en')
   assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
-  assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools.*read-only MCP under the global “Trusted read-only services” and host permission.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
+  assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools and the bash, cmd, and pwsh terminals.*read-only MCP under the global “Trusted read-only services” and host permission.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
+  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
   assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
   assert.match(en, /loading a skill grants no extra tools or permissions/i)
   assert.doesNotMatch(en, /no MCP|final-only/i)
   assert.doesNotMatch(en, /only the host’s read/i)
   const limits = [
-    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /不能运行 Shell 命令或测试.*写入文件.*使用 LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
+    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /可用 bash、cmd、pwsh 终端运行命令或测试.*不可使用写入工具.*LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
       /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*查找与核对仅限已引用来源，不扩大调查范围.*未核实/],
-    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /cannot run shell commands or tests.*write files.*use LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
+    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /can use bash, cmd, and pwsh terminals to run commands or tests.*cannot use write tools.*LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
       /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {

@@ -3,6 +3,7 @@ import { realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isMessageAttemptId } from '../lib/progress.js'
+import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'collaboration-probe'
@@ -10,7 +11,7 @@ const MODEL = 'collaboration-probe-model'
 const ROLE = 'explorer'
 const REPORT_TOOL = 'slim_auto_feedback'
 const ASK_USER_TOOL = 'ask_user_question'
-const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'bash', 'shell', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council', 'run_code']
+const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'shell', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council', 'run_code']
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
@@ -861,6 +862,10 @@ export async function probeCollaboration(ctx, hostRequire) {
       `collaboration probe child header ${JSON.stringify(adapterState.childHeader)} does not identify a direct subagent`)
     expect(adapterState.childTools.includes(REPORT_TOOL) && adapterState.childTools.includes('read'),
       `collaboration probe child surface ${JSON.stringify(adapterState.childTools)} lacks ${REPORT_TOOL} or read`)
+    const hostTools = visibleToolNames(parent.ctx.tools, parent) ?? visibleToolNames(parent.ctx.tools)
+    for (const name of MEMBER_SHELL_TOOL_NAMES) {
+      if (hostTools?.has(name)) expect(adapterState.childTools.includes(name), `collaboration probe child lacks host terminal ${name}`)
+    }
     expect(!FORBIDDEN_CHILD_TOOLS.some(name => adapterState.childTools.includes(name)),
       `collaboration probe child surface is not read-only: ${JSON.stringify(adapterState.childTools)}`)
     expect(adapterState.childStatusWhileHeld === 'running',

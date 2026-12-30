@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { isAttemptId } from '../lib/task-ledger.js'
+import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'spawn-probe'
@@ -29,10 +30,10 @@ const PROGRESS_STAGES = new Set([
   'waiting', 'judging', 'starting', 'running', 'retrying', 'fallback',
   'completed', 'failed', 'cancelled', 'unreconciled',
 ])
-const SHELL_TOOL_NAMES = ['bash', 'pwsh', 'shell', 'terminal_exec', 'terminal_open']
-const READONLY_TOOLS = ['read', 'glob', 'grep', 'read_image', 'skill', 'slim_auto_read']
+const SHELL_TOOL_NAMES = [...MEMBER_SHELL_TOOL_NAMES, 'shell', 'terminal_exec', 'terminal_open']
 const FEEDBACK_TOOL = 'slim_auto_feedback'
-const ORDINARY_READONLY_TOOLS = [...READONLY_TOOLS, FEEDBACK_TOOL]
+const COMMON_TOOLS = ['read', 'glob', 'grep', 'read_image', 'skill', 'slim_auto_read', FEEDBACK_TOOL]
+const ORDINARY_READONLY_TOOLS = [...COMMON_TOOLS, ...MEMBER_SHELL_TOOL_NAMES]
 const ASK_USER_TOOL = 'ask_user_question'
 const RESUME_TOOL = 'slim_auto_resume'
 const TASK_STATUS_TOOL = 'slim_auto_task_status'
@@ -511,7 +512,7 @@ export async function probeSpawn(ctx, hostRequire) {
       if (pluginChild) {
         requirePluginChildInput(label, childCall)
         recordClaimedWriterTools(label, role, tools)
-        const missingCommonTools = ORDINARY_READONLY_TOOLS.filter(name => !tools.includes(name))
+        const missingCommonTools = requiredTools.filter(name => !tools.includes(name))
         expect(missingCommonTools.length === 0,
           `${label}: ordinary specialist model tools ${JSON.stringify(tools)} are missing ${JSON.stringify(missingCommonTools)}`)
       }
@@ -592,6 +593,7 @@ export async function probeSpawn(ctx, hostRequire) {
 
     const parentTools = parent.ctx.tools
     const hostTools = visibleToolNames(parentTools, parent) ?? visibleToolNames(parentTools)
+    const requiredTools = [...COMMON_TOOLS, ...MEMBER_SHELL_TOOL_NAMES.filter(name => hostTools?.has(name))]
     if (hostTools !== undefined) {
       expect(!hostTools.has(FEEDBACK_TOOL),
         `parent root unexpectedly exposes the child-only feedback tool ${FEEDBACK_TOOL}`)
@@ -941,7 +943,7 @@ export async function probeSpawn(ctx, hostRequire) {
       const childCall = childCalls.at(-1)
       expect(childCall?.tools?.includes(FEEDBACK_TOOL) === true,
         `${label}: ordinary specialist child model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${FEEDBACK_TOOL}`)
-      const missingCommonTools = ORDINARY_READONLY_TOOLS.filter(name => !childCall?.tools?.includes(name))
+      const missingCommonTools = requiredTools.filter(name => !childCall?.tools?.includes(name))
       expect(missingCommonTools.length === 0,
         `${label}: ordinary specialist model tools ${JSON.stringify(childCall?.tools ?? null)} are missing ${JSON.stringify(missingCommonTools)}`)
       requirePluginChildInput(label, childCall)

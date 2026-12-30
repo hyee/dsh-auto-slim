@@ -19,7 +19,7 @@ import {
 test('read roles share a frozen baseline and only librarian adds five research tools', () => {
   assert.deepEqual(READ_TOOLS, [
     'read', 'glob', 'grep', 'slim_auto_read', 'read_image', 'read_audio', 'read_video', 'skill',
-    'document_render', 'document_convert', 'document_recalculate',
+    'document_render', 'document_convert', 'document_recalculate', 'bash', 'cmd', 'pwsh',
   ])
   assert.equal(Object.isFrozen(READ_TOOLS), true)
   assert.equal(TRUSTED_READ_TOOLS, READ_TOOLS)
@@ -67,7 +67,7 @@ test('all read-only members, including every seat, share only their configured c
 
 test('per-group selections replace defaults without removing mandatory tools or changing inherited groups', () => {
   const research = [...READ_TOOLS, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch']
-  const write = [...READ_TOOLS, 'bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const write = [...READ_TOOLS, 'write', 'edit', 'apply_patch']
   const feedback = ['slim_auto_feedback']
   const memberPermissions = { librarian: [], fixer: [] }
   const scheme = { memberPermissions }
@@ -176,7 +176,7 @@ test('forced-denied tools never enter a member selection while slim_auto_read st
   assert.equal(readOnly.has('slim_auto_read'), true)
   assert.equal(readOnly.has('slim_auto_feedback'), true)
   const writer = memberToolSelection('fixer', scheme)
-  assert.deepEqual(writer, new Set([...READ_TOOLS, 'bash', 'pwsh', 'write', 'edit', 'apply_patch', 'git', 'slim_auto_feedback']))
+  assert.deepEqual(writer, new Set([...READ_TOOLS, 'write', 'edit', 'apply_patch', 'git', 'slim_auto_feedback']))
   assert.equal(writer.has('slim_auto_read'), true)
   assert.equal(writer.has('slim_auto_feedback'), true)
   const librarian = memberToolSelection('librarian', scheme)
@@ -222,7 +222,7 @@ test('allow/deny objects match legacy arrays, let deny win, and never remove man
   assert.equal(denied.has('git'), false)
   assert.equal(denied.has('lookup'), true)
 
-  const writeMinimum = ['bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const writeMinimum = ['write', 'edit', 'apply_patch']
   const protectedIds = [...READ_TOOLS, ...writeMinimum, 'slim_auto_feedback']
   const protectedSelection = memberToolSelection('fixer', { memberPermissions: { fixer: {
     allow: ['lookup', 'send_message', 'slim_auto_delegate'],
@@ -244,7 +244,7 @@ test('allow/deny objects match legacy arrays, let deny win, and never remove man
   }
 
   const librarian = memberToolSelection('librarian', { memberPermissions: { librarian: {
-    allow: ['lookup'], deny: ['platform_search', 'lookup', 'web_search'],
+    allow: ['lookup'], deny: ['platform_search', 'lookup', 'web_search', 'bash', 'cmd', 'pwsh'],
   } } })
   assert.deepEqual(librarian, new Set([
     ...LIBRARIAN_READ_TOOLS.filter(id => id !== 'platform_search'), 'slim_auto_feedback',

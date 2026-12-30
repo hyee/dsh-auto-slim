@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as indexEntry from '../index.js'
 import { defaultConfig } from '../lib/normalize-config.js'
+import { PIPELINE_PREVIOUS_RESULT_LIMIT } from '../lib/runtime-contract.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -1994,6 +1995,15 @@ test('host apply continues reverse-order teardown when a disposer throws', async
     assert.equal(hostEntry.getSessionSettings(host.ctx), undefined, failOn)
     await assert.rejects(dispose(), failure)
     assert.equal(stubState.events.length, 18)
+  }
+})
+
+test('delegation docs distinguish transport failures and give the current pipeline handoff limit', () => {
+  const limit = PIPELINE_PREVIOUS_RESULT_LIMIT.toLocaleString('en-US')
+  for (const file of ['README.md', 'README_en.md', 'DESIGN.md']) {
+    const doc = readFileSync(join(ROOT, file), 'utf8')
+    assert.match(doc, /`failureClass`.*`provider-transport`.*`delivery-unknown`/, file)
+    assert.match(doc, new RegExp('`pipeline`.*' + limit), file)
   }
 })
 

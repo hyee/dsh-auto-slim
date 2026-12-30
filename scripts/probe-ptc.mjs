@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'ptc-compat-probe'
@@ -12,13 +13,10 @@ const READ_TOOLS = ['glob', 'grep', 'read', 'read_image', 'skill', 'slim_auto_re
 const FEEDBACK_TOOL = 'slim_auto_feedback'
 const RESEARCH_TOOLS = ['web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search']
 const MCP_TOOL = 'mcp__ptcdocs__lookup'
-const ORDINARY_READONLY_TOOLS = [...READ_TOOLS, FEEDBACK_TOOL, MCP_TOOL].sort()
-const LIBRARIAN_TOOLS = [...ORDINARY_READONLY_TOOLS, ...RESEARCH_TOOLS].sort()
 const PROBE_SKILL = 'auto-slim-ptc-probe'
 const PROBE_SKILL_ARGS = JSON.stringify({ name: PROBE_SKILL })
 const PROBE_CONTENT = 'PTC_PROBE_SKILL_LOADED'
 const DOCUMENT_TOOLS = ['document_render', 'document_convert', 'document_recalculate']
-const OFFICE_LOADED_TOOLS = [...ORDINARY_READONLY_TOOLS, ...DOCUMENT_TOOLS].sort()
 const OFFICE_SKILL_ARGS = JSON.stringify({ name: 'office' })
 const OFFICE_SKILL_PLUGIN = '@deepseek-ai/dsh-skill-office'
 const DOCUMENT_TOOL_PLUGIN = '@deepseek-ai/dsh-tool-document'
@@ -29,6 +27,16 @@ const COUNCIL_AUX_TEXT = 'PTC_PROBE_COUNCIL_AUX_ANSWER'
 const CREATE_TIMEOUT_MS = 15_000
 const RUN_TIMEOUT_MS = 20_000
 const DISPOSE_TIMEOUT_MS = 5_000
+
+export function expectedPtcTools(inherited) {
+  const shells = MEMBER_SHELL_TOOL_NAMES.filter(name => inherited.includes(name))
+  const ordinary = [...READ_TOOLS, FEEDBACK_TOOL, MCP_TOOL, ...shells].sort()
+  return {
+    ordinary,
+    librarian: [...ordinary, ...RESEARCH_TOOLS].sort(),
+    office: [...ordinary, ...DOCUMENT_TOOLS].sort(),
+  }
+}
 
 function resultText(result) {
   const content = typeof result?.content === 'string' ? result.content
@@ -210,6 +218,7 @@ export async function probePtc(ctx, hostRequire) {
   let restoreConfig
   let probingLibrarian = false
   let librarianTools = []
+  let expected = expectedPtcTools([])
   let skillOfficeFiber
   let documentToolFiber
   let batch
@@ -348,6 +357,7 @@ export async function probePtc(ctx, hostRequire) {
         return
       }
       child = candidate
+      expected = expectedPtcTools(inherited)
       state.childAgent = candidate
       state.childId = candidate.session.id
       state.mounted = true
@@ -380,13 +390,13 @@ export async function probePtc(ctx, hostRequire) {
     expect(serialized.includes(CHILD_TEXT), 'child completion text did not reach the orchestrator result')
     expect(state.mounted && state.ptcBefore.length === 1 && state.ptcBefore[0] === 'run_code',
       `PTC root was not visible before the plugin listener: ${JSON.stringify(state.ptcBefore)}`)
-    expect(isDeepStrictEqual([...state.firstTools].sort(), ORDINARY_READONLY_TOOLS),
-      `explorer model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(ORDINARY_READONLY_TOOLS)}`)
+    expect(isDeepStrictEqual([...state.firstTools].sort(), expected.ordinary),
+      `explorer model tools ${JSON.stringify(state.firstTools)} were not exactly ${JSON.stringify(expected.ordinary)}`)
     expect(state.firstTools.includes(FEEDBACK_TOOL), 'explorer did not see its parent feedback tool')
     expect(!state.firstTools.includes('run_code'), 'child model still saw the raw run_code transport')
     expect(state.childRequests === 4,
       `child model requests ${state.childRequests}, expected 4 for probe skill, office skill, read and final answer`)
-    expect(state.probeResultSeen && isDeepStrictEqual([...state.afterProbeTools].sort(), ORDINARY_READONLY_TOOLS),
+    expect(state.probeResultSeen && isDeepStrictEqual([...state.afterProbeTools].sort(), expected.ordinary),
       `non-office skill result missing or tool access changed: ${JSON.stringify(state.afterProbeTools)}`)
     expect(state.skillCallIssued && state.readCallIssued && state.toolCallIssued,
       'child model did not issue the office skill call followed by the read tool call')
@@ -394,10 +404,10 @@ export async function probePtc(ctx, hostRequire) {
       `Office document tools were visible before the office skill load: ${JSON.stringify(state.firstTools)}`)
     expect(state.skillResultSeenBeforeRead,
       'the real office skill result did not reach the child model before its next tool call')
-    expect(isDeepStrictEqual([...state.afterSkillTools].sort(), OFFICE_LOADED_TOOLS),
-      `child model tools after loading office ${JSON.stringify(state.afterSkillTools)} were not exactly ${JSON.stringify(OFFICE_LOADED_TOOLS)}`)
-    expect(isDeepStrictEqual([...state.finalTools].sort(), OFFICE_LOADED_TOOLS),
-      `child model tools after the read ${JSON.stringify(state.finalTools)} were not exactly ${JSON.stringify(OFFICE_LOADED_TOOLS)}`)
+    expect(isDeepStrictEqual([...state.afterSkillTools].sort(), expected.office),
+      `child model tools after loading office ${JSON.stringify(state.afterSkillTools)} were not exactly ${JSON.stringify(expected.office)}`)
+    expect(isDeepStrictEqual([...state.finalTools].sort(), expected.office),
+      `child model tools after the read ${JSON.stringify(state.finalTools)} were not exactly ${JSON.stringify(expected.office)}`)
     expect(state.documentGuard !== null
       && DOCUMENT_TOOLS.every(name => state.documentGuard[name] === null),
     `active Office document tools were not authorized in the restricted synthetic Native child root: ${JSON.stringify(state.documentGuard)}`)
@@ -449,8 +459,8 @@ export async function probePtc(ctx, hostRequire) {
       expect(result?.isError !== true && result?.value?.status === 'completed' && requests.length === 1
         && state.librarianId !== state.childId && JSON.stringify(result).includes(CHILD_TEXT),
       'expected one separate completed PTC librarian child')
-      expect(isDeepStrictEqual([...librarianTools].sort(), LIBRARIAN_TOOLS),
-        `librarian tools ${JSON.stringify(librarianTools)} were not exactly ${JSON.stringify(LIBRARIAN_TOOLS)}`)
+      expect(isDeepStrictEqual([...librarianTools].sort(), expected.librarian),
+        `librarian tools ${JSON.stringify(librarianTools)} were not exactly ${JSON.stringify(expected.librarian)}`)
     }
 
     guardSessionId = `ptc-probe-council-${randomUUID()}`
@@ -574,7 +584,7 @@ export async function probePtc(ctx, hostRequire) {
     expect(seats.length > 0 && seats.every(call => isDeepStrictEqual([...call.tools].sort(), [...state.firstTools].sort())),
       `ordinary seat tools ${JSON.stringify(seats.map(call => call.tools))} differ from explorer ${JSON.stringify(state.firstTools)}`)
     for (const call of calls.filter(call => state.councilSessions.has(call.sessionId) && !call.seat)) {
-      expect(isDeepStrictEqual([...call.tools].sort(), ORDINARY_READONLY_TOOLS),
+      expect(isDeepStrictEqual([...call.tools].sort(), expected.ordinary),
         `unexpected independent synthesizer tools: ${JSON.stringify(call.tools)}`)
     }
     const finalEvents = guardAgent.session.snapshotEvents()
@@ -664,7 +674,7 @@ export async function probePtc(ctx, hostRequire) {
     librarianOnly: librarianTools.filter(name => !state.firstTools.includes(name)),
     ordinarySeatTools: calls.filter(call => call.seat).map(call => call.tools),
     officeSkill: {
-      expectedAfterSkill: OFFICE_LOADED_TOOLS,
+      expectedAfterSkill: expected.office,
       modelToolsAfterSkill: state.afterSkillTools,
       modelToolsAfterRead: state.finalTools,
       skillResultSeenBeforeRead: state.skillResultSeenBeforeRead,

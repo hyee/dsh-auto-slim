@@ -915,6 +915,55 @@ test('each attempt keeps its raw output and failure state in the tool result and
   assert.match(synthPrompt, /Raw output of this failed or unverified attempt/)
 })
 
+for (const [target, stopReason, useMain] of [
+  ['council-alpha', 'completed', true],
+  ['council-alpha', 'error', false],
+  ['council-synthesis', 'completed', false],
+  ['council-synthesis', 'error', false],
+]) test(`${target} ignores a queued ${stopReason} turn but keeps same-turn steering`, async t => {
+  const env = createEnvironment({
+    config: councilSnapshot({ useMain }),
+    createLedger: true,
+    host: {
+      start({ childId, label }, tools) {
+        const session = { id: childId }
+        let seq = 0
+        const emit = (type, data) => env.events.emit('session/event', session, { type, seq: seq++, data })
+        tools.manual()
+        tools.startEvent()
+        emit('turn/start', { turn: 1 })
+        emit('user/message', { id: 'initial' })
+        emit('user/message', { id: 'steer' })
+        emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        if (label !== target) {
+          tools.endEvent('completed')
+          return settledActivation(childId, 'steered A answer')
+        }
+        emit('turn/start', { turn: 2 })
+        emit('turn/end', { turn: 2, reason: { kind: stopReason } })
+        tools.endEvent(stopReason)
+        return settledActivation(childId, 'foreign B answer', stopReason, 'Subagent failure (code: FOREIGN_B)')
+      },
+    },
+  })
+  t.after(() => env.ledger.close())
+
+  const result = await env.council.execute(env.parent, { question: 'initial question' })
+  const synthesis = target === 'council-synthesis'
+  const affected = synthesis ? result.synthesizer : result.seats[0]
+  assert.equal(affected.status, 'failed')
+  assert.equal(affected.attempts, 1)
+  assert.equal(affected.verifiedTerminal, true)
+  assert.equal((await env.ledger.inspectTask(affected.taskId)).task.attempts[0].state, 'failed')
+  assert.equal(env.registry.inner.activeTaskIdOf(affected.childId), undefined)
+  assert.equal(env.events.count('session/event'), 0)
+  assert.equal(result.seats[1].text, 'steered A answer')
+  assert.equal(result.validSeats, synthesis ? 3 : 2)
+  assert.equal(result.status, synthesis ? 'failed' : useMain ? 'ready_for_main' : 'completed')
+  assert.doesNotMatch(JSON.stringify(result), /foreign B answer|FOREIGN_B/)
+  if (!useMain) assert.doesNotMatch(env.host.starts.at(-1).prompt[0].text, /foreign B answer|FOREIGN_B/)
+})
+
 test('diagnostics record verified lifecycle evidence with stable identity and never raw text', async () => {
   let alphaCalls = 0
   const snapshot = councilSnapshot({

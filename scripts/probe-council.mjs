@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 import { withActiveSettings } from './probe-config.mjs'
 import { assertHostManifest } from './host-versions.mjs'
 
@@ -41,6 +42,11 @@ const SYNTH_GLOB_ARGS = Object.freeze({ pattern: 'council-synthesis-*i6.txt' })
 const SYNTH_GREP_ARGS = Object.freeze({ pattern: SYNTH_FIXTURE_TOKEN, path: SYNTH_FIXTURE_FILENAME })
 const SYNTH_GREP_LINE = `Line 1: ${SYNTH_FIXTURE_TOKEN}`
 
+export function expectedCouncilTools(parentTools) {
+  const shells = MEMBER_SHELL_TOOL_NAMES.filter(name => parentTools.includes(name))
+  return [...READ_ONLY_TOOLS, ...shells].sort()
+}
+
 function errorMessage(error) {
   if (error === null || typeof error !== 'object') return String(error)
   return typeof error.message === 'string' ? error.message : String(error)
@@ -77,7 +83,7 @@ function blockedStream(reason) {
     yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROBE_BLOCKED', message: `council probe blocked ${reason}` } } }
   })()
 }
-function createMockAdapter(LlmAdapter, calls, state, checkReadOnlySurface) {
+function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
   return new (class CouncilProbeAdapter extends LlmAdapter {
     async listModels(provider) {
       return Object.entries(MODELS).map(([id]) => ({ provider, id, name: id, description: 'council probe in-memory mock' }))
@@ -116,7 +122,7 @@ function createMockAdapter(LlmAdapter, calls, state, checkReadOnlySurface) {
         reasoningTokens: kind === 'synth' ? 2 : kind === 'parent' ? 2 : 1,
       }
       const call = { sessionId, model: options?.model, provider: options?.provider, reasoningEffort, tools, kind, usage, finished: false }
-      if (kind !== 'parent') checkReadOnlySurface(call, options.tools)
+      if (kind !== 'parent') checkMemberSurface(call, options.tools)
       calls.push(call)
       if (options?.provider !== MOCK_PROVIDER) throw new Error(`council probe mock adapter received non-local provider "${String(options?.provider)}"`)
       if (kind === 'parent') {
@@ -259,6 +265,7 @@ export async function probeCouncil(ctx, hostRequire) {
   let offEvidence
   let disposeAdapter
   let toolAvailable = false
+  let expectedTools = expectedCouncilTools([])
   let main = null
   let independent = null
   let inlineNotice = null
@@ -293,16 +300,16 @@ export async function probeCouncil(ctx, hostRequire) {
       return blockedStream(provider !== MOCK_PROVIDER ? 'non-local provider' : isParent ? 'parent-session request' : hasPurpose ? 'auxiliary purpose' : 'unmarked request')
     }, { global: true, prepend: true })
 
-    function checkReadOnlySurface({ sessionId, kind, tools }, offered) {
+    function checkMemberSurface({ sessionId, kind, tools }, offered) {
       const actor = `${adapterState.mode}: ${kind} ${sessionId}`
-      expect(isDeepStrictEqual([...tools].sort(), READ_ONLY_TOOLS),
-        `${actor} tools ${JSON.stringify(tools)} are not exactly ${JSON.stringify(READ_ONLY_TOOLS)}`)
+      expect(isDeepStrictEqual([...tools].sort(), expectedTools),
+        `${actor} tools ${JSON.stringify(tools)} are not exactly ${JSON.stringify(expectedTools)}`)
       const child = agents.get(sessionId)
       if (!child || child.session.id !== sessionId) {
         failures.push(`${actor} is not live for scoped tool lookup`)
         return
       }
-      for (const name of READ_ONLY_TOOLS) {
+      for (const name of expectedTools) {
         try {
           const definition = child.ctx.tools.get(name, child)
           expect(definition !== undefined && isDeepStrictEqual(offered.find(tool => tool.name === name), projectToolSchema(definition, false)),
@@ -313,7 +320,7 @@ export async function probeCouncil(ctx, hostRequire) {
       }
     }
 
-    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, adapterState, checkReadOnlySurface))
+    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, adapterState, checkMemberSurface))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
       if (record !== null && typeof record === 'object') evidence.push({ ...record })
@@ -347,6 +354,7 @@ export async function probeCouncil(ctx, hostRequire) {
     parent = parentHandle.agent
 
     const parentTools = parent.ctx?.tools
+    expectedTools = expectedCouncilTools(parentTools.getAll(parent).map(tool => tool.name))
     let councilTool
     try {
       councilTool = parentTools?.get(TOOL_NAME, parent) ?? parentTools?.get(TOOL_NAME)
@@ -1046,7 +1054,7 @@ export async function probeCouncil(ctx, hostRequire) {
       token: SYNTH_FIXTURE_TOKEN,
       fact: SYNTH_FIXTURE_FACT,
       finding: SYNTH_FIXTURE_FINDING,
-      expectedSynthTools: [...READ_ONLY_TOOLS],
+      expectedSynthTools: expectedTools,
     },
     guard: {
       blockedNonLocal: guard.blockedNonLocal - (guard.guardCheckBlocked ? 1 : 0),
@@ -1058,8 +1066,8 @@ export async function probeCouncil(ctx, hostRequire) {
     },
     notes: [
       'The direct Native tool receipts identify real owned Council jobs. A scoped wait suppresses completion wakes before collecting the exact terminal text.',
-      'Seats and the independent synthesis actor expose exactly the host glob, grep, read, read_image and skill tools and the plugin slim_auto_feedback and slim_auto_read tools, checked against the scoped schemas of each live child. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats\' 2 + 2 = 5 claim.',
-      'Seats remain read-only and independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
+      `Seats and the independent synthesis actor expose exactly ${expectedTools.join(', ')}, checked against the scoped schemas of each live child. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats' 2 + 2 = 5 claim.`,
+      'Seats remain independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
       'The separate Native parent finishes the receipt turn with mock seats still gated, then is woken by one unawaited completion notice and collects ready_for_main via real job_output. Its routes stay low despite the configured high council effort; no independent synthesis runs.',
       'A second Native parent lets the short independent completed job settle unawaited after its receipt turn ends; its single tool-jobs notice carries the complete synthesis inline, with no job_output call.',
       'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort and inline-notice turns use separate parents and do not alter those reports.',

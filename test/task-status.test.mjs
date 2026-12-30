@@ -80,6 +80,7 @@ test('only unverified current pending attempts without a held lock need host rec
 test('branches only on classified exact latest settled failures with a known free lock', () => {
   for (const [failureClass, availability, guidance] of [
     ['transient-provider', 'available', /not permission to retry or re-dispatch automatically/],
+    ['provider-transport', 'available', /model connection.*slim_auto_resume.*do not replay/i],
     ['delivery-unknown', 'blocked', /Do not retry, resume, or duplicate/],
     ['denied', 'blocked', /Do not retry or bypass host permissions/],
     ['unknown', 'available', /Do not assume a retry is safe/],
@@ -91,8 +92,10 @@ test('branches only on classified exact latest settled failures with a known fre
   }
   for (const evidence of [{ historical: undefined }, { attemptId: undefined }, { lock: 'held' },
     { lock: 'unknown' }, { failureVerified: false }, { ledger: 'succeeded' }, { ledger: 'pending' }]) {
-    const v = buildTaskStatusView({ ...failed, failureClass: 'transient-provider', ...evidence })
-    assert.equal(Object.hasOwn(v, 'failureClass'), false)
+    for (const failureClass of ['transient-provider', 'provider-transport']) {
+      const v = buildTaskStatusView({ ...failed, failureClass, ...evidence })
+      assert.equal(Object.hasOwn(v, 'failureClass'), false)
+    }
   }
   const cancelled = buildTaskStatusView({ ...failed, ledger: 'cancelled', verifiedCancellation: true, failureClass: 'transient-provider' })
   assert.deepEqual([cancelled.status, cancelled.verified, cancelled.availability], ['settled', true, 'blocked'])

@@ -4,10 +4,10 @@ import { isSupportedHostVersion } from '../scripts/host-versions.mjs'
 import { probeAuto } from '../scripts/probe-auto.mjs'
 import { probeCollaboration } from '../scripts/probe-collaboration.mjs'
 import { probeConfig } from '../scripts/probe-config.mjs'
-import { probeCouncil } from '../scripts/probe-council.mjs'
+import { expectedCouncilTools, probeCouncil } from '../scripts/probe-council.mjs'
 import { matchesPtcSignature, probeDelegationEntry } from '../scripts/probe-delegation-entry.mjs'
 import { probeLedger } from '../scripts/probe-ledger.mjs'
-import { probePtc } from '../scripts/probe-ptc.mjs'
+import { expectedPtcTools, probePtc } from '../scripts/probe-ptc.mjs'
 import { probeRoute } from '../scripts/probe-route.mjs'
 import { checkB05Decisions, probeSpawn } from '../scripts/probe-spawn.mjs'
 
@@ -19,6 +19,23 @@ test('host version allowlist requires exact strings', () => {
   for (const version of versions) assert.equal(isSupportedHostVersion(version), true)
   for (const version of ['0.3.0-rc.3', '0.4.0-rc.2', '0.4.0', '0.4.0-rc.1 ', ['0.4.0-rc.1'], null, undefined]) {
     assert.equal(isSupportedHostVersion(version), false)
+  }
+})
+
+test('Native council expects exactly the platform terminals visible to the parent', () => {
+  const base = ['glob', 'grep', 'read', 'read_image', 'skill', 'slim_auto_feedback', 'slim_auto_read']
+  for (const shells of [[], ['pwsh'], ['bash', 'cmd'], ['bash', 'cmd', 'pwsh']]) {
+    assert.deepEqual(expectedCouncilTools([...shells, 'shell', 'write', 'run_code']), [...base, ...shells].sort())
+  }
+})
+
+test('PTC expects exactly the inherited platform terminals across roles and skills', () => {
+  const base = expectedPtcTools([])
+  for (const shells of [[], ['bash'], ['cmd', 'pwsh']]) {
+    const expected = expectedPtcTools([...shells, 'shell', 'write', 'run_code'])
+    for (const surface of ['ordinary', 'librarian', 'office']) {
+      assert.deepEqual(expected[surface], [...base[surface], ...shells].sort())
+    }
   }
 })
 

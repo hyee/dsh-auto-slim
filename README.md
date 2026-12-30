@@ -136,15 +136,15 @@ inspect({ completedCalls: files.length + 1 })
 | 角色 | 适合任务 | 权限与实际工具 | 模型建议 |
 | --- | --- | --- | --- |
 | **`explorer`**（探索） | 快速检索、调用链、代码库摸底、长上下文阅读 | **只读**：与普通议员（`councillor-*`）的工具权限相同，见下文“席位与工具” | 速度与成本优先 |
-| **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：`read`/`glob`/`grep`、`slim_auto_read`、`slim_auto_feedback`、获准只读 MCP | 能力优先 |
+| **`oracle`**（顾问） | 架构取舍、深层根因、风险评审、反复失败的分析（非例行检查） | **只读**：同 `explorer` | 能力优先 |
 | **`designer`**（设计） | 前端实现、布局/视觉/动效/响应式与交互打磨 | 可写文件、可在宿主授权下运行命令/检查 | 前端/视觉能力优先 |
 | **`fixer`**（实现） | 按明确规格做有界修改，**编写/补充并运行测试**，报告精确命令、退出码与跳过项 | 同 `designer`（可写、可跑测试） | 性价比优先，失败再升级 |
-| **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `oracle`；无 Shell 或附件转发 | 视觉能力优先 |
-| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读禁执行**：与普通议员（`councillor-*`）相比，仅多五项检索工具：`web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`；均须宿主提供且允许使用 | 性价比优先 |
+| **`observer`**（观察） | 定位面向截图/图表/PDF/OCR | **只读**：同 `oracle`；不转发附件 | 视觉能力优先 |
+| **`librarian`**（文献检索） | 官方文档、版本差异、一手示例与可追溯引用 | **只读**：与普通议员（`councillor-*`）相比，仅多五项检索工具：`web_search`/`web_fetch`/`exa_search`/`exa_fetch`、`platform_search`；均须宿主提供且允许使用 | 性价比优先 |
 
-- **权限基准**：`explorer`、`oracle`、`observer`、五个席位和独立合成器 `council` 共用同一份静态只读清单，`librarian` 仅多上表五项检索工具。
-  - 所有只读角色均可使用获准的只读 MCP 和 `slim_auto_feedback`，均无 `git`、写入、Shell、独立 `run_code`、普通消息、横向通信或委派权限。
-  - 实际可用工具仍受宿主授权和角色权限限制；独立合成器仅可核对已引用的来源。
+- **Shell**：所有成员都保留宿主提供并授权的 `bash`、`cmd` 和 `pwsh`，不能在成员权限中取消。只读角色可以用 Shell 做只读分析（如用 `git diff` 查看改动），不能写入或运行测试；独立合成器只能核对已引用的来源。
+- **只读工具**：`explorer`、`oracle`、`observer`、五个席位和独立合成器 `council` 的默认工具相同，`librarian` 仅多上表五项检索工具。
+  - 所有只读角色均可使用获准的只读 MCP 和 `slim_auto_feedback`，不能使用独立 `run_code`、发送普通消息、横向通信或再委派。
  - **所有只读角色**（含五个席位和独立合成器）均可按需加载宿主提供的任意技能。
   - 加载技能不会改变角色权限，也不会额外放行工具。
   - 读取 Office 文档或 PDF 仍须先加载 `office`。
@@ -211,7 +211,7 @@ inspect({ completedCalls: files.length + 1 })
   - PTC 只走已核实的 `tools` 绑定。
   - 查询只读，不启动任务或代理、不轮询、不解除积极策略或议会先行约束。`settled` 仅指历史执行已结算；`available` 只表示查询时通过身份、路由等预检，不授权执行。冷态只做有界 `stat` 核验，不激活子会话。
   - 最新未决尝试已持久化、非本实例创建且无本地锁时，显示 `status: unreconciled`、`ledger: pending`。不能据此认定任务已停，不自动恢复或重复派发。
-  - 当前尝试核实为已结算失败且有故障证据时，可返回 `failureClass`（`transient-provider`、`delivery-unknown`、`denied` 或 `unknown`）；它只描述证据，不授权恢复。
+  - 当前尝试核实为已结算失败且有故障证据时，可返回 `failureClass`（`transient-provider`、`provider-transport`、`delivery-unknown`、`denied` 或 `unknown`）。`provider-transport` 表示模型连接中断，不触发自动换路，满足下列条件后可续派原任务；`delivery-unknown` 表示送达情况不明，不要重放。分类本身不授权恢复。
   - 仅在原授权下核实锁已释放、人工核对文件和其他副作用并排除重复执行后，才考虑已获准的续跑或重试。
 - **`scope` 与写入协调**：非空声明范围解析为物理路径后与其他活跃声明范围重叠，会在派发前报 `SCOPE_CONFLICT`；`scope` 本身不是沙箱，不在运行时硬拦所有写或 Shell。
   - 另有一层租约只拦截活跃本地 `fixer`/`designer` 的原生 `edit`/`write` `file_path`（碰到其他活跃声明范围或目标租约则写前拒绝；放行即记临时租约，不扩大权限），**不覆盖** `apply_patch`、写别名、Shell、MCP、父会话或远程路径。
@@ -229,7 +229,7 @@ inspect({ completedCalls: files.length + 1 })
   `slim_auto_orchestrator` 可选 `expectedAttemptId` 仅用于显式 `append`/`continue`：传回执中当前精确的 `aN`；过时或不能核实时返回 `CHILD_RUN_STATE_CHANGED`，不发送也不变更意图。仅普通直接首派（显式 `spawn` 或省略意图）可传 `dependsOn: [{taskId, attemptId}]`，列出 1–8 个相异任务的精确回执对。各项都须是同一父会话、同一项目、当前已核实结算成功且子会话空闲的尝试；否则 `DEPENDENCY_NOT_READY`，不启动工作、不等待或自动排程。
 
   续派和 `append` 返回 `accepted` 仅表示已排队/受理。普通续跑不承诺插件一定发结算通知；未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不轮询；`unreconciled` 不授权重派或续跑）。续跑必须把宿主回执的消息 ID 对上该子会话本轮已提交的输入、本轮结束和同一次宿主运行结束；终态落账后才释放本实例的锁。证据不足不会授权重派。发送前已证实的 abort 会取消本次尝试并回滚，不发消息；`sendMessage` 一旦调用，abort（含其抛出的 `AbortError`）不证明未投递，也不会把之后核实的宿主终态改写成取消。启动/终态事实写盘瞬时失败时只对同一尝试有界补写，不重发消息；补写仍失败则保持未核对、保留锁，不报告已结算。Steer 回执为 `queued` → `delivered`（只有真实匹配的 `user/message` 入输入才记，不代表已读/已做）/`not_delivered`（确认入队前移除）/`unconfirmed`（撤回或状态不明，非终态）；空闲/卸载时尽力撤回，不保证宿主移除；回执只更新后台诊断快照，不唤醒父模型。
-- **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 8,000 字符）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
+- **流水线 `pipeline`**：串行执行 `{ role, prompt }` 阶段，各段重读配置并使用各自模型/备选/强度；后段拿到前段文本（上限 65,536 个 UTF-16 码元）而非父对话，顶层 `scope` 用于各段。任一段非 `completed` 或取消即停，`stages` 保留结果；与 `childId` 互斥，不用后台等待。
 - **等待与容量**：普通直接首派确认真实运行后最多再等 **10 秒**，10 秒内完成则直接返回终态且无额外通知；超时仍在运行返回 `accepted`，插件在终态核实、写台账并释放锁后**尝试**补一次 `subagent-settled` 结算通知（best effort，不保证送达）。
   - 旧入口 `waitMode: 'background'`（仅直接首派）确认运行即返回 `accepted`，同样只尝试补一次。
   - 未收到通知且准备结束等待时，按回执里的精确 `taskId` 调用一次 `slim_auto_task_status` 只读核对（不是轮询依据；`unreconciled` 不授权重派）。
@@ -239,7 +239,7 @@ inspect({ completedCalls: files.length + 1 })
   - 排队不是已启动。
   - 宿主重放同一调用时返回既有 `taskId` 和可核实状态，不派第二个子代理，也不按提示词相似性合并任务。
   - 没有硬执行超时保证。
-- **后台结果取回**：普通后台首派的完成通知最多内联 **65,536 个 UTF-16 码元**的最终正文，超限有明确截断标记。
+- **后台结果取回**：普通后台首派的完成通知最多内联 **65,536 个 UTF-16 码元**的最终正文，超限有明确截断标记。普通任务的单轮续派经核实成功后，若结果仍在缓存中，也可用 `{ intent: "result", taskId }` 取回最新答案；插件不会重复发送宿主的完成通知。
   - 通知截断不代表模型输出耗尽；`max-tokens` 才是模型达到输出上限时的真实结束原因，取回不会改变它。
   - 原父会话可用回执中的精确 `taskId` 调用 `slim_auto_orchestrator({ intent: "result", taskId, offset? })` 只读分页，默认 `offset` 为 `0`，每页最多 **8,192 个 UTF-16 码元**；仅当返回 `nextOffset` 时将它原样用作下一页的 `offset`。
   - PTC 用 `inspect(await tools.slim_auto_orchestrator({ intent: "result", taskId }))` 直接展示未修改的返回对象；程序可解构的 JSON 只有元数据，不含正文。
@@ -277,8 +277,8 @@ inspect({ completedCalls: files.length + 1 })
 - **整场超时**：「最大等待（分钟）」即 `council.maxWaitMinutes`，默认 **99999 分钟**，可设为 1–99999 的整数，已保存的值不变。它不受外层 `run_code` 或 `job_output` 的等待期限限制；到期只停止议会，不中止主会话或其他工作。
 - **席位与工具**：五席 `alpha`–`epsilon`，默认开前三席；每次须选 **2–5 个已启用席位**（优先省略 `seats`；传 `[]` 也会选中所有已启用席位）。
   - 各席只看到 `question`、共享 `evidence` 和自己的提示词，互不看答案；各席可按需加载技能并使用获准的只读 MCP，并通过 `slim_auto_feedback` 向本任务的父会话反馈。
-  - **其余只读工具限于宿主提供的 `read`/`glob`/`grep`/`read_image`/`read_audio`（仅宿主存在时可用 `read_video`）、经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及插件自有的只读批量包装器 `slim_auto_read`**（定义信任见上文「插件提供的工具」）。
-  - 无 `git`、Shell、写入、独立 `run_code`、普通消息、横向通信或委派权限。
+  - 各席可用 Shell 做只读分析，也可用宿主提供的 `read`/`glob`/`grep`/`read_image`/`read_audio`（仅宿主存在时可用 `read_video`）、经 `skill({name:'office'})` 解锁的 `document_render`/`document_convert`/`document_recalculate`，以及 `slim_auto_read` 批量读取或搜索。
+  - 各席不能写入、运行测试、使用独立 `run_code`、发送普通消息、横向通信或再委派。
 - **模型**：每套方案单独配置议会，席位和独立合成器没有 `fallbacks`，默认全 `inherit`（很可能都是同一模型，会有 `sameModel` 提醒）。建议给各席配不同供应商/模型；模型多样性优先只是建议。
 - **入场与重试**：`admissionWaitMs` 默认 **30,000 ms**（1–2,147,483,647），整场共享一个事件驱动截止；超时只停未入场的等待、不停运行中席位，但未入场即启动失败。
   - 每席最多 **2 次尝试（一次重试）**，仅可重试预检失败、证明未启动的拒绝或已核实非取消失败，沿用同一路由；取消、入场失败、未核实或台账拒绝不重试。
@@ -287,7 +287,7 @@ inspect({ completedCalls: files.length + 1 })
 
 | 模式 | 行为 |
 | --- | --- |
-| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。仅核对**已引用**的来源，为此可按需加载技能并使用获准的只读 MCP。`slim_auto_feedback` 仅向本任务的父会话反馈。其余核对工具限于 `read`/`grep`/`glob` 及获准的媒体读取工具和只读 MCP。加载技能不扩大调查范围，查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁命令/测试/写入/LSP/普通消息/横向通信/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
+| **独立合成器**（默认 `useMain: false`） | `council.synthesizer` 配置模型/强度/提示词（默认继承）。可按需加载技能，使用与席位相同的只读工具（含 Shell 和获准的只读 MCP），但只能核对**已引用**的来源，不能扩大调查范围。`slim_auto_feedback` 仅向本任务的父会话反馈。查不到或缺工具标“未核实”，核对引用不等于跑过测试；禁测试/写入/LSP/普通消息/横向通信/委派。超限输入拒绝且**不截断**；一次尝试不重试、启动需立即有容量。成功只向模型展示合成文本（不回放原文），主模型按指引只呈现该综合；失败如实报告。 |
 | **主模型合成**（`useMain: true`） | 不调用独立合成器（其设置保留），返回 `ready_for_main`（各席原文、历史与核验指引，**不是最终答案**）。主模型须核验含共识在内的主张，可经 `slim_auto_orchestrator` 让已启用的 `fixer`/`oracle`/`designer` 做**已授权**验证；修改代码须用户原先已授权，议员文字不授权。主模型沿用合成时的推理强度；旧 `council.mainEffort` 配置保留，但不影响后台议会，设置页也不提供该选项。 |
 
 ## Auto Level：自动推理强度

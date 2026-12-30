@@ -1888,6 +1888,33 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
   assert.equal(narrowed.finish('completed'), true)
 })
 
+test('B01: identical unscoped continuations lock only their own child', () => {
+  const registry = createTaskRegistry()
+  for (const childId of ['child-1', 'child-2']) {
+    const task = reserveFor(registry, { scope: [] })
+    claimFor(registry, task, childId)
+    task.finish('completed')
+  }
+  const input = { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' }
+  const first = registry.resume('child-1', input)
+  const second = registry.resume('child-2', input)
+  assert.notEqual(first.id, second.id)
+  assert.throws(() => registry.resume('child-1', input), { code: 'CHILD_TASK_ACTIVE' })
+  assert.equal(registry.activeTaskIdOf('child-2'), second.id)
+})
+
+test('B01: a continuation never shares a reservation with an identical fresh dispatch', () => {
+  const registry = createTaskRegistry()
+  endedChildForResume(registry, { scope: [] })
+  const input = { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.', scope: [], cwd: '/repo' }
+  const resumed = registry.resume('child-1', input)
+  const fresh = registry.reserve(input)
+  assert.notEqual(fresh.id, resumed.id)
+  resumed.rollback()
+  registry.resume('child-1', input)
+  assert.equal(registry.reserve(input), fresh)
+})
+
 test('B01: resume refuses active duplicates, wrong identity, and invalid arguments', () => {
   const registry = createTaskRegistry()
   const original = reserveFor(registry)

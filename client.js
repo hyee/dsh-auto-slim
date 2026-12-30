@@ -65,7 +65,8 @@ window.__ModuleLoader__.load({
       memberSourceBuiltin: ['内置工具', 'Built-in tools'],
       memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
       memberSelectGroup: ['选择或取消选择本组全部可选工具：{0}', 'Select or deselect all selectable tools in {0}'],
-      memberToolsIdle: ['点击“刷新工具列表”读取当前会话的可用工具。', 'Click “Refresh tools” to load tools available in the current session.'],
+      memberRequiredTools: ['宿主提供的终端工具（bash、cmd、pwsh）对所有成员始终启用。', 'Terminal tools provided by the host (bash, cmd, pwsh) are always on for every member.'],
+      memberToolsIdle: ['点击“刷新工具列表”读取最近打开的主会话的可用工具。', 'Click “Refresh tools” to load tools available in the most recently opened main session.'],
       memberToolsNoSession: ['没有打开的会话，无法读取工具列表。请先打开一个会话再刷新。', 'No open session. Open a session before refreshing the tool list.'],
       memberToolsLoading: ['正在读取工具列表…', 'Loading tools…'],
       memberToolsError: ['无法读取工具列表，请重试。', 'Could not load tools. Please retry.'],
@@ -125,7 +126,7 @@ window.__ModuleLoader__.load({
       helpObserver: ['例如“图表中哪段异常？”需宿主和工具能读取该材料；这是视觉解读，不是常规代码审查。适合多模态视觉理解与 OCR；模型视觉能力优先。', 'Spot a spike in a chart if the host and tools can read it. Visual analysis, not routine code review. Best for multimodal visual understanding and OCR; prioritize visual capability.'],
       helpLibrarian: ['只读检索官方资料，例如“哪个版本新增了这个 API？”给出可核对的来源。与议员席位相同的只读权限，另加五项检索工具；可按既有政策使用只读 MCP、加载宿主可用的任意技能、用 slim_auto_feedback 向核实父会话反馈。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Read-only documentation lookup: which version added this API? Cite verifiable sources. Same read-only access as a councillor seat plus five search tools; read-only MCP under existing policy, any skill available to the host, and slim_auto_feedback to the verified parent session. Best for tool use, web research and source synthesis; cost-performance first.'],
       helpRole: ['只决定当前方案能否选用这位专家。关闭保留设置，开启不保证每次调用。', 'Make this role eligible in the current preset. Disabling keeps its settings; enabling does not force a call.'],
-      roleRead: ['只读：可查文件、按既有政策使用只读 MCP、可加载宿主可用的任意技能（加载技能不授予额外工具或权限）；可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈，反馈不是结果，不代替最终答复。不可写入、运行 Shell 或 run_code，也不得发送普通消息、横向联系其他代理或再委派。', 'Read only: inspect files, use read-only MCP under existing policy, and load any skill available to the host (loading a skill grants no extra tools or permissions); use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session. Reports are not results and never replace the final answer. No writes, shell commands or run_code, ordinary messages, lateral contact with other agents, or further delegation.'],
+      roleRead: ['只读：可查文件、使用 bash、cmd 和 pwsh 终端、按既有政策使用只读 MCP、可加载宿主可用的任意技能（加载技能不授予额外工具或权限）；可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈，反馈不是结果，不代替最终答复。不可使用写入工具或运行 run_code，也不得发送普通消息、横向联系其他代理或再委派。', 'Read only: inspect files, use bash, cmd, and pwsh terminals, use read-only MCP under existing policy, and load any skill available to the host (loading a skill grants no extra tools or permissions); use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session. Reports are not results and never replace the final answer. No write tools or run_code, ordinary messages, lateral contact with other agents, or further delegation.'],
       roleWrite: ['可在宿主授权内写文件、运行命令，不能再委派。', 'Can write files and run commands if the host allows, but cannot delegate further.'],
       fixerTests: ['Fixer 同时承担测试工作：编写或补充回归测试、运行相关测试/检查，并报告精确命令、结果与跳过项；失败先按范围修复，无法解决再升级。', 'Fixer also owns testing: write or extend regression tests, run the relevant tests/checks, and report exact commands, results and skips; fix within scope first, escalate when unresolved.'],
       continueRoute: ['续派须沿用原供应商和模型。更换其中之一，请新建委派。', 'Continue with the same provider and model. Start a new delegation to switch either.'],
@@ -248,11 +249,11 @@ window.__ModuleLoader__.load({
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
       meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，或等待完成通知。必要时用 job_output 查结果，用 job_kill 取消。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or wait for the completion notice. Use job_output if needed and job_kill to cancel.'],
-      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，只读查找文件；无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools; seats have no separate external-tool selector and use read-only MCP under the global “Trusted read-only services” and host permission, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
+      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，可使用 bash、cmd、pwsh 终端只读查找文件；无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and the bash, cmd, and pwsh terminals; seats have no separate external-tool selector and use read-only MCP under the global “Trusted read-only services” and host permission, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
-      synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。加载技能不授予额外工具或权限。合成器不能运行 Shell 命令或测试、写入文件、使用 LSP、发送普通消息、调用代理工具或再委派；slim_auto_feedback 仅用于向核实父会话反馈，不得横向联系其他席位。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. Loading a skill grants no extra tools or permissions. The synthesizer cannot run shell commands or tests, write files, use LSP, send ordinary messages, call agent tools or delegate; slim_auto_feedback is only for reporting to the verified parent session, never for lateral contact with other seats. A citation check does not show that a command or test ran.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals, and the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
+      synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。加载技能不授予额外工具或权限。合成器可用 bash、cmd、pwsh 终端运行命令或测试，但不可使用写入工具、LSP、发送普通消息、调用代理工具或再委派；slim_auto_feedback 仅用于向核实父会话反馈，不得横向联系其他席位。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. Loading a skill grants no extra tools or permissions. The synthesizer can use bash, cmd, and pwsh terminals to run commands or tests, but cannot use write tools, LSP, send ordinary messages, call agent tools or delegate; slim_auto_feedback is only for reporting to the verified parent session, never for lateral contact with other seats. A citation check does not show that a command or test ran.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
       mainUsed: ['主模型沿用合成时的推理强度，不调用独立合成器。以前保存的议会专用强度会保留，但不影响后台议会。', 'The main model uses its current effort at synthesis, without calling the independent synthesizer. A previously saved main synthesis effort is retained but has no effect on background reviews.'],
       verify: ['所有选定席位结束或明确失败后，角色可用且权限允许时，可委派 fixer、oracle 或 designer 辅助验证或审查；fixer 也可承担测试复现与验证。主模型仍须审查证据，逐项核验分歧与共识并裁决。', 'After all selected seats finish or explicitly fail, fixer, oracle or designer may help verify or review the findings if the role is available and permissions allow; fixer can also reproduce and verify with tests. The main model must review the evidence, check both disagreements and consensus, and decide.'],
@@ -1940,7 +1941,7 @@ window.__ModuleLoader__.load({
       : group === 'librarian' ? t('memberLibrarian') : t(group)
     const MEMBER_BUILTIN_TOOLS = new Set(['read', 'glob', 'grep', 'read_image', 'read_audio', 'read_video',
       'document_render', 'document_convert', 'document_recalculate', 'skill', 'web_search', 'web_fetch', 'platform_search',
-      'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'cua', 'job_kill', 'job_list', 'job_output',
+      'write', 'edit', 'apply_patch', 'bash', 'cmd', 'pwsh', 'cua', 'job_kill', 'job_list', 'job_output',
       'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'plugin_manager', 'todo_write',
       'ask_user_question', 'present', 'create_goal', 'get_goal', 'update_goal', 'schedule_create', 'schedule_list',
       'schedule_view', 'schedule_edit', 'list_agents', 'wait_agent', 'interrupt_agent', 'list_subagent_models', 'send_message'])
@@ -1983,26 +1984,39 @@ window.__ModuleLoader__.load({
         return roles
       }
       const isStored = tool => storedSet.has(tool.id) || (typeof tool.grantId === 'string' && storedSet.has(tool.grantId))
+      const allowedTool = tool => {
+        if (isForcedDeniedMemberTool(tool.id)) return false
+        try { validateMemberPermissions({ [group]: [tool.id] }); return true } catch { return false }
+      }
       const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
-      const groupSelected = tool => !isForcedDeniedMemberTool(tool.id) && (tool.required.includes(group)
-        || (custom ? isStored(tool) : inheritedRoles(tool).length === roles.length))
+      function toolState(tool) {
+        const blocked = !allowedTool(tool)
+        const required = !blocked && tool.required.includes(group)
+        const granted = inheritedRoles(tool).length
+        const mixed = !blocked && !custom && !required && granted > 0 && granted < roles.length
+        const checked = blocked ? false : required ? true : custom ? isStored(tool) : granted === roles.length
+        return { required, mixed, checked, disabled: blocked || locked || required }
+      }
       function groupSelection(items) {
-        const selectable = items.filter(tool => !isForcedDeniedMemberTool(tool.id))
+        const selectable = items.filter(allowedTool)
         const toggleable = selectable.filter(tool => !tool.required.includes(group))
-        const count = selectable.filter(groupSelected).length
+        const states = selectable.map(toolState)
+        const count = states.filter(state => state.checked).length
+        const partial = states.some(state => state.mixed)
         const checked = toggleable.length > 0 && count === selectable.length
-        return { toggleable, checked, indeterminate: toggleable.length > 0 && count > 0 && !checked }
+        return { toggleable, checked, indeterminate: toggleable.length > 0 && !checked && (count > 0 || partial) }
       }
       function applySelection(tools, checked) {
-        if (locked || !tools.length) return false
+        const allowed = tools.filter(allowedTool)
+        if (locked || !allowed.length) return false
         const selected = new Set(stored)
         if (!custom) {
           for (const item of list) {
-            if (item.required.includes(group)) continue
+            if (item.required.includes(group) || !allowedTool(item)) continue
             if (inheritedRoles(item).length === roles.length) selected.add(item.id)
           }
         }
-        for (const tool of tools) {
+        for (const tool of allowed) {
           if (checked) selected.add(tool.id); else selected.delete(tool.id)
           if (typeof tool.grantId === 'string') selected.delete(tool.grantId)
         }
@@ -2010,7 +2024,7 @@ window.__ModuleLoader__.load({
         return true
       }
       function toggle(tool, checked) {
-        if (isForcedDeniedMemberTool(tool.id) || locked || tool.required.includes(group)) return false
+        if (!allowedTool(tool) || locked || tool.required.includes(group)) return false
         applySelection([tool], checked)
         return true
       }
@@ -2033,13 +2047,7 @@ window.__ModuleLoader__.load({
       const groups = [...groupsMap.values()].sort((a, b) =>
         (a.key === 'builtin' ? 0 : 1) - (b.key === 'builtin' ? 0 : 1) || a.label.localeCompare(b.label))
       const toolCell = tool => {
-        const forcedDenied = isForcedDeniedMemberTool(tool.id)
-        const required = !forcedDenied && tool.required.includes(group)
-        const granted = inheritedRoles(tool).length
-        const inheritedChecked = required || granted === roles.length
-        const mixed = !forcedDenied && !custom && !required && granted > 0 && granted < roles.length
-        const checked = forcedDenied ? false : required ? true : custom ? isStored(tool) : inheritedChecked
-        const disabled = forcedDenied || locked || required
+        const { required, mixed, checked, disabled } = toolState(tool)
         return h('label', {
           key: tool.id,
           className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}`,
@@ -2069,6 +2077,7 @@ window.__ModuleLoader__.load({
           button(t('refreshTools'), actions.refreshMemberTools, {
             disabled: status === 'loading', ...describe(t('helpRefreshTools')),
           })),
+        h('p', { className: 'note' }, t('memberRequiredTools')),
         status === 'idle' && h('p', { className: 'note', role: 'status' }, t('memberToolsIdle')),
         status === 'loading' && h('p', { className: 'note', role: 'status' }, t('memberToolsLoading')),
         status === 'noSession' && h('p', { className: 'error', role: 'alert' }, t('memberToolsNoSession')),

@@ -34,8 +34,9 @@ async function noSession(response) {
 
 test('native catalog separates required, default and custom grants without serializing tools', async () => {
   let touched = false
-  const names = ['read', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
-    'bash', 'pwsh', 'write', 'edit', 'apply_patch', 'plugin_read_everything', 'mcp__my_docs__lookup',
+  const common = ['read', 'bash', 'cmd', 'pwsh']
+  const names = [...common, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
+    'write', 'edit', 'apply_patch', 'plugin_read_everything', 'mcp__my_docs__lookup',
     'mcp__docs___read', 'mcp__docs__get__page', 'mcp__constructor__get']
   const hidden = ['slim_auto', 'slim_auto_feedback', 'slim_auto_read', 'slim_autox', 'run_code',
     'subagent', 'ask_user_question', 'schedule_future', 'send_message']
@@ -63,7 +64,7 @@ test('native catalog separates required, default and custom grants without seria
     } else if (id.startsWith('mcp__')) {
       assert.deepEqual(row, { id, kind: 'unverified', required: [], defaults: writers, selectable: [] })
     } else {
-      const defaults = id === 'read' ? all : /^(web|exa|platform)_/.test(id) ? research : writers
+      const defaults = common.includes(id) ? all : /^(web|exa|platform)_/.test(id) ? research : writers
       const required = id === 'platform_search' ? [] : defaults === research ? ['librarian'] : defaults
       assert.deepEqual(row, { id, kind: 'builtin', required, defaults, selectable: defaults })
     }
@@ -100,13 +101,16 @@ test('PTC reads live bindings only; missing or ambiguous bindings never use regi
   const registrations = { getAll() { fallback++; return [{ name: 'private' }] } }
   const transport = { getAll: registrations.getAll, bindings(scope) {
     assert.equal(scope, agent)
-    return [{ name: 'read' }, { name: 'slim_auto_delegate' }, { name: 'schedule_create' }]
+    return [{ name: 'read' }, { name: 'pwsh' }, { name: 'slim_auto_delegate' }, { name: 'schedule_create' }]
   } }
   const agent = root('ptc', { registrations, getAll: () => [{ name: 'run_code' }],
     selectBaseRoot(scope) { assert.equal(scope, agent); return transport },
   })
   const get = mount(() => [agent])
-  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
+  const { tools } = await (await get()).json()
+  assert.deepEqual(tools.map(t => t.id), ['pwsh', 'read'])
+  assert.deepEqual(tools[0].required, all)
+  assert.deepEqual(tools[0].defaults, all)
   for (const value of [null, [], [{ name: 'run_code' }], [{ name: 'read' }, { name: 'read' }], [{}]]) {
     transport.bindings = () => value
     const response = await get()

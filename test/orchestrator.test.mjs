@@ -30,7 +30,7 @@ import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
-import { isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.js'
+import { DOCUMENT_TOOLS, isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
@@ -2800,15 +2800,15 @@ test('session switches never loosen started child guards and subscriptions are c
   const child = h.addAgent({ id: 'child-A', parentId: 'session-A' })
   h.emit('agent/created', { agent: child.agent })
   assert.equal(h.activeGuards(child).length, 1)
-  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'read_image'] }])
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'bash', 'read_image'] }])
   const childGuard = h.activeGuards(child)[0]
-  assert.match(childGuard({ agent: child.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+  assert.match(childGuard({ agent: child.agent, name: 'write' }), /read-only specialist role "explorer"/)
 
   h.setSessionConfig('session-A', { enabled: false })
   assert.equal(h.activeTools(a).length, 0)
   assert.equal(h.activeGuards(child).length, 1)
-  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'read_image'] }])
-  assert.match(childGuard({ agent: child.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'bash', 'read_image'] }])
+  assert.match(childGuard({ agent: child.agent, name: 'write' }), /read-only specialist role "explorer"/)
   assert.deepEqual(h.activeTools(child).map(entry => entry.tool.name), [REPORT_TO_PARENT_TOOL_NAME])
 
   const guardCount = h.globalActiveGuards().length
@@ -2979,14 +2979,14 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
   assert.equal(child.state.getAllCalls.length >= 2, true)
   assert.equal(child.state.getAllCalls.every(scope => scope === child.agent), true)
   assert.deepEqual(h.activeRestrictions(child), [{
-    allow: ['read', 'glob', 'grep', 'read_image'],
+    allow: ['read', 'glob', 'grep', 'bash', 'read_image'],
   }])
 
   const guards = h.activeGuards(child)
   assert.equal(guards.length, 1)
   const guard = guards[0]
   const check = (name, extra = {}) => guard({ agent: child.agent, name, definition: child.state.globalRegistrations.get(name), ...extra })
-  for (const name of ['read', 'glob', 'grep']) {
+  for (const name of ['read', 'glob', 'grep', 'bash']) {
     assert.equal(check(name), undefined, `${name} must stay allowed`)
   }
   assert.equal(
@@ -2995,7 +2995,7 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
     'host-defined read_image must stay allowed',
   )
   for (const name of [
-    'bash', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator',
+    'shell', 'write', 'edit', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator',
     'slim_auto_council', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
     'mcp__docs__get_page', 'mcp__docs__delete_page',
     'mcp__crm__create_invoice', 'mcp__context7__resolve', 'mcp__docs__unknown',
@@ -3006,7 +3006,7 @@ test('read-only children get trusted read tools plus the strict read-only MCP al
     assert.match(denial, /read-only specialist role "explorer"/)
   }
   const other = h.addAgent({ id: 'other-agent' })
-  assert.equal(guard({ agent: other.agent, name: 'bash' }), undefined)
+  assert.equal(guard({ agent: other.agent, name: 'write' }), undefined)
 
   h.setConfig(makeConfig({
     assignments: { explorer: { externalTools: ['docs', 'crm'] } },
@@ -3025,7 +3025,7 @@ test('pseudo-read-only MCP names are denied; only an explicit read-only policy q
   })
   lookupTable.set('child-reader', childRecord('root-1', 'oracle'))
   const childTools = [
-    'read', 'glob', 'grep', 'bash',
+    'read', 'glob', 'grep', 'shell',
     'mcp__context7__resolve', 'mcp__docs__get_page', 'mcp__docs__list_items',
     'mcp__docs__delete_page', 'mcp__readonly__read_file', 'mcp__readonly__get_status',
     'mcp__sequential-thinking__complete', 'mcp__crm__remove_everything',
@@ -3040,7 +3040,7 @@ test('pseudo-read-only MCP names are denied; only an explicit read-only policy q
   for (const name of [
     'mcp__context7__resolve', 'mcp__docs__get_page', 'mcp__docs__list_items',
     'mcp__docs__delete_page', 'mcp__readonly__read_file', 'mcp__readonly__get_status',
-    'mcp__sequential-thinking__complete', 'bash',
+    'mcp__sequential-thinking__complete', 'shell',
   ]) {
     assert.equal(typeof guard({ agent: child.agent, name }), 'string', `${name} must be denied`)
   }
@@ -3090,7 +3090,7 @@ test('malformed and ambiguous MCP names are absent from the read-only mask and r
 test('Native and PTC: read-only visibility matches guards; only librarians add five research tools', () => {
   const research = ['web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search']
   const hostTools = [
-    ...TRUSTED_READ_TOOLS, ...research, 'git', 'bash', 'pwsh', 'write', 'edit', 'apply_patch',
+    ...TRUSTED_READ_TOOLS, ...research, 'git', 'shell', 'powershell', 'write', 'edit', 'apply_patch',
     'subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator', 'slim_auto_council', 'web_crawl',
     'mcp__docs__get_page', 'mcp__docs__delete_page', 'mcp__crm__read_item', 'mcp__context7__resolve',
     'send_message', 'session_send_message', REPORT_TO_PARENT_TOOL_NAME,
@@ -3252,11 +3252,11 @@ test('slim_auto_read is visible and authorized for every role on Native and PTC 
     read: hostRead, grep: hostGrep, glob: hostGlob,
     [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
   }
-  const baseHostTools = ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write']
+  const baseHostTools = ['read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'shell', 'write']
   const librarianHostTools = [
     'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME,
     'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search',
-    'bash', 'write',
+    'shell', 'write',
   ]
   const lookupTable = new Map()
   const h = createHarness({
@@ -3434,7 +3434,7 @@ test('Native and PTC: all read-only roles allow host skills without granting new
   const policyTools = LIBRARIAN_READ_TOOLS
   const fuzzyReadTools = ['read_fixture', 'fixture_read', 'prefixread_page', 'x_reader', 'video_read']
   const rejectedReadTools = ['reader_tool', 'Read_fixture', 'fixture_Read', 'mcp__docs__read_page', 'terminal_read']
-  const extraTools = ['bash', 'write', 'edit', 'send_message', 'subagent', 'slim_auto_orchestrator', ...fuzzyReadTools, ...rejectedReadTools]
+  const extraTools = ['shell', 'write', 'edit', 'send_message', 'subagent', 'slim_auto_orchestrator', ...fuzzyReadTools, ...rejectedReadTools]
   const activeHostTools = [...policyTools, ...extraTools].filter(name => !documents.includes(name))
   const hostDefinitions = Object.fromEntries([...policyTools, ...extraTools].map(name => [name, { name }]))
   const ownedSlim = hostDefinitions[SLIM_AUTO_READ_TOOL_NAME]
@@ -3495,7 +3495,7 @@ test('Native and PTC: all read-only roles allow host skills without granting new
         child.state.globalRegistrations.set('skill', hostDefinitions.skill)
         const lateReader = child.state.activateHostTool('read_skill_hook')
         assert.equal(typeof call(child, 'read_skill_hook', {}, lateReader), 'string', `${id}: unpinned skill tool`)
-        for (const name of ['write', 'edit', 'run_code', 'bash', 'send_message', 'subagent']) {
+        for (const name of ['write', 'edit', 'run_code', 'shell', 'send_message', 'subagent']) {
           assert.equal(typeof call(child, name, {}), 'string', `${id}: ${name} remains denied`)
         }
         for (const doc of documents) assert.equal(typeof call(child, doc, {}), 'string', `${id}: inactive ${doc}`)
@@ -3567,7 +3567,7 @@ test('council pins the live plugin-owned slim_auto_read definition, rejects fore
     read: hostRead, grep: hostGrep, glob: hostGlob,
     [SLIM_AUTO_READ_TOOL_NAME]: ownedSlim,
   }
-  const hostTools = ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write']
+  const hostTools = ['read', 'grep', 'glob', SLIM_AUTO_READ_TOOL_NAME, 'shell', 'write']
   const surfaces = [
     ['native', {}],
     ['ptc', { ptc: true }],
@@ -3750,7 +3750,7 @@ test('councillor seats and council keep only host-visible trusted read tools on 
     getSlimAutoReadTool: () => ownedSlim,
   })
   const childTools = [
-    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
+    'read', 'glob', 'grep', SLIM_AUTO_READ_TOOL_NAME, 'shell', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
     'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover',
     'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork', 'workflow', 'slim_auto_feedback',
     'ask_user_question', 'send_message', 'mcp__docs__get_page', 'run_code',
@@ -3769,7 +3769,7 @@ test('councillor seats and council keep only host-visible trusted read tools on 
   const seatReadTools = TRUSTED_READ_TOOLS.filter(name => childTools.includes(name))
   const councilReadTools = COUNCIL_READ_TOOLS.filter(name => childTools.includes(name))
   const forbidden = [
-    'bash', 'write', 'edit', 'web_search', 'web_fetch',
+    'shell', 'write', 'edit', 'web_search', 'web_fetch',
     'exa_search', 'exa_fetch', 'lsp', 'mcp__lsp__hover', 'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork',
     'workflow', 'ask_user_question', 'send_message',
     'mcp__docs__get_page', 'run_code', 'arbitrary_tool',
@@ -3796,7 +3796,7 @@ test('councillor seats and council keep only host-visible trusted read tools on 
     /not plugin-owned/,
   )
   for (const name of [
-    'bash', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
+    'shell', 'web_search', 'web_fetch', 'exa_search', 'exa_fetch',
     'mcp__docs__get_page', 'slim_auto_orchestrator', 'slim_auto_council', 'ask_user_question',
   ]) {
     const denial = seatGuard({ agent: seat.agent, name })
@@ -3809,7 +3809,7 @@ test('councillor seats and council keep only host-visible trusted read tools on 
   lookupTable.set('child-council', childRecord('root-1', 'council'))
   const council = h.addAgent({
     id: 'child-council', parentId: 'root-1', hostTools: childTools,
-    hostDefinitions, ownTools: ['bash', 'cua_run_code'],
+    hostDefinitions, ownTools: ['shell', 'cua_run_code'],
   })
   h.emit('agent/created', { agent: council.agent })
   assert.deepEqual(h.activeRestrictions(council), [{ allow: councilReadTools }])
@@ -3891,7 +3891,7 @@ test('councillor seats and council keep only host-visible trusted read tools on 
     noReadGuard({ agent: noRead.agent, name: SLIM_AUTO_READ_TOOL_NAME, definition: ownedSlim }),
     /council role "council" has no verified plugin-owned slim_auto_read tool available/,
   )
-  for (const name of ['bash', 'write', 'run_code']) {
+  for (const name of ['shell', 'write', 'run_code']) {
     assert.match(
       noReadGuard({ agent: noRead.agent, name }),
       /council role "council" may only use the host-provided read tool/,
@@ -4189,7 +4189,7 @@ test('child communication contexts and pending listeners dispose on scope teardo
   assert.deepEqual(h2.activeTools(probeFail).map(entry => entry.tool.name), [REPORT_TO_PARENT_TOOL_NAME])
   const probeGuard = h2.activeGuards(probeFail)[0]
   assert.equal(probeGuard({ agent: probeFail.agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: h2.activeTools(probeFail)[0].tool }), undefined)
-  assert.match(probeGuard({ agent: probeFail.agent, name: 'bash' }), /read-only specialist role "explorer"/)
+  assert.match(probeGuard({ agent: probeFail.agent, name: 'write' }), /read-only specialist role "explorer"/)
   h2.dispose()
 })
 
@@ -4354,7 +4354,7 @@ test('feedback context lifecycle follows the slim_auto_orchestrator registration
   lookupTable.set('child-council-feedback', childRecord('root-1', 'council'))
   const councilChild = h.addAgent({
     id: 'child-council-feedback', parentId: 'root-1',
-    hostTools: ['read', 'bash', 'glob', 'grep', 'edit', 'write', 'slim_auto_orchestrator', 'mcp__docs__get_page'],
+    hostTools: ['read', 'shell', 'glob', 'grep', 'edit', 'write', 'slim_auto_orchestrator', 'mcp__docs__get_page'],
     subagentNames: { self: 'council-child', parent: 'lead' },
   })
   h.emit('agent/created', { agent: councilChild.agent })
@@ -4371,7 +4371,7 @@ test('feedback context lifecycle follows the slim_auto_orchestrator registration
     const definition = councilChild.state.globalRegistrations.get(name)
     assert.equal(childGuard({ agent: councilChild.agent, name, definition }), undefined, name)
   }
-  for (const name of ['bash', 'edit', 'write', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_feedback', 'mcp__docs__get_page']) {
+  for (const name of ['shell', 'edit', 'write', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_feedback', 'mcp__docs__get_page']) {
     assert.equal(typeof childGuard({ agent: councilChild.agent, name }), 'string', name)
   }
   h.dispose()
@@ -4467,9 +4467,9 @@ test('managed children hide and reject parent tools on Native and PTC without ch
     'schedule_create', 'schedule_list', 'schedule_edit', 'schedule_view', 'schedule_future', 'schedule_report_read',
   ]
   const market = ['dsh_market_pro', 'dsh_mcp_pro', 'dsh_skills_pro', 'plugin_manager']
-  const work = ['git', 'write', 'edit', 'apply_patch', 'pwsh', 'bash', 'job_output', 'presenter', 'todo_writer',
+  const work = ['git', 'write', 'edit', 'apply_patch', 'powershell', 'shell', 'job_output', 'presenter', 'todo_writer',
     'schedule', 'scheduler', 'reschedule_task', 'get_goal_stats', 'wait_agent_status']
-  const shared = ['read', 'glob', 'grep', 'skill', 'slim_auto_read', 'reschedule_read', 'mcp__docs__schedule_read']
+  const shared = ['read', 'glob', 'grep', 'bash', 'cmd', 'pwsh', 'skill', 'slim_auto_read', 'reschedule_read', 'mcp__docs__schedule_read']
   const hostTools = [...blocked, ...market, ...work, ...shared]
   const hostDefinitions = Object.fromEntries(hostTools.map(name => [name, { name, description: `schema for ${name}` }]))
   for (const ptc of [false, true]) {
@@ -4683,7 +4683,7 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   h.emit('agent/created', { agent: explorer.agent })
   assert.deepEqual(
     explorer.state.liveRoot.getAll(explorer.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
   )
   const explorerGuard = h.activeGuards(explorer)[0]
   assert.match(explorerGuard({ agent: explorer.agent, name: 'ask_user_question' }), /read-only specialist role "explorer"/)
@@ -4691,7 +4691,7 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   lookupTable.set('child-seat-ask', childRecord('root-1', 'councillor-alpha'))
   const seat = h.addAgent({ id: 'child-seat-ask', parentId: 'root-1', hostTools })
   h.emit('agent/created', { agent: seat.agent })
-  assert.deepEqual(h.activeRestrictions(seat), [{ allow: ['read', 'glob', 'grep', 'read_image'] }])
+  assert.deepEqual(h.activeRestrictions(seat), [{ allow: ['read', 'glob', 'grep', 'bash', 'read_image'] }])
   assert.match(
     h.activeGuards(seat)[0]({ agent: seat.agent, name: 'ask_user_question' }),
     /council seat role "councillor-alpha" may only use/,
@@ -4700,7 +4700,7 @@ test('ask_user_question is denied for claimed specialist children on native, PTC
   lookupTable.set('child-council-ask', childRecord('root-1', 'council'))
   const council = h.addAgent({ id: 'child-council-ask', parentId: 'root-1', hostTools })
   h.emit('agent/created', { agent: council.agent })
-  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'glob', 'grep', 'read_image'] }])
+  assert.deepEqual(h.activeRestrictions(council), [{ allow: ['read', 'glob', 'grep', 'read_image', 'bash'] }])
   assert.match(
     h.activeGuards(council)[0]({ agent: council.agent, name: 'ask_user_question' }),
     /council role "council" may only use the host-provided read tool/,
@@ -5328,16 +5328,16 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
     id: 'child-councillor',
     parentId: 'root-1',
     hostTools,
-    ownTools: ['bash', 'cua_run_code'],
+    ownTools: ['sh', 'cua_run_code'],
   })
   h.emit('agent/created', { agent: badSeat.agent })
   assert.equal(badSeat.state.rootCalls.length, 1)
   assert.deepEqual(
     badSeat.state.liveRoot.getAll(badSeat.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
   )
   const seatGuard = h.activeGuards(badSeat)[0]
-  for (const name of ['bash', 'cua_run_code', 'run_code']) {
+  for (const name of ['sh', 'cua_run_code', 'run_code']) {
     assert.equal(typeof seatGuard({ agent: badSeat.agent, name }), 'string', `${name} must be denied`)
   }
 
@@ -5377,7 +5377,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   h.emit('agent/created', { agent: badReader.agent })
   assert.deepEqual(
     badReader.agent.ctx.tools.getAll(badReader.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
   )
   assert.equal(typeof h.activeGuards(badReader)[0]({
     agent: badReader.agent,
@@ -5396,7 +5396,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   h.emit('agent/created', { agent: ownReader.agent })
   assert.deepEqual(
     ownReader.agent.ctx.tools.getAll(ownReader.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
   )
   assert.equal(typeof h.activeGuards(ownReader)[0]({
     agent: ownReader.agent,
@@ -5410,15 +5410,15 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
     id: 'child-librarian-own',
     parentId: 'root-1',
     hostTools,
-    ownTools: ['bash'],
+    ownTools: ['sh'],
   })
   h.emit('agent/created', { agent: badLibrarianOwn.agent })
   assert.equal(badLibrarianOwn.state.rootCalls.length, 1)
   assert.deepEqual(
     badLibrarianOwn.state.liveRoot.getAll(badLibrarianOwn.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
   )
-  assert.equal(typeof h.activeGuards(badLibrarianOwn)[0]({ agent: badLibrarianOwn.agent, name: 'bash' }), 'string')
+  assert.equal(typeof h.activeGuards(badLibrarianOwn)[0]({ agent: badLibrarianOwn.agent, name: 'sh' }), 'string')
 
   lookupTable.set('child-librarian-run', childRecord('root-1', 'librarian'))
   const badLibrarianRun = h.addAgent({
@@ -5431,7 +5431,7 @@ test('native own-layer tools are hidden behind the role root; write re-delegatio
   assert.equal(badLibrarianRun.state.rootCalls.length, 1)
   assert.deepEqual(
     badLibrarianRun.state.liveRoot.getAll(badLibrarianRun.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
   )
   assert.equal(typeof h.activeGuards(badLibrarianRun)[0]({ agent: badLibrarianRun.agent, name: 'run_code' }), 'string')
 
@@ -5474,15 +5474,15 @@ test('PTC read-only children keep only policy-allowed bindings through a per-chi
   const child = h.addAgent({ id: 'child-ptc-councillor', parentId: 'root-1', hostTools, ptc: true })
   h.emit('agent/created', { agent: child.agent })
 
-  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'read_image'] }])
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'bash', 'read_image'] }])
   assert.equal(child.state.rootCalls.length, 1)
   assert.ok(child.state.liveRoot)
   assert.deepEqual(
     child.state.liveRoot.getAll(child.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', 'read_image', REPORT_TO_PARENT_TOOL_NAME],
   )
   assert.equal(child.state.liveRoot.get('read', child.agent).name, 'read')
-  assert.equal(child.state.liveRoot.get('bash', child.agent), undefined)
+  assert.equal(child.state.liveRoot.get('bash', child.agent), child.state.globalRegistrations.get('bash'))
   assert.deepEqual(child.state.liveRoot.getAll({ unrelated: true }), [])
   assert.throws(() => child.state.liveRoot.register({ name: 'x' }), /must be a function|read-only/i)
   const includeDispose = child.state.liveRoot.include({})
@@ -5497,7 +5497,8 @@ test('PTC read-only children keep only policy-allowed bindings through a per-chi
     definition: child.state.globalRegistrations.get('read_image'),
     arguments: { file_path: '/repo/image.png' },
   }), undefined)
-  for (const name of ['bash', 'write', 'run_code', 'web_search']) {
+  assert.equal(guard({ agent: child.agent, name: 'bash' }), undefined)
+  for (const name of ['write', 'run_code', 'web_search']) {
     assert.equal(typeof guard({ agent: child.agent, name }), 'string', `${name} must be denied`)
   }
 
@@ -5519,12 +5520,12 @@ test('PTC wrapper roots without bindings use the host scoped registrations fallb
   h.emit('agent/created', { agent: child.agent })
 
   assert.equal(child.state.rootCalls.length, 1)
-  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }])
+  assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'bash'] }])
   assert.deepEqual(
     child.state.liveRoot.getAll(child.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'slim_auto_feedback'],
+    ['bash', 'glob', 'grep', 'read', 'slim_auto_feedback'],
   )
-  assert.equal(child.state.liveRoot.get('bash', child.agent), undefined)
+  assert.equal(child.state.liveRoot.get('bash', child.agent), child.state.globalRegistrations.get('bash'))
   assert.equal(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }).includes('council seat'), false)
   assert.match(h.activeGuards(child)[0]({ agent: child.agent, name: 'run_code' }), /read-only specialist role/)
 })
@@ -5653,7 +5654,7 @@ test('PTC council children expose only exact host-resolved policy bindings acros
   const hostGrep = { name: 'grep', execute() { return 'ptc host grep result' } }
   const hostGlob = { name: 'glob', execute() { return 'ptc host glob result' } }
   const hostReadImage = { name: 'read_image', execute() { return 'ptc host image result' } }
-  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob, read_image: hostReadImage }
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob, read_image: hostReadImage, bash: { name: 'bash' } }
   const hostTools = [
     'read', 'glob', 'grep', 'bash', 'write', 'edit', 'read_image', 'web_search', 'web_fetch',
     'lsp', 'mcp__docs__get_page', 'mcp__lsp__hover',
@@ -5662,7 +5663,7 @@ test('PTC council children expose only exact host-resolved policy bindings acros
   ]
   const councilTools = COUNCIL_READ_TOOLS.filter(name => hostTools.includes(name))
   const forbidden = [
-    'bash', 'write', 'edit', 'web_search', 'web_fetch', 'lsp',
+    'sh', 'write', 'edit', 'web_search', 'web_fetch', 'lsp',
     'mcp__docs__get_page', 'mcp__lsp__hover',
     'slim_auto_orchestrator', 'slim_auto_council', 'subagent', 'subagent_fork', 'workflow',
     'ask_user_question', 'send_message', 'run_code', 'cua_run_code', 'arbitrary_tool',
@@ -5677,7 +5678,7 @@ test('PTC council children expose only exact host-resolved policy bindings acros
     lookupTable.set(id, childRecord('root-1', 'council'))
     const child = h.addAgent({
       id, parentId: 'root-1', hostTools, hostDefinitions,
-      ownTools: ['bash', 'cua_run_code'], ptc: true, ...extra,
+      ownTools: ['sh', 'cua_run_code'], ptc: true, ...extra,
     })
     h.emit('agent/created', { agent: child.agent })
     assert.deepEqual(h.activeRestrictions(child), [{ allow: councilTools }], id)
@@ -5891,7 +5892,7 @@ test('council registrations anchor to the unscoped host global definition and re
 
     child.state.globalRegistrations.delete('grep')
     assert.equal(root.get('grep', child.agent), undefined, id)
-    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name), ['read', 'glob', REPORT_TO_PARENT_TOOL_NAME], id)
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name), ['read', 'glob', 'bash', REPORT_TO_PARENT_TOOL_NAME], id)
     assert.match(
       guard({ agent: child.agent, name: 'grep', definition: hostGrep }),
       /no longer verified \(withdrawn\)/,
@@ -5972,10 +5973,10 @@ test('council registrations anchor to the unscoped host global definition and re
     })
     child.state.globalRegistrations.delete('glob')
     h.emit('agent/created', { agent: child.agent })
-    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'grep'] }], id)
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'grep', 'bash'] }], id)
     assert.deepEqual(
       child.state.liveRoot.getAll(child.agent).map(tool => tool.name),
-      ['read', 'grep', REPORT_TO_PARENT_TOOL_NAME],
+      ['read', 'grep', 'bash', REPORT_TO_PARENT_TOOL_NAME],
       id,
     )
     assert.equal(child.state.liveRoot.get('glob', child.agent), undefined, id)
@@ -6015,14 +6016,14 @@ test('council anchors to the trusted parent preset scope when the unscoped globa
   const hostRead = { name: 'read', execute() { return 'preset read' } }
   const hostGrep = { name: 'grep', execute() { return 'preset grep' } }
   const hostGlob = { name: 'glob', execute() { return 'preset glob' } }
-  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
-  const parentOnlyTools = ['read', 'grep', 'glob']
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob, pwsh: { name: 'pwsh' } }
+  const parentOnlyTools = ['read', 'grep', 'glob', 'pwsh']
   const hostTools = [
-    ...parentOnlyTools, 'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
+    ...parentOnlyTools, 'sh', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
     'subagent', 'workflow', 'slim_auto_feedback', 'ask_user_question',
   ]
   const forbidden = [
-    'bash', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
+    'sh', 'write', 'edit', 'lsp', 'mcp__docs__get_page',
     'subagent', 'workflow', 'ask_user_question', 'run_code',
   ]
   const surfaces = [
@@ -6061,9 +6062,9 @@ test('council anchors to the trusted parent preset scope when the unscoped globa
       assert.equal(child.agent.ctx.tools.registrations.get(name), undefined, id + ':' + name)
     }
     h.emit('agent/created', { agent: child.agent })
-    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }], id)
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'pwsh'] }], id)
     const root = child.state.liveRoot
-    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME], id)
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['glob', 'grep', 'pwsh', 'read', REPORT_TO_PARENT_TOOL_NAME], id)
     for (const name of parentOnlyTools) {
       assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
     }
@@ -6159,10 +6160,10 @@ test('council falls back to the agent-scoped registration when no global anchor 
   const hostRead = { name: 'read', execute() { return 'agent-scoped read' } }
   const hostGrep = { name: 'grep', execute() { return 'agent-scoped grep' } }
   const hostGlob = { name: 'glob', execute() { return 'agent-scoped glob' } }
-  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob }
-  const councilTools = ['read', 'grep', 'glob']
+  const hostDefinitions = { read: hostRead, grep: hostGrep, glob: hostGlob, cmd: { name: 'cmd' } }
+  const councilTools = ['read', 'grep', 'glob', 'cmd']
   const forbidden = [
-    'bash', 'write', 'edit', 'lsp', 'subagent', 'ask_user_question', 'run_code',
+    'sh', 'write', 'edit', 'lsp', 'subagent', 'ask_user_question', 'run_code',
   ]
   const hostTools = [...councilTools, ...forbidden.filter(name => name !== 'run_code')]
 
@@ -6177,9 +6178,9 @@ test('council falls back to the agent-scoped registration when no global anchor 
       assert.equal(child.agent.ctx.tools.registrations.get(name), undefined, id + ':' + name)
     }
     h.emit('agent/created', { agent: child.agent })
-    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep'] }], id)
+    assert.deepEqual(h.activeRestrictions(child), [{ allow: ['read', 'glob', 'grep', 'cmd'] }], id)
     const root = child.state.liveRoot
-    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME], id)
+    assert.deepEqual(root.getAll(child.agent).map(tool => tool.name).sort(), ['cmd', 'glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME], id)
     for (const name of councilTools) {
       assert.equal(root.get(name, child.agent), hostDefinitions[name], id + ':' + name)
     }
@@ -6255,23 +6256,23 @@ test('PTC child roots fail closed on unreadable bindings and hide extra host bin
   assert.equal(unmasked.state.rootCalls.length, 1)
   assert.deepEqual(
     unmasked.state.liveRoot.getAll(unmasked.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
   )
-  assert.equal(unmasked.state.liveRoot.getAll(unmasked.agent).some(tool => tool.name === 'bash'), false)
-  assert.equal(typeof h.activeGuards(unmasked)[0]({ agent: unmasked.agent, name: 'bash' }), 'string')
+  assert.equal(h.activeGuards(unmasked)[0]({ agent: unmasked.agent, name: 'bash' }), undefined)
+  assert.equal(typeof h.activeGuards(unmasked)[0]({ agent: unmasked.agent, name: 'write' }), 'string')
 
   lookupTable.set('ptc-own-layer', childRecord('root-1', 'councillor-alpha'))
   const ownLayer = h.addAgent({
-    id: 'ptc-own-layer', parentId: 'root-1', hostTools, ptc: true, ownTools: ['bash', 'cua_run_code'],
+    id: 'ptc-own-layer', parentId: 'root-1', hostTools, ptc: true, ownTools: ['sh', 'cua_run_code'],
   })
   h.emit('agent/created', { agent: ownLayer.agent })
   assert.equal(ownLayer.state.rootCalls.length, 1)
   assert.deepEqual(
     ownLayer.state.liveRoot.getAll(ownLayer.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
+    ['bash', 'glob', 'grep', 'read', REPORT_TO_PARENT_TOOL_NAME],
   )
   const ownGuard = h.activeGuards(ownLayer)[0]
-  for (const name of ['bash', 'cua_run_code', 'run_code']) {
+  for (const name of ['sh', 'cua_run_code', 'run_code']) {
     assert.equal(typeof ownGuard({ agent: ownLayer.agent, name }), 'string', `${name} must be denied`)
   }
 
@@ -6795,10 +6796,10 @@ test('slim_auto_feedback is scoped to eligible specialists on native and PTC sur
     ptcExplorer.state.liveRoot.get(REPORT_TO_PARENT_TOOL_NAME, ptcExplorer.agent)?.name,
     REPORT_TO_PARENT_TOOL_NAME,
   )
-  assert.equal(ptcExplorer.state.liveRoot.get('bash', ptcExplorer.agent), undefined)
+  assert.equal(ptcExplorer.state.liveRoot.get('bash', ptcExplorer.agent), ptcExplorer.state.globalRegistrations.get('bash'))
   assert.deepEqual(
     ptcExplorer.state.liveRoot.getAll(ptcExplorer.agent).map(tool => tool.name).sort(),
-    ['glob', 'grep', 'read', 'slim_auto_feedback'],
+    ['bash', 'glob', 'grep', 'read', 'slim_auto_feedback'],
   )
   assert.equal(
     h.activeGuards(ptcExplorer)[0]({ agent: ptcExplorer.agent, name: REPORT_TO_PARENT_TOOL_NAME, definition: h.activeTools(ptcExplorer)[0].tool }),
@@ -9252,12 +9253,16 @@ test('task status and resume distinguish a reopened pending attempt from a local
   assert.deepEqual(structuredClone(records), before)
 })
 
-test('task status requires a live role route and a verified resume entry for both ids', async t => {
+test('task status requires matching member permissions, a live role route and a verified resume entry for both ids', async t => {
+  const { memberPermissionKey } = await import('../lib/tool-policy.js')
   const childId = 'route-child'
   const taskId = 'route-task'
+  const restricted = makeConfig()
+  restricted.schemes[0].memberPermissions = { fixer: ['private_tool'] }
   for (const ptc of [false, true]) {
     const claim = narrowClaim(childId, 'fixer', 'lock')
     const h = createHarness({ sessionApi: true, lookup: id => id === childId ? claim : undefined })
+    Object.defineProperty(claim, 'permissionKey', { value: memberPermissionKey(h.store.current(), 'fixer') })
     t.after(h.dispose)
     const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
     h.registry.identityOf = () => ({ taskId })
@@ -9267,18 +9272,28 @@ test('task status requires a live role route and a verified resume entry for bot
     const tool = taskStatusTool(h, root)
     const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
     const exec = { agent, toolStep, name: tool.name, definition: tool }
-    await seedTaskThrough(t, h, { taskId, childId })
+    const { ledger } = await seedTaskThrough(t, h, { taskId, childId })
+    const snapshot = await ledger.inspectTask(taskId)
     const check = async availability => {
       const before = verify.mock.callCount()
       for (const id of [childId, taskId]) {
         const view = await tool.execute({ id }, exec)
         assert.deepEqual([view.status, view.verified, view.availability], ['settled', true, availability], id)
         assert.equal(view.nextAction.includes('Call slim_auto_resume'), availability === 'available')
-        assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a/)
+        assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a|private_tool|permissionKey/)
       }
       assert.equal(verify.mock.callCount() - before, availability === 'available' ? 2 : 0)
     }
     await check('available')
+    verify.mock.mockImplementationOnce(async () => {
+      h.setSessionConfig(agent.id, restricted)
+      return { ok: true }
+    })
+    assert.equal((await tool.execute({ id: childId }, exec)).availability, 'blocked', 'permissions changed during verification')
+    await check('blocked')
+    h.setSessionConfig(agent.id, undefined)
+    await check('available')
+    assert.deepEqual(await ledger.inspectTask(taskId), snapshot)
     const pending = tool.execute({ id: childId }, exec)
     h.setSessionConfig(agent.id, makeConfig({ disabled: ['fixer'] }))
     assert.equal((await pending).availability, 'blocked', 'route changed while the ledger read was pending')
@@ -10100,7 +10115,7 @@ test('narrow tool same-name conflicts remove only the conflicting entry', () => 
 
 test('member permissions restrict Native and PTC declarations, guards and later steps across all groups', async () => {
   const research = ['web_search', 'web_fetch', 'exa_search', 'exa_fetch']
-  const write = ['bash', 'pwsh', 'write', 'edit', 'apply_patch']
+  const write = ['write', 'edit', 'apply_patch']
   const mcp = 'mcp__docs__lookup'
   const hostTools = [...TRUSTED_READ_TOOLS, ...write, ...research, 'platform_search', mcp,
     'read_extension', 'plugin:vendor#read_extension', 'lookup', 'plugin_manager', 'ask_user_question']
@@ -10158,6 +10173,28 @@ test('member permissions restrict Native and PTC declarations, guards and later 
       state.ownTools.push('late_local')
       assert.equal((await step()).kind, 'enter')
       assert.equal(typeof call('late_local'), 'string')
+      h.dispose()
+    }
+  }
+})
+
+test('explicit denies keep only host-provided terminals for every Native and PTC member', () => {
+  const shells = ['bash', 'cmd', 'pwsh']
+  const selection = { allow: [], deny: shells }
+  const config = makeConfig()
+  config.schemes[0].memberPermissions = { readOnly: selection, librarian: selection, designer: selection, fixer: selection }
+  for (const ptc of [false, true]) {
+    for (const role of [...ROLE_LIST, ...COUNCIL_SEATS, 'council']) {
+      const h = createHarness({ config, lookup: () => childRecord('parent', role) })
+      for (const installed of [shells, ['pwsh'], []]) {
+        const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', ...installed] })
+        const { agent } = child
+        h.emit('agent/created', { agent })
+        const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
+        assert.deepEqual(visible.filter(name => shells.includes(name)), installed, role)
+        const guard = h.activeGuards(child)[0]
+        for (const name of installed) assert.equal(guard({ agent, name, definition: agent.ctx.tools.get(name, agent) }), undefined, role)
+      }
       h.dispose()
     }
   }
@@ -10231,6 +10268,39 @@ test('custom member selections allow selected names without MCP policy or anchor
       h.setConfig(makeConfig())
       assert.equal(check(lookup), undefined)
       assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
+      h.dispose()
+    }
+  }
+})
+
+test('custom Native and PTC roots follow only selected MCP tools loaded for this child', () => {
+  const loader = 'mcp__docs__load_tools'
+  const lookup = 'mcp__docs__lookup'
+  const selected = [loader, lookup, 'mcp__docs__missing', 'late_plugin']
+  const config = makeConfig({ policies: { docs: 'read-only' } })
+  config.schemes[0].memberPermissions = { readOnly: selected, fixer: selected }
+  for (const ptc of [false, true]) {
+    for (const role of ['oracle', 'fixer', 'council']) {
+      const h = createHarness({ config, lookup: () => childRecord('parent', role, { permissionConfig: config }) })
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', loader] })
+      const { agent } = child
+      const { tools } = agent.ctx
+      h.emit('agent/created', child)
+      const visible = () => tools.getAll(agent).map(tool => tool.name).sort()
+      const before = ['read', loader, REPORT_TO_PARENT_TOOL_NAME].sort()
+      assert.deepEqual(visible(), before)
+      const entry = { name: lookup }
+      const unload = tools.register(entry)
+      tools.register({ name: 'mcp__docs__other' })
+      tools.register({ name: 'late_plugin' })
+      assert.equal(tools.registrations.get(lookup, agent), entry)
+      assert.deepEqual(visible(), [...before, lookup].sort(), `${role} ptc=${ptc}`)
+      assert.equal(tools.get(lookup, agent), entry)
+      assert.equal(tools.get(lookup, {}), undefined)
+      assert.equal(h.activeGuards(child)[0]({ agent, name: lookup, definition: entry }), undefined)
+      unload()
+      assert.equal(tools.get(lookup, agent), undefined)
+      assert.deepEqual(visible(), before)
       h.dispose()
     }
   }
@@ -10580,6 +10650,34 @@ test('late council members keep the meeting permission snapshot after a parent s
       for (const name of [lookup, 'read_extension']) {
         assert.equal(typeof guard({ agent, name, definition: state.globalRegistrations.get(name) }), 'string')
       }
+      h.dispose()
+    }
+  }
+})
+
+test('resume checks tolerate Office activation, cold restoration and deactivation', () => {
+  const hostTools = ['read', 'skill']
+  const hostDefinitions = Object.fromEntries([...hostTools, ...DOCUMENT_TOOLS].map(name => [name, { name }]))
+  for (const ptc of [false, true]) {
+    for (const role of ['fixer', 'oracle']) {
+      const h = createHarness({ lookup: () => childRecord('parent', role) })
+      let check
+      h.registry.bindPermissionCheck = (_, verify) => { check = verify }
+      const options = { id: 'child', parentId: 'parent', ptc, hostTools, hostDefinitions, inactiveHostTools: DOCUMENT_TOOLS }
+      const child = h.addAgent(options)
+      h.emit('agent/created', child)
+      assert.equal(check(), true)
+      for (const name of DOCUMENT_TOOLS) child.state.activateHostTool(name)
+      assert.equal(check(), true, `${role} ptc=${ptc}: Office loaded`)
+      const previous = check
+      previous.detach(child.agent)
+      const restored = h.addAgent({ ...options, hostTools: [...hostTools, ...DOCUMENT_TOOLS] })
+      h.emit('agent/created', restored)
+      assert.equal(previous(restored.agent), true)
+      restored.state.allTools = hostTools
+      assert.equal(check(), true, `${role} ptc=${ptc}: Office inactive`)
+      restored.state.globalRegistrations.delete('read')
+      assert.equal(check(), false)
       h.dispose()
     }
   }

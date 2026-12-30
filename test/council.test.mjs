@@ -689,11 +689,11 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.match(synthPrompt, /it is not a new investigation scope and must not be used to search for new evidence or inspect unrelated data/)
   assert.match(synthPrompt, /Your access is read-only:/)
   assert.match(synthPrompt, /These tools are optional: if a tool is unavailable, denied, or fails, continue without it and still produce the complete report below, marking affected claims unverified/)
-  assert.match(synthPrompt, /no shell or commands, no writing or edits, no LSP tools, no tests, no direct messages, and no delegation/)
+  assert.match(synthPrompt, /`pwsh` if available, but only to check sources cited by a seat or the caller/)
+  assert.match(synthPrompt, /no writing or edits, no LSP tools, no tests, no direct messages, and no delegation/)
   assert.match(synthPrompt, /Use read-only MCP only to locate and check already-cited sources; never expand the investigation/)
   assert.match(synthPrompt, /cannot send findings back to seats; they remain independent and see only their own evidence/)
-  assert.match(synthPrompt, /A citation check does not mean a command or test ran and does not prove tests passed/)
-  assert.match(synthPrompt, /never claim a command or test ran, and never infer that tests ran or passed/)
+  assert.match(synthPrompt, /A citation alone does not prove a command or test ran; never infer that tests ran or passed/)
   assert.match(synthPrompt, /If a cited source is missing, cannot be located or read, access is denied, a needed tool is unavailable, or the available evidence is not enough to check a claim, state the gap and keep the claim unverified/)
   assert.match(synthPrompt, /You may use `glob` and `grep` only to locate sources already cited by a seat or the caller, and `read` only to check those sources; do not broaden the investigation beyond this verification scope\./)
   assert.match(synthPrompt, /`slim_auto_read` may only batch reading and grepping those same already-cited sources and never expands this verification scope\./)
@@ -715,11 +715,12 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
 
   const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
   for (const prompt of [...seatPrompts, synthPrompt]) {
+    assert.match(prompt, /For read-only analysis \(e\.g\. `git diff`\), you may use `bash`, `cmd`, or `pwsh` if available/)
     assert.match(prompt, /Load any host-available skill as needed/)
     assert.match(prompt, /host-authorized MCP services explicitly trusted as read-only/)
     assert.match(prompt, /`slim_auto_feedback` only for a mid-run `blocker`, `decision_needed`, or important `evidence` sent to your verified parent/)
     assert.match(prompt, /cannot target another seat, grant permission, or replace your final answer/)
-    assert.doesNotMatch(prompt, /no MCP|no messaging/)
+    assert.doesNotMatch(prompt, /no MCP|no messaging|no shell or commands/)
     assert.match(prompt, /Neither skill instructions nor activated tools expand permissions or scope/)
     assert.match(prompt, /For PDF or Office files, load the `office` skill with `skill` before using/)
     assert.doesNotMatch(prompt, /load only the `office` skill/)
@@ -730,6 +731,7 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.ok(seatPrompts[2].includes('GAMMA GUIDE'))
   for (const seatPrompt of seatPrompts) {
     assert.match(seatPrompt, /an independent, read-only council member/)
+    assert.match(seatPrompt, /never modify files, change system state, or run tests/i)
     assert.equal(seatPrompt.includes('with only the host'), false)
     assert.equal(seatPrompt.includes('## Synthesis rules'), false)
   }
