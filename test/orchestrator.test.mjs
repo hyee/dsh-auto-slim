@@ -4402,7 +4402,7 @@ test('feedback context lifecycle follows the slim_auto_orchestrator registration
   assert.equal(failing.listenerCount(), 0)
 })
 
-test('official PTC SDK omits denied writer descriptions across new steps', { skip: !process.env.DSH_HOST_ROOT }, async () => {
+test('official PTC SDK omits denied writer descriptions across new steps', { skip: !process.env.DSH_HOST_ROOT }, async t => {
   const requireHost = createRequire(resolvePath(process.env.DSH_HOST_ROOT, 'package.json'))
   const { PtcToolRegistry } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tool-registry-ptc')))
   const { defineTool } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tools')))
@@ -4416,6 +4416,9 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
     const config = makeConfig()
     if (restricted) config.schemes[0].memberPermissions = { fixer: [] }
     const h = createHarness({ config, lookup: () => childRecord('parent', 'fixer') })
+    const native = h.addAgent({ id: 'native', parentId: 'parent', hostTools, hostDefinitions })
+    h.emit('agent/created', native)
+    const visible = native.agent.ctx.tools.getAll(native.agent)
     const child = h.addAgent({ parentId: 'parent', ptc: true, hostTools, hostDefinitions })
     const { agent, state } = child
     const tools = agent.ctx.tools
@@ -4425,6 +4428,12 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
     h.emit('agent/created', { agent })
     const sdk = () => program.renderSdk({ agent, declarations: tools.getAll(agent) })
     const declarations = sdk()
+    const expected = ['read', REPORT_TO_PARENT_TOOL_NAME]
+    if (!restricted) expected.push('plugin_manager')
+    const names = entries => entries.map(tool => tool.name).sort()
+    assert.deepEqual(names(visible), expected.sort())
+    assert.deepEqual(names(program.bindings(agent)), expected)
+    t.diagnostic(`${restricted ? 'fixer: []' : 'inherited'}: ${visible.length} Native tools / PTC bindings; ${Buffer.byteLength(declarations)} SDK bytes`)
     assert.match(declarations, /fixture:read/)
     assert.match(declarations, /slim_auto_feedback/)
     if (restricted) assert.doesNotMatch(declarations, /plugin_manager/)
