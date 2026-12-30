@@ -4,12 +4,21 @@ import { test } from 'node:test'
 import { createSlimAutoReadTool } from '../lib/slim-auto-read.js'
 
 const PARTIAL_SEARCH_NOTE = '(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)'
-const UNVERIFIED_WARNING = 'WARNING: the visible output could not be verified against host results; only visible text is shown. Use native read/grep for authoritative content.'
+const UNVERIFIED_WARNING = 'WARNING: the visible output could not be verified against host results; only visible text is shown. Narrow native read/grep to known locations; do not infer no matches.'
 
 const fakeDefineTool = options => options
 
 function utf8(text) {
   return Buffer.byteLength(text, 'utf8')
+}
+
+function assertPartialHeader(text, ...reasons) {
+  const [header] = text.split('\n', 1)
+  assert.match(header, /^slim_auto_read partial results/)
+  for (const reason of ['native output unverified', 'native output partial', 'batch truncated', 'context gaps']) {
+    assert.equal(header.includes(reason), reasons.includes(reason), `${reason}: ${header}`)
+  }
+  assert.equal(header.includes('cap'), reasons.includes('batch truncated'), header)
 }
 
 function ok(text, value, extra = {}) {
@@ -142,7 +151,12 @@ test('tool declaration is a bounded local bound-host text tool', () => {
   assert.equal(fixture.tool.name, 'slim_auto_read')
   assert.equal(fixture.tool.host, 'bound')
   assert.match(fixture.tool.description, /^Inside run_code, do not call this wrapper: it is unavailable.*tools[.]read.*tools[.]grep.*sequentially.*stop on denial/)
-  assert.equal(fixture.tool.parameters.requests.type, 'array')
+  assert.match(fixture.tool.description, /batch .*configured limits/)
+  const { requests } = fixture.tool.parameters
+  assert.equal(requests.type, 'array')
+  assert.match(requests.description, /configured max.*default cap 4\b.*hard cap 8\b/)
+  const read = requests.items.oneOf.find(item => item.properties.mode.const === 'read')
+  assert.match(read.properties.limit.description, /configured max.*default cap 80\b.*hard cap 500\b/)
   assert.equal(typeof fixture.tool.isConcurrencySafe, 'function')
   assert.equal(fixture.tool.isConcurrencySafe({ requests: [{ mode: 'read', path: 'a.txt' }] }), true)
   assert.equal(fixture.tool.isConcurrencySafe({
@@ -206,6 +220,7 @@ test('supplement proof rejects rewritten envelopes, absent proof, drift, missing
     const fixture = createFixture((input, batch) => resultMap(input, [batch ? supplement : ok(grepEnvelope(matches), { matches })]))
     const result = await fixture.tool.execute({ requests: [{ mode: 'search', pattern: 'hit', context_lines: 1 }] }, fixture.exec())
     const output = fixture.output(result)
+    assertPartialHeader(output, 'context gaps')
     assert.match(output, /Line 5: original hit/)
     assert.match(output, diagnostic)
     assert.doesNotMatch(output, /neighbor|rewritten|drift|extra/)
@@ -248,7 +263,10 @@ test('centered context honors host readLimit without paging, including file star
     assert.ok(output.includes(`around ${hit === 1 ? 5 : offset}`))
     assert.equal(result.summary.partial, missing !== null)
     assert.equal(result.summary.complete, missing === null)
-    if (missing !== null) assert.match(output, new RegExp(`partial context.*offset=${missing}\\b`))
+    if (missing !== null) {
+      assertPartialHeader(output, 'context gaps')
+      assert.match(output, new RegExp(`partial context.*offset=${missing}\\b`))
+    }
   }
 })
 
@@ -520,17 +538,18 @@ test('small budget selects the largest safe number of windows, reserving Unicode
 test('a 1 KiB budget keeps all primary hits when only the window omission warning overflows', async () => {
   const requests = [{ mode: 'search', pattern: 'source', context_lines: 1 }]
   const title = '[1/1] search pattern="source" context_lines=1'
-  const header = 'slim_auto_read partial results (1 KiB UTF-8 cap)'
+  const header = 'slim_auto_read partial results: context gaps'
   for (const spare of [0, 50]) {
     const hits = [5, 25, 45, 65].map(n => searchHit('file.txt', n))
-    const size = () => utf8(`${header}\n\n${title}\n${grepEnvelope(hits)}`)
-    hits[0].line += 'x'.repeat(1024 - size() - spare)
-    assert.equal(size(), 1024 - spare)
+    const size = utf8(`${header}\n\n${title}\n${grepEnvelope(hits)}`)
+    hits[0].line += 'x'.repeat(1024 - size - spare)
     const fixture = createFixture(input => resultMap(input, [grepResult(hits)]), { getOptions: () => ({ maxOutputBytes: 1024 }) })
     const result = await fixture.tool.execute({ requests }, fixture.exec())
     assert.equal(fixture.calls.length, 1)
-    assert.ok(fixture.output(result, 1024).includes(grepEnvelope(hits)))
-    assert.match(result.text, /^slim_auto_read partial/)
+    const output = fixture.output(result, 1024)
+    assert.equal(utf8(output), 1024 - spare)
+    assertPartialHeader(output, 'context gaps')
+    assert.ok(output.includes(grepEnvelope(hits)))
     assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: true, complete: false })
   }
 })
@@ -940,9 +959,12 @@ test('redacted, unknown, partial, and unverified grep formats never use canonica
     for (const text of item.expected) assert.ok(output.includes(text), `${item.name}: expected ${JSON.stringify(text)}`)
     for (const text of item.forbidden) assert.equal(output.includes(text), false, `${item.name}: leaked ${JSON.stringify(text)}`)
     if (item.noHostLabel) assert.equal(output.includes('Host spill hint:'), false)
-    assert.match(output, /partial results/)
+    assertPartialHeader(output, 'native output unverified', 'context gaps')
     assert.equal(output.split('the visible output could not be verified against host results').length - 1, 1, `${item.name}: one unverified warning`)
     assert.equal(output.split('WARNING:').length - 1, 1, `${item.name}: one combined warning`)
+    const warning = output.split('\n').find(line => line.startsWith('WARNING: '))
+    assert.ok(warning?.endsWith(UNVERIFIED_WARNING.slice('WARNING: '.length)), warning)
+    assert.ok(utf8(warning) <= 380)
     assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 1, partial: true, complete: false })
   }
 })
@@ -1624,7 +1646,8 @@ test('verified native byte caps are partial without triggering spill; a requeste
     const result = await fixture.tool.execute({ requests: [{ mode: 'read', path, limit }] }, fixture.exec())
     const output = fixture.output(result)
     assert.ok(output.includes(readEnvelope(path, rows, { totalLines: 2, capped })))
-    assert.match(output, capped ? /^slim_auto_read partial results/ : /^slim_auto_read results/)
+    if (capped) assertPartialHeader(output, 'native output partial')
+    else assert.match(output, /^slim_auto_read results/)
     assert.deepEqual(result.summary, { requestCount: 1, errorCount: 0, unverifiedCount: 0, partial: capped, complete: !capped })
   }
   assert.equal(saves, 0)
@@ -1643,16 +1666,25 @@ test('a verified zero-row native cap stays verified when the inline envelope can
 })
 
 test('short unverified read stays partial with one explicit bounded warning and no canonical reconstruction', async () => {
+  const path = 'C:/work/redacted.txt'
+  const rows = [
+    { number: 1, text: 'visible read snippet only' },
+    { number: 2, text: 'HIDDEN_CANONICAL_READ'.repeat(12) },
+    { number: 3, text: 'visible read tail' },
+  ]
+  const text = readEnvelope(path, rows)
+  const [first, last] = text.split(`2: ${rows[1].text}`)
+  const visible = `${first}[output ${text.length} chars; showing first ${first.length} and last ${last.length}]${last}`
   const fixture = createFixture(input => {
     assert.equal(input.calls.length, 1)
-    return resultMap(input, [ok('visible read snippet only', { lines: [{ number: 1, text: 'HIDDEN_CANONICAL_READ' }] })])
+    return resultMap(input, [ok(visible, readValue(path, rows))])
   })
   const result = await fixture.tool.execute({
     requests: [{ mode: 'read', path: 'redacted.txt' }],
   }, fixture.exec())
   const output = fixture.output(result)
-  assert.match(output, /^slim_auto_read partial results/)
-  assert.ok(output.includes('visible read snippet only'))
+  assertPartialHeader(output, 'native output unverified')
+  assert.ok(output.includes(visible))
   assert.equal(output.includes('HIDDEN_CANONICAL_READ'), false)
   assert.equal(output.split(UNVERIFIED_WARNING).length - 1, 1)
   assert.ok(utf8(UNVERIFIED_WARNING) <= 380)
@@ -1671,7 +1703,8 @@ test('short unverified search stays partial with one warning even when context_l
     requests: [{ mode: 'search', pattern: 'secret', context_lines: 0 }],
   }, fixture.exec())
   const output = fixture.output(result)
-  assert.match(output, /^slim_auto_read partial results/)
+  assert.equal(fixture.calls.length, 1)
+  assertPartialHeader(output, 'native output unverified')
   assert.ok(output.includes('visible search snippet only'))
   assert.equal(output.includes('HIDDEN_CANONICAL_MATCH'), false)
   assert.equal(output.includes('secret.txt'), false)
@@ -1872,6 +1905,7 @@ test('configured output budget drives headers, truncation and clamping without e
   let result = await fixture.tool.execute(args, fixture.exec())
   let output = fixture.output(result, 1500)
   assert.match(output, /^slim_auto_read partial results \(1500-byte UTF-8 cap\)/)
+  assertPartialHeader(output, 'batch truncated')
   assert.equal(result.summary.partial, true)
   assert.equal(result.summary.complete, false)
   assert.equal(output.includes('\uFFFD'), false)
@@ -2057,7 +2091,9 @@ test('optional spill saves the full visible report before budget truncation and 
   assert.ok(request.content.includes('Line 80: VISIBLE_ROW_80_'))
   assert.ok(request.content.includes(UNVERIFIED_WARNING))
   assert.equal(request.content.includes('HIDDEN_CANONICAL_SECRET_LINE'), false)
+  assertPartialHeader(request.content, 'native output unverified')
   assert.match(output, /^slim_auto_read partial results \(2 KiB UTF-8 cap\)/)
+  assertPartialHeader(output, 'native output unverified', 'batch truncated')
   assert.ok(output.includes(locator))
   assert.ok(output.includes(retrievalHint))
   assert.equal(output.includes('Line 80: VISIBLE_ROW_80_'), false)
@@ -2122,7 +2158,7 @@ test('spill does not save when disabled, when output fits, or when only intrinsi
     requests: [{ mode: 'search', pattern: 'actual', context_lines: 0 }],
   }, searchFixture.exec())
   output = searchFixture.output(result, 8192)
-  assert.match(output, /^slim_auto_read partial results/)
+  assertPartialHeader(output, 'native output partial')
   assert.ok(output.includes('Full grep result stored at: C:/spill/grep.txt'))
   assert.equal(output.includes('spill://unexpected'), false)
   assert.equal(saved.length, 0, 'intrinsic host partial output that fits must not be saved')
