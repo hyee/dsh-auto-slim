@@ -774,10 +774,8 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(mainCouncil.payload.synthesizer.kind, 'any')
   assert.deepEqual(mainCouncil.payload.seats.defaultValue, expectedCouncil.seats)
 
-  assert.equal(fields.schemes.kind, 'transform')
-  const schemes = fields.schemes.payload
-  assert.equal(schemes.kind, 'array')
-  const schemeShape = schemes.payload.payload
+  assert.equal(fields.schemes.kind, 'array')
+  const schemeShape = fields.schemes.payload.payload
   const assignmentShape = schemeShape.specialists.payload.payload
   assert.equal(assignmentShape.prompt.kind, 'string')
   assert.equal(assignmentShape.prompt.defaultValue, '')
@@ -792,13 +790,13 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(Object.fromEntries(synthesizerShape.prompt.calls).max, 8000)
 })
 
-test('settings preserve sparse member permissions and reject invalid values before save', {
+test('settings preserve sparse member permissions and decode through host schema projection', {
   skip: LOCAL_SCHEMASTERY_URL === undefined ? 'local host @deepseek-ai/schemastery not found' : false,
 }, async () => {
   const { Config } = await loadRealSettingsSchema()
   const choices = { readOnly: ['plugin:acme.docs#lookup'], librarian: ['platform_search'], designer: ['mcp__docs__lookup'] }
   const parsed = Config({ schemes: [
-    { id: 'default', extension: { keep: true } },
+    { id: 'default' },
     { id: 'limited', memberPermissions: { fixer: [] } },
     { id: 'custom', memberPermissions: choices },
   ] })
@@ -808,28 +806,39 @@ test('settings preserve sparse member permissions and reject invalid values befo
     assert.equal(Object.hasOwn(config, 'memberPermissions'), false)
     const [legacy, limited, custom] = config.schemes.get()
     assert.equal(Object.hasOwn(legacy, 'memberPermissions'), false)
-    assert.deepEqual(legacy.extension, { keep: true })
     assert.deepEqual(limited.memberPermissions, { fixer: [] })
     assert.deepEqual(custom.memberPermissions, choices)
   }
 
-  for (const memberPermissions of [
-    undefined, null, [], 'all', { unknown: [] }, { fixer: null }, { fixer: [null] },
-    JSON.parse('{"__proto__":[]}'), { designer: ['run_code'] },
-  ]) {
-    const raw = { schemes: [{ id: 'default' }, { id: 'inactive', memberPermissions }] }
-    const before = structuredClone(raw)
-    assert.throws(() => Config(raw), /memberPermissions/)
-    assert.deepEqual(raw, before)
-  }
-
-  // The client rehydrates the serialized schema with new Schema(toJSON()), so the
-  // transform callback must not depend on module-scoped imports after rehydration.
+  // Host plainSchema() re-serializes every volatile field via new z(schema.toJSON())
+  // and the wire schema is serialized again; any z.transform loses its callback in
+  // that cycle, so Config must survive the full projection plus client rehydration.
   const { default: Schema } = await import(LOCAL_SCHEMASTERY_URL)
-  const rehydrated = new Schema(Config.toJSON())
-  const parsedAgain = rehydrated({ schemes: [{ id: 'default', memberPermissions: choices }] })
-  assert.deepEqual(parsedAgain.schemes.get()[0].memberPermissions, choices)
-  assert.throws(() => rehydrated({ schemes: [{ id: 'inactive', memberPermissions: { fixer: ['run_code'] } }] }), /memberPermissions/)
+  const projected = new Schema(Config.toJSON())
+  const wire = JSON.parse(JSON.stringify(projected.toJSON()))
+  const rehydrated = new Schema(wire)
+  const stored = {
+    enabled: true,
+    activeScheme: 'preset-1',
+    schemes: [
+      {
+        id: 'default', name: '', specialists: {},
+        council: { enabled: true, useMain: false, seats: {}, synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' } },
+      },
+      {
+        id: 'preset-1', name: 'Preset', memberPermissions: choices,
+        specialists: { fixer: { enabled: true, model: 'inherit', effort: 'max', prompt: '', fallbacks: [], externalTools: 'all' } },
+        council: { enabled: true, useMain: true, seats: {}, synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' } },
+      },
+    ],
+  }
+  const decoded = rehydrated(stored)
+  const [independent, preset] = decoded.schemes.get()
+  assert.equal(Object.hasOwn(independent, 'memberPermissions'), false)
+  assert.deepEqual(preset.memberPermissions, choices)
+  assert.equal(independent.council.useMain, false)
+  assert.equal(preset.council.useMain, true)
+  assert.equal(Object.hasOwn(rehydrated({}).schemes.get()[0], 'memberPermissions'), false)
 })
 
 test('settings schema adds role prompts without losing stored routing or validating stale independent config', {
