@@ -10,14 +10,16 @@
 
 ## 用途与来源
 
-上游与派生说明见 [NOTICE](NOTICE)（本项目未获上游作者背书），许可见 [LICENSE](LICENSE)。完整设计、状态机与精确边界见 **[DESIGN.md](DESIGN.md)**。
+该插件可充分利用用户已有的多个不同模型的特性和价格，通过明确的分工机制将任务委派给不同模型，以减少上下文、节省token以及削减成本。
+许可见 [LICENSE](LICENSE)。完整设计、状态机与精确边界见 **[DESIGN.md](DESIGN.md)**。
 
 - **Slim（专家委派）**：以 [oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim) 的角色分工理念为蓝本，集成了探索、顾问、设计、实现、观察、文件检索等角色。
   - 它让主模型（Orchestrator）专注规划、权衡、整合与决策，把边界清楚的自包含子任务交给不同专长的子代理。
   - 这不仅有助于减少主会话的上下文膨胀，也能根据配置把中、低难度的任务委派给廉价模型以节省成本。
+  - 可以配置各成员可使用的工具列表，以适应各种第三方插件，或者通过减少工具节省token
   - 配置界面：![Slim委派配置界面](docs/slim_auto_delegation.png)
 - **议会评审**：只在用户明确要求时召开，由多个只读席位（多个不同模型）独立作答，再由独立合成器或主模型核验汇总。多模型审核有利于综合利用不同模型的差异，发现更多潜在问题。
-- **Auto Level**：为既定目标模型选择推理强度（`reasoningEffort`），只调档位、不换模型；主会话支持每轮、每步或智能动态判断。判断来源可为无额外调用的本地规则或可选判断模型。
+- **Auto Level**：为既定目标模型选择推理强度（`reasoningEffort`），只调档位、不换模型；支持每轮、每步或智能动态判断。判断来源可为无额外调用的本地规则或可选判断模型。
 - **Token 用量**：为每个会话新增该标签，按需汇总当前会话及真实子代理会话树的已上报 Token、缓存命中率和模型/角色/强度分布，单独展示 Auto 建议汇总与选档判断/任务便签的 Token 开销和平均耗时；不计算价格。
 
 ## 安装与界面入口
@@ -106,7 +108,7 @@ inspect({ completedCalls: files.length + 1 })
 - **开关与偏好**：`slim_auto_read` 默认随 auto-slim 开启（`enabled !== false && slimAutoRead !== false`），在活动方案中设 `slimAutoRead: false` 或用「其他」页的开关可撤下；总开关关闭时工具偏好显示为关闭/禁用但保留已存偏好，`slimAutoRead` 关闭时三项预算输入、对齐与 spill 复选框禁用且偏好同样保留。
 - 结构化结果在 `text` 外提供 `summary`（`requestCount`、`errorCount`、`unverifiedCount`、`partial`、`complete`），只向模型渲染 `text`，未核实（含过短或改写的短输出）会明确告警并计数，`complete` 仅在无主结果错误、无未核实主结果且无部分/截断告警时为 `true`。
 
-- `slim_auto_read` 在每套方案中的默认值与范围：`slimAutoReadMaxRequests` 默认 `4`（整数 1–8，每次调用最多请求数）；`slimAutoReadMaxReadLines` 默认 `80`（整数 1–500，单次 `read` 的 `limit` 上限，省略 `limit` 时默认 `min(40, 该值)`）；`slimAutoReadMaxOutputBytes` 默认 `8192`（整数 1024–65536，外层结果的 UTF-8 字节上限，默认预算下部分结果标题仍写 8 KiB）。
+- `slim_auto_read` 在每套方案中的默认值与范围：`slimAutoReadMaxRequests` 默认 `4`（整数 1–8，每次调用最多请求数）；`slimAutoReadMaxReadLines` 默认 `80`（整数 1–500，单次 `read` 的 `limit` 上限，省略 `limit` 时默认 `min(40, 该值)`）；`slimAutoReadMaxOutputBytes` 默认 `8192`（整数 1024–65536，外层结果的 UTF-8 字节上限）。部分结果标题仅在本批输出因预算截断时显示上限（默认 8 KiB）；原生输出未核验、原生输出本身不完整或补读未完成可单独或并列提示。
   - `slimAutoReadAlignReadLimit` 默认 `true`：尽力从宿主 `read` 工具可见的 `limit` 参数说明解析 `Defaults to <N>`，找到时把主读取与补读上下文收紧到 `min(请求值, 宿主 readLimit)`（只收紧不放宽）；发现失败或缺少该描述时不改写请求、交由宿主校验；关闭时按配置值原样发送；不依据运行时错误文本重试。
   - `slimAutoReadSpill` 默认 `false`：仅当开启、宿主 `spillStore` 可用、会话/调用 ID 有效且内联输出确因输出预算被截断时，经宿主 `spillStore.saveText` 以工具来源 `slim_auto_read` 保存完整可见报告（仅可见原始结果与补读上下文，绝不含隐藏 canonical 尾部），随后在内联文本追加有界定位/取回提示，总字节数仍不超过 `slimAutoReadMaxOutputBytes`；未开启、输出未超预算或服务不可用时不会保存，存储、会话 ID 或调用 ID 缺失或保存失败静默退回普通内联部分结果，绝不使工具失败。不新增 spill 后端。
 
