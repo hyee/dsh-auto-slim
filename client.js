@@ -60,21 +60,12 @@ window.__ModuleLoader__.load({
       general: ['通用', 'General'], specialists: ['专家', 'Specialists'], other: ['其他', 'Other'],
       memberPermissions: ['成员权限', 'Member permissions'], member: ['成员', 'Member'],
       memberReadOnly: ['只读成员', 'Read-only members'], memberLibrarian: ['文件检索', 'File search'],
-      memberIntro: ['「只读成员」和「文件检索」可按工具名勾选第三方工具。不同会话的同名工具可能来自不同插件，无法保证只读，写入或外发数据的风险由你承担。可取消不需要的工具以减少工具说明和输入 token。灰色勾选是最低权限，不能取消。勾选不启用工具，也不替代宿主授权。', 'Read-only members and File search can check third-party tools by name. Same-named tools in different sessions may come from different plugins and cannot be verified read-only; you bear the risk of data being written or sent. Uncheck tools you do not need to reduce tool descriptions sent to the model and save input tokens. Grey checked items are the minimum access and cannot be cleared. Checking a tool does not enable it or replace host authorization.'],
       helpMember: ['切换到其他成员组，勾选按当前方案草稿回填，不保存。', 'Switch member group. Selections follow the current preset draft without saving.'],
-      memberRequired: ['必选', 'Required'], memberRoleProhibited: ['角色禁止', 'Role prohibited'],
-      memberLegacyGrant: ['当前按默认策略已获准，自定义后无法重新授予。', 'Currently granted by the default policy; it cannot be re-granted after customizing.'],
-      memberUnverified: ['来源未验证', 'Source not verified'],
-      memberPartial: ['仅部分角色获准：{0}', 'Allowed for only some roles: {0}'],
-      memberAllowed: ['实际获准：{0}', 'Allowed: {0}'], memberRestricted: ['受限：{0}', 'Restricted: {0}'],
-      memberNone: ['无', 'None'],
       memberHidden: ['已隐藏 {0} 项已选工具，选择已保留。', '{0} selected tool(s) are hidden; selections are kept.'],
-      memberConfirmFirst: ['从共同已选项开始，将收回以下仅部分角色获准或无法重新授予的权限：{0}。继续？', 'Starting from the common selection will revoke these partial or non-regrantable grants: {0}. Continue?'],
-      memberRiskNote: ['按工具名授权，不保证只读，可能写入或发送数据；风险自担。', 'Granted by tool name; not guaranteed read-only and may write or send data; use at your own risk.'],
-      memberRiskConfirm: ['按工具名授权第三方工具“{0}”给“{1}”？该授权适用于所有会话及将来的同名工具，仅在实际可用时生效（slim_auto* 始终除外）。无法核验来源或只读性质，它可能写入或发送数据；风险由你自行承担，且不替代宿主授权与审批。', 'Authorize third-party tool “{0}” for {1} by tool name? This applies to same-named tools in all sessions and added later, only when actually available (slim_auto* is always excluded). Its source and read-only behavior cannot be verified, so it may write or send data; you bear the risk, and host authorization and approval still apply.'],
-      helpMemberRisk: ['第三方工具：按工具名授权，适用于各会话及将来的同名工具，仅在实际可用时生效（slim_auto* 始终除外）。无法核验来源或只读性质，可能写入或发送数据；风险由你承担，且不替代宿主授权与审批。', 'Third-party tool: granted by tool name across sessions and for future tools with the same name, only when actually available (slim_auto* is always excluded). Its source and read-only behavior cannot be verified, so it may write or send data; you bear the risk, and host authorization and approval still apply.'],
-      memberSourceBuiltin: ['内置工具', 'Built-in tools'], memberSourceUnknown: ['来源未验证', 'Unverified source'],
+      memberSourceBuiltin: ['内置工具', 'Built-in tools'], memberSourceOther: ['其他工具', 'Other tools'],
       memberSourceMcp: ['MCP 服务 · {0}', 'MCP service · {0}'],
+      memberToolsIdle: ['点击“刷新工具列表”读取当前会话的可用工具。', 'Click “Refresh tools” to load tools available in the current session.'],
+      memberToolsNoSession: ['没有打开的会话，无法读取工具列表。请先打开一个会话再刷新。', 'No open session. Open a session before refreshing the tool list.'],
       memberToolsLoading: ['正在读取工具列表…', 'Loading tools…'],
       memberToolsError: ['无法读取工具列表，请重试。', 'Could not load tools. Please retry.'],
       memberToolsRefreshError: ['刷新失败，仍显示上次的工具列表。请重试。', 'Refresh failed; showing the last tool list. Please retry.'],
@@ -456,7 +447,7 @@ window.__ModuleLoader__.load({
 .das.settings .role>.row button{scroll-margin-bottom:calc(var(--das-footer,220px) + 76px)}.das.settings .role .reveal{padding-block:12px 4px}.das.settings .role .reveal>span:nth-child(2){flex:1}.das.settings .role .purpose{font-size:13px;line-height:1.5;padding:0 0 12px 43px}.das.settings .role .body{padding-top:4px}
 .das.settings summary .caption{display:block;margin:4px 0 0 16px;line-height:1.55}.das.settings .guide{display:grid;gap:5px;padding-inline-start:11px;border-inline-start:2px solid var(--line)}
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
-.das.settings .help{min-height:0}.das.settings .help[hidden]{display:none}.das.settings .settings-help-access{align-self:center}.das.settings .settings-help-access summary{color:var(--muted)}
+.das.settings .help{min-height:calc(3em + 10px);padding:5px 10px}.das.settings .settings-help-access{align-self:center}.das.settings .settings-help-access summary{color:var(--muted)}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
 .das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label){display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
 .das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label) :is(input,select){margin-top:0;text-overflow:ellipsis}
@@ -480,8 +471,8 @@ window.__ModuleLoader__.load({
 .das .model-check-table .model-check-latency{text-align:end;font-variant-numeric:tabular-nums}.das .model-check-status{display:inline-block;padding:1px 5px;border-radius:5px;background:var(--soft)}
 .das .model-check [data-check-status=passed]{color:var(--dsw-alias-state-success-primary,#258778)}.das .model-check [data-check-status=failed]{color:var(--dsw-alias-state-error-primary,#c53d37)}.das .model-check [data-check-status=skipped]{color:var(--muted)}
 .das .prompt{font:inherit;font-size:13px;line-height:1.6;min-height:76px}.das.menu{padding:0;width:100%;container-type:normal}.das.menu .switch{width:100%;text-align:start;padding:7px 8px;font-size:13px}.das.menu small{display:block;line-height:1.4;margin-top:2px}.das.menu .switch:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .switch:focus-visible{outline-offset:-2px}.das.menu .switch:disabled{opacity:1}.das.menu .switch:disabled i{opacity:.5}.das.menu .error{padding:0 8px 6px;font-size:12px}
-.das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}.das.menu .pane{padding:8px;gap:8px}.das.menu .pane label{font-weight:500}.das.menu .pane select{font-size:14px;font-weight:400}
-.das.menu .scheme-control{display:grid;gap:4px;padding:6px 8px;font-size:12px;color:var(--muted)}.das.menu .scheme-control select{margin-top:0;font-size:13px;font-weight:400;min-height:32px;padding:5px 8px}
+.das.menu .detail{width:100%;display:flex;align-items:center;text-align:start;justify-content:space-between;gap:8px;padding:6px 8px;background:transparent;border:0}.das.menu .detail:not(:disabled):hover{box-shadow:none;background:var(--dsw-alias-interactive-bg-hover,var(--soft))}.das.menu .detail:focus-visible{outline-offset:-2px}
+.das.menu .scheme-control{display:flex;align-items:center;gap:8px;padding:6px 8px;font-size:12px;color:var(--muted)}.das.menu .scheme-control select{flex:0 1 auto;width:auto;min-width:0;max-width:10rem;margin-top:0;font-size:13px;font-weight:400;min-height:32px;padding:5px 8px;text-overflow:ellipsis}
 @container (max-width:375px){.das .panel{padding-inline:10px}.das .grid{grid-template-columns:1fr}.das footer .grow{flex-basis:100%}.das .grid button{justify-self:start}}
 @media(prefers-reduced-motion:no-preference){.das .switch i:after{transition:transform .16s}.das .body{animation:das-show .18s ease-out}@keyframes das-show{from{opacity:0;transform:translateY(-3px)}}}
 @media(forced-colors:active){.das .switch i{outline:1px solid ButtonText}.das .switch i:after{background:ButtonText}}
@@ -544,27 +535,20 @@ window.__ModuleLoader__.load({
 .das.settings .switch{min-height:30px;padding:3px 2px;font-size:13px;line-height:20px}
 .das.settings .switch i{width:36px;height:20px;padding:2px;border-radius:10px}
 .das.settings .switch i:after{width:16px;height:16px}
-.das.settings .member-intro{max-width:76ch}
 .das.settings .member-toolbar{gap:6px 10px;align-items:center}
 .das.settings .member-toolbar .member-group{display:grid;grid-template-columns:max-content minmax(0,12rem);align-items:center;gap:8px}
 .das.settings .member-toolbar .member-group select{margin-top:0}
 .das.settings .member-toolbar>.grow{flex:1 1 auto}
-.das.settings .member-tools{display:grid;gap:2px}
-.das.settings .member-tool{display:flex;align-items:flex-start;gap:9px;padding:7px 8px;border-radius:9px;color:inherit;cursor:pointer}
+.das.settings .member-tool-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12.5px}
+.das.settings .member-tool-table th{width:8.5rem;padding:4px 8px;text-align:start;vertical-align:top;color:var(--muted);font-weight:500;border-right:.5px solid var(--line);border-bottom:.5px solid var(--line);white-space:nowrap}
+.das.settings .member-tool-table td{padding:4px 8px;vertical-align:top;border-bottom:.5px solid var(--line)}
+.das.settings .member-tool{display:flex;align-items:flex-start;gap:7px;padding:3px 4px;border-radius:6px;color:inherit;cursor:pointer}
 .das.settings .member-tool:hover{background:var(--dsw-alias-interactive-bg-hover,var(--soft))}
 .das.settings .member-tool.is-disabled{cursor:not-allowed}
 .das.settings .member-tool.is-disabled:hover{background:transparent}
-.das.settings .member-tool input[type=checkbox]{display:block;width:17px;height:17px;min-height:0;margin:1px 0 0;padding:0;flex:none;accent-color:var(--accent)}
-.das.settings .member-tool-main{display:grid;gap:2px;min-width:0}
-.das.settings .member-tool-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary,CanvasText)}
-.das.settings .member-tool-id{font-family:ui-monospace,monospace;font-size:12.5px;overflow-wrap:anywhere}
-.das.settings .member-tool .member-tag{font-size:11px;line-height:16px;padding:0 6px;border-radius:999px;background:var(--soft);color:var(--muted);white-space:nowrap}
-.das.settings .member-tool .member-tag.is-risk{color:var(--dsw-alias-state-error-primary,#c53d37)}
-.das.settings .member-tool-note{display:block;line-height:1.5}
+.das.settings .member-tool input[type=checkbox]{display:block;width:15px;height:15px;min-height:0;margin:2px 0 0;padding:0;flex:none;accent-color:var(--accent)}
+.das.settings .member-tool-id{font-family:ui-monospace,monospace;font-size:12px;overflow-wrap:anywhere}
 .das.settings .member-tool.is-mixed .member-tool-id{font-weight:550}
-.das.settings .member-tool-sources{display:grid;gap:10px}
-.das.settings .member-tool-group{display:grid;gap:2px}
-.das.settings .member-tool-source{margin:0;padding:0 8px;font-size:11px;line-height:18px;font-weight:600;letter-spacing:.02em;color:var(--muted)}
 @media(prefers-reduced-motion:no-preference){.das.settings .member-tool{transition:background .12s ease-out}}
 @container (max-width:375px){.das.settings .member-toolbar .member-group{flex-basis:100%;grid-template-columns:max-content minmax(0,1fr)}.das.settings .member-toolbar>.grow{display:none}}
 .das.settings .switch[aria-checked=true] i:after{transform:translateX(16px)}
@@ -616,7 +600,7 @@ window.__ModuleLoader__.load({
 .das.settings .model-check .row{flex-wrap:wrap}
 .das.settings .model-check-table-wrap{border:.5px solid var(--line);border-radius:var(--dsw-radius-md,8px)}
 .das.settings footer{gap:6px;padding:8px 0 0;border-top:.5px solid var(--line)}
-.das.settings footer>.help{position:absolute;inset-inline:0;bottom:calc(100% + 6px);z-index:1;padding:8px 10px;border:.5px solid var(--line);border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-overlay,var(--base));box-shadow:var(--dsw-shadow-lv2,0 4px 12px #0000001a);pointer-events:none}
+.das.settings footer>.help{padding:5px 10px;border:.5px solid var(--line);border-radius:8px;background:var(--soft)}
 .das.settings .settings-help-access summary{font-size:12px;line-height:18px;font-weight:400}
 @container (max-width:540px){
   .das.settings .model-check-table-wrap{max-block-size:none}
@@ -1202,10 +1186,6 @@ window.__ModuleLoader__.load({
       }
       return valid
     }
-    function validMemberToolId(id) {
-      try { validateMemberPermissions({ readOnly: [id] }); return true } catch { return false }
-    }
-
     function controller(ctx) {
       const form = ctx.configForms.get(ns)
       const listeners = new Set()
@@ -1244,11 +1224,18 @@ window.__ModuleLoader__.load({
               ...(pending ? { signal: pending.signal } : {}), mode: 'same-origin', cache: 'no-store',
             })
             if (id !== memberToolsRequest || disposed) return
-            if (!response.ok) throw new Error()
-            const body = await response.json()
-            const tools = validMemberCatalog(body?.tools)
-            if (!tools) throw new Error()
-            next = { status: 'ready', tools }
+            if (response.status === 409) {
+              const body = await response.json().catch(() => undefined)
+              if (id !== memberToolsRequest || disposed) return
+              if (body?.error !== 'noSession') throw new Error()
+              next = { status: 'noSession', tools: previous }
+            } else {
+              if (!response.ok) throw new Error()
+              const body = await response.json()
+              const tools = validMemberCatalog(body?.tools)
+              if (!tools) throw new Error()
+              next = { status: 'ready', tools }
+            }
           } catch {
             next = { status: 'error', tools: previous }
           }
@@ -1407,7 +1394,6 @@ window.__ModuleLoader__.load({
       }
       function reset() {
         clearModelCheck()
-        clearMemberTools()
         ++epoch
         ++request
         saving = wanted = false
@@ -1421,7 +1407,6 @@ window.__ModuleLoader__.load({
       const actions = {
         edit, addScheme, save, load, checkModels, cancelModelCheck,
         ensureCatalog() { if (catalog.status === 'idle') void load() },
-        ensureMemberTools() { if (memberTools.status === 'idle') loadMemberTools() },
         refreshMemberTools() { loadMemberTools() },
         discard(view, message) {
           if (!saving && view.epoch === epoch && view.config === draft && window.confirm(message)) { clearModelCheck(); clear(); publish() }
@@ -1441,14 +1426,6 @@ window.__ModuleLoader__.load({
         if (!draft && snapshot.revision !== form.getSnapshot().revision && notice === 'saved') notice = undefined
         publish()
       }), ctx.on('connection/reset', reset)]
-      try {
-        const stopToolsChange = ctx.on('tools/change', () => {
-          if (memberTools.status === 'idle') return
-          clearMemberTools()
-          publish()
-        })
-        if (typeof stopToolsChange === 'function') off.push(stopToolsChange)
-      } catch { }
       for (const event of ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']) {
         off.push(ctx.remote.$on(event, () => { if (wanted) void load() }))
       }
@@ -1871,8 +1848,6 @@ window.__ModuleLoader__.load({
     }
     const memberGroupLabel = (t, group) => group === 'readOnly' ? t('memberReadOnly')
       : group === 'librarian' ? t('memberLibrarian') : t(group)
-    const memberRoleLabel = (t, role) => role === 'council' ? t('council')
-      : role.startsWith('councillor-') ? `${t('councillorSeat')} ${role.slice('councillor-'.length)}` : t(role)
     function MemberPermissions({ t, page, actions, scheme, config, editScheme, locked }) {
       const [group, setGroup] = React.useState('readOnly')
       const memberTools = page.memberTools
@@ -1885,7 +1860,6 @@ window.__ModuleLoader__.load({
       const storedSet = new Set(stored)
       const roles = memberGroupRoles[group]
       const writeGroup = group === 'designer' || group === 'fixer'
-      const riskGroup = group === 'readOnly' || group === 'librarian'
       const trusted = new Set(config.externalToolPolicies)
       const serviceAllowed = (service, role) => {
         if (!trusted.has(service)) return false
@@ -1899,85 +1873,49 @@ window.__ModuleLoader__.load({
         if (tool.kind === 'mcp' && !writeGroup) return roles.filter(role => serviceAllowed(tool.service, role))
         return roles
       }
-      const grantIdOf = tool => tool.kind === 'unverified' && riskGroup && tool.selectable.includes(group)
-        && typeof tool.grantId === 'string' && tool.grantId === `plugin:user-trusted#${tool.id}`
-        && validMemberToolId(tool.grantId) ? tool.grantId : null
-      const storedKey = tool => tool.kind === 'unverified' ? grantIdOf(tool) : tool.id
-      const canGrant = tool => {
-        if (tool.kind === 'unverified') return !!grantIdOf(tool)
-        if (!validMemberToolId(tool.id)) return false
-        if (tool.kind === 'mcp') return trusted.has(tool.service) && roles.some(role => serviceAllowed(tool.service, role))
-        return tool.selectable.includes(group)
-      }
-      const restriction = tool => {
-        if (tool.kind !== 'mcp') return ''
-        if (writeGroup && !custom) return ''
-        const allowed = roles.filter(role => serviceAllowed(tool.service, role))
-        if (allowed.length === roles.length) return ''
-        const reason = !trusted.has(tool.service) ? t('memberUnverified') : t('memberRoleProhibited')
-        const allowedText = allowed.length ? allowed.map(role => memberRoleLabel(t, role)).join(', ') : t('memberNone')
-        const restrictedText = `${roles.filter(role => !allowed.includes(role)).map(role => memberRoleLabel(t, role)).join(', ')} (${reason})`
-        return `${fill(t('memberAllowed'), allowedText)} · ${fill(t('memberRestricted'), restrictedText)}`
-      }
+      const isStored = tool => storedSet.has(tool.id) || (typeof tool.grantId === 'string' && storedSet.has(tool.grantId))
       const update = ids => editScheme([], now => setMemberPermissions(now, group, ids))
       function toggle(tool, checked) {
-        if (locked || tool.required.includes(group) || (checked && !canGrant(tool))) return false
-        const key = storedKey(tool)
-        if (checked && tool.kind === 'unverified'
-          && !window.confirm(fill(t('memberRiskConfirm'), tool.id, memberGroupLabel(t, group)))) return false
+        if (locked || tool.required.includes(group)) return false
         const selected = new Set(stored)
         if (!custom) {
-          const dropped = []
           for (const item of list) {
             if (item.required.includes(group)) continue
-            const granted = inheritedRoles(item).length
-            if (!granted) continue
-            if (granted === roles.length && item.kind !== 'unverified' && canGrant(item)) selected.add(item.id)
-            else if (item !== tool) dropped.push(item.id)
+            if (inheritedRoles(item).length === roles.length) selected.add(item.id)
           }
-          if (dropped.length && !window.confirm(fill(t('memberConfirmFirst'), dropped.join(', ')))) return false
         }
-        if (checked) selected.add(key); else selected.delete(key)
+        if (checked) selected.add(tool.id); else selected.delete(tool.id)
+        if (typeof tool.grantId === 'string') selected.delete(tool.grantId)
         update([...selected])
         return true
       }
       const status = memberTools.status
-      const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id || id === grantIdOf(tool))).length : 0
+      const hidden = custom && loaded ? stored.filter(id => !list.some(tool => tool.id === id || id === tool.grantId)).length : 0
       const sourceKey = tool => tool.kind === 'mcp' ? `mcp:${tool.service}` : tool.kind
       const sourceLabel = key => key === 'builtin' ? t('memberSourceBuiltin')
-        : key === 'unverified' ? t('memberSourceUnknown') : fill(t('memberSourceMcp'), key.slice(4))
+        : key === 'unverified' ? t('memberSourceOther') : fill(t('memberSourceMcp'), key.slice(4))
       const sources = new Map()
       for (const tool of list) {
         const key = sourceKey(tool)
         if (!sources.has(key)) sources.set(key, [])
         sources.get(key).push(tool)
       }
-      const toolRow = tool => {
+      const sourceOrder = key => key === 'builtin' ? 0 : key.startsWith('mcp:') ? 1 : 2
+      const groups = [...sources].sort(([a], [b]) => sourceOrder(a) - sourceOrder(b) || (a < b ? -1 : a > b ? 1 : 0))
+      const toolCell = tool => {
         const required = tool.required.includes(group)
         const granted = inheritedRoles(tool).length
         const inheritedChecked = required || granted === roles.length
         const mixed = !custom && !required && granted > 0 && granted < roles.length
-        const key = storedKey(tool)
-        const checked = required ? true : custom ? key !== null && storedSet.has(key) : inheritedChecked
-        const grantable = canGrant(tool)
-        const disabled = locked || required || (!grantable && !checked)
-        const reason = required ? 'memberRequired'
-          : !grantable ? (tool.kind === 'unverified' || (tool.kind === 'mcp' && !trusted.has(tool.service)) ? 'memberUnverified' : 'memberRoleProhibited')
-            : null
-        const risky = tool.kind === 'unverified'
-        const tag = reason || (risky && grantable ? 'memberUnverified' : null)
-        const note = mixed ? (restriction(tool) || fill(t('memberPartial'), inheritedRoles(tool).map(role => memberRoleLabel(t, role)).join(', ')))
-          : custom && tool.kind === 'mcp' ? restriction(tool)
-            : !custom && checked && !grantable ? t('memberLegacyGrant')
-              : risky && grantable ? t('memberRiskNote') : ''
+        const checked = required ? true : custom ? isStored(tool) : inheritedChecked
+        const disabled = locked || required
         return h('label', {
           key: tool.id,
-          className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}${risky ? ' is-risk' : ''}`,
+          className: `member-tool${required ? ' is-required' : ''}${disabled ? ' is-disabled' : ''}${mixed ? ' is-mixed' : ''}`,
         },
           h('input', {
             type: 'checkbox', 'aria-label': tool.id, checked,
             ...(mixed ? { 'aria-checked': 'mixed' } : {}),
-            ...(risky ? describe(t(grantable ? 'helpMemberRisk' : 'memberUnverified')) : {}),
             disabled,
             ref: node => { if (node) node.indeterminate = mixed },
             onChange: disabled ? undefined : event => {
@@ -1987,14 +1925,9 @@ window.__ModuleLoader__.load({
               }
             },
           }),
-          h('span', { className: 'member-tool-main' },
-            h('span', { className: 'member-tool-line' },
-              h('span', { className: 'member-tool-id' }, tool.id),
-              tag && h('span', { className: `member-tag${risky ? ' is-risk' : ''}` }, t(tag))),
-            note && h('small', { className: 'member-tool-note' }, note)))
+          h('span', { className: 'member-tool-id' }, tool.id))
       }
       return h('div', { className: 'panel stack member-permissions' },
-        h('p', { className: 'note member-intro' }, t('memberIntro')),
         h('div', { className: 'row member-toolbar' },
           select(t('member'), group, memberGroups.map(key => [key, memberGroupLabel(t, key)]), value => setGroup(value), locked,
             { labelClass: 'member-group', ...describe(t('helpMember')) }),
@@ -2005,15 +1938,21 @@ window.__ModuleLoader__.load({
           button(t('refreshTools'), actions.refreshMemberTools, {
             disabled: status === 'loading', ...describe(t('helpRefreshTools')),
           })),
+        status === 'idle' && h('p', { className: 'note', role: 'status' }, t('memberToolsIdle')),
         status === 'loading' && h('p', { className: 'note', role: 'status' }, t('memberToolsLoading')),
+        status === 'noSession' && h('p', { className: 'error', role: 'alert' }, t('memberToolsNoSession')),
         status === 'error' && h('p', { className: 'error', role: 'alert' },
           t(loaded ? 'memberToolsRefreshError' : 'memberToolsError')),
         status === 'ready' && !list.length && h('p', { className: 'note' }, t('memberToolsEmpty')),
         hidden > 0 && h('p', { className: 'note member-hidden', role: 'status' }, fill(t('memberHidden'), hidden)),
-        sources.size > 0 && h('div', { className: 'member-tool-sources' }, [...sources].map(([key, items]) =>
-          h('section', { key, className: 'member-tool-group' },
-            h('h4', { className: 'member-tool-source' }, sourceLabel(key)),
-            h('div', { className: 'member-tools' }, items.map(toolRow))))))
+        groups.length > 0 && h('table', { className: 'member-tool-table' },
+          groups.map(([key, items]) => {
+            const rows = []
+            for (let index = 0; index < items.length; index += 3) rows.push(items.slice(index, index + 3))
+            return h('tbody', { key }, rows.map((row, index) => h('tr', { key: `${key}:${index}` },
+              index === 0 && h('th', { scope: 'rowgroup', rowSpan: rows.length }, sourceLabel(key)),
+              row.map(tool => h('td', { key: tool.id }, toolCell(tool))))))
+          })))
     }
     const tabs = ['general', 'specialists', 'council', 'memberPermissions', 'other']
     function Delegation({ t, page, actions, hint }) {
@@ -2046,11 +1985,6 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (needsCatalog) actions.ensureCatalog()
       }, [needsCatalog, catalog.status, actions])
-      const needsMemberTools = tab === 'memberPermissions'
-      const memberToolsStatus = page.memberTools.status
-      React.useEffect(() => {
-        if (needsMemberTools) actions.ensureMemberTools()
-      }, [needsMemberTools, memberToolsStatus, actions])
       const issue = issues[0]
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
         [issue.scheme && title(issue.scheme, t), t(issue.tab), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
@@ -2136,11 +2070,10 @@ window.__ModuleLoader__.load({
               issue: issues.find(item => item.scheme === scheme && item.role === role), expanded: open === role, expand: () => setOpen(open === role ? null : role) })))),
         panel('council', h(Council, { key: scheme.id, t, catalog, council, edit: editScheme, editMany: editSchemeMany,
           issues: issues.filter(item => item.scheme === scheme) })),
-        panel('memberPermissions', h(MemberPermissions, { t, page, actions, scheme, config, editScheme, locked })),
+        panel('memberPermissions', tab === 'memberPermissions' && h(MemberPermissions, { t, page, actions, scheme, config, editScheme, locked })),
         panel('other', h(SlimRead, { t, enabled: config.enabled, config: scheme, edit: editScheme, locked }),
           h(EffortSettings, { key: scheme.id, t, catalog, config: scheme, edit: editScheme, load: actions.ensureCatalog })),
         h('footer', { className: 'stack', ref: measureFooter },
-          h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, hidden: !hint, 'aria-hidden': true }, hint || t('helpIdle')),
           row(h('div', { className: 'row catalog-status' },
               h('p', { role: catalog.status === 'error' ? 'alert' : undefined, className: catalog.status === 'error' ? 'error' : 'note' },
                 catalog.status === 'error' ? t('catalogError') : catalog.status === 'loading' ? t('catalogLoading') : catalog.partial ? t('partial') : catalog.status === 'ready' && !catalog.groups.length && t('empty')),
@@ -2149,7 +2082,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'grow', role: error ? 'alert' : 'status' }, error ? h('p', { className: 'error' }, error) : status && note(t(status))),
             issue?.path && !locked && button(switchPreset ? fill(t('locatePreset'), title(issue.scheme, t)) : t('locate'), locate, describe(t('helpLocate'))),
             dirty && button(t('discard'), () => actions.discard(page, t('helpDiscard')), { disabled: saving, ...describe(t(saving ? 'saving' : 'helpDiscard')) }),
-            button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue || checking, ...describe(t(saveHint)) }))))
+            button(t('save'), actions.save, { className: 'primary', disabled: !dirty || saving || !writable || conflict || !!issue || checking, ...describe(t(saveHint)) })),
+          h('aside', { className: 'help', 'data-auto-slim-help': '', 'data-active': !!hint, 'aria-hidden': true }, hint || t('helpIdle'))))
     }
 
     function helpTarget(target) {
@@ -2184,7 +2118,6 @@ window.__ModuleLoader__.load({
       }, page.status === 'ready' ? h(Delegation, { key: page.epoch, page, t, actions, hint }) : h('p', { role: 'status' }, t(page.status)))
     }
 
-    const effortPane = 'auto-slim-effort'
     const sessionRequestDeadlineMs = 15_000
     function sessionOptions(id, page) {
       const listeners = new Set()
@@ -2262,9 +2195,9 @@ window.__ModuleLoader__.load({
       }
       return {
         source: { getSnapshot: () => state, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) } },
-        mount(epoch, detail) {
+        mount(epoch) {
           mounts++
-          if (!detail || state.epoch !== epoch || !state.value) void request(epoch)
+          void request(epoch)
           return () => {
             if (!--mounts && state.busy === 'sessionLoading') {
               active?.abort()
@@ -2291,11 +2224,11 @@ window.__ModuleLoader__.load({
         return { sessionOptions: session, hooks: { page, slimDirectory: directory, slimOptions: session.source } }
       }
     }
-    function SessionControls({ usePage, useSlimOptions, useSlimDirectory, sessionOptions: api, t, locked, openPane, reportFailure, detail }) {
+    function SessionControls({ usePage, useSlimOptions, useSlimDirectory, sessionOptions: api, t, locked, reportFailure }) {
       const epoch = usePage(state => state.epoch)
       const view = useSlimOptions(state => state)
       const directory = useSlimDirectory(state => state)
-      React.useEffect(() => api.mount(epoch, detail), [api, epoch, detail])
+      React.useEffect(() => api.mount(epoch), [api, epoch])
       const current = view.epoch === epoch
       const value = current && view.value
       const error = current && view.error
@@ -2311,7 +2244,6 @@ window.__ModuleLoader__.load({
       if (!value) return h('div', { className: 'das menu' }, error
         ? button(`Auto Slim · ${t(error)} ${t('retry')}`, () => api.retry(epoch), { role: 'menuitem', className: 'detail' })
         : h('small', { role: 'status' }, `Auto Slim · ${t('sessionLoading')}`))
-      const title = `Auto Slim · ${t('thinking')}`
       const retained = level || effortLabel(t, value.mainEffort)
       const catalogIssue = !model && (directory.routable === null ? catalogError(directory) : 'missing')
       const application = value.effortStatus === 'failed' ? 'effortFailed' : value.effortStatus === 'pending' && 'effortPending'
@@ -2321,15 +2253,9 @@ window.__ModuleLoader__.load({
       const feedback = issue && (issue === 'catalogLoading' || issue === 'effortPending'
         ? h('small', { role: 'status' }, t(issue))
         : h('p', { className: 'error', role: 'alert' }, t(issue)))
-      if (detail) {
-        return h('div', { className: 'das menu' }, h('div', { className: 'pane stack' },
-          select(title, value.mainEffort, choices, mainEffort => {
-            if (choices.some(([id]) => id === mainEffort)) return save({ mainEffort })
-          }, blocked || !value.enabled, { autoFocus: true, retained }),
-          note(t(value.mainEffort === 'follow' ? 'followManual' : 'sessionHint')),
-          !issue && (catalogIssue ? note(t(catalogIssue)) : !levels(model).length && note(t('noLevels'))),
-          view.busy && h('small', { role: 'status' }, t(view.busy)), feedback))
-      }
+      const effortControl = disabled => select(t('thinking'), value.mainEffort, choices, mainEffort => {
+        if (choices.some(([id]) => id === mainEffort)) return save({ mainEffort })
+      }, disabled, { labelClass: 'scheme-control', retained })
       if (schemeMode) {
         const schemes = [['', t('schemeOff')], ...value.schemes.map(s => [s.id, s.name.trim() ? s.name : s.id])]
         return h('div', { className: 'das menu' },
@@ -2338,9 +2264,7 @@ window.__ModuleLoader__.load({
             if (next === value.schemeId) return
             return save({ schemeId: next })
           }, blocked, { labelClass: 'scheme-control', allowEmpty: true }),
-          value.enabled && button(`${t('thinking')} · ${retained}  ›`,
-            () => openPane({ key: effortPane, title }),
-            { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: blocked }),
+          effortControl(blocked || !value.enabled),
           feedback)
       }
       return h('div', { className: 'das menu' },
@@ -2348,9 +2272,7 @@ window.__ModuleLoader__.load({
           h('span', null, 'Auto Slim', h('small', null, t('scope'))), h('i', { 'aria-hidden': true })),
         () => save({ enabled: !value.enabled }),
         { className: 'switch', role: 'switch', 'aria-checked': value.enabled, disabled: blocked }),
-        value.enabled && button(`${t('thinking')} · ${retained}  ›`,
-          () => openPane({ key: effortPane, title }),
-          { role: 'menuitem', className: 'detail', 'data-model-menu-pane': effortPane, disabled: blocked }),
+        value.enabled && effortControl(blocked || !value.enabled),
         feedback)
     }
     function ModelMenu(props) {
@@ -3288,9 +3210,6 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
           name: 'conversation.input.model.options', id: ns, label: 'Auto Slim', order: 20, locale: ns, inject: injectMenu,
         }, ModelMenu))
-        ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
-          name: 'conversation.input.model.pane', key: effortPane, locale: ns, inject: injectMenu,
-        }, props => h(ModelMenu, { ...props, detail: true })))
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'auto-slim-usage', label: () => t('usage'), order: 45, locale: ns, inject: editor.inject,
         }, UsageView))

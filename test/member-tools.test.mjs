@@ -26,6 +26,11 @@ async function unavailable(response) {
   assert.equal(response.status, 503)
   assert.deepEqual(await response.json(), { error: 'unavailable' })
 }
+async function noSession(response) {
+  assert.equal(response.status, 409)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await response.json(), { error: 'noSession' })
+}
 
 test('native catalog separates required, default and custom grants without serializing tools', async () => {
   let touched = false
@@ -80,12 +85,14 @@ test('inherited readers require matching definitions and cannot bypass MCP restr
     layers: { peek: () => own, chainLayers: () => [parent, own] },
   })
   const row = { id: name, kind: 'unverified', required: [], defaults: all, selectable: [] }
-  const get = mount(() => [native, ptc])
-  assert.deepEqual(await (await get()).json(), { tools: [row] })
+  const nativeGet = mount(() => [native])
+  const ptcGet = mount(() => [ptc])
+  assert.deepEqual(await (await nativeGet()).json(), { tools: [row] })
+  assert.deepEqual(await (await ptcGet()).json(), { tools: [row] })
 
   binding = local
-  assert.deepEqual(await (await get()).json(), { tools: [row] })
-  assert.deepEqual(await (await mount(() => [ptc])()).json(), { tools: [{ ...row, defaults: writers }] })
+  assert.deepEqual(await (await nativeGet()).json(), { tools: [row] })
+  assert.deepEqual(await (await ptcGet()).json(), { tools: [{ ...row, defaults: writers }] })
 })
 
 test('PTC reads live bindings only; missing or ambiguous bindings never use registrations', async () => {
@@ -120,36 +127,87 @@ test('GET requires a live, identifiable root; unrelated or unknown sessions are 
   const get = mount(() => others)
   assert.equal((await get(path, 'POST')).status, 405)
   assert.equal((await get(path + '/other')).status, 404)
-  await unavailable(await get())
+  await noSession(await get())
   others.push(root('root', { getAll: () => [{ name: 'read' }] }))
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
   assert.equal(reads, 0)
 })
 
-test('refresh merges visible Native and PTC names across roots without paths or stale entries', async () => {
-  const left = root('a', { getAll: () => ['read', 'write', 'subagent'] })
+test('refresh reads the most recent root without paths or stale entries', async () => {
+  let oldReads = 0
+  const old = root('old', { getAll() { oldReads++; return ['stale', 'write'] } }, { createdAt: 100 })
   let entries = [{ name: 'write' }, { name: 'read' }]
-  const right = root('b', { getAll: () => ['run_code'],
-    selectBaseRoot: () => ({ getAll: () => [], bindings: () => entries }) })
-  let agents = [left, right]
+  const recent = root('recent', { getAll: () => ['run_code'],
+    selectBaseRoot: () => ({ getAll: () => [], bindings: () => entries }) }, { createdAt: 200 })
+  let agents = [recent, old]
   const get = mount(() => agents)
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read', 'write'])
+  assert.equal(oldReads, 0)
   entries = ['write', 'lookup', 'slim_auto_new', 'SLIM_AUTOcustom'].map(name => ({ name }))
   const merged = await (await get()).json()
-  assert.deepEqual(merged.tools.map(t => t.id), ['lookup', 'read', 'write'])
+  assert.deepEqual(merged.tools.map(t => t.id), ['lookup', 'write'])
   assert.equal(merged.tools[0].grantId, 'plugin:user-trusted#lookup')
   agents.reverse()
   assert.deepEqual(await (await get()).json(), merged)
   entries = undefined
   await unavailable(await get())
-  agents = [right]
+  agents = [recent]
   entries = [{ name: 'platform_search' }]
   assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['platform_search'])
 })
 
+test('catalog selects the root with the newest activity, breaking ties toward the later entry', async () => {
+  const reads = []
+  const tracked = (id, names, { createdAt, seq, eventAt } = {}) => {
+    const agent = root(id, { getAll() { reads.push(id); return names } },
+      Number.isFinite(createdAt) ? { createdAt } : {})
+    if (seq !== undefined) agent.session.seq = seq
+    if (eventAt !== undefined) agent.session.eventAt = eventAt
+    return agent
+  }
+  let agents = [
+    tracked('newer', ['read'], { createdAt: 300 }),
+    tracked('older', ['write'], { createdAt: 100 }),
+  ]
+  const get = mount(() => agents)
+  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
+  assert.deepEqual(reads, ['newer'])
+
+  reads.length = 0
+  agents = [
+    tracked('older-event', ['write'], { createdAt: 900, seq: 2, eventAt: () => ({ time: 50 }) }),
+    tracked('newer-event', ['read'], { createdAt: 1, seq: 2, eventAt: index => index === 1 ? { time: 400 } : { time: 1 } }),
+  ]
+  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
+  assert.deepEqual(reads, ['newer-event'])
+
+  reads.length = 0
+  agents = [
+    tracked('event-fallback', ['read'], { createdAt: 200, seq: 1, eventAt: () => ({ time: NaN }) }),
+    tracked('created-fallback', ['write'], { createdAt: 100 }),
+  ]
+  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['read'])
+  assert.deepEqual(reads, ['event-fallback'])
+
+  reads.length = 0
+  agents = [
+    tracked('first', ['read'], { createdAt: 100 }),
+    tracked('second', ['write'], { createdAt: 100 }),
+  ]
+  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['write'])
+  assert.deepEqual(reads, ['second'])
+
+  reads.length = 0
+  agents = [tracked('first-missing', ['read']), tracked('second-missing', ['write'])]
+  assert.deepEqual((await (await get()).json()).tools.map(t => t.id), ['write'])
+  assert.deepEqual(reads, ['second-missing'])
+})
+
 test('missing and malformed catalogs fail closed without leaking host errors', async () => {
   const fail = () => { throw new Error('private details') }
-  for (const list of [undefined, fail, () => null, () => [], () => ({}),
+  await noSession(await mount(() => [])())
+  await noSession(await mount(() => [{ session: { id: 'child', header: { id: 'child', origin: 'subagent' } } }])())
+  for (const list of [undefined, fail, () => null, () => ({}),
     () => [root('a')], () => [root('a', { getAll: fail })]]) {
     await unavailable(await mount(list)())
   }

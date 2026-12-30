@@ -40,7 +40,7 @@ const slimAutoReadDefaults = {
 const configWithSlimRead = (overrides = {}) => ({ ...defaultConfig(), ...slimAutoReadDefaults, ...overrides })
 
 function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.models', ...globals } = {}) {
-  let slot, section, menu, pane, usage, dock, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
+  let slot, section, menu, usage, dock, dictionaries, calls = 0, snapshot = { status: 'ready', writable: true, revision: 0, value }
   const subscriptions = new Set(), events = new Map(), effects = [], modules = [], writes = []
   const requests = []
   const slotInjections = [], slotRegistrations = []
@@ -130,17 +130,28 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
       return dock.component(props)
     },
     directories: new Map(),
-    menu(sessionId, detail = false, locked = false, language = 'en') {
+    menu(sessionId, locked = false, language = 'en') {
       nodes = []
       cursor = 100
-      const entry = detail ? pane : menu
-      const injected = entry.options.inject(sessionId)
-      host.menuView = entry.component({ ...injected, sessionId, locked, t: k => dictionaries[language][k], reportFailure: message => host.failures.push(message),
-        openPane: ref => { host.opened = ref },
+      const injected = menu.options.inject(sessionId)
+      host.menuView = menu.component({ ...injected, sessionId, locked, t: k => dictionaries[language][k], reportFailure: message => host.failures.push(message),
         usePage: selector => selector(injected.hooks.page.getSnapshot()),
         useSlimOptions: selector => selector(injected.hooks.slimOptions.getSnapshot()),
         useSlimDirectory: selector => selector(injected.hooks.slimDirectory.getSnapshot()) })
-      return nodes.find(n => n.tag === 'select' || (!detail && n.role === 'switch'))
+      return nodes.find(n => n.tag === 'select' || n.role === 'switch')
+    },
+    effort(sessionId, locked = false, language = 'en') {
+      host.menu(sessionId, locked, language)
+      const label = host.find('label', language === 'zh' ? '思考等级' : 'Thinking level')
+      assert.equal(label.children[1].tag, 'select')
+      return label.children[1]
+    },
+    reopenMenu(sessionId, locked = false, language = 'en') {
+      for (let index = 100; index < hooks.length && index < 200; index++) {
+        hooks[index]?.cleanup?.()
+        hooks[index] = undefined
+      }
+      return host.menu(sessionId, locked, language)
     },
     prompt(id, value) {
       host.find('textarea', `${id} · Additional instructions`).onChange({ target: { value } })
@@ -198,7 +209,6 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
         slotRegistrations.push([options.name, options.id ?? options.key])
         if (options.name === 'settings.section') { slot = options; section = component }
         else if (options.name === 'conversation.view') usage = { options, component }
-        else if (options.name === 'conversation.input.model.pane') pane = { options, component }
         else if (options.name === 'conversation.input.model.options') menu = { options, component }
         else if (options.name === 'conversation.composer.dock') dock = { options, component }
         return () => {}
@@ -220,7 +230,6 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   assert.equal(slot.label(), 'Slim委派')
   assert.equal(menu.options.name, 'conversation.input.model.options')
   assert.equal(menu.options.label, 'Auto Slim')
-  assert.equal(pane.options.key, 'auto-slim-effort')
   assert.equal(usage.options.name, 'conversation.view')
   assert.equal(usage.options.label(), 'Token 用量')
   labelLanguage = 'en'
@@ -659,6 +668,11 @@ async function replyMemberTools(host, tools) {
   return host.render()
 }
 
+async function refreshMemberTools(host, tools) {
+  host.click('Refresh tools')
+  return replyMemberTools(host, tools)
+}
+
 function setMemberTool(host, id, checked) {
   const input = host.find('input', id)
   assert.equal(input.type, 'checkbox')
@@ -667,15 +681,27 @@ function setMemberTool(host, id, checked) {
   host.render()
 }
 
-test('member permissions load once on entry and save independent group and preset drafts', async t => {
+test('member permissions stay idle until refresh and save independent group and preset drafts', async t => {
   const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { fixer: [] } }, { id: 'B' }] })
+  const initial = host.render()
+  const hiddenPanel = findNode(initial, n => n.id === 'das-panel-memberPermissions')
+  assert.equal(hiddenPanel.hidden, true)
+  assert.equal(hiddenPanel.children.length, 0, 'inactive member panel does not mount the tool table')
   host.tab('specialists')
   assert.equal(host.requests.length, 0)
-  host.tab('memberPermissions')
+  const idle = host.tab('memberPermissions')
+  assert.equal(host.requests.length, 0, 'entering member permissions does not load tools')
+  assert.equal(host.page().memberTools.status, 'idle')
+  assert.match(readingView(findNode(idle, n => n.id === 'das-panel-memberPermissions')),
+    /Click “Refresh tools” to load tools available in the current session\./)
+  host.click('Refresh tools')
+  assert.equal(host.requests.length, 1)
   assert.deepEqual(host.requests.map(r => [r.url, r.init?.method ?? 'GET']), [['api/dsh-auto-slim/member-tools', 'GET']])
+  assert.match(readingView(findNode(host.render(), n => n.id === 'das-panel-memberPermissions')), /Loading tools…/)
   await replyMemberTools(host, memberTools)
   const zh = host.render('zh')
   assert.equal(textOf(findNode(zh, n => n.id === 'das-tab-memberPermissions')), '成员权限')
+  assert.ok(findNode(zh, n => n.tag === 'table' && hasClass(n, 'member-tool-table')))
   const member = host.find('label', '成员').children[1]
   assert.equal(member.value, 'readOnly')
   assert.deepEqual(member.children.map(o => o.value), memberGroups)
@@ -692,6 +718,7 @@ test('member permissions load once on entry and save independent group and prese
   host.change('Member', 'designer')
   assert.ok(host.find('input', 'platform_search').checked)
   host.tab('general')
+  assert.equal(findNode(host.render(), n => n.id === 'das-panel-memberPermissions').children.length, 0)
   host.change('Active preset', 'B')
   host.tab('memberPermissions')
   host.change('Member', 'librarian')
@@ -722,78 +749,64 @@ test('member permissions load once on entry and save independent group and prese
   assert.equal(Object.hasOwn(active(host.snapshot.value), 'memberPermissions'), false)
 })
 
-test('member permissions require consent by name for third-party grants but not removal', async t => {
+test('member permissions check unverified tools directly by name without confirmation', async t => {
   const prompts = []
-  const host = fixture(t, defaultConfig(), { window: { confirm(text) { return prompts.push(text) === 2 } } })
+  const host = fixture(t, defaultConfig(), { window: { confirm(text) { prompts.push(text); return true } } })
   host.tab('memberPermissions')
-  await replyMemberTools(host, [...memberTools, lookup])
-  setMemberTool(host, 'lookup', true)
-  assert.match(prompts[0], /lookup/)
-  assert.match(prompts[0], /name/i)
-  assert.match(prompts[0], /risk|consequence|responsib/i)
-  assert.equal(host.find('input', 'lookup').checked, false)
-  assert.equal(host.page().dirty, false)
-  assert.equal(host.writes.length, 0)
-
-  host.render('zh')
-  setMemberTool(host, 'lookup', true)
-  assert.match(prompts[1], /lookup/)
-  assert.match(prompts[1], /工具名|名称|同名|按名/)
-  assert.match(prompts[1], /风险|后果|责任/)
-  host.change('Member', 'librarian')
-  assert.equal(host.find('input', 'lookup').checked, false)
+  const arbitrary = { id: 'vendor_tool', kind: 'unverified', required: [], defaults: [], selectable: [] }
+  await refreshMemberTools(host, [...memberTools, lookup, arbitrary])
   assert.ok(!host.find('input', 'lookup').disabled)
+  assert.ok(!host.find('input', 'vendor_tool').disabled)
+  setMemberTool(host, 'lookup', true)
+  setMemberTool(host, 'vendor_tool', true)
+  assert.equal(prompts.length, 0)
+  assert.equal(host.find('input', 'lookup').checked, true)
+  assert.equal(host.find('input', 'vendor_tool').checked, true)
+  assert.equal(host.writes.length, 0)
   await host.click('Save changes')
-  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [lookup.grantId] })
-
-  const reloaded = fixture(t, host.snapshot.value, { window: { confirm: assert.fail } })
-  reloaded.tab('memberPermissions')
-  await replyMemberTools(reloaded, [...memberTools, lookup])
-  assert.ok(reloaded.find('input', 'lookup').checked)
-  setMemberTool(reloaded, 'lookup', false)
-  await reloaded.click('Save changes')
-  assert.deepEqual(active(reloaded.snapshot.value).memberPermissions, { readOnly: [] })
+  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: ['lookup', 'vendor_tool'] })
 })
 
-test('member permissions do not turn old IDs or inherited third-party defaults into explicit grants', async t => {
-  const readOnly = ['lookup', 'plugin:vendor#lookup']
-  const prompts = []
-  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { readOnly } }] },
-    { window: { confirm(message) { return prompts.push(message) === 2 } } })
+test('member permissions read stored ids and legacy grant IDs, hide unknown entries, and clear both keys on removal', async t => {
+  for (const stored of [['lookup'], ['plugin:user-trusted#lookup']]) {
+    const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: { readOnly: stored } }] })
+    host.tab('memberPermissions')
+    await refreshMemberTools(host, [...memberTools, lookup])
+    assert.ok(host.find('input', 'lookup').checked, stored[0])
+    setMemberTool(host, 'lookup', false)
+    await host.click('Save changes')
+    assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [] }, stored[0])
+  }
+  const host = fixture(t, { schemes: [{ id: 'default', memberPermissions: {
+    readOnly: ['lookup', 'plugin:user-trusted#lookup', 'plugin:vendor#lookup'],
+  } }] })
   host.tab('memberPermissions')
-  await replyMemberTools(host, [...memberTools, { ...lookup, defaults: memberGroups }])
-  assert.equal(host.find('input', 'lookup').checked, false)
-  host.change('Member', 'librarian')
+  await refreshMemberTools(host, [...memberTools, lookup])
   assert.ok(host.find('input', 'lookup').checked)
-  setMemberTool(host, 'platform_search', false)
-  assert.match(prompts[0], /lookup/)
-  assert.equal(host.page().dirty, false)
-  setMemberTool(host, 'platform_search', false)
-  await host.click('Save changes')
-  assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly, librarian: [] })
+  const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(panel), /1 selected tool\(s\) are hidden; selections are kept\./)
 })
 
-test('first writer edit confirms loss of inherited tools that cannot be granted again', async t => {
+test('member permissions start custom selections from fully granted defaults without confirmation', async t => {
   const prompts = []
-  const host = fixture(t, defaultConfig(), { window: { confirm(text) { return prompts.push(text) === 2 } } })
+  const host = fixture(t, defaultConfig(), { window: { confirm(text) { prompts.push(text); return true } } })
   host.tab('memberPermissions')
-  await replyMemberTools(host, [...memberTools, { id: 'legacy_tool', kind: 'unverified',
+  await refreshMemberTools(host, [...memberTools, { id: 'legacy_tool', kind: 'unverified',
     required: [], defaults: ['designer', 'fixer'], selectable: [] }])
-  assert.ok(host.find('input', 'legacy_tool').disabled)
+  assert.ok(!host.find('input', 'legacy_tool').disabled)
   host.change('Member', 'fixer')
   assert.ok(host.find('input', 'legacy_tool').checked)
   setMemberTool(host, 'platform_search', false)
-  assert.match(prompts[0], /legacy_tool/)
-  assert.equal(host.page().dirty, false)
-  setMemberTool(host, 'platform_search', false)
-  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: ['web_search'] })
-  assert.ok(host.find('input', 'legacy_tool').disabled)
+  assert.equal(prompts.length, 0)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { fixer: ['web_search', 'legacy_tool'] })
+  assert.ok(host.find('input', 'legacy_tool').checked)
+  assert.ok(!host.find('input', 'legacy_tool').disabled)
 })
 
 test('member permissions keep the last list and draft on refresh failure and retain hidden selections', async t => {
   const host = fixture(t)
   host.tab('memberPermissions')
-  await replyMemberTools(host, memberTools)
+  await refreshMemberTools(host, memberTools)
   host.change('Member', 'designer')
   setMemberTool(host, 'platform_search', false)
   host.click('Refresh tools')
@@ -806,6 +819,8 @@ test('member permissions keep the last list and draft on refresh failure and ret
   host.click('Refresh tools')
   const hidden = await replyMemberTools(host, memberTools.filter(tool => tool.id !== 'web_search'))
   assert.equal(findAllNodes(hidden, n => n['aria-label'] === 'web_search').length, 0)
+  assert.match(readingView(findNode(hidden, n => n.id === 'das-panel-memberPermissions')),
+    /1 selected tool\(s\) are hidden; selections are kept\./)
   setMemberTool(host, 'platform_search', true)
   host.click('Refresh tools')
   await replyMemberTools(host, memberTools)
@@ -814,12 +829,12 @@ test('member permissions keep the last list and draft on refresh failure and ret
   assert.deepEqual(active(host.snapshot.value).memberPermissions.designer.slice().sort(), ['platform_search', 'web_search'])
 })
 
-test('member permissions recompute MCP trust from the draft and confirm partial grants before editing', async t => {
+test('member permissions recompute MCP trust from the draft and edit partial grants without confirmation', async t => {
   const confirmations = []
   const host = fixture(t, { schemes: [{ id: 'default', specialists: { explorer: { externalTools: ['books'] } } }] },
-    { window: { confirm(message) { confirmations.push(message); return confirmations.length > 1 } } })
+    { window: { confirm(message) { confirmations.push(message); return true } } })
   host.tab('memberPermissions')
-  await replyMemberTools(host, ['docs', 'books'].map(service => ({
+  await refreshMemberTools(host, ['docs', 'books'].map(service => ({
     id: `mcp__${service}__lookup`, kind: 'mcp', service, required: [], defaults: memberGroups, selectable: memberGroups,
   })))
   const partial = 'mcp__docs__lookup', common = 'mcp__books__lookup'
@@ -830,16 +845,131 @@ test('member permissions recompute MCP trust from the draft and confirm partial 
   assert.equal(host.requests.length, 1)
   assert.equal(host.find('input', partial)['aria-checked'], 'mixed')
   assert.ok(host.find('input', common).checked)
-  setMemberTool(host, common, false)
-  assert.match(confirmations[0], /mcp__docs__lookup/)
-  assert.equal(Object.hasOwn(host.scheme(), 'memberPermissions'), false)
-  assert.ok(host.find('input', common).checked)
-  setMemberTool(host, common, false)
-  assert.equal(confirmations.length, 2)
-  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { readOnly: [] })
   setMemberTool(host, partial, true)
+  assert.equal(confirmations.length, 0)
+  assert.ok(host.find('input', partial).checked)
+  assert.ok(host.find('input', common).checked)
+  assert.equal(host.find('input', partial)['aria-checked'], undefined)
+  assert.deepEqual(structuredClone(host.scheme().memberPermissions), { readOnly: [common, partial] })
+  setMemberTool(host, common, false)
   await host.click('Save changes')
   assert.deepEqual(active(host.snapshot.value).memberPermissions, { readOnly: [partial] })
+})
+
+test('member permissions render a compact four-column table grouped by source', async t => {
+  const tableTools = [
+    { id: 'zeta', kind: 'unverified', required: [], defaults: [], selectable: [] },
+    { id: 'mcp__b__tool', kind: 'mcp', service: 'b', required: [], defaults: [], selectable: [] },
+    { id: 'read', kind: 'builtin', required: memberGroups, defaults: memberGroups, selectable: memberGroups },
+    { id: 'mcp__a__x', kind: 'mcp', service: 'a', required: [], defaults: [], selectable: [] },
+    { id: 'web_search', kind: 'builtin', required: ['librarian'], defaults: researchGroups, selectable: researchGroups },
+    { id: 'alpha', kind: 'unverified', required: [], defaults: [], selectable: [] },
+    { id: 'mcp__a__y', kind: 'mcp', service: 'a', required: [], defaults: [], selectable: [] },
+    { id: 'platform_search', kind: 'builtin', required: [], defaults: researchGroups, selectable: researchGroups },
+    { id: 'extra1', kind: 'builtin', required: [], defaults: [], selectable: [] },
+    { id: 'extra2', kind: 'builtin', required: [], defaults: [], selectable: [] },
+  ]
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  await refreshMemberTools(host, tableTools)
+  const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  const table = findNode(panel, n => n.tag === 'table')
+  assert.ok(hasClass(table, 'member-tool-table'))
+  const groups = findAllNodes(table, n => n.tag === 'tbody')
+  assert.equal(groups.length, 4)
+  const expected = [
+    ['Built-in tools', ['read', 'web_search', 'platform_search', 'extra1', 'extra2']],
+    ['MCP service · a', ['mcp__a__x', 'mcp__a__y']],
+    ['MCP service · b', ['mcp__b__tool']],
+    ['Other tools', ['zeta', 'alpha']],
+  ]
+  assert.deepEqual(groups.map(group => textOf(findNode(group, n => n.tag === 'th'))), expected.map(([label]) => label))
+  for (const [index, [label, ids]] of expected.entries()) {
+    const rows = findAllNodes(groups[index], n => n.tag === 'tr')
+    assert.equal(rows.length, Math.ceil(ids.length / 3), label)
+    assert.ok(rows.length > 0 && rows.every(row => row.children.length <= 4), label)
+    assert.equal(rows[0].children[0].tag, 'th')
+    assert.equal(rows[0].children[0].scope, 'rowgroup')
+    assert.equal(rows[0].children[0].rowSpan, Math.ceil(ids.length / 3))
+    assert.equal(textOf(rows[0].children[0]), label)
+    for (const row of rows.slice(1)) assert.equal(findAllNodes(row, n => n.tag === 'th').length, 0)
+    const inputs = findAllNodes(groups[index], n => n.tag === 'input')
+    assert.deepEqual(inputs.map(input => input['aria-label']), ids)
+    for (const row of rows) {
+      const cells = row.children.filter(child => child.tag === 'td')
+      assert.ok(cells.length <= 3)
+      assert.ok(findAllNodes(row, n => n.tag === 'input').length <= 3)
+      for (const cell of cells) {
+        assert.equal(cell.children.length, 1)
+        const toolLabel = cell.children[0]
+        assert.equal(toolLabel.tag, 'label')
+        assert.deepEqual(toolLabel.children.map(child => child.tag), ['input', 'span'])
+        assert.equal(toolLabel.children[1].className, 'member-tool-id')
+        assert.equal(textOf(toolLabel.children[1]), toolLabel.children[0]['aria-label'])
+      }
+    }
+  }
+  const view = readingView(panel)
+  assert.doesNotMatch(view, /unverified|risk|required|role prohibited|third-party|only some roles/i)
+  assert.equal(findAllNodes(panel, n => hasClass(n, 'member-tag') || hasClass(n, 'member-tool-note')
+    || hasClass(n, 'member-tool-main') || hasClass(n, 'member-intro')).length, 0)
+  const zhPanel = findNode(host.render('zh'), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(zhPanel), /内置工具/)
+  assert.match(readingView(zhPanel), /MCP 服务 · a/)
+  assert.match(readingView(zhPanel), /其他工具/)
+  assert.doesNotMatch(readingView(zhPanel), /来源未验证|未知源/)
+})
+
+test('member tools refresh shows the no-session reason and keeps the previous list', async t => {
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  assert.equal(host.requests.length, 0)
+  host.click('Refresh tools')
+  host.requests[0].fail({ error: 'noSession' }, 409)
+  await setImmediate()
+  const emptyPanel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(emptyPanel), /No open session\. Open a session before refreshing the tool list\./)
+  assert.equal(findAllNodes(emptyPanel, n => n.tag === 'table').length, 0)
+  assert.equal(host.page().memberTools.status, 'noSession')
+  assert.equal(host.page().memberTools.tools, undefined)
+  host.click('Refresh tools')
+  await replyMemberTools(host, memberTools)
+  assert.equal(host.page().memberTools.status, 'ready')
+  assert.ok(host.find('input', 'platform_search'))
+  host.click('Refresh tools')
+  host.requests[2].fail({ error: 'noSession' }, 409)
+  await setImmediate()
+  const keptPanel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.match(readingView(keptPanel), /No open session\. Open a session before refreshing the tool list\./)
+  assert.equal(findAllNodes(keptPanel, n => n.tag === 'table').length, 1)
+  assert.ok(host.find('input', 'read').disabled)
+  assert.equal(host.page().memberTools.status, 'noSession')
+  assert.deepEqual([...host.page().memberTools.tools].map(tool => tool.id), memberTools.map(tool => tool.id))
+})
+
+test('member tools stay cached across tools/change and reconnects until the user refreshes', async t => {
+  const host = fixture(t)
+  host.tab('memberPermissions')
+  assert.equal(host.requests.length, 0)
+  await refreshMemberTools(host, memberTools)
+  assert.equal(host.requests.length, 1)
+  assert.equal(host.events.has('tools/change'), false, 'tools/change is not observed')
+  host.events.get('tools/change')?.()
+  host.render()
+  assert.equal(host.requests.length, 1)
+  assert.equal(findAllNodes(host.render(), n => n.tag === 'table' && hasClass(n, 'member-tool-table')).length, 1)
+  host.events.get('connection/reset')()
+  host.push({})
+  assert.equal(host.requests.length, 1, 'reconnect does not request tools again')
+  assert.equal(host.page().memberTools.status, 'ready')
+  host.tab('memberPermissions')
+  const panel = findNode(host.render(), n => n.id === 'das-panel-memberPermissions')
+  assert.equal(findAllNodes(panel, n => n.tag === 'table' && hasClass(n, 'member-tool-table')).length, 1)
+  assert.ok(host.find('input', 'web_search'))
+  host.tab('general')
+  host.tab('memberPermissions')
+  assert.equal(host.requests.length, 1)
+  assert.equal(findAllNodes(host.render(), n => n.tag === 'table' && hasClass(n, 'member-tool-table')).length, 1)
 })
 
 test('settings put core controls first and keep diagnostics, policies and role details one disclosure away', t => {
@@ -1273,7 +1403,13 @@ test('settings show one contextual hint on hover or keyboard focus and release E
   const root = render()
   const help = () => textOf(host.find('aside'))
   const idle = help()
-  assert.equal(host.find('aside').hidden, true, 'the idle hint does not reserve footer space')
+  const footer = findNode(root, node => node.tag === 'footer')
+  assert.equal(host.find('aside').hidden, undefined, 'the idle hint stays in the footer flow and reserves space')
+  assert.equal(host.find('aside')['data-active'], false)
+  assert.equal(host.find('aside')['aria-hidden'], true)
+  assert.equal(idle, 'Hover over an option or press Tab for help.')
+  assert.equal(footer.children.at(-1).tag, 'aside')
+  assert.ok(footer.children.slice(0, -1).some(child => hasClass(child, 'row')))
   assert.match(textOf(findNode(root, node => hasClass(node, 'settings-help-access'))), /Hover.*Tab/)
   assert.match(idle, /Hover.*Tab/)
   const control = host.find('button', 'Enable delegation')
@@ -1281,7 +1417,8 @@ test('settings show one contextual hint on hover or keyboard focus and release E
   root.onPointerOver({ target })
   render()
   assert.equal(help(), control['aria-description'])
-  assert.equal(host.find('aside').hidden, false)
+  assert.equal(host.find('aside').hidden, undefined)
+  assert.equal(host.find('aside')['data-active'], true)
   const escape = () => window.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' }))
   escape()
   const cleared = render()
@@ -1335,7 +1472,7 @@ test('settings explain main effort, judge scope and failure choices; session con
   host.menu('S')
   host.requests[0].reply({ enabled: true, mainEffort: 'dynamic' })
   await setImmediate()
-  const menu = host.menu('S', true)
+  const menu = host.effort('S')
   assert.equal(menu['aria-description'], undefined)
   assert.ok(menu.children.every(option => option.title === undefined))
 })
@@ -2472,14 +2609,18 @@ test('session presets use saved IDs, reflect renamed choices and restore the con
   await setImmediate()
   const control = host.menu('A')
   assert.equal(control.tag, 'select')
-  assert.equal(control['aria-label'] ?? textOf(host.find('label').children[0]), 'Auto Slim')
+  const schemeLabel = host.find('label', 'Auto Slim')
+  assert.equal(schemeLabel.className, 'scheme-control')
+  assert.equal(textOf(schemeLabel.children[0]), 'Auto Slim')
+  assert.equal(schemeLabel.children[1], control)
   assert.equal(findAllNodes(host.menuView, n => n.role === 'switch').length, 0)
   assert.equal(control.value, 's1')
   assert.deepEqual(control.children.map(o => o.value), ['', 's1', 's2'])
   assert.match(textOf(control.children[0]), /^(Off|Disabled)$/i)
   assert.deepEqual(control.children.slice(1).map(textOf), ['Coding', 'Review'])
   assert.ok(control.children.every(o => !o.disabled))
-  assert.ok(host.menu('A', false, true).disabled)
+  assert.ok(host.menu('A', true).disabled)
+  assert.ok(host.effort('A', true).disabled)
 
   const switching = control.onChange({ target: { value: 's2' } })
   assert.ok(host.menu('A').disabled)
@@ -2488,7 +2629,12 @@ test('session presets use saved IDs, reflect renamed choices and restore the con
   const renamed = host.menu('A')
   assert.equal(renamed.value, 's2')
   assert.equal(textOf(renamed.children[2]), 'Audit')
-  host.find('button', 'Thinking level · High  ›')
+  const thinking = host.find('label', 'Thinking level')
+  assert.equal(thinking.className, 'scheme-control')
+  assert.equal(textOf(thinking.children[0]), 'Thinking level')
+  assert.equal(thinking.children[1].tag, 'select')
+  assert.equal(thinking.children[1].value, 'high')
+  assert.equal(thinking.children[1].disabled, false)
 
   const failed = renamed.onChange({ target: { value: 's1' } })
   host.requests[2].fail({ error: 'write_failed' })
@@ -2504,7 +2650,8 @@ test('session presets use saved IDs, reflect renamed choices and restore the con
   const off = host.menu('A')
   assert.equal(off.value, '')
   assert.equal(findAllNodes(host.menuView, n => n.role === 'alert').length, 0)
-  assert.doesNotMatch(textOf(host.menuView), /Thinking level/)
+  assert.equal(host.effort('A').disabled, true)
+  assert.match(textOf(host.menuView), /Thinking level/)
   host.menu('B')
   await off.onChange({ target: { value: 's2' } })
   host.requests[4].reply(initial)
@@ -2531,14 +2678,16 @@ test('an invalid session preset stays off until a valid saved preset is selected
   const off = host.menu('A')
   assert.equal(off.value, '')
   assert.match(textOf(findNode(host.menuView, n => n.role === 'alert')), /choose|select/i)
-  assert.doesNotMatch(textOf(host.menuView), /Thinking level/)
+  assert.equal(host.effort('A').disabled, true)
   assert.equal(host.requests.length, 1)
   const enabling = off.onChange({ target: { value: 's1' } })
   assert.deepEqual(JSON.parse(host.requests[1].init.body), { schemeId: 's1' })
   host.requests[1].reply({ enabled: true, mainEffort: 'dynamic', schemes, schemeId: 's1' })
   await enabling
   assert.equal(host.menu('A').value, 's1')
-  host.find('button', 'Thinking level · Auto  ›')
+  const effort = host.effort('A')
+  assert.equal(effort.value, 'dynamic')
+  assert.equal(effort.disabled, false)
   assert.equal(findAllNodes(host.menuView, n => n.role === 'alert').length, 0)
   assert.equal(host.writes.length, 0)
 })
@@ -2555,10 +2704,11 @@ test('model menu only changes the addressed session, leaves defaults and unsaved
   assert.equal(host.requests[0].init.method, 'GET')
   host.requests[0].reply({ enabled: false, mainEffort: 'follow' })
   await setImmediate()
-  assert.ok(host.menu(id, false, true).disabled)
+  assert.ok(host.menu(id, true).disabled)
   const control = host.menu(id)
   assert.equal(control['aria-checked'], false)
   assert.match(JSON.stringify(control), /Auto Slim.*This session only/)
+  assert.doesNotMatch(textOf(host.menuView), /Thinking level/)
   const save = control.onClick()
   assert.ok(host.menu(id).disabled)
   await control.onClick()
@@ -2570,18 +2720,16 @@ test('model menu only changes the addressed session, leaves defaults and unsaved
   host.requests[1].reply({ enabled: true, mainEffort: 'dynamic' })
   await save
   assert.equal(host.menu(id)['aria-checked'], true)
-  host.click('Thinking level · Auto  ›')
-  assert.equal(host.opened.key, 'auto-slim-effort')
-  const pane = host.menu(id, true)
-  assert.equal(pane.value, 'dynamic')
-  assert.ok(pane.autoFocus)
-  assert.deepEqual(pane.children.map(o => o.value), ['dynamic', 'default', 'follow', 'high', 'auto'])
-  assert.equal(pane.children.find(o => o.value === 'auto').children[0], 'Model native · auto')
-  const manual = pane.onChange({ target: { value: 'high' } })
+  const effort = host.effort(id)
+  assert.equal(effort.value, 'dynamic')
+  assert.equal(effort.disabled, false)
+  assert.deepEqual(effort.children.map(o => o.value), ['dynamic', 'default', 'follow', 'high', 'auto'])
+  assert.equal(effort.children.find(o => o.value === 'auto').children[0], 'Model native · auto')
+  const manual = effort.onChange({ target: { value: 'high' } })
   assert.deepEqual(JSON.parse(host.requests[2].init.body), { mainEffort: 'high' })
   host.requests[2].reply({ enabled: true, mainEffort: 'high' })
   await manual
-  assert.equal(host.menu(id, true).value, 'high')
+  assert.equal(host.effort(id).value, 'high')
   assert.equal(host.page().dirty, true)
   assert.equal(host.scheme().specialistsFirst, false)
   assert.equal(host.snapshot.value.specialistsFirst, true)
@@ -2599,7 +2747,7 @@ test('menu isolates sessions, ignores stale callbacks and cancels responses afte
   await setImmediate()
   const stale = host.menu('B')
   assert.equal(stale['aria-checked'], true)
-  host.find('button', 'Thinking level · Follow manual selection  ›')
+  assert.equal(host.effort('B').value, 'follow')
   host.menu('C')
   await stale.onClick()
   assert.equal(host.requests.length, 3)
@@ -2628,14 +2776,14 @@ test('session menu offers exact route levels, retries failed reads and preserves
   await retry
   const state = host.directories.get('A').store.getSnapshot()
   state.current.model = 'b'
-  const pane = host.menu('A', true)
+  const pane = host.effort('A')
   assert.deepEqual(pane.children.map(o => o.value), ['dynamic', 'default', 'follow', 'low'])
   await pane.onChange({ target: { value: 'high' } })
   assert.equal(host.requests.length, 2)
   const pending = pane.onChange({ target: { value: 'low' } })
   host.requests[2].fail()
   await pending
-  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.equal(host.effort('A').value, 'dynamic')
   assert.match(host.failures.at(-1), /Could not confirm/)
   assert.equal(host.writes.length, 0)
 })
@@ -2669,22 +2817,22 @@ test('menu distinguishes an unavailable catalog from a model that does not suppo
   const state = host.directories.get('A').store.getSnapshot()
   Object.assign(state, { routable: null, status: 'error', error: 'private' })
   host.menu('A')
-  host.find('button', 'Thinking level · Model native · auto  ›')
+  assert.equal(host.effort('A').value, 'auto')
   assert.match(JSON.stringify(host.menuView), /Could not load models/)
-  const pane = host.menu('A', true)
+  const pane = host.effort('A')
   const saved = pane.children.find(o => o.value === 'auto')
   assert.ok(saved.disabled)
   assert.equal(saved.children[0], 'Model native · auto')
   assert.match(JSON.stringify(host.menuView), /Could not load models/)
   assert.doesNotMatch(JSON.stringify(host.menuView), /private|Loading models|Unsupported effort/)
   Object.assign(state, { routable: true, status: 'ready', current: { provider: 'p', model: 'b' } })
-  assert.equal(host.menu('A', true).value, 'auto')
+  assert.equal(host.effort('A').value, 'auto')
   assert.match(JSON.stringify(host.menuView), /Unsupported effort/)
-  const save = host.menu('A', true).onChange({ target: { value: 'dynamic' } })
+  const save = host.effort('A').onChange({ target: { value: 'dynamic' } })
   assert.deepEqual(JSON.parse(host.requests[1].init.body), { mainEffort: 'dynamic' })
   host.requests[1].reply({ enabled: true, mainEffort: 'dynamic' })
   await save
-  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.equal(host.effort('A').value, 'dynamic')
   assert.doesNotMatch(JSON.stringify(host.menuView), /Unsupported effort/)
 })
 
@@ -2693,21 +2841,20 @@ test('reopening the menu waits for the host takeover before offering Auto again'
   host.menu('A')
   host.requests[0].reply({ enabled: true, mainEffort: 'dynamic' })
   await setImmediate()
-  host.menu('A', true)
-  host.menu('A')
-  host.menu('A')
-  assert.ok(host.find('button', 'Thinking level · Auto  ›').disabled)
+  host.reopenMenu('A')
+  assert.equal(host.requests.length, 2)
+  assert.equal(host.requests[1].init.method, 'GET')
+  assert.equal(host.effort('A').disabled, true)
   host.requests[1].reply({ enabled: true, mainEffort: 'follow' })
   await setImmediate()
-  host.menu('A')
-  host.click('Thinking level · Follow manual selection  ›')
-  const pane = host.menu('A', true)
+  const pane = host.effort('A')
   assert.equal(pane.value, 'follow')
+  assert.equal(pane.disabled, false)
   const save = pane.onChange({ target: { value: 'dynamic' } })
   assert.deepEqual(JSON.parse(host.requests[2].init.body), { mainEffort: 'dynamic' })
   host.requests[2].reply({ enabled: true, mainEffort: 'dynamic' })
   await save
-  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.equal(host.effort('A').value, 'dynamic')
 })
 
 test('session effort rejections explain the cause and retain the last confirmed level', async t => {
@@ -2720,11 +2867,11 @@ test('session effort rejections explain the cause and retain the last confirmed 
     ['effort_unavailable', 'zh', /暂时无法验证此强度/],
     ['private', 'en', /Could not confirm/],
   ]) {
-    const save = host.menu('A', true, false, language).onChange({ target: { value: 'high' } })
+    const save = host.effort('A', false, language).onChange({ target: { value: 'high' } })
     host.requests.at(-1).fail({ error, message: 'private' })
     await save
     assert.match(host.failures.at(-1), text)
-    assert.equal(host.menu('A', true, false, language).value, 'auto')
+    assert.equal(host.effort('A', false, language).value, 'auto')
     assert.match(JSON.stringify(host.menuView), text)
     assert.doesNotMatch(JSON.stringify([host.menuView, host.failures]), /private/)
   }
@@ -2737,23 +2884,23 @@ test('menu shows application failures and pending verification until a new level
   host.requests[0].reply({ enabled: true, mainEffort: 'high', effortStatus: 'failed' })
   await setImmediate()
   host.menu('A')
-  host.find('button', 'Thinking level · High  ›')
+  assert.equal(host.effort('A').value, 'high')
   assert.match(JSON.stringify(host.menuView), /Could not apply/)
-  let pane = host.menu('A', true, false, 'zh')
+  let pane = host.effort('A', false, 'zh')
   assert.equal(pane.value, 'high')
   assert.match(JSON.stringify(host.menuView), /未能应用/)
   const save = pane.onChange({ target: { value: 'auto' } })
   assert.deepEqual(JSON.parse(host.requests.at(-1).init.body), { mainEffort: 'auto' })
   host.requests.at(-1).reply({ enabled: true, mainEffort: 'auto', effortStatus: 'pending' })
   await save
-  pane = host.menu('A', true)
+  pane = host.effort('A')
   assert.equal(pane.value, 'auto')
   assert.match(JSON.stringify(host.menuView), /Pending verification/)
   assert.doesNotMatch(JSON.stringify(host.menuView), /Could not apply/)
   const retry = pane.onChange({ target: { value: 'dynamic' } })
   host.requests.at(-1).reply({ enabled: true, mainEffort: 'dynamic' })
   await retry
-  assert.equal(host.menu('A', true).value, 'dynamic')
+  assert.equal(host.effort('A').value, 'dynamic')
   assert.doesNotMatch(JSON.stringify(host.menuView), /Pending verification|Could not apply/)
 })
 
@@ -2764,7 +2911,6 @@ test('Auto Slim registers its client slots including the composer reminder dock'
   const expected = [
     ['settings.section', 'auto-slim'],
     ['conversation.input.model.options', 'auto-slim'],
-    ['conversation.input.model.pane', 'auto-slim-effort'],
     ['conversation.view', 'auto-slim-usage'],
     ['conversation.composer.dock', 'auto-slim'],
   ]
@@ -4947,7 +5093,7 @@ test('settings CSS matches host card material and stacks fields inside the real 
     },
     head: { appendChild() {} },
   }
-  fixture(t, defaultConfig(), { document })
+  const host = fixture(t, defaultConfig(), { document })
   assert.equal(styles.length, 1)
   const rules = parseCssRules(styles[0])
   const panel = cssRule(rules, '.das.settings .panel')
@@ -4980,11 +5126,72 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(rules.some(rule => rule.selector === '.das.settings footer' && cssDeclarations(rule.body).position), false,
     'settings footer styling leaves the sticky position intact')
   const footerHelp = cssRule(rules, '.das.settings footer>.help')
-  assert.equal(footerHelp.position, 'absolute', 'hover help leaves the footer flow and cannot change its height (inferred cause of the model-test hover flicker)')
-  assert.equal(footerHelp['pointer-events'], 'none', 'the floating help never intercepts pointer events')
-  assert.equal(footerHelp['inset-inline'], '0')
-  assert.equal(footerHelp.bottom, 'calc(100% + 6px)')
-  assert.equal(cssRule(rules, '.das.settings .help[hidden]').display, 'none', 'hidden help still toggles out of view')
+  assert.equal(footerHelp.position, undefined, 'footer help stays in flow instead of floating above the footer')
+  assert.equal(footerHelp.bottom, undefined)
+  assert.equal(footerHelp['inset-inline'], undefined)
+  assert.equal(footerHelp['z-index'], undefined)
+  assert.equal(footerHelp['box-shadow'], undefined)
+  assert.equal(footerHelp['pointer-events'], undefined)
+  assert.equal(footerHelp.border, '.5px solid var(--line)')
+  assert.equal(footerHelp['border-radius'], '8px')
+  assert.equal(footerHelp.background, 'var(--soft)')
+  const settingsHelp = cssRule(rules, '.das.settings .help')
+  assert.equal(settingsHelp['min-height'], 'calc(3em + 10px)')
+  assert.equal(settingsHelp.padding, '5px 10px')
+  assert.equal(rules.some(rule => rule.selector === '.das.settings .help[hidden]'), false)
+  const tree = host.render()
+  const footer = findNode(tree, n => n.tag === 'footer')
+  const rowNode = footer.children.find(child => hasClass(child, 'row'))
+  const aside = findNode(footer, n => n.tag === 'aside' && hasClass(n, 'help'))
+  assert.ok(rowNode)
+  assert.ok(footer.children.indexOf(aside) > footer.children.indexOf(rowNode), 'help renders after the footer controls row')
+  assert.equal(aside.hidden, undefined)
+  assert.equal(aside['data-active'], false)
+  const schemeControl = cssRule(rules, '.das.menu .scheme-control')
+  assert.equal(schemeControl.display, 'flex')
+  assert.equal(schemeControl['align-items'], 'center')
+  assert.equal(schemeControl.gap, '8px')
+  assert.equal(schemeControl.padding, '6px 8px')
+  const schemeSelect = cssRule(rules, '.das.menu .scheme-control select')
+  assert.equal(schemeSelect.flex, '0 1 auto')
+  assert.equal(schemeSelect.width, 'auto')
+  assert.equal(schemeSelect['min-width'], '0')
+  assert.equal(schemeSelect['max-width'], '10rem')
+  assert.equal(schemeSelect['margin-top'], '0')
+  assert.equal(schemeSelect['font-size'], '13px')
+  assert.equal(schemeSelect['font-weight'], '400')
+  assert.equal(schemeSelect['min-height'], '32px')
+  assert.equal(schemeSelect.padding, '5px 8px')
+  assert.equal(schemeSelect['text-overflow'], 'ellipsis')
+  const memberTable = cssRule(rules, '.das.settings .member-tool-table')
+  assert.equal(memberTable.width, '100%')
+  assert.equal(memberTable['table-layout'], 'fixed')
+  assert.equal(memberTable['border-collapse'], 'collapse')
+  assert.equal(memberTable['font-size'], '12.5px')
+  const memberTh = cssRule(rules, '.das.settings .member-tool-table th')
+  assert.equal(memberTh.width, '8.5rem')
+  assert.equal(memberTh['text-align'], 'start')
+  assert.equal(memberTh['vertical-align'], 'top')
+  assert.equal(memberTh.color, 'var(--muted)')
+  assert.equal(memberTh['white-space'], 'nowrap')
+  assert.match(memberTh['border-right'], /solid/)
+  assert.match(memberTh['border-bottom'], /solid/)
+  const memberTd = cssRule(rules, '.das.settings .member-tool-table td')
+  assert.equal(memberTd.padding, '4px 8px')
+  assert.equal(memberTd['vertical-align'], 'top')
+  assert.match(memberTd['border-bottom'], /solid/)
+  assert.equal(cssRule(rules, '.das.settings .member-tool').display, 'flex')
+  assert.equal(cssRule(rules, '.das.settings .member-tool input[type=checkbox]').width, '15px')
+  assert.equal(cssRule(rules, '.das.settings .member-tool input[type=checkbox]').height, '15px')
+  const memberId = cssRule(rules, '.das.settings .member-tool-id')
+  assert.match(memberId['font-family'], /monospace/)
+  assert.equal(memberId['font-size'], '12px')
+  assert.equal(memberId['overflow-wrap'], 'anywhere')
+  for (const removed of ['.das.settings .member-intro', '.das.settings .member-tools', '.das.settings .member-tool-main',
+    '.das.settings .member-tool-line', '.das.settings .member-tool .member-tag', '.das.settings .member-tool-note',
+    '.das.settings .member-tool-sources', '.das.settings .member-tool-group', '.das.settings .member-tool-source']) {
+    assert.equal(rules.some(rule => rule.selector === removed), false, removed + ' is removed')
+  }
   assert.equal(rules.some(rule => rule.selector === '.das .judge-fields'
     && rule.context.some(context => context.includes('min-width:600px'))), false,
   'the unreachable four-column judge breakpoint stays removed')
