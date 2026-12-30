@@ -757,6 +757,9 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.equal(definition.parameters.pipeline.type, 'array')
   assert.equal(definition.parameters.pipeline.items.properties.role.required, true)
   assert.equal(definition.parameters.pipeline.items.properties.prompt.required, true)
+  assert.match(definition.parameters.pipeline.description, /automatically prepended/)
+  assert.match(definition.parameters.pipeline.description, /bounded to 65536 characters/)
+  assert.match(definition.parameters.pipeline.description, /excess is truncated with a truncation marker/)
   assert.deepEqual(definition.output.schema, { type: 'json' })
   assert.equal(typeof definition.output.render, 'function')
 
@@ -7905,6 +7908,8 @@ test('native guidance verifies slim_auto_delegate and slim_auto_orchestrator ind
   assert.match(text, /## Delegating work to specialists/)
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
   assert.match(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
+  assert.match(text, /start each independent new delegation through the verified `slim_auto_orchestrator` with `waitMode: "background"`/)
+  assert.match(text, /`slim_auto_delegate` accepts no `waitMode`/)
   assert.match(text, /`explorer`/)
   assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
 
@@ -7916,6 +7921,8 @@ test('native guidance verifies slim_auto_delegate and slim_auto_orchestrator ind
   tools.get = useForeign({ [ORCHESTRATOR_TOOL_NAME]: foreignOrchestrator }, originalGet)
   text = section.text()
   assert.match(text, /Minimal new ordinary delegation: call .slim_auto_delegate./)
+  assert.match(text, /issue the separate `slim_auto_delegate` calls together/)
+  assert.match(text, /default 10-second post-start window/)
   assert.doesNotMatch(text, /Use .slim_auto_orchestrator. for append\/continue and pipelines/)
   assert.doesNotMatch(text, /tools\.slim_auto_orchestrator/)
   assert.equal(h.activeTools(root).length, 5, 'classification never unregisters our own definitions')

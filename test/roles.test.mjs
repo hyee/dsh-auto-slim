@@ -80,6 +80,7 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.match(prompt, /Do not delegate further or call `slim_auto_orchestrator`/i)
     assert.match(prompt, /delegated children cannot spawn subagents/i)
     assert.match(prompt, /Do not repeat the task text/i)
+    assert.match(prompt, /Conclusion; Evidence \(paths and line numbers\); Files changed \(or none\); Commands run \(exact commands, exit codes, and outcomes, or explicitly not run\); Unresolved or not verified; Risks\./)
     assert.equal(/inheritContext|\bfork\b|subagent_fork/i.test(prompt), false)
     assert.match(prompt, /When available, use `read_image`, `read_audio`, or `read_video` for supported media; for Office documents or PDFs, load `skill\(\{name:'office'\}\)` first\./)
     if (READ_ONLY_ROLES.has(role)) {
@@ -329,6 +330,7 @@ test('routingPrompt lists only enabled roles and states the slim_auto_orchestrat
   assert.equal(readOnlyPrompt.includes('`designer`'), false)
   assert.equal(readOnlyPrompt.includes('`observer`'), false)
   assert.match(readOnlyPrompt, /removing that runtime block never authorizes edits or commands outside the declared scope/i)
+  assert.match(readOnlyPrompt, /all enabled roles are read-only, so report the blockage instead of asking read-only roles to do it/i)
 
   const defaults = routingPrompt(defaultConfig())
   for (const role of ['explorer', 'oracle', 'designer', 'fixer', 'observer']) {
@@ -478,24 +480,39 @@ test('routingPrompt follows conservative, balanced, and aggressive strategies', 
   assert.match(aggressive, /Delegate first/i)
   assert.match(aggressive, /reserve the main model strictly for important, higher-reasoning work/i)
   assert.match(aggressive, /routine edits, writing tests, running validation checks\/tests, UI polish, and reading long logs/i)
-  assert.match(aggressive, /preferring lower-cost configured roles/i)
   assert.match(aggressive, /dispatch independent tasks in parallel/i)
   assert.equal(routingPrompt(make('unknown')), balanced)
 })
 
-test('routingPrompt states model capability and cost priorities and Fixer test ownership', () => {
+test('routingPrompt states read-only boundaries, role-selection guidance, and Fixer test ownership', () => {
   const prompt = routingPrompt(defaultConfig())
-  for (const pattern of [
-    /Orchestrator \(main session\): comprehensive reasoning, task planning, instruction following — capability first/i,
-    /Oracle: deep reasoning, architecture analysis, complex code understanding — capability first/i,
-    /Explorer: fast reading, code search, long context — speed and cost first/i,
-    /Librarian: tool use, web research, source synthesis — cost-performance first/i,
-    /Designer: frontend development, visual taste, interaction design — capability first/i,
-    /Fixer: code generation, accurate execution, tool use — cost-performance first, escalate after failure; Fixer also owns test writing and execution/i,
-    /Observer: multimodal visual understanding and OCR — visual capability first/i,
-    /Councillor seats: independent analysis and different-model perspectives — model diversity first/i,
-    /Council synthesis: long-context understanding, logical synthesis, disagreement analysis — balance overall capability and cost/i,
-  ]) assert.match(prompt, pattern)
+  assert.equal(/Model priorities:/.test(prompt), false)
+  assert.equal(/Orchestrator \(main session\):/.test(prompt), false)
+  assert.equal(/Councillor seats:/.test(prompt), false)
+  assert.equal(/Council synthesis:/.test(prompt), false)
+  for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
+    const line = prompt.split('\n').find(item => item.startsWith(`- \`${role}\` (`))
+    assert.match(line, /Read-only: use the tools currently provided for read-only operations; running tests and modifying workspace files are not allowed\./, role)
+  }
+  for (const role of ['designer', 'fixer']) {
+    const line = prompt.split('\n').find(item => item.startsWith(`- \`${role}\` (`))
+    assert.equal(/Read-only: use the tools currently provided/.test(line), false, role)
+  }
+
+  assert.match(prompt, /Role selection: .*explorer locates code and evidence/i)
+  assert.match(prompt, /oracle analyzes evidence supplied to it and trade-offs rather than running commands or tests/i)
+  assert.match(prompt, /fixer reproduces failures, edits, writes or extends tests, and runs assigned checks/i)
+  assert.match(prompt, /designer owns visual, interaction, and layout work/i)
+  assert.match(prompt, /observer covers multi-file or detailed visual and OCR analysis \(use a direct image-read tool for one quick image when available\)/i)
+  assert.match(prompt, /librarian covers online external documentation research/i)
+  assert.match(prompt, /Designer vs fixer: visual, interaction, or layout work goes to designer; logic, tests, or mechanical edits go to fixer; split mixed work into non-overlapping deliverables/i)
+  assert.match(prompt, /Bug diagnosis: fixer reproduces the failure and captures exact commands and results first, then oracle analyzes that evidence/i)
+  assert.match(prompt, /Tricky-bug evidence flow: explorer locates evidence first, then oracle diagnoses/i)
+  assert.match(prompt, /Reproduction, edits, and test execution must go to an enabled write-capable role/i)
+  assert.match(prompt, /For several independent new delegations, pass `waitMode: "background"` on each direct ordinary spawn so dispatch returns as soon as the child is confirmed running instead of waiting through the default 10-second window, and do not wait for one child to finish before starting the next/i)
+  assert.match(prompt, /The final text of each completed stage is automatically prepended to the next stage's prompt, bounded to 65536 characters with a truncation marker/i)
+  assert.match(prompt, /for large handoffs write results to files and pass paths, and use separate parallel delegations instead of a pipeline when stages do not depend on each other/i)
+  assert.match(prompt, /Require every child's final return in these labeled parts: Conclusion; Evidence \(paths and line numbers\); Files changed \(or none\); Commands run \(exact commands, exit codes, and outcomes, or explicitly not run\); Unresolved or not verified; Risks/i)
 
   assert.match(prompt, /`explorer` \(read-only\): .*Model focus: fast reading, code search, long-context handling; priority: speed and cost first/i)
   assert.match(prompt, /`oracle` \(read-only\): .*Model focus: deep reasoning, architecture analysis, complex code understanding; priority: capability first/i)
