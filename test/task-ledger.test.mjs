@@ -1301,6 +1301,28 @@ test('retry is authorized only for same-process failed attempts and never after 
   await reopened.close()
 })
 
+test('a second ledger can inspect a live attempt without claiming it or writing back', async t => {
+  const storage = createStorage()
+  const owner = createTaskLedger(ctxFor(storage))
+  t.after(() => owner.close())
+  const taskId = 'task-live'
+  const { attemptId } = await owner.beginAttempt({ taskId })
+  for (const state of ['admitted', 'dispatched', 'running', 'succeeded']) {
+    const attempt = { attemptId, state, childId: 'child-1' }
+    assert.equal(await owner.observe({ taskId, ...attempt }), true)
+    assert.deepEqual((await owner.inspectTask(taskId)).task.attempts, [attempt])
+
+    const other = createStorage(storage.medium)
+    other.control.beforePut = t.mock.fn()
+    const reader = createTaskLedger(ctxFor(other))
+    t.after(() => reader.close())
+    const expected = state === 'succeeded' ? attempt : { ...attempt, localOwnershipUnverified: true }
+    assert.deepEqual((await reader.inspectTask(taskId)).task.attempts, [expected])
+    assert.equal(other.control.beforePut.mock.callCount(), 0)
+    assert.deepEqual(other.control.deleteCalls, [])
+  }
+})
+
 test('a non-terminal attempt from a previous process is reported as unreconciled and only reconciles with a real startup record', async () => {
   const medium = createMedium()
   const storage = createStorage(medium)
@@ -1315,6 +1337,14 @@ test('a non-terminal attempt from a previous process is reported as unreconciled
 
   const next = createStorage(medium)
   const reopened = createTaskLedger(ctxFor(next), { recordEvent: event => events.push(event) })
+  const snapshot = clone(medium)
+  assert.deepEqual((await reopened.inspectTask('task-open')).task.attempts, [
+    { attemptId: 'a1', state: 'dispatched', childId: 'child-1', localOwnershipUnverified: true },
+  ])
+  assert.deepEqual((await reopened.inspectTask('task-planned')).task.attempts, [
+    { attemptId: 'a1', state: 'planned', localOwnershipUnverified: true },
+  ])
+  assert.deepEqual(medium, snapshot)
   assert.deepEqual(await reopened.beginAttempt({ taskId: 'task-open', requestId: 'req-2', continuation: true }), {
     ok: false,
     reason: 'unreconciled',

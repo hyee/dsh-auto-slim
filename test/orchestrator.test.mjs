@@ -210,6 +210,7 @@ function createHarness(options = {}) {
   })
 
   const dispatcher = {
+    verifyResumeIdentity: async () => ({ ok: true }),
     runningTaskReview: options.runningTaskReview,
     readBackgroundResult: options.readBackgroundResult,
     acknowledgeSteer: options.acknowledgeSteer,
@@ -569,6 +570,7 @@ function createHarness(options = {}) {
     warnings,
     defineToolCalls,
     conflictCalls,
+    dispatcher,
     dispatcherCalls,
     occupancyCalls,
     lookupCalls,
@@ -8569,6 +8571,7 @@ test('Native and PTC: exact task status separates historical attempts, current p
       const exec = { agent, name: tool.name, definition: tool, toolStep, ...(ptc ? { parent: { name: 'run_code' } } : {}) }
       const read = (id, attemptId, call = exec) => tool.execute(attemptId === undefined ? { id } : { id, attemptId }, call)
       const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId })
+      const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
       assert.equal((await read(taskId, attemptId)).status, 'unknown', 'a memory-only attempt is not persisted evidence')
       Object.defineProperty(ledger, 'mode', { value: 'persistent' })
       const begun = await ledger.beginAttempt({ taskId, requestId: 'next-attempt', parentId: agent.id, role: 'fixer', scopeKeys: [], continuation: true })
@@ -8602,6 +8605,7 @@ test('Native and PTC: exact task status separates historical attempts, current p
         const { attemptId: _selected, ...idOnly } = current
         assert.deepEqual(await read(id), idOnly)
       }
+      assert.equal(verify.mock.callCount(), 0, 'no proof for historical, held or denied attempts')
       failureClass = 'private-unsanitized-class'
       assert.equal(Object.hasOwn(await read(taskId, begun.attemptId), 'failureClass'), false)
       assert.deepEqual(await read(taskId, attemptId, { ...exec, definition: { name: tool.name } }), unknown)
@@ -8885,7 +8889,8 @@ test('slim_auto_resume preflights exact ledger settlement and blocks unfinished 
 test('narrow resume takes the exact verified failure anchor without replaying the task', async t => {
   const childId = 'failed-child'
   const taskId = 'failed-task'
-  const h = createHarness({ lookup: id => id === childId ? narrowClaim(childId, 'fixer', 'old-lock') : undefined,
+  const claim = narrowClaim(childId, 'fixer', 'old-lock')
+  const h = createHarness({ lookup: id => id === childId ? claim : undefined,
     dispatcherResult: { status: 'accepted', role: 'fixer', childId, taskId } })
   h.registry.identityOf = () => ({ taskId })
   h.registry.activeTaskIdOf = () => undefined
@@ -9099,12 +9104,154 @@ test('a verified continuation failure is settled but is not eligible for slim_au
   h.dispose()
 })
 
+test('task status requires host proof for both ids without exposing storage or sending work', async t => {
+  const childId = 'cold-child'
+  const taskId = 'cold-task'
+  const claim = narrowClaim(childId, 'fixer', 'prior-lock')
+  const h = createHarness({ lookup: id => id === childId ? claim : undefined, identityOf: () => ({ taskId }), activeTaskIdOf: () => undefined })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const tool = taskStatusTool(h, root)
+  const { ledger } = await seedTaskThrough(t, h, { taskId, childId })
+  const before = await ledger.inspectTask(taskId)
+  const calls = []
+  const verified = () => ({ ok: true })
+  for (const verify of [
+    () => ({ error: { message: 'private-host-error', header: 'private-header' } }),
+    () => { throw new Error('private-host-error') },
+    () => ({ ok: 'true' }),
+    undefined,
+    verified,
+  ]) {
+    const beforeCalls = calls.length
+    h.dispatcher.verifyResumeIdentity = verify && (async (...args) => {
+      calls.push(args)
+      return verify()
+    })
+    for (const id of [taskId, childId]) {
+      const view = await tool.execute({ id }, exec)
+      assert.deepEqual([view.status, view.verified, view.lock, view.ledger], ['settled', true, 'free', 'succeeded'])
+      const available = verify === verified
+      assert.equal(view.availability, available ? 'available' : 'blocked')
+      assert.equal(view.nextAction.includes('Call slim_auto_resume'), available)
+      if (!available) {
+        assert.match(view.nextAction, /host.*identity.*idle/i)
+        assert.match(view.nextAction, /do not resend/i)
+      }
+      assert.doesNotMatch(JSON.stringify(view), /private-|prior-lock|provider-a|model-a/)
+    }
+    assert.equal(calls.length - beforeCalls, verify ? 2 : 0)
+  }
+  for (const args of calls) {
+    assert.deepEqual(args, [root.agent.id, childId, claim, exec.signal])
+    assert.equal(args[2], claim)
+  }
+  const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
+  for (const id of [taskId, childId]) {
+    assert.equal((await tool.execute({ id }, { ...exec, host: 'remote' })).status, 'unknown')
+  }
+  claim.parentId = 'foreign-root'
+  for (const id of [taskId, childId]) assert.equal((await tool.execute({ id }, exec)).status, 'unknown')
+  assert.equal(verify.mock.callCount(), 0)
+  assert.deepEqual(await ledger.inspectTask(taskId), before)
+  assert.equal(h.dispatcherCalls.length, 0)
+})
+
+test('task status rechecks the root, claim, attempt, lock and route after host verification', async t => {
+  const taskId = 'race-task'
+  const childId = 'race-child'
+  for (const change of ['lock', 'route', 'attempt', 'claim', 'parent', 'identity', 'root']) {
+    for (const id of [taskId, childId]) {
+      let claim = narrowClaim(childId, 'fixer', 'old-lock')
+      let activeLock
+      let identity = { taskId }
+      const h = createHarness({
+        lookup: key => key === childId ? claim : undefined,
+        identityOf: () => identity,
+        activeTaskIdOf: () => activeLock,
+      })
+      t.after(h.dispose)
+      const root = createRoot(h)
+      const exec = { agent: root.agent }
+      const tool = taskStatusTool(h, root)
+      await seedTaskThrough(t, h, { taskId, childId })
+      h.dispatcher.verifyResumeIdentity = t.mock.fn(async () => {
+        if (change === 'lock') activeLock = 'new-lock'
+        if (change === 'route') h.setConfig(makeConfig({ disabled: ['fixer'] }))
+        if (change === 'claim') claim = { ...claim }
+        if (change === 'parent') claim.parentId = 'other-root'
+        if (change === 'identity') identity = { taskId: 'other-task' }
+        if (change === 'root') exec.agent = createRoot(h, 'other-root').agent
+        if (change === 'attempt') await seedTaskThrough(t, h, { taskId, childId, continuation: true, requestId: 'new' })
+        return { ok: true }
+      })
+      const view = await tool.execute({ id }, exec)
+      assert.equal(h.dispatcher.verifyResumeIdentity.mock.callCount(), 1, change)
+      assert.doesNotMatch(JSON.stringify(view), /Call slim_auto_resume|other-root|other-task|old-lock|new-lock/)
+      assert.equal(h.dispatcherCalls.length, 0)
+      if (change === 'lock') {
+        assert.deepEqual([view.status, view.lock, view.availability], ['pending', 'held', 'blocked'])
+      } else if (change === 'route' || change === 'attempt') {
+        assert.deepEqual([view.status, view.availability], ['settled', 'blocked'], change)
+      } else {
+        assert.equal(view.status, 'unknown', change)
+        assert.doesNotMatch(JSON.stringify(view), /race-task|race-child|fixer|succeeded/)
+      }
+    }
+  }
+})
+
+test('task status and resume distinguish a reopened pending attempt from a local one without a lock', async t => {
+  const childId = 'pending-child'
+  const taskId = 'pending-task'
+  const claim = narrowClaim(childId, 'fixer', taskId)
+  const h = createHarness({ lookup: id => id === childId ? claim : undefined, activeTaskIdOf: () => undefined })
+  t.after(h.dispose)
+  const records = new Map()
+  records.put = (key, value) => records.set(key, structuredClone(value))
+  h.ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+  const root = createRoot(h)
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  const status = taskStatusTool(h, root)
+  const resume = slimResumeTool(h, root)
+  h.dispatcher.verifyResumeIdentity = t.mock.fn()
+  const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId, through: 'pending' })
+  const before = structuredClone(records)
+  records.put = t.mock.fn(records.put)
+  for (const restarted of [false, true]) {
+    if (restarted) {
+      await ledger.close()
+      const reopened = createTaskLedger(h.ctx)
+      t.after(() => reopened.close())
+    }
+    for (const id of [taskId, childId]) {
+      for (const args of [{ id }, { id, attemptId }]) {
+        const view = await status.execute(args, exec)
+        assert.deepEqual([view.status, view.verified, view.ledger, view.lock, view.availability],
+          [restarted ? 'unreconciled' : 'pending', false, 'pending', 'free', 'blocked'])
+        assert.doesNotMatch(JSON.stringify(view), /localOwnershipUnverified|Call slim_auto_resume/)
+        if (restarted) assert.match(view.nextAction, /do not retry, resume, or duplicate/i)
+      }
+    }
+    const denied = await resume.execute({ childId, prompt: 'do not start' }, exec)
+    assert.equal(denied.code, restarted ? 'TASK_UNRECONCILED' : 'TASK_IN_PROGRESS')
+    if (restarted) assert.match(denied.nextAction, /do not retry, resume, or duplicate/i)
+  }
+  assert.equal(h.dispatcher.verifyResumeIdentity.mock.callCount(), 0)
+  assert.equal(h.dispatcherCalls.length, 0)
+  assert.equal(records.put.mock.callCount(), 0)
+  assert.deepEqual(structuredClone(records), before)
+})
+
 test('task status requires a live role route and a verified resume entry for both ids', async t => {
   const childId = 'route-child'
   const taskId = 'route-task'
   for (const ptc of [false, true]) {
-    const h = createHarness({ sessionApi: true, lookup: id => id === childId ? narrowClaim(childId, 'fixer', 'lock') : undefined })
+    const claim = narrowClaim(childId, 'fixer', 'lock')
+    const h = createHarness({ sessionApi: true, lookup: id => id === childId ? claim : undefined })
     t.after(h.dispose)
+    const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
     h.registry.identityOf = () => ({ taskId })
     h.registry.activeTaskIdOf = () => undefined
     const root = createRoot(h, 'root-1', { ptc })
@@ -9114,12 +9261,14 @@ test('task status requires a live role route and a verified resume entry for bot
     const exec = { agent, toolStep, name: tool.name, definition: tool }
     await seedTaskThrough(t, h, { taskId, childId })
     const check = async availability => {
+      const before = verify.mock.callCount()
       for (const id of [childId, taskId]) {
         const view = await tool.execute({ id }, exec)
         assert.deepEqual([view.status, view.verified, view.availability], ['settled', true, availability], id)
         assert.equal(view.nextAction.includes('Call slim_auto_resume'), availability === 'available')
         assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a/)
       }
+      assert.equal(verify.mock.callCount() - before, availability === 'available' ? 2 : 0)
     }
     await check('available')
     const pending = tool.execute({ id: childId }, exec)
@@ -9183,8 +9332,8 @@ test('slim_auto_task_status reports settled, pending and unreconciled same-paren
   const settled = await tool.execute({ id: 'status-child-succeeded' }, exec)
   assert.equal(
     h.lookupCalls.filter(id => id === 'status-child-succeeded').length - childLookupsBefore,
-    2,
-    'one exact child lookup plus one post-await ownership re-verification',
+    6,
+    'bounded claim checks around the ledger, host proof and final ledger refresh',
   )
   assert.equal(settled.status, 'settled')
   assert.equal(settled.verified, true)
@@ -9490,7 +9639,7 @@ test('slim_auto_task_status matches the exact id only, with no prefix or trimmin
   assert.equal(h.dispatcherCalls.length, 0)
 })
 
-test('slim_auto_task_status gives a registered child precedence and stops before a second identity lookup', async (t) => {
+test('slim_auto_task_status gives a registered child precedence and refreshes only its logical task', async (t) => {
   const sharedId = 'shared-registered-child-and-task-id'
   const childTaskId = 'owned-task-for-shared-child'
   const otherChildId = 'other-owner-child-for-shared-task'
@@ -9526,8 +9675,8 @@ test('slim_auto_task_status gives a registered child precedence and stops before
   assert.equal(byChild.childId, sharedId)
   assert.equal(byChild.ledger, 'succeeded')
   assert.equal(byChild.role, 'fixer')
-  assert.equal(h.lookupCalls.filter(id => id === sharedId).length - sharedLookupsBefore, 2)
-  assert.deepEqual(inspected, [childTaskId])
+  assert.equal(h.lookupCalls.filter(id => id === sharedId).length - sharedLookupsBefore, 6)
+  assert.deepEqual(inspected, [childTaskId, childTaskId])
 
   inspected.length = 0
   const foreignLookupsBefore = h.lookupCalls.filter(id => id === foreignClaimId).length
@@ -9625,6 +9774,7 @@ test('slim_auto_task_status does not borrow an older child for a planned attempt
   const activeLocks = new Map()
   const activeChecks = []
   const h = createHarness({ lookup: id => table.get(id) })
+  const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
   h.registry.identityOf = id => id === childId ? { taskId } : undefined
   h.registry.activeTaskIdOf = id => {
     activeChecks.push(id)
@@ -9681,6 +9831,7 @@ test('slim_auto_task_status does not borrow an older child for a planned attempt
   assert.equal(byChildActive.lock, 'held')
   assert.equal(byChildActive.ledger, 'succeeded')
   assert.equal(byChildActive.availability, 'blocked')
+  assert.equal(verify.mock.callCount(), 0)
   assert.equal(h.dispatcherCalls.length, 0)
   h.dispose()
 })

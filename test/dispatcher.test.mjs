@@ -13240,8 +13240,8 @@ test('explicit continue resumes a cold established child by exact stored identit
   assert.equal(continued.taskId, first.taskId)
   assert.equal(continued.messageId, 'message-1')
   assert.equal(statReads, 1, 'the cold identity is read once')
-  assert.deepEqual(agents.getCalls.slice(1), [first.childId, first.childId, first.childId],
-    'the live registry is checked before cold stat, before the durable attempt, and once more immediately before send')
+  assert.deepEqual(agents.getCalls.slice(1), [first.childId, first.childId, first.childId, first.childId],
+    'the live registry is checked around cold stat, before the durable attempt, and once more immediately before send')
   assert.equal(env.host.starts.length, 1)
   assert.equal(env.host.sends.length, 1)
   const begin = ledger.begins.at(-1)
@@ -13291,6 +13291,72 @@ test('non-anchored explicit continue still obeys the durable ledger continuation
   assert.deepEqual(env.registry.inner.lookup(failed.childId), before)
 })
 
+test('verifyResumeIdentity is read-only and rechecks live identity and ownership after cold stat', async t => {
+  const agents = createAgentsService()
+  const env = environment({ agents })
+  t.after(() => env.dispatcher.dispose())
+  const childId = 'child-cold'
+  const parentId = env.parent.session.id
+  seedEndedChild(env.registry, { childId, selection: { provider: 'p', model: 'm1' } })
+  const known = env.registry.inner.lookup(childId)
+  const verify = () => env.dispatcher.verifyResumeIdentity(parentId, childId, known)
+  let reads = 0
+  env.ctx.sessionPersistence = { async stat(id) {
+    reads += 1
+    return { formatStatus: 'current', header: { id, parentSession: parentId, origin: 'subagent' } }
+  } }
+  assert.deepEqual(await verify(), { ok: true })
+  assert.equal((await env.dispatcher.verifyResumeIdentity('other-parent', childId, known)).error.code, 'CHILD_RUN_STATE_CHANGED')
+
+  const materializing = verify()
+  const live = createLiveChildAgent(childId)
+  agents.add(live.child)
+  assert.equal((await materializing).error.reason, 'child-not-idle')
+  live.setStatus('idle')
+  assert.equal((await verify()).ok, true)
+  live.child.session.header.parentSession = 'other-parent'
+  assert.equal((await verify()).error.code, 'CHILD_PARENT_MISMATCH')
+  agents.remove(childId)
+
+  const pending = verify()
+  const lock = env.registry.inner.resume(childId, { parentId, role: 'explorer', prompt: 'Competing run' })
+  assert.equal((await pending).error.code, 'CHILD_RUN_STATE_CHANGED')
+  const active = env.registry.inner.lookup(childId)
+  assert.equal((await env.dispatcher.verifyResumeIdentity(parentId, childId, active)).error.code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(env.registry.inner.activeTaskIdOf(childId), lock.id)
+  lock.rollback()
+  assert.equal(reads, 3, 'only released, registered, unlocked children used stat once each')
+  assert.equal(env.host.starts.length, 0)
+  assert.equal(env.host.sends.length, 0)
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(env.store.reads, 0)
+})
+
+test('cold identity stat times out without a caller signal and explicit continue preserves caller cancellation', async t => {
+  const env = environment({ agents: createAgentsService() })
+  t.after(() => env.dispatcher.dispose())
+  const childId = 'child-timeout'
+  seedEndedChild(env.registry, { childId, selection: { provider: 'p', model: 'm1' } })
+  const known = env.registry.inner.lookup(childId)
+  let querySignal
+  env.ctx.sessionPersistence = { stat(id, { signal }) {
+    querySignal = signal
+    return new Promise(() => {})
+  } }
+  const checked = await withTimeout(env.dispatcher.verifyResumeIdentity(env.parent.session.id, childId, known), 'cold stat', 3000)
+  assert.equal(checked.error.reason, 'run-state-unverified')
+  assert.equal(querySignal.reason.name, 'TimeoutError')
+
+  const controller = new AbortController()
+  const pending = env.dispatcher.execute(env.parent, { role: 'explorer', childId, intent: 'continue', prompt: 'Resume' }, controller.signal)
+  assert.equal(querySignal.aborted, false)
+  controller.abort()
+  assert.equal((await pending).status, 'aborted')
+  assert.equal(querySignal.reason.name, 'AbortError')
+  assert.equal(env.registry.calls.resume.length, 0)
+  assert.equal(env.host.sends.length, 0)
+})
+
 test('explicit continue rejects missing, failed, migrating, malformed or mismatched cold stored identity', async t => {
   const config = makeConfig({
     explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
@@ -13313,6 +13379,7 @@ test('explicit continue rejects missing, failed, migrating, malformed or mismatc
     { label: 'missing persistence service' },
     { label: 'missing snapshot', stat: async () => undefined },
     { label: 'read failure', stat: async () => { throw new Error('storage read failed') } },
+    { label: 'throwing header field', stat: async () => ({ header: { ...exact, get parentSession() { throw new Error('unreadable') } } }) },
     { label: 'malformed snapshot', stat: async () => null },
     { label: 'migration required', stat: async () => ({ formatStatus: 'migration-required', header: exact }) },
     { label: 'unsupported format status', stat: async () => ({ formatStatus: 'future', header: exact }) },
@@ -13323,6 +13390,12 @@ test('explicit continue rejects missing, failed, migrating, malformed or mismatc
   for (const variant of variants) {
     if (variant.stat === undefined) delete env.ctx.sessionPersistence
     else env.ctx.sessionPersistence = { stat: variant.stat }
+    const known = env.registry.inner.lookup(first.childId)
+    const { error } = await env.dispatcher.verifyResumeIdentity(env.parent.session.id, first.childId, known)
+    assert.equal(error.code, 'CHILD_RUN_STATE_CHANGED', variant.label)
+    assert.equal(error.reason, 'run-state-unverified', variant.label)
+    assert.equal(typeof error.message, 'string', variant.label)
+    assert.equal(typeof error.nextAction, 'string', variant.label)
     const refused = await env.dispatcher.execute(env.parent, {
       role: 'explorer',
       childId: first.childId,

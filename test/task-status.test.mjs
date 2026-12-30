@@ -62,6 +62,21 @@ test('preserves legacy fields while adding only validated owned attempt ids', ()
   assert.deepEqual([pending.attemptId, pending.status, pending.verified, pending.availability], ['a1', 'pending', false, 'blocked'])
 })
 
+test('only unverified current pending attempts without a held lock need host reconciliation', () => {
+  const pending = { ...terminal, ledger: 'pending', attemptId: 'a1', historical: false }
+  for (const lock of ['free', 'unknown']) {
+    const v = buildTaskStatusView({ ...pending, lock, localOwnershipUnverified: true })
+    assert.deepEqual([v.status, v.verified, v.availability, v.ledger, v.lock],
+      ['unreconciled', false, 'blocked', 'pending', lock])
+    assert.equal(Object.hasOwn(v, 'localOwnershipUnverified'), false)
+    assert.match(v.nextAction, /restart.*another instance/i)
+    assert.match(v.nextAction, /Do not retry, resume, or duplicate.*host evidence/)
+  }
+  for (const evidence of [{ ...pending, lock: 'held' }, { ...pending, historical: true }, terminal]) {
+    assert.deepEqual(buildTaskStatusView({ ...evidence, localOwnershipUnverified: true }), buildTaskStatusView(evidence))
+  }
+})
+
 test('branches only on classified exact latest settled failures with a known free lock', () => {
   for (const [failureClass, availability, guidance] of [
     ['transient-provider', 'available', /not permission to retry or re-dispatch automatically/],
