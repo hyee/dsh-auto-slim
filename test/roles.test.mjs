@@ -442,7 +442,7 @@ test('routingPrompt keeps reservations, audit, ownership and completion independ
   assert.match(prompt, /Never use host-native `send_message` for delegation/)
 })
 
-test('routingPrompt follows conservative, balanced, and aggressive strategies', () => {
+test('routingPrompt shares read-only routing but varies execution by strategy', () => {
   const make = strategy => ({
     ...defaultConfig(),
     delegationStrategy: strategy,
@@ -453,26 +453,24 @@ test('routingPrompt follows conservative, balanced, and aggressive strategies', 
 
   for (const prompt of [conservative, balanced, aggressive]) {
     assert.match(prompt, /own the goal, plan, review, integration and final decisions/i)
-    assert.match(prompt, /Assess the whole goal before starting, not individual tool calls/)
-    assert.match(prompt, /For code changes, include writing and running the required tests and any other verification/)
-    assert.match(prompt, /yourself only if you can finish the whole goal quickly without splitting it/)
-    assert.match(prompt, /Handle simple read-only goals that meet both conditions without delegation/)
+    assert.match(prompt, /For read-only work, assess the whole question, not individual tool calls\. If it is simple, quick and needs no split, handle it yourself/)
     assert.match(prompt, /dedicated read-only tools such as `read`, `grep` or `glob`/)
-    assert.doesNotMatch(prompt, /takes precedence over strategy defaults|Otherwise delegate it to a matching enabled role/)
+    assert.doesNotMatch(prompt, /assess the whole goal|finish the whole goal quickly|For code changes, include|delegate longer or multi-part work|lengthy verification/i)
     assert.match(prompt, /Delegate all other lookups, analysis and diagnosis up front to a matching enabled read-only specialist/)
     assert.match(prompt, /tracing across files, repeated searches, long logs and cross-checking multiple sources/)
-    assert.match(prompt, /quick check expands, hand off only the remaining work with the evidence already gathered/)
+    assert.match(prompt, /quick lookup expands, hand off only the remaining work with the evidence already gathered/)
     assert.match(prompt, /Delegate difficult analysis and diagnosis to `oracle` with verified evidence.*Review the recommendation and make the decision yourself/)
-    assert.match(prompt, /Delegate authorized reproduction, edits, test writing or execution only to a matching enabled write-capable role/)
+    assert.match(prompt, /When delegating execution, choose a matching enabled write-capable role.*authorized scope/)
     assert.match(prompt, /Split mixed tasks into non-overlapping deliverables.*Reproduction or verification alone never authorizes fixes/)
-    assert.match(prompt, /Prefer `fixer` for reproduction and tests.*request commands and results first/)
+    assert.match(prompt, /Prefer `fixer` for reproduction, code changes, writing and running tests, and verification.*request commands and results first/)
+    assert.match(prompt, /Prefer `designer` for designing and implementing UIs and interactions/)
     assert.doesNotMatch(prompt, /reserve the main model|must go to an enabled write-capable role|Triggers:/i)
   }
-  assert.match(conservative, /Prefer doing quick goals yourself when they need no split.*Delegate longer or multi-part work up front/)
-  assert.match(balanced, /By default, delegate self-contained changes, reproduction, test writing and execution, and lengthy verification up front/)
+  assert.match(conservative, /Execution \(regardless of duration\): Delegate only low-difficulty, self-contained tasks that need no parent conversation context.*Handle the rest yourself/)
+  assert.match(balanced, /Execution \(regardless of duration\): By default, delegate self-contained tasks up front/)
   assert.match(balanced, /Bundle related edits with their checks; dispatch independent tasks in parallel/)
   assert.doesNotMatch(balanced, /Choose whether to delegate/i)
-  assert.match(aggressive, /Delegate execution first.*independent tasks in parallel/)
+  assert.match(aggressive, /Execution \(regardless of duration\): Delegate all clearly defined low- and medium-difficulty tasks first.*independent tasks in parallel.*planning, key trade-offs and integration/)
   assert.match(aggressive, /runtime requires a completed or accepted delegation in this user turn before.*edit, write, shell, code execution.*read-only lookups remain available/)
   for (const prompt of [conservative, balanced]) assert.doesNotMatch(prompt, /runtime requires a completed or accepted delegation/)
   assert.equal(routingPrompt(make('unknown')), balanced)
@@ -483,7 +481,7 @@ test('role selection limits delegation to matching enabled readers and writers',
     const config = defaultConfig()
     for (const candidate of ROLE_IDS) config.schemes[0].specialists[candidate].enabled = candidate === role
     const prompt = routingPrompt(config)
-    assert.match(prompt, /simple read-only goals that meet both conditions without delegation/)
+    assert.match(prompt, /For read-only work, assess the whole question.*simple, quick and needs no split, handle it yourself/)
     assert.match(prompt, /If no enabled role matches, do not invent a role or delegate unrelated work/)
     for (const candidate of ROLE_IDS) {
       assert.equal(new RegExp(`\\b${candidate}\\b`, 'i').test(prompt), candidate === role)
@@ -493,13 +491,14 @@ test('role selection limits delegation to matching enabled readers and writers',
       assert.match(prompt, /Read-only roles .*They may use host-provided shells .*read-only analysis.*They must never modify files.*or run tests/)
       assert.doesNotMatch(prompt, /\. Never modify files/)
       assert.match(prompt, /No enabled role can take reproduction, edits, test writing or execution.*If delegation is required, report the blockage/)
-      assert.doesNotMatch(prompt, /write-capable role|delegate self-contained changes/)
-      const aggressive = routingPrompt({ ...config, delegationStrategy: 'aggressive' })
-      assert.doesNotMatch(aggressive, /Delegate execution first/)
-      assert.match(aggressive, /runtime requires a completed or accepted delegation/)
+      for (const delegationStrategy of ['conservative', 'balanced', 'aggressive']) {
+        const readersOnly = routingPrompt({ ...config, delegationStrategy })
+        assert.doesNotMatch(readersOnly, /write-capable role|Execution \(|self-contained tasks|medium-difficulty tasks/)
+        assert.equal(readersOnly.includes('runtime requires a completed or accepted delegation'), delegationStrategy === 'aggressive')
+      }
     } else {
-      assert.doesNotMatch(prompt, /read-only specialist|repeated searches|quick check expands|No enabled role can take/)
-      assert.match(prompt, /Execution with a matching enabled write-capable role: By default, delegate self-contained changes/)
+      assert.doesNotMatch(prompt, /read-only specialist|repeated searches|quick lookup expands|No enabled role can take/)
+      assert.match(prompt, /Execution \(regardless of duration\): By default, delegate self-contained tasks/)
     }
   }
 })

@@ -1753,11 +1753,11 @@ const delegationGuide = (section, lang) => textOf(findNode(section, node => node
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
-    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /执行任务.*保守.*符合条件.*优先自办.*均衡（默认）先委派.*独立交付.*积极.*优先并行委派/,
-      [/符合上述条件.*主代理优先自办.*耗时任务.*委派/, /默认先委派.*独立交付.*改动.*复现.*编写和运行测试.*耗时验证.*改动与对应验证一并委派.*独立任务并行/, /优先并行委派.*独立任务.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/]],
+    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守只委派.*难度低.*均衡（默认）先委派.*独立交付.*积极先委派.*低、中难度/,
+      [/只委派难度低.*单独说清.*不依赖主会话上下文.*其余由主代理/, /默认先委派.*独立交付.*改动与对应验证一并委派.*独立任务并行/, /明确的低、中难度任务都先委派.*独立任务并行.*规划.*关键权衡.*整合/]],
     ['en', 'Slim Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
-      /Execution.*Conservative.*direct work when eligible.*Balanced \(default\) delegates self-contained tasks first.*Aggressive.*parallel delegation/,
-      [/main agent prefers to handle eligible tasks itself.*delegates time-consuming work/i, /by default.*delegate self-contained changes.*reproduction.*writing and running tests.*time-consuming checks.*group each change with its checks.*independent tasks in parallel/i, /independent tasks in parallel first.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i]],
+      /Conservative delegates only easy.*Balanced \(default\).*self-contained tasks first.*Aggressive.*low- and medium-difficulty/,
+      [/only easy tasks.*fully described without context.*main session.*main agent handles the rest/i, /by default.*self-contained tasks first.*group each change with its checks.*independent tasks in parallel/i, /all well-defined low- and medium-difficulty tasks first.*independent tasks in parallel.*planning.*trade-offs.*integration/i]],
   ]) {
     const section = host.render(lang)
     assert.equal(section['aria-label'], heading)
@@ -1770,16 +1770,25 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(select['aria-label'], undefined)
     assert.match(select['aria-description'], explanation)
     const direct = lang === 'zh'
-      ? /完整目标.*单次工具调用.*改代码.*编写和运行.*测试.*只有简单、无需拆分且能快速完成的目标才可直接处理/
-      : /whole goal.*not each tool call.*code changes.*writing and running.*tests.*only simple, quick goals that need no splitting/i
+      ? /查阅、分析和诊断.*完整问题.*单次工具调用.*只有简单.*快速.*无需拆分.*只读问题.*主代理直接处理/
+      : /research, analysis and diagnosis.*whole question.*not each tool call.*only simple, quick read-only questions.*no splitting/i
     const assistance = lang === 'zh'
-      ? /否则一开始就委派给已启用且匹配的专家.*跨文件追查.*长日志分析.*只读专家.*高难度分析和诊断.*已启用的 Oracle 提出方案.*已有证据.*只交接剩余工作/
-      : /otherwise, delegate up front to a matching enabled specialist.*read-only specialists.*across files.*long logs.*difficult analysis and diagnosis.*Oracle proposes solutions when enabled.*evidence.*delegate only the remaining work/i
+      ? /跨文件.*反复搜索.*长日志.*多来源.*一开始.*已启用且匹配的只读专家/
+      : /delegate the rest up front.*matching enabled read-only specialist.*cross-file.*repeated searches.*long logs.*source comparisons/i
+    const roles = lang === 'zh'
+      ? /委派执行任务时.*已启用且匹配的可写专家.*Fixer.*复现.*代码.*编写和运行测试.*验证.*Designer.*设计并实现界面与交互/
+      : /for delegated execution.*matching enabled specialist with write access.*Fixer.*reproduction.*code.*writing and running tests.*verification.*Designer.*UI.*interaction.*implementation/i
     const reserve = lang === 'zh' ? /主代理负责规划、复核和最终决策/ : /main agent plans.*reviews results.*final decisions/i
     for (const text of [select['aria-description'], ...select.children.map(option => option.title)]) {
-      assert.match(text, direct)
-      assert.match(text, assistance)
-      assert.match(text, reserve)
+      const [execution, readOnly] = text.split(lang === 'zh' ? '只读任务（三档相同）' : 'Read-only work (all modes)')
+      assert.match(execution, lang === 'zh' ? /不以耗时为准/ : /not duration/)
+      assert.doesNotMatch(execution, /快速|无需拆分|耗时任务|quick|no splitting|time-consuming/i)
+      assert.match(execution, roles)
+      assert.match(readOnly, direct)
+      assert.match(readOnly, assistance)
+      assert.match(readOnly, lang === 'zh' ? /已有证据.*只交接剩余工作/ : /evidence.*hand off only the remaining work/i)
+      assert.match(readOnly, lang === 'zh' ? /难题.*已启用的 Oracle.*建议/ : /when enabled, Oracle advises.*difficult/i)
+      assert.match(readOnly, reserve)
     }
     assert.deepEqual(select.children.map(option => option.children[0]), names)
     select.children.forEach((option, i) => {
@@ -1800,13 +1809,14 @@ test('delegation guide follows the chosen strategy and explains which entry poin
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /主会话.*隐藏.*原生.*专家优先.*开关本身不强制/)
-  assert.match(guide('zh'), /默认先委派.*编写和运行测试.*耗时验证/)
+  assert.match(guide('zh'), /默认先委派.*独立交付.*改动与对应验证一并委派/)
   assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
   assert.match(guide('en'), /main session.*hide.*native.*prefer specialists.*switch itself does not force/i)
   host.change('Strategy', 'conservative')
-  assert.match(guide('en'), /prefers to handle eligible tasks itself.*delegates time-consuming work/i)
+  assert.match(guide('en'), /only easy tasks.*without context from the main session/i)
   host.change('Strategy', 'aggressive')
-  assert.match(guide('en'), /delegate clear, independent tasks in parallel.*accepted or completed/i)
+  assert.match(guide('zh'), /专家委派可用时.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/)
+  assert.match(guide('en'), /when specialist delegation is available.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i)
   host.click('Prefer specialists')
   assert.match(guide('en'), /native.*alongside.*slim_auto_orchestrator/i)
   assert.match(guide('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
