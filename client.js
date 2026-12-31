@@ -487,6 +487,7 @@ window.__ModuleLoader__.load({
 .das.settings .setting-line>h3{margin:0}
 .das.settings .inline-help{margin-inline-start:auto}
 .das.settings .inline-help[open]{flex-basis:100%}
+.das.settings .setting-line.prompt-tools{align-items:baseline}
 .das.settings .inline-help>summary,.das.settings .model-check-help>summary{min-height:28px;padding-block:4px;color:var(--muted);font-size:12px}
 .das.settings .setting-line>details[open]{flex-basis:100%}
 .das.settings .setting-line>.note{flex:1 1 12rem}
@@ -588,6 +589,7 @@ window.__ModuleLoader__.load({
 .das.settings .tool-scope>label{display:inline-flex;align-items:center;gap:8px;flex:none;white-space:nowrap}
 .das.settings .tool-scope select{width:5rem;margin-top:0}
 .das.settings .tool-scope-ids{display:block}
+.das.settings .tool-scope-group{display:flex;flex-direction:column;gap:6px;min-width:0}
 .das.settings .council-seat>.seat-config{gap:8px;padding-bottom:4px}
 .das.settings .synthesis-mode{margin:0;padding:0;border:0;min-width:0}
 .das.settings .synthesis-mode legend{float:left;padding:7px 12px 7px 0;font-size:12px;line-height:18px;color:var(--muted)}
@@ -1621,7 +1623,7 @@ window.__ModuleLoader__.load({
     function ToolScope({ t, value, update, disabled = false, disabledHint }) {
       const all = !Array.isArray(value)
       const hint = disabled && disabledHint ? `${t('helpTools')} ${disabledHint}` : t('helpTools')
-      return h(React.Fragment, null,
+      return h('div', { className: 'tool-scope-group' },
         h('div', { className: 'tool-scope' },
           h('label', null, t('tools'), h('select', {
             value: all ? 'all' : 'selected', style: { width: '5rem' }, disabled,
@@ -1704,7 +1706,7 @@ window.__ModuleLoader__.load({
           }, t('proxyHost'))))
     }
 
-    function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '', hidePrompt = false }) {
+    function Route({ t, catalog, a, index = -1, update, disabled = false, disabledHint, context = '', hidePrompt = false, toolScope }) {
       const fallback = index >= 0
       const route = fallback ? a.fallbacks[index] : a.model
       const effort = fallback ? route.effort : a.effort
@@ -1743,9 +1745,11 @@ window.__ModuleLoader__.load({
         problem && h('p', { className: problem === 'catalogLoading' ? 'note' : 'error' }, t(problem)),
         !disabled && !problem && !fixed && note(t('followHint')),
         !disabled && !problem && catalog.status === 'ready' && !available.length && note(t(fixed ? 'noLevels' : 'noManual')),
-        !fallback && !hidePrompt && h('details', { className: 'route-prompt' },
-          h('summary', describe(t('helpPrompt')), t('prompt'), a.prompt && ` · ${a.prompt.length}`),
-          h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint })))
+        !fallback && !hidePrompt && h('div', { className: 'setting-line prompt-tools' },
+          h('details', { className: 'route-prompt' },
+            h('summary', describe(t('helpPrompt')), t('prompt'), a.prompt && ` · ${a.prompt.length}`),
+            h(Prompt, { t, context, value: a.prompt, update, disabled, disabledHint })),
+          toolScope))
     }
 
     function routeSummary(t, assignment) {
@@ -1792,8 +1796,8 @@ window.__ModuleLoader__.load({
         expanded && h('div', { className: 'stack body' },
           h('p', { className: 'role-purpose' }, purpose),
           h(Route, { t, catalog, a, context: role, update, hidePrompt: true }),
-          h(ToolScope, { t, value: a.externalTools, update: value => update(['externalTools'], value) }),
-          h('div', { className: 'setting-line' }, ...roleDetails()))
+          h('div', { className: 'setting-line prompt-tools' }, ...roleDetails(),
+            h(ToolScope, { t, value: a.externalTools, update: value => update(['externalTools'], value) })))
       )
     }
 
@@ -1886,8 +1890,8 @@ window.__ModuleLoader__.load({
                     h('small', { className: 'caption' }, routeSummary(t, seat)),
                     issue && h('small', { className: 'caption error' }, t(issue.reason))),
                   seat.enabled && h('div', { className: 'stack seat-config' },
-                    h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }),
-                    h(ToolScope, { t, value: seat.externalTools, update: value => changeSeat(id)(['externalTools'], value), disabled: !enabled, disabledHint }))),
+                    h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint,
+                      toolScope: h(ToolScope, { t, value: seat.externalTools, update: value => changeSeat(id)(['externalTools'], value), disabled: !enabled, disabledHint }) }))),
                 toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), false, disabledHint || help('helpSeat', 'meetingSeats')))
             }),
             h('div', { className: 'subsection' },
@@ -1913,9 +1917,9 @@ window.__ModuleLoader__.load({
                 'data-setting': 'council.synthesizer.prompt', ...describe(t('helpIndependentSynthesis')),
               }) : h(React.Fragment, null,
                 h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
-                  update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) }),
-                h(ToolScope, { t, value: synthesizer.externalTools, disabled: !enabled, disabledHint,
-                  update: value => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', 'externalTools'], value]]) }))),
+                  update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]),
+                  toolScope: h(ToolScope, { t, value: synthesizer.externalTools, disabled: !enabled, disabledHint,
+                    update: value => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', 'externalTools'], value]]) }) }))),
             h('div', { className: 'grid subsection council-admission-controls' },
               h('label', null, h('span', null, t('admissionWait')), h('input', {
                 'data-setting': 'council.admissionWaitMs', type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1, disabled: !enabled,

@@ -836,6 +836,7 @@ test('default-dispatch schemas and guidance advertise explicit prompt titles wit
   assert.match(definition.description, /Title: Short task action/)
   assert.match(definition.description, /`Task title` is accepted/)
   assert.match(definition.description, /never secrets, credentials, file paths, URLs, logs, or the task body/i)
+  assert.equal(definition.description.match(/Child-title metadata:/g)?.length, 1)
   assert.match(definition.description, /explicit nonblank legacy `description` still wins/i)
   assert.match(definition.description, /existing sessions and historical children are not renamed/i)
   assert.match(definition.parameters.prompt.description, /first nonblank line/i)
@@ -857,22 +858,37 @@ test('default-dispatch schemas and guidance advertise explicit prompt titles wit
   assert.match(slim.parameters.prompt.description, /Title: Short task action/)
   assert.match(slim.parameters.prompt.description, /never put secrets, credentials, file paths, URLs, logs, or the task body in it/i)
 
-  for (const ptc of [false, true]) {
-    const guidanceHarness = createHarness()
-    const root = createRoot(guidanceHarness, ptc ? 'title-root-ptc' : 'title-root-native', { ptc })
-    const section = guidanceHarness.activeSections(root)
-      .map(entry => entry.definition)
-      .find(entry => entry.name === 'auto-slim:delegation')
-    assert.ok(section, `delegation guidance root ptc=${ptc}`)
-    const text = section.text()
-    assert.match(text, /任务标题：简短动宾标题/)
-    assert.match(text, /Title: Short task action/)
-    assert.match(text, /Never put secrets, credentials, file paths, URLs, logs, or the task body in the title/)
-    assert.match(text, /unlabelled or unsafe input falls back to role-only/)
-    guidanceHarness.dispose()
-  }
   h.dispose()
 })
+
+for (const ptc of [false, true]) {
+  for (const hidden of [undefined, SLIM_AUTO_DELEGATE_TOOL_NAME, ORCHESTRATOR_TOOL_NAME]) {
+    test(`dispatch title guidance appears once (ptc=${ptc}, hidden=${hidden ?? 'none'})`, () => {
+      const h = createHarness()
+      const root = createRoot(h, 'title-root', { ptc })
+      if (hidden) h.activeTools(root).find(entry => entry.tool.name === hidden).active = false
+      const section = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:delegation')
+      assert.ok(section)
+      const text = section.definition.text()
+      assert.equal(text.startsWith('PTC transport:'), ptc)
+      assert.equal(text.includes('Minimal ordinary first dispatch:'), hidden === SLIM_AUTO_DELEGATE_TOOL_NAME)
+      assert.equal(text.includes('Child-title metadata:'), hidden !== ORCHESTRATOR_TOOL_NAME)
+      assert.match(text, /任务标题：简短动宾标题/)
+      assert.match(text, /Title: Short task action/)
+      assert.match(text, /case-insensitive; ASCII or fullwidth colon; `Task title` (?:is )?accepted/)
+      assert.match(text, /short action phrase only/)
+      assert.equal(text.match(/first nonblank line/g)?.length, 1)
+      assert.equal(text.match(/never (?:put )?secrets, credentials, file paths, URLs, logs, or the task body/gi)?.length, 1)
+      assert.equal(text.match(/no extra model call/g)?.length, 1)
+      assert.match(text, /unlabelled or unsafe input (?:falls back to role-only|leaves a role-only label)/)
+      if (hidden !== ORCHESTRATOR_TOOL_NAME) {
+        assert.match(text, /each pipeline stage `prompt`/)
+        assert.match(text, /explicit nonblank legacy `description` still wins/)
+      }
+      h.dispose()
+    })
+  }
+}
 
 test('workspace status mounts on native and PTC roots with verified route-specific guidance and reversible lifecycle', () => {
   for (const ptc of [false, true]) {
@@ -2347,7 +2363,6 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(backgroundAccepted, /Child: slim-bg/)
   assert.match(backgroundAccepted, /Task: task-bg/)
   assert.match(backgroundAccepted, /Route: provider-a\/model-a \(effort: high\)/)
-  assert.match(backgroundAccepted, /The child is still running in the background\./)
   assert.match(backgroundAccepted, /use childId and taskId to track it, and do not report it as finished/)
   assert.match(backgroundAccepted, /plugin attempts one subagent-settled completion notice to the parent inbox, but notice delivery is best effort and not guaranteed/)
   assert.match(backgroundAccepted, /call slim_auto_task_status once with the exact taskId from this receipt \(read-only, not polling\)/)
@@ -2362,6 +2377,7 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.match(annotated, /Review other tasks\./)
   assert.match(custom, /Custom progress message\./)
   for (const text of [backgroundAccepted, annotated, custom]) {
+    assert.equal(text.match(/the child is still running in the background/gi)?.length, 1)
     assert.equal(text.match(/notice delivery is best effort and not guaranteed/g)?.length, 1)
     assert.equal(text.match(/slim_auto_task_status/g)?.length, 1)
     assert.equal(text.match(/unreconciled result does not authorize re-dispatching/g)?.length, 1)
@@ -7881,31 +7897,40 @@ test('steer receipts keep messageId and render queued and delivered deliveryStat
     message: 'queued as a next-step steer update for the currently running child.',
   }
 
-  const queued = render({ ...base, deliveryState: 'queued' })
-  assert.match(queued, /Steer accepted; queued for the next step of the running child\./)
-  assert.match(queued, /messageId: steer-1/)
-  assert.match(queued, /Delivery state: queued — queued, not yet delivered/)
-  assert.match(queued, /not an acknowledgement/)
+  const renderQueued = fields => {
+    const receipt = render(Object.freeze({ ...base, deliveryState: 'queued', ...fields }))
+    assert.equal(receipt.split('\n\n', 1)[0].match(/\bqueued\b/g)?.length, 1)
+    assert.equal(receipt.match(/not yet delivered/g)?.length, 1)
+    assert.match(receipt, /^Steer accepted for the next step of the running child\./)
+    assert.match(receipt, /^Delivery state: queued — not yet delivered; acceptance is not an acknowledgement or a result\.$/m)
+    assert.equal(receipt.match(/messageId: steer-1/g)?.length, 1)
+    assert.equal(receipt.match(/attempts to withdraw the queued update/g)?.length, 1)
+    assert.equal(receipt.match(/Wait for the subagent-settled completion notice and resend only if still needed\./g)?.length, 1)
+    return receipt
+  }
+  const queued = renderQueued()
+  assert.ok(!queued.includes(base.message))
   assert.doesNotMatch(queued, /Delivery state: delivered/)
   assert.match(queued, /attempts to withdraw the queued update on idle/)
-  assert.match(queued, /Wait for the subagent-settled completion notice and resend only if still needed\./)
 
+  const custom = `queued as a next-step steer update for the currently running child (custom). Note: ${base.message}`
+  assert.ok(renderQueued({ message: custom }).includes(custom))
+
+  const prefix = 'queued as a next-step steer update for the currently running child (deliveryState: queued; not yet delivered). '
   for (const fields of [{
     message: 'queued as a next-step steer update for the currently running child (deliveryState: queued; not yet delivered). This is not a new task, attempt, execution lock, or model change, and it is not a completion. The update is delivered only if the current run consumes it before ending: if the run ends first, the plugin attempts to withdraw the queued update (best effort; withdrawal can fail if the host inbox rejects removal), so do not rely on it remaining queued. The plugin observes the child session for an admitted user/message and reports metadata-only progress through its configured observer, if any, when evidence becomes delivered, not_delivered, or unconfirmed; this progress does not wake the parent. Wait for the subagent-settled completion notice and resend only if still needed.',
   }, {
     replacedMessageId: 'steer-old', replacedDeliveryState: 'not_delivered',
     message: 'queued as a next-step steer update for the currently running child (deliveryState: queued; not yet delivered). It replaced pending update steer-old, which was confirmed withdrawn before admission (deliveryState: not_delivered) and is reported separately. This is not a new task, attempt, execution lock, or model change, and it is not a completion. The replacement is delivered only if the current run consumes it before ending; if the run ends first, the plugin attempts to withdraw the queued update (best effort; withdrawal can fail if the host inbox rejects removal), so do not rely on it remaining queued. The plugin observes the child session for an admitted user/message and reports metadata-only delivery progress to its configured observer, if any; this progress does not wake the parent. Wait for the subagent-settled completion notice and resend only if still needed.',
   }]) {
-    const receipt = render({ ...base, deliveryState: 'queued', ...fields })
-    assert.ok(receipt.includes(fields.message))
-    assert.equal(receipt.match(/attempts to withdraw the queued update/g)?.length, 1)
-    assert.equal(receipt.match(/Wait for the subagent-settled completion notice and resend only if still needed\./g)?.length, 1)
-    assert.match(receipt, /messageId: steer-1/)
+    const receipt = renderQueued(fields)
+    assert.ok(receipt.includes('\n\n' + fields.message.slice(prefix.length)))
     if (fields.replacedMessageId) assert.match(receipt, /Replaced message: steer-old \(delivery state: not_delivered\)/)
   }
 
   const delivered = render({ ...base, messageId: 'steer-2', deliveryState: 'delivered' })
   assert.match(delivered, /Steer accepted; delivered to the child input\./)
+  assert.ok(delivered.includes(base.message))
   assert.match(delivered, /messageId: steer-2/)
   assert.match(delivered, /Delivery state: delivered — the host recorded the update in the child input/)
   assert.match(delivered, /not an acknowledgement, a child result, or proof the child acted on it/)
@@ -7925,6 +7950,7 @@ test('steer receipts keep messageId and render queued and delivered deliveryStat
 
   const legacy = render({ ...base })
   assert.match(legacy, /Steer accepted; queued for the next step of the running child\./)
+  assert.ok(legacy.includes(base.message))
   assert.doesNotMatch(legacy, /Delivery state:/)
 })
 

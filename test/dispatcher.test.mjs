@@ -11584,9 +11584,11 @@ for (const outcome of ['completed', 'independent question', 'error', 'other pare
     assert.match(b.message, /handoff, on new evidence, before waiting, and before final delivery/)
     assert.match(b.message, /independent open question.*without new evidence, ask for a summary first/)
     assert.match(b.message, /intent "cancel".*exact role and childId.*Do not repeat a pending request/)
-    assert.ok(env.dispatcher.runningTaskReview(parent).includes(receipt.childId))
+    assert.equal(env.dispatcher.runningTaskReview(parent),
+      `Review running tasks before waiting or final delivery: ${target.role} (childId: ${target.childId}).`)
     if (failed) {
       assert.equal(b.code, 'CHILD_ERROR')
+      assert.match(env.dispatcher.runningTaskReview(parent, undefined), /intent "cancel"/)
       assert.match(b.message, /stopReason error/)
       assert.equal((await last()).state, 'running')
       return
@@ -11602,6 +11604,7 @@ for (const outcome of ['completed', 'independent question', 'error', 'other pare
       assert.deepEqual(interrupts, [])
       assert.equal((await last()).state, 'succeeded')
       assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
+      assert.equal(env.dispatcher.runningTaskReview(parent), '')
       return
     }
     assert.equal((await cancel('answered-by-fixer', parent, target)).status, 'pending')

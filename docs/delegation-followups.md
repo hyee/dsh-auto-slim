@@ -2,7 +2,7 @@
 
 `ccaafce` 后保留的三项 Agent Teams 借鉴项，当时均**待评估、未实现**。01–03 现已在本地通过全部六项验收。
 
-**本地验证（2026-12-31，DSH 0.4.0-rc.1）：** `npm run check:release` 退出码 0，全仓测试 2104/2104，隔离 Host Smoke PASS，后续 Native/PTC 2/2。运行中的 profile 未热更新。
+**01–03 本地验证（2026-12-31，DSH 0.4.0-rc.1）：** `npm run check:release` 退出码 0，全仓测试 2104/2104，隔离 Host Smoke PASS，后续 Native/PTC 2/2。运行中的 profile 未热更新。B04–B07 的[最终回归](./post-update-session-review.md#本地回归)另列。
 
 01、02 仅限 `slim_auto_orchestrator` 普通首派（`intent: "spawn"` 或省略，不传 `childId`、`pipeline`）。`handoff` 与 `failureSource` 最多选一个，新任务须独立授权。
 
@@ -50,7 +50,7 @@
 - [x] 每份后台首派回执的操作提示只出现一次：任务尚未完成，完成通知尽力投递、不保证送达；未收到且准备停止等待时，仅用回执中的 `taskId` 调用一次 `slim_auto_task_status`，不轮询，状态未核实不得据此重派。
 - [x] `queued` 普通追加和替换回执的撤回、等待说明各出现一次；短消息缺少说明时补齐。
 
-复核：主机配置下 `node --test test/task-ledger.test.mjs test/orchestrator.test.mjs` 通过 248 项。[回执渲染](../lib/orchestrator.js#L852-L879) · [首派次数断言](../test/orchestrator.test.mjs#L2359-L2369) · [追加、替换与短消息](../test/orchestrator.test.mjs#L7884-L7905)
+复核：主机配置下 `node --test test/task-ledger.test.mjs test/orchestrator.test.mjs` 通过 248 项。[回执渲染](../lib/orchestrator.js#L852-L882) · [首派次数断言](../test/orchestrator.test.mjs#L2379-L2385) · [追加、替换与短消息](../test/orchestrator.test.mjs#L7900-L7929)
 
 ### B02｜排队快照提前读取工作目录（本地回归，已修复）
 
@@ -59,3 +59,35 @@
 ### B03｜快照漏报与取样顺序（本地复核，已修复）
 
 Windows 路径和超限尾项可能漏报，后一次取样也可能先于慢基线完成。现已补齐路径提示，并[等基线完成后再取样](../test/dispatcher.test.mjs#L15885-L15888)。本轮工作区与派发测试共 650 项，全部通过。
+
+### B04 · P3｜后台首派回执重复运行状态（本地已修复）
+
+**现场（2026-12-31）：** 本次会话每份后台首派 `accepted` 回执的标题与正文开头各写了一次 `the child is still running in the background`。重复的是同一份回执内的状态句，不是 B01 的操作提示，也不是通知重发。
+
+- [x] 标准、带注释、自定义回执中该句均只出现一次（忽略大小写），保留标题、追踪信息、通知、查询与恢复说明，追加回执不变。
+
+复核：只删[正文首句](../lib/orchestrator.js#L882)，保留[标题](../lib/orchestrator.js#L929)，每份普通后台回执减少 46 字节（UTF-8，含句后空格）。同 B01 的两套测试，修复前仅[次数断言](../test/orchestrator.test.mjs#L2379-L2385)失败（实际 2，预期 1），修复后 248/248 通过。
+
+### B05 · P1｜在途快照重复回执策略（本地已修复）
+
+**现场（2026-12-31）：** `subagent:identity` 的 `At handoff` 段随在途名单重发，重复了回执里的保留、索要摘要和取消策略。
+
+- [x] [实时快照](../lib/dispatcher.js#L2812-L2835)只留等待或交付前复核的提醒和经校验的角色、`childId` 名单；[回执仍含完整策略](../test/dispatcher.test.mjs#L11577-L11592)，包括失败回执。
+
+复核：单个 `explorer` 的提示从 497 降至 112 字节，每次少 385 字节；按[旧四会话](./post-update-session-review.md#主会话样本)的 38 次同模板重放少 14630 字节（UTF-8），不是实测 token。`node --test test/dispatcher.test.mjs test/communication-guidance.test.mjs` 通过 625/625。
+
+### B06 · P3｜追加回执重复排队状态（本地已修复）
+
+**现场（2026-12-31）：** 给运行中的子任务追加指示时，标题和状态行合计写了 3 次 `queued`，[标准正文](../lib/dispatcher.js#L5972-L5974)又重复了排队和未投递状态。
+
+- [x] 仅对显式 `queued` 的追加回执，在[状态行](../lib/orchestrator.js#L897)说明一次排队未投递，保留[下一步标题](../lib/orchestrator.js#L922)、ID、替换、撤回和等待说明。[只去掉两种已知正文前缀](../lib/orchestrator.js#L856-L858)，自定义内容和无状态旧回执不变。
+
+复核：[回归测试](../test/orchestrator.test.mjs#L7900-L7954)修复前计数为 3，预期 1；修复后同 B01 的两套测试 248/248 通过。按 UTF-8 计，普通和替换回执各减少 127 字节，短回执减少 85 字节（含空行）。
+
+### B07 · P3｜同一委派段重复标题规则（本地已修复）
+
+**现场（2026-12-31）：** 首派提示与路由说明在同一 `auto-slim:delegation` 段重复注入标题规则。
+
+- [x] [按可用入口组装](../lib/orchestrator.js#L1906-L1946)，每段标题规则只出现一次；保留中英文示例、安全限制和回退规则，不改独立工具描述或权限。
+
+复核：[Native/PTC × 三种入口](../test/orchestrator.test.mjs#L864-L891)修前 6 项均失败，修后全通过，`node --test test/orchestrator.test.mjs` 通过 194/194。按 UTF-8 计，仅旧入口、双入口、仅 slim 每段分别减少 829、500、511 字节。
