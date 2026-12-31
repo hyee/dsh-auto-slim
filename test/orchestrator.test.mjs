@@ -30,7 +30,7 @@ import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
-import { DOCUMENT_TOOLS, isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.js'
+import { DOCUMENT_TOOLS, isChildDeniedToolName, memberPermissionKey, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
@@ -1481,7 +1481,9 @@ test('cancel validates raw Native and PTC arguments and never credits delegation
     const h = createHarness({ config: makeConfig({ delegationStrategy: 'aggressive' }), dispatcherResult: { status: 'accepted' } })
     t.after(() => h.dispose())
     const root = createRoot(h, 'root-cancel', { ptc })
-    assert.match(h.activeSections(root)[0].definition.text(), /only `\{intent: "cancel", childId, role\}`/)
+    const guidance = h.activeSections(root)[0].definition.text()
+    assert.match(guidance, /recoveryPending.*one automatic continuation in the same child session/i)
+    assert.match(guidance, /cancel a pending automatic continuation.*only `\{intent: "cancel", childId, role\}`/)
     const tool = ptc ? root.state.ptcRoot.bindings(root.agent).find(d => d.name === ORCHESTRATOR_TOOL_NAME)
       : orchestratorTool(h, root)
     const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'cancel-1', rootCallId: 'root-call' }
@@ -2347,6 +2349,15 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.doesNotMatch(backgroundAccepted, /completed/i)
   assert.doesNotMatch(backgroundAccepted, /has not finished yet/)
 
+  const recovering = render({
+    status: 'accepted', background: true, recoveryPending: true, role: 'fixer', childId: 'slim-bg', taskId: 'task-bg',
+  })
+  assert.match(recovering, /Delegation accepted;.*pending/i)
+  assert.match(recovering, /one automatic continuation in the same child session/i)
+  assert.match(recovering, /do not re-dispatch/i)
+  assert.match(recovering, /\{intent: "cancel", childId, role\}/)
+  assert.doesNotMatch(recovering, /still running|has not finished yet/i)
+
   const steerAccepted = render({
     status: 'accepted',
     delivery: 'steer',
@@ -2390,6 +2401,13 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   const pending = render({ status: 'pending', intent: 'cancel' })
   assert.match(pending, /Cancellation requested; termination is not confirmed/)
   assert.doesNotMatch(pending, /Unrecognized delegation result/)
+  const cancelled = render({
+    status: 'aborted', intent: 'cancel', code: 'RECOVERY_CANCELLED', message: 'No interrupt was sent.',
+    childId: 'slim-bg', role: 'fixer', taskId: 'task-bg', attemptId: 'a1',
+  })
+  assert.match(cancelled, /automatic continuation cancelled \(RECOVERY_CANCELLED\)/i)
+  assert.match(cancelled, /No interrupt was sent/)
+  assert.doesNotMatch(cancelled, /not confirmed|delegation aborted|report it as failed/i)
   assert.match(render({ status: 'pending', intent: 'append' }), /Unrecognized delegation result/)
   assert.match(render({ status: 'mystery', intent: 'cancel' }), /Unrecognized delegation result/)
 
@@ -8788,6 +8806,21 @@ test('Native and PTC: exact task status separates historical attempts, current p
         assert.deepEqual(await read(id), idOnly)
       }
       assert.equal(verify.mock.callCount(), 0, 'no proof for historical, held or denied attempts')
+      failureClass = 'transient-provider'
+      h.dispatcher.isRecoveryPending = (parent, child, attempt) => parent === agent && child === childId && attempt === begun.attemptId
+      for (const id of [taskId, childId]) {
+        const pending = await read(id, begun.attemptId)
+        assert.deepEqual([pending.status, pending.verified, pending.availability, pending.lock, pending.ledger],
+          ['pending', false, 'blocked', 'free', 'failed'])
+        assert.match(pending.nextAction, /one automatic continuation in the same child session.*do not re-dispatch/i)
+        const { attemptId: selected, ...idOnly } = pending
+        assert.equal(selected, begun.attemptId)
+        assert.deepEqual(await read(id), idOnly)
+        assert.equal((await read(id, attemptId)).status, 'settled')
+      }
+      assert.equal(verify.mock.callCount(), 0, 'a pending recovery is not a resume opportunity')
+      h.dispatcher.isRecoveryPending = () => false
+      assert.equal((await read(taskId, begun.attemptId)).status, 'settled')
       failureClass = 'private-unsanitized-class'
       assert.equal(Object.hasOwn(await read(taskId, begun.attemptId), 'failureClass'), false)
       assert.deepEqual(await read(taskId, attemptId, { ...exec, definition: { name: tool.name } }), unknown)
@@ -8964,6 +8997,141 @@ test('slim_auto_resume recovers role and scope only through the existing continu
   }
   assert.equal(h.dispatcherCalls.length, 1)
   h.dispose()
+})
+
+test('Native and PTC: changed fixer permissions transfer only the increment to one new authorized child', async t => {
+  for (const ptc of [false, true]) {
+    await t.test(ptc ? 'PTC' : 'Native', async t => {
+      const h = createHarness()
+      const { ctx, store } = h
+      const cwd = process.cwd()
+      const childId = 'previous-fixer'
+      const taskId = 'previous-work'
+      const role = 'fixer'
+      const root = createRoot(h, 'root-1', { ptc, header: { cwd } })
+      const { agent } = root
+      const parentId = agent.session.id
+      const child = { id: childId, status: 'idle', session: { id: childId, header: { id: childId, cwd, origin: 'subagent', parentSession: parentId } } }
+      ctx.agents = { get: id => id === parentId ? agent : id === childId ? child : undefined }
+      ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+      const records = new Map()
+      records.put = (key, value) => records.set(key, structuredClone(value))
+      ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId })
+      const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
+        (_id, role, config = store.current()) => memberPermissionKey(config, role))
+      Object.assign(h.registry, registry)
+      const first = registry.reserve({ parentId, role, cwd, stage: 'spawn', logicalTaskId: taskId, scope: ['lib'], prompt: 'PRIVATE OLD TASK' })
+      const known = registry.claim(childId, { parentId, role, taskId: first.id, selection: agent.model.current(), permissionConfig: store.current() })
+      first.finish('completed')
+      const dispatcher = createDispatcher(ctx, store, registry, { ledger })
+      t.after(h.dispose)
+      t.after(dispatcher.dispose)
+      t.after(registry.dispose)
+      h.dispatcher.verifyResumeIdentity = dispatcher.verifyResumeIdentity
+      h.dispatcher.inSameIdleProject = dispatcher.inSameIdleProject
+      const starts = []
+      ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
+      ctx.subagents = {
+        capacityOf: () => ({ running: 0, limit: 1 }),
+        async startActivation(spec) {
+          starts.push(spec)
+          const { childId, provider } = spec
+          const event = { id: childId, parentSessionId: parentId, provider, local: true, runId: 'run-new' }
+          h.emit('subagent/start', event)
+          h.emit('subagent/end', { ...event, stopReason: 'completed' })
+          return { childId, name: childId, result: Promise.resolve({ output: [], stopReason: 'completed' }), async dispose() {} }
+        },
+      }
+      const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
+      const tools = ptc ? root.state.ptcRoot.bindings(agent, toolStep) : toolStep.declarations
+      const run = (name, args, options = {}) => {
+        const definition = tools.find(tool => tool.name === name)
+        return definition.execute(args, { name, definition, agent, toolStep, callId: 'increment', rootCallId: 'outer',
+          signal: new AbortController().signal, ...(ptc ? { parent: { name: 'run_code' } } : {}), ...options })
+      }
+      const status = () => run(SLIM_AUTO_TASK_STATUS_TOOL_NAME, { id: childId, attemptId })
+      const increment = { childId, prompt: 'Only check the current result.' }
+      const resume = options => run(SLIM_AUTO_RESUME_TOOL_NAME, increment, options)
+      const full = { ...increment, intent: 'continue', role, expectedAttemptId: attemptId, scope: ['lib/sub'] }
+      assert.match((await status()).nextAction, /same settled child/)
+      h.setDispatcherResult({ status: 'failed', code: 'CHILD_PERMISSIONS_CHANGED' })
+      assert.equal((await resume()).code, 'CHILD_PERMISSIONS_CHANGED')
+      assert.deepEqual(h.dispatcherCalls.map(c => c.args.intent), ['continue'], 'a returned error is not evidence')
+      h.setDispatcherResult(dispatcher.execute)
+      const changed = { ...makeConfig(), slimAutoRead: false }
+      h.setConfig(changed)
+      assert.equal((await resume()).status, 'failed', 'an older host cannot validate a new spawn grant')
+      agent.ctx.tools.checkGuards = e => e.name === ORCHESTRATOR_TOOL_NAME && e.arguments.intent === 'spawn'
+        ? { reason: 'new task denied' } : undefined
+      assert.equal((await resume()).status, 'failed', 'an explicit spawn denial cannot fall through to another entry')
+      agent.ctx.tools.checkGuards = h.globalActiveGuards()[0].fn
+      child.status = 'running'
+      assert.equal((await resume()).status, 'failed')
+      child.status = 'idle'
+      child.session.header.cwd = join(cwd, 'other')
+      assert.equal((await resume()).status, 'failed')
+      child.session.header.cwd = cwd
+      assert.equal((await resume({ host: {} })).status, 'failed')
+      assert.equal((await resume({ callId: undefined })).status, 'failed')
+      assert.notEqual((await resume({ signal: AbortSignal.abort() })).status, 'accepted')
+      const spawnEntries = h.activeTools(root).filter(({ tool }) => [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].includes(tool.name))
+      for (const entry of spawnEntries) entry.active = false
+      assert.equal((await resume()).status, 'failed', 'a resume grant alone cannot authorize a new spawn')
+      assert.equal((await status()).availability, 'blocked')
+      for (const entry of spawnEntries) entry.active = true
+      const projectProof = h.dispatcher.inSameIdleProject
+      h.dispatcher.inSameIdleProject = undefined
+      assert.equal((await resume()).status, 'failed', 'an older dispatcher must not bypass the project check')
+      h.dispatcher.inSameIdleProject = projectProof
+      h.setConfig({ ...makeConfig({ disabled: ['fixer'] }), slimAutoRead: false })
+      assert.equal((await resume()).status, 'failed')
+      h.setConfig(changed)
+      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, expectedAttemptId: 'a99' })).status, 'failed')
+      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, scope: ['test'] })).status, 'failed')
+      assert.equal(h.dispatcherCalls.length, 1, 'no old-session send or attempted spawn')
+      const available = await status()
+      assert.equal(available.availability, 'available')
+      assert.match(available.nextAction, /new fixer/i)
+      assert.equal(starts.length, 0, 'status is read-only')
+      const capacity = ctx.subagents.capacityOf
+      ctx.subagents.capacityOf = () => {
+        h.setConfig(makeConfig())
+        return capacity()
+      }
+      assert.equal((await resume({ callId: 'policy-race' })).code, 'DEPENDENCY_NOT_READY')
+      assert.equal(starts.length, 0, 'the policy changed while waiting for dispatch')
+      ctx.subagents.capacityOf = capacity
+      h.setConfig(changed)
+      const send = ptc ? () => run(ORCHESTRATOR_TOOL_NAME, full) : resume
+      const results = await Promise.all([send(), send()])
+      const receipt = results.find(r => r.status === 'accepted')
+      assert.ok(receipt, JSON.stringify(results))
+      assert.equal(receipt.replacedChildId, childId)
+      assert.notEqual(receipt.childId, childId)
+      assert.notEqual(receipt.taskId, taskId)
+      assert.match(receipt.message, /new fixer/i)
+      assert.equal(starts.length, 1)
+      assert.equal(starts[0].childId, receipt.childId)
+      const { args, call } = h.dispatcherCalls.at(-1)
+      assert.deepEqual([args.intent, args.role, args.childId, args.scope], ['spawn', role, undefined, ptc ? ['lib/sub'] : ['lib']])
+      assert.deepEqual(args.dependsOn, [{ taskId, attemptId }])
+      assert.deepEqual([call.callId, call.rootCallId, call.toolStep], ['increment', 'outer', toolStep])
+      assert.deepEqual([call.backgroundWaitMs, call.requireConfirmedStart], [0, true])
+      assert.ok(args.prompt.endsWith(increment.prompt))
+      assert.doesNotMatch(JSON.stringify(args), /PRIVATE OLD TASK|permissionConfig|permissionKey/)
+      assert.equal(registry.lookup(childId), known)
+      assert.notEqual(registry.lookup(receipt.childId).permissionKey, known.permissionKey)
+      assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 1)
+      assert.equal((await resume({ callId: 'repeat' })).status, 'duplicate')
+      h.setConfig(makeConfig())
+      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, full, { callId: 'restored' })).childId, receipt.childId)
+      const previous = await status()
+      assert.equal(previous.availability, 'blocked')
+      assert.ok(previous.nextAction.includes(receipt.childId))
+      assert.equal(h.dispatcherCalls.length, 3)
+    })
+  }
 })
 
 test('slim_auto_resume never reopens unknown, foreign, active, retained or uncertain ownership', async () => {
@@ -9263,33 +9431,38 @@ test('slim_auto_task_status does not verify a legacy not-completed record alone'
 test('a verified continuation failure is settled but is not eligible for slim_auto_resume', async t => {
   const childId = 'continuation-failed-child'
   const taskId = 'continuation-failed-task'
-  const h = createHarness({
-    lookup: id => id === childId ? narrowClaim(childId, 'fixer', 'old-lock') : undefined,
-  })
-  h.registry.identityOf = () => ({ taskId })
-  h.registry.activeTaskIdOf = () => undefined
-  const root = createRoot(h)
-  const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'continuation-status' }
-  const { attemptId } = await seedTaskThrough(t, h, {
-    taskId, childId, through: 'failed', reason: VERIFIED_CONTINUATION_FAILURE,
-  })
-  assert.ok(attemptId)
+  for (const failureClass of [undefined, 'provider-transport', 'transient-provider']) {
+    await t.test(failureClass ?? 'unclassified', async t => {
+      const claim = narrowClaim(childId, 'fixer', 'old-lock')
+      const h = createHarness({
+        lookup: id => id === childId ? claim : undefined,
+        identityOf: () => ({ taskId }), activeTaskIdOf: () => undefined,
+      })
+      t.after(h.dispose)
+      const records = new Map()
+      records.put = (key, value) => records.set(key, structuredClone(value))
+      h.ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+      const root = createRoot(h)
+      const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'continuation-status' }
+      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId, through: 'pending' })
+      assert.ok(attemptId)
+      assert.equal(await ledger.observe({
+        taskId, attemptId, childId, state: 'failed', reason: VERIFIED_CONTINUATION_FAILURE, failureClass,
+      }), true)
 
-  const status = await taskStatusTool(h, root).execute({ id: childId }, exec)
-  assert.equal(status.status, 'settled')
-  assert.equal(status.verified, true)
-  assert.equal(status.ledger, 'failed')
-  assert.equal(status.availability, 'blocked')
-  assert.match(status.nextAction, /ended without success/)
-  const byTask = await taskStatusTool(h, root).execute({ id: taskId }, exec)
-  assert.equal(byTask.status, 'settled')
-  assert.equal(byTask.availability, 'blocked')
-
-  const resume = await slimResumeTool(h, root).execute({ childId, prompt: 'Try the increment again.' }, exec)
-  assert.equal(resume.status, 'failed')
-  assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
-  assert.equal(h.dispatcherCalls.length, 0)
-  h.dispose()
+      for (const id of [childId, taskId]) {
+        const status = await taskStatusTool(h, root).execute({ id }, exec)
+        assert.deepEqual([status.status, status.verified, status.ledger, status.lock, status.availability, status.failureClass],
+          ['settled', true, 'failed', 'free', 'blocked', failureClass])
+        if (!failureClass) assert.match(status.nextAction, /ended without success/)
+      }
+      const resume = await slimResumeTool(h, root).execute({ childId, prompt: 'Try the increment again.' }, exec)
+      assert.equal(resume.status, 'failed')
+      assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
+      assert.match(resume.message, /nothing was sent/)
+      assert.equal(h.dispatcherCalls.length, 0)
+    })
+  }
 })
 
 test('task status requires host proof for both ids without exposing storage or sending work', async t => {

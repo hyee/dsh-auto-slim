@@ -1146,30 +1146,34 @@ test('a provably no-send rejected continuation is skipped as logical predecessor
   }
 })
 
-test('only an anchored resume can continue verified model interruptions on the same child', async t => {
+test('only an anchored resume can continue a verified first model interruption, never a failed continuation', async t => {
   const ledger = createTaskLedger(ctxFor(createStorage()))
   t.after(() => ledger.close())
-  const task = { taskId: 'transport', parentId: 'parent', role: 'fixer' }
   const childId = 'child'
-  let current = await ledger.beginAttempt({ ...task, requestId: 'first' })
-  for (const [reason, code, expectedClass] of [
-    [VERIFIED_CHILD_FAILURE, 'TRANSPORT', 'provider-transport'],
-    [VERIFIED_CONTINUATION_FAILURE, 'TRANSPORT', 'provider-transport'],
-    [VERIFIED_CONTINUATION_FAILURE, 'SERVER', 'transient-provider'],
-    [VERIFIED_CONTINUATION_FAILURE, 'TIMEOUT', 'delivery-unknown'],
+  for (const [nextCode, nextClass] of [
+    ['TRANSPORT', 'provider-transport'],
+    ['SERVER', 'transient-provider'],
+    ['TIMEOUT', 'delivery-unknown'],
   ]) {
-    const attempt = { taskId: task.taskId, attemptId: current.attemptId, childId }
-    for (const state of ['admitted', 'dispatched', 'running']) {
-      assert.equal(await ledger.observe({ ...attempt, state }), true)
+    const task = { taskId: `transport-${nextCode}`, parentId: 'parent', role: 'fixer' }
+    let current = await ledger.beginAttempt({ ...task, requestId: 'first' })
+    for (const [reason, code, expectedClass, allowed] of [
+      [VERIFIED_CHILD_FAILURE, 'TRANSPORT', 'provider-transport', true],
+      [VERIFIED_CONTINUATION_FAILURE, nextCode, nextClass, false],
+    ]) {
+      const attempt = { taskId: task.taskId, attemptId: current.attemptId, childId }
+      for (const state of ['admitted', 'dispatched', 'running']) {
+        assert.equal(await ledger.observe({ ...attempt, state }), true)
+      }
+      assert.equal(await ledger.observe({ ...attempt, state: 'failed', reason, failureClass: classifyFailure({ code }) }), true)
+      const latest = (await ledger.inspectTask(task.taskId)).task.attempts.at(-1)
+      const next = { ...task, continuation: true, requestId: `after-${attempt.attemptId}` }
+      assert.equal((await ledger.beginAttempt({ ...next, continuationChildId: childId })).reason, 'continuation-denied')
+      current = await ledger.beginAttempt({ ...next, resumeFromAttemptId: attempt.attemptId, resumeChildId: childId })
+      assert.deepEqual([latest.failureClass, latest.verifiedFailure, latest.resumableFailure, current.ok],
+        [expectedClass, true, allowed ? true : undefined, allowed], `${reason}: ${code}`)
+      if (!allowed) assert.equal(current.reason, 'continuation-denied')
     }
-    assert.equal(await ledger.observe({ ...attempt, state: 'failed', reason, failureClass: classifyFailure({ code }) }), true)
-    const latest = (await ledger.inspectTask(task.taskId)).task.attempts.at(-1)
-    const next = { ...task, continuation: true, requestId: `after-${attempt.attemptId}` }
-    assert.equal((await ledger.beginAttempt({ ...next, continuationChildId: childId })).reason, 'continuation-denied')
-    current = await ledger.beginAttempt({ ...next, resumeFromAttemptId: attempt.attemptId, resumeChildId: childId })
-    const allowed = code !== 'TIMEOUT'
-    assert.deepEqual([latest.failureClass, latest.verifiedFailure, latest.resumableFailure, current.ok],
-      [expectedClass, true, allowed ? true : undefined, allowed], `${reason}: ${code}`)
   }
 })
 

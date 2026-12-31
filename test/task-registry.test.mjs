@@ -1498,6 +1498,70 @@ function endedChildForResume(registry, overrides = {}) {
   return { task, ownership: registry.lookup('child-1') }
 }
 
+test('recovery watches observe the original scope once, without locking it or counting denied writes', () => {
+  const { registry, handle } = setupGuard()
+  let conflicts = 0
+  const stop = registry.watchRecoveryScope('child-1', () => conflicts++)
+  const other = reserveFor(registry, { scope: ['src2'] })
+  claimFor(registry, other, 'other')
+  assert.throws(() => reserveFor(registry, { scope: ['src/a'] }), { code: 'SCOPE_CONFLICT' })
+  assert.match(runtimeWrite(registry, 'other', 'src/a'), /blocked/)
+  handle.finish('failed')
+  registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Retry', scope: ['src/a'] }).finish('failed')
+  assert.equal(conflicts, 0)
+  const takeover = reserveFor(registry, { scope: ['docs/../src/b'] })
+  assert.equal(conflicts, 1)
+  takeover.finish('completed')
+  reserveFor(registry).finish('completed')
+  assert.equal(conflicts, 1)
+  stop()
+})
+
+test('another child resuming invalidates recovery, including watches registered during occupancy', () => {
+  const registry = createTaskRegistry()
+  endedChildForResume(registry)
+  const prior = reserveFor(registry, { scope: ['/repo'] })
+  claimFor(registry, prior, 'other')
+  prior.finish('failed')
+  let conflicts = 0
+  const watch = () => registry.watchRecoveryScope('child-1', () => conflicts++)
+  watch()
+  assert.equal(conflicts, 0)
+  const resumed = registry.resume('other', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue' })
+  assert.equal(conflicts, 1)
+  watch()
+  assert.equal(conflicts, 2)
+  resumed.finish('completed')
+  const stop = watch()
+  stop()
+  reserveFor(registry).finish('completed')
+  assert.equal(conflicts, 2)
+})
+
+test('new and existing write leases invalidate recovery, but empty or unknown scopes do not watch', () => {
+  const registry = createTaskRegistry()
+  endedChildForResume(registry)
+  const writer = reserveFor(registry, { scope: [] })
+  claimFor(registry, writer, 'writer')
+  let conflicts = 0
+  const notify = () => { conflicts++; throw new Error('observer failed') }
+  assert.equal(registry.watchRecoveryScope('unknown', notify), undefined)
+  registry.watchRecoveryScope('child-1', notify)
+  assert.equal(runtimeWrite(registry, 'writer', 'docs/a'), undefined)
+  assert.equal(conflicts, 0)
+  assert.equal(runtimeWrite(registry, 'writer', 'src/a', { tool: 'edit' }), undefined)
+  assert.equal(conflicts, 1)
+  registry.watchRecoveryScope('child-1', notify)
+  assert.equal(conflicts, 2)
+  writer.finish('completed')
+  const stop = registry.watchRecoveryScope('writer', notify)
+  reserveFor(registry).finish('completed')
+  stop()
+  assert.equal(conflicts, 2)
+  registry.dispose()
+  assert.equal(registry.watchRecoveryScope('child-1', notify), undefined)
+})
+
 test('logical task identity, normalized scope keys, and reserve status stay separate from execution locks', () => {
   const registry = createTaskRegistry()
   const first = registry.reserveWithStatus({
@@ -1648,6 +1712,41 @@ test('resume and rollback retain the original, non-serialized permission snapsho
   assert.doesNotMatch(JSON.stringify(third), /private-tools/)
   assert.equal(third.rollback(), true)
   assert.equal(registry.lookup('child-1'), previous)
+})
+
+test('fixer replacement scope requires the exact settled claim, changed permissions and unchanged physical paths', t => {
+  const cwd = makeWorkspace(t)
+  let key = 'original'
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => key)
+  t.after(registry.dispose)
+  const task = reserveFor(registry, { cwd, stage: 'spawn', logicalTaskId: 'work', scope: ['src'] })
+  const claim = claimFor(registry, task, 'child-1')
+  const read = (extra = {}, owner = claim) => registry.fixerReplacementScope(owner, {
+    parentId: 'parent-1', taskId: 'work', cwd, permissionKey: key, ...extra,
+  })
+  key = 'new'
+  assert.equal(read(), undefined, 'an active reservation is not transferable')
+  task.finish('completed')
+  assert.deepEqual(read().scope, ['src'])
+  assert.deepEqual(read({ scope: ['src/a'] }).scope, ['src/a'])
+  assert.equal(registry.lookup('child-1'), claim)
+  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
+  for (const extra of [{ taskId: 'other' }, { parentId: 'other' }, { cwd: join(cwd, 'other') },
+    { permissionKey: 'other' }, { scope: [] }, { scope: ['src/../other'] }, { scope: ['src', 'other'] }]) {
+    assert.equal(read(extra), undefined)
+  }
+  assert.equal(read({}, { ...claim, permissionKey: 'original' }), undefined)
+  key = 'original'
+  assert.equal(read(), undefined)
+  const next = registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'increment', scope: ['src/a'] })
+  next.finish('completed')
+  const current = registry.lookup('child-1')
+  key = 'new'
+  assert.equal(read(), undefined, 'the original claim is stale')
+  assert.deepEqual(read({}, current).scope, ['src/a'])
+  assert.equal(read({ scope: ['src'] }, current), undefined, 'do not undo a narrower continuation')
+  if (!linkDirectory(cwd, join(cwd, 'src'))) return t.skip('directory links unavailable')
+  assert.equal(read({}, current), undefined, 'a retargeted path is not the original authorization')
 })
 
 test('resume verifies the first bound tool baseline without consuming a task on failure', () => {

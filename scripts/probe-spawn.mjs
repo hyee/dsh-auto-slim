@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { isAttemptId } from '../lib/task-ledger.js'
 import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
+import { memberToolSelection } from '../lib/tool-policy.js'
 import { assertHostManifest } from './host-versions.mjs'
 
 const MOCK_PROVIDER = 'spawn-probe'
@@ -237,7 +238,9 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         provider: typeof options?.provider === 'string' ? options.provider : 'unknown',
         model: typeof options?.model === 'string' ? options.model : 'unknown',
       }
-      const messageText = JSON.stringify(options?.messages ?? [])
+      const messages = options?.messages ?? []
+      const messageText = JSON.stringify(messages)
+      const lastRelay = JSON.stringify(messages.findLast(message => message?.source?.kind === 'agent-message')?.content ?? [])
       calls.push({
         ...route,
         temperature: options?.temperature,
@@ -245,6 +248,8 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: messageText.includes(forbidden),
         promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
+        recoveryIncrement: lastRelay.includes('Continue only unfinished work')
+          && !lastRelay.includes(promptMarkers.recoveryTask) && !lastRelay.includes('Session-start tool permissions'),
         input: modelInputFacts(options?.messages),
         ...(options?.sessionId === ambiguityFixture.parentId ? {
           ambiguity: {
@@ -393,6 +398,8 @@ export async function probeSpawn(ctx, hostRequire) {
       oracleTask: `SPAWN_PROBE_ORACLE_TASK_${randomUUID()}`,
       designerGuide: `SPAWN_PROBE_DESIGNER_GUIDE_${randomUUID()}`,
       designerTask: `SPAWN_PROBE_DESIGNER_TASK_${randomUUID()}`,
+      recoveryTask: `SPAWN_PROBE_RECOVERY_${randomUUID()}`,
+      handoffTask: `SPAWN_PROBE_HANDOFF_${randomUUID()}`,
     }
     const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers, ambiguityFixture))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
@@ -403,6 +410,7 @@ export async function probeSpawn(ctx, hostRequire) {
     })
     offRawEnd = ctx.on('subagent/end', info => {
       const record = readLifecycle(info, 'subagent/end')
+      if (record?.stopReason === 'error') record.cold = agents.get(record.childId) === undefined
       if (record !== undefined) rawLifecycle.push(record)
     })
 
@@ -848,6 +856,7 @@ export async function probeSpawn(ctx, hostRequire) {
       const release = Promise.withResolvers()
       const gate = {
         skipSessionId: parentSessionId,
+        finishFailure: options.finishFailure,
         sessionId: undefined,
         streamSignal: undefined,
         entered: entered.promise,
@@ -985,6 +994,11 @@ export async function probeSpawn(ctx, hostRequire) {
       }
       let streamAbortedWhilePaused = null
       try {
+        if (gate.finishFailure) {
+          const receipt = resultOf(await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} background receipt`))
+          expect(receipt?.status === 'accepted' && receipt.background === true && receipt.childId === childId,
+            `${label}: expected a background receipt for the paused child`)
+        }
         if (options.abortAfterStart === true) {
           if (runStart === undefined || child === undefined || gate.streamSignal?.aborted !== false) {
             throw new Error(`${label}: no live, unaborted host child stream to cancel`)
@@ -1018,9 +1032,16 @@ export async function probeSpawn(ctx, hostRequire) {
         } catch (error) {
           failures.push(`${label}: ${errorMessage(error)}`)
         }
-        const expectedStopReason = options.abortAfterStart === true ? 'aborted' : 'completed'
+        const expectedStopReason = gate.finishFailure ? 'error' : options.abortAfterStart === true ? 'aborted' : 'completed'
         expect(runEnd?.stopReason === expectedStopReason,
           `${label}: raw subagent/end stopReason ${JSON.stringify(runEnd?.stopReason)}, expected ${expectedStopReason}`)
+        if (gate.finishFailure) {
+          const reason = child?.session.snapshotEvents().find(event => event.type === 'turn/end')?.data?.reason
+          expect(reason?.kind === 'error' && reason.error?.code === gate.finishFailure.code
+            && reason.error.status === gate.finishFailure.status && reason.error.providerRetryAfterMs === gate.finishFailure.providerRetryAfterMs,
+          `${label}: child turn/end did not preserve the structured provider failure`)
+          expect(runEnd?.cold === true, `${label}: failed local child was still live at subagent/end`)
+        }
         try {
           const pluginStart = await waitFor(
             () => pluginEventsFor(childId, 'subagent/start').find(item => item.runId === runStart.runId),
@@ -1962,6 +1983,61 @@ export async function probeSpawn(ctx, hostRequire) {
           expect(liveAfter?.session?.id === childId,
             `resume probe: live child after resume has session id ${JSON.stringify(liveAfter?.session?.id ?? null)}`)
         }
+
+        const original = await callRootTool('handoff-initial', 'slim_auto_orchestrator', {
+          role: SCOPED_ROLE, prompt: 'Fix src/probe-inside-target.js. Reply with ok.',
+          description: 'spawn-probe-permission-handoff', scope: ['src'],
+        })
+        if (original?.status !== 'completed' || !original.childId || !original.taskId) {
+          throw new Error(`permission handoff: initial fixer did not complete (${JSON.stringify(original)})`)
+        }
+        const settled = await callRootTool('handoff-status', TASK_STATUS_TOOL, { id: original.childId })
+        if (settled?.status !== 'settled' || !settled.verified || settled.availability !== 'available'
+          || settled.role !== SCOPED_ROLE || settled.lock !== 'free' || settled.ledger !== 'succeeded'
+          || settled.childId !== original.childId || settled.taskId !== original.taskId) {
+          throw new Error(`permission handoff requires a settled unlocked fixer (${JSON.stringify(settled)})`)
+        }
+        const previous = structuredClone(store.current())
+        const next = structuredClone(previous)
+        const scheme = activeScheme(next)
+        scheme.memberPermissions = { ...scheme.memberPermissions, fixer: [] }
+        const lifecycleMark = rawLifecycle.length
+        const adapterMark = calls.length
+        try {
+          await entry.update({ config: next })
+          assertNoRemount()
+          const allowed = memberToolSelection(SCOPED_ROLE, activeScheme(store.current()))
+          if (!allowed || isDeepStrictEqual(allowed, memberToolSelection(SCOPED_ROLE, activeScheme(previous)))) {
+            throw new Error('permission handoff: fixer tool selection did not change')
+          }
+          const fresh = await callRootTool('permission-handoff', RESUME_TOOL, {
+            childId: original.childId, prompt: `${probeMarkers.handoffTask}. Continue the bounded fix. Reply with ok.`,
+          })
+          if (fresh?.status !== 'accepted' || fresh.role !== SCOPED_ROLE || fresh.replacedChildId !== original.childId
+            || typeof fresh.childId !== 'string' || !fresh.childId || fresh.childId === original.childId
+            || typeof fresh.taskId !== 'string' || !fresh.taskId || fresh.taskId === original.taskId) {
+            throw new Error(`permission handoff: expected a new fixer and task replacing the original (${JSON.stringify(fresh)})`)
+          }
+          const terminal = await waitFor(() => evidence.find(item => item.type === 'attempt.terminal'
+            && item.taskId === fresh.taskId && item.childId === fresh.childId), TURN_TIMEOUT_MS, 'permission handoff terminal')
+          await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'permission handoff parent idle')
+          const runs = rawLifecycle.slice(lifecycleMark).filter(item => item.parentSessionId === parentSessionId)
+          const [start, end] = runs
+          expect(terminal.state === 'succeeded' && runs.length === 2 && start.event === 'subagent/start'
+            && end.event === 'subagent/end' && end.runId === start.runId && end.stopReason === 'completed'
+            && runs.every(item => item.childId === fresh.childId && item.local && item.provider === 'spawn'),
+          `permission handoff: expected only one new completed fixer run (${JSON.stringify(runs)})`)
+          const requests = calls.slice(adapterMark).filter(call => call.sessionId !== parentSessionId)
+          const [request] = requests
+          expect(requests.length === 1 && request.sessionId === fresh.childId && request.promptHits.handoffTask
+            && sameRoute(request, expectedRoute) && requiredTools.every(name => request.tools.includes(name))
+            && request.tools.every(name => allowed.has(name)),
+          'permission handoff: expected only the new fixer to receive the increment under the changed tool selection')
+          report.permissionHandoff = { replacedChildId: fresh.replacedChildId, childId: fresh.childId, taskId: fresh.taskId }
+        } finally {
+          await entry.update({ config: previous })
+          assertNoRemount()
+        }
       } catch (error) {
         report.error = errorMessage(error)
         failures.push(`resume probe: ${report.error}`)
@@ -2175,6 +2251,33 @@ export async function probeSpawn(ctx, hostRequire) {
       }
     }
     ambiguity.pass = failures.length === ambiguityFailures
+
+    try {
+      const adapterMark = calls.length
+      const first = await runOrchestratorRound('HTTP 408 recovery', {
+        role: ROLE, prompt: `${probeMarkers.recoveryTask}. Report only.`,
+        description: 'spawn-probe-recovery', waitMode: 'background',
+      }, {
+        expectedRoute: routeB,
+        finishFailure: { code: 'HTTP_408', status: 408, providerRetryAfterMs: 50, message: 'Probe request timed out' },
+      })
+      const { childId } = first
+      if (!first.gateEntered) throw new Error('initial child did not reach the adapter')
+      await waitFor(() => rawEventsFor(childId, 'subagent/end')[1], TURN_TIMEOUT_MS, 'same-child recovery end')
+      await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'recovery parent idle')
+      const runs = rawLifecycle.slice(first.gateMark.raw).filter(item => item.parentSessionId === parentSessionId)
+      const [, , start, end] = runs
+      expect(runs.length === 4 && runs.every(item => item.childId === childId && item.local && item.provider === 'spawn')
+        && start.event === 'subagent/start' && start.runId !== first.runId && end.event === 'subagent/end'
+        && end.runId === start.runId && end.stopReason === 'completed',
+      `HTTP 408 recovery: expected one new completed run on the original child, got ${JSON.stringify(runs)}`)
+      const requests = calls.slice(adapterMark).filter(call => call.sessionId !== parentSessionId)
+      expect(requests.length === 2 && requests.every(call => call.sessionId === childId && sameRoute(call, routeB))
+        && requests[0].promptHits.recoveryTask && requests[1].recoveryIncrement,
+      'HTTP 408 recovery: expected one original request and one increment on the same model, without replay or fallback')
+    } catch (error) {
+      failures.push(`HTTP 408 recovery: ${errorMessage(error)}`)
+    }
 
     {
       const reattachFailureMark = failures.length

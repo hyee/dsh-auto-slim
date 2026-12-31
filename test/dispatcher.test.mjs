@@ -124,6 +124,7 @@ function createRegistrySpy({ onClaim, onResume } = {}) {
     activeTaskIdOf(childId) {
       return inner.activeTaskIdOf(childId)
     },
+    watchRecoveryScope: inner.watchRecoveryScope,
     claim(childId, input) {
       calls.claim.push({ childId, ...input })
       if (typeof onClaim === 'function') onClaim(childId, input)
@@ -10437,9 +10438,14 @@ async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = f
   return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit, first }
 }
 
+async function advanceRecovery(t, ms = 0) {
+  t.mock.timers.tick(ms)
+  await new Promise(resolve => setImmediate(resolve))
+}
+
 function recoveryWrite(commit, mode) {
   const native = { turn: 1, step: 1 }
-  const args = { file_path: 'src/a.js' }
+  const args = { file_path: mode === 'outside' ? 'other.js' : 'src/a.js' }
   const ptc = mode.startsWith('ptc')
   const name = ptc ? 'run_code' : mode === 'unknown' ? 'pwsh' : mode === 'edit' ? 'edit' : 'write'
   const result = { ...native, message: { role: 'tool', toolCallId: mode === 'wrong id' ? 'other' : 'outer', isError: mode === 'error' } }
@@ -10469,18 +10475,32 @@ test('same-child recovery sends only one increment after a verified background f
     ['SERVER', 'edit', 'completed'], ['SERVER', 'ptc', 'aborted'],
   ]) await t.test(`${code} ${mode || 'no write'}`, async t => {
     const context = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
     const { env, parent, live, gate, events, ledger, receipt, notices, commit, last, agents, cancel } = context
     const { taskId, childId, role } = receipt
     const scope = ['src/a.js']
+    const replay = () => env.dispatcher.execute(parent, { role, prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('first'))
     const firstLock = env.registry.activeTaskIdOf(childId)
     if (mode) recoveryWrite(commit, mode)
-    const error = code === 'TRANSPORT' ? { code } : { code, status: 503 }
+    const error = { code, ...(code === 'TRANSPORT' ? {} : { status: 503 }), providerRetryAfterMs: 1234 }
     commit('turn/end', { turn: 1, reason: { kind: 'error', error } })
     live.setStatus('idle')
     events.endEvent('error')
     assert.equal(env.host.sends.length, 0)
     gate.resolve({ stopReason: 'error', output: [] })
-    await waitFor(() => env.host.sends.length || notices.length, 'delegation outcome')
+    await advanceRecovery(t)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a1'), true)
+    assert.equal(env.dispatcher.isRecoveryPending({ ...parent }, childId, 'a1'), false)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a9'), false)
+    assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    assert.equal((await last()).state, 'failed')
+    assert.equal((await replay()).code, 'TASK_IN_PROGRESS')
+    await advanceRecovery(t, 1233)
+    assert.equal(ledger.begins.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(notices, [])
+    await advanceRecovery(t, 1)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a1'), false)
     assert.equal(env.host.starts.length, 1)
     assert.equal(env.host.sends.length, 1)
     assert.deepEqual(notices, [])
@@ -10497,7 +10517,6 @@ test('same-child recovery sends only one increment after a verified background f
       [[taskId, 'spawn', undefined, undefined], [taskId, 'continue', 'a1', 'a1']])
     assert.notEqual(env.registry.activeTaskIdOf(childId), firstLock)
     expectScopeConflict(env.registry, scope, 'recovery running')
-    const replay = () => env.dispatcher.execute(parent, { role, prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('first'))
     assert.equal((await replay()).code, 'TASK_IN_PROGRESS')
     live.setStatus('running')
     const run = { childId, runId: 'recovered' }
@@ -10507,11 +10526,14 @@ test('same-child recovery sends only one increment after a verified background f
     const message = initialMessage('message-1')
     env.events.emit('agent/inbox/claimed', { agent: live.child, message, turn: 2 })
     commit('user/message', message)
-    await waitFor(() => ledger.observes.some(o => o.attemptId === 'a2' && o.state === 'running'), 'recovery started')
+    await advanceRecovery(t)
+    assert.ok(ledger.observes.some(o => o.attemptId === 'a2' && o.state === 'running'))
     if (stopReason === 'aborted') assert.equal((await cancel('stop-recovery')).status, 'pending')
     commit('turn/end', { turn: 2, reason: { kind: stopReason, ...(stopReason === 'error' ? { error } : {}) } })
     emitRun(env, 'subagent/end', { ...run, stopReason, lastAssistantMessage: [{ type: 'text', text: 'recovered' }] })
-    await waitFor(() => env.registry.calls.finish.length === 2, 'recovery settled')
+    await advanceRecovery(t)
+    assert.equal(env.registry.calls.finish.length, 2)
+    await advanceRecovery(t, 120_000)
     assert.equal((await last()).state, { completed: 'succeeded', aborted: 'cancelled', error: 'failed' }[stopReason])
     assert.equal((await replay()).taskStatus, { completed: 'completed', aborted: 'aborted', error: 'failed' }[stopReason])
     if (stopReason === 'completed') assert.equal(env.dispatcher.readBackgroundResult(parent, taskId).text, 'recovered')
@@ -10523,6 +10545,7 @@ test('same-child recovery sends only one increment after a verified background f
 })
 
 test('explorer recovery after HTTP 503 requires the owned slim_auto_read definition', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   const owned = { name: 'slim_auto_read' }
   for (const definition of [owned, { ...owned }]) {
     const env = environment({ agents: createAgentsService(), ledger: createRecordingLedger(t),
@@ -10534,11 +10557,15 @@ test('explorer recovery after HTTP 503 requires the owned slim_auto_read definit
           env.events.emit('tools/result', { agent: live.child, ...call, definition }, { isError: false })
           commit('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: call.callId, isError: false } })
           live.setStatus('idle')
-        }, { status: 503 })
+        }, { status: 503, providerRetryAfterMs: 500 })
       } },
     })
     t.after(() => env.dispatcher.dispose())
-    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' }, undefined, confirmedBackgroundExec('read', 10_000))
+    env.ctx.agents.add(env.parent)
+    const job = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' }, undefined, confirmedBackgroundExec('read', 10_000))
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    const result = await job
     assert.equal(env.host.starts.length, 1)
     assert.deepEqual(env.host.sends.map(send => send.childId), definition === owned ? [result.childId] : [])
     assert.equal(result.status, definition === owned ? 'accepted' : 'failed')
@@ -10551,13 +10578,14 @@ test('background wait window returns a same-child receipt only for structured re
   const http = status => ({ code: status === 408 ? 'HTTP_408' : status === 429 ? 'RATE_LIMIT' : 'SERVER', status })
   for (const [error, recover, mode] of [
     ...supported.map(status => [http(status), true]), ...excluded.map(status => [http(status), false]),
-    ...['AUTH', 'CANCELLED', 'ABORTED', 'AMBIGUOUS_DELIVERY', 'CONTEXT_WINDOW_EXCEEDED', 'TIMEOUT', 'STREAM_CLOSED']
+    ...['QUOTA', 'ACCOUNT_QUOTA', 'AUTH', 'CANCELLED', 'ABORTED', 'AMBIGUOUS_DELIVERY', 'CONTEXT_WINDOW_EXCEEDED', 'TIMEOUT', 'STREAM_CLOSED']
       .map(code => [{ code, status: 503 }, false]),
     [{ message: 'HTTP 503' }, false],
     ...['pending', 'error', 'wrong id', 'unknown', 'ptc pending', 'ptc error', 'ptc name', 'ptc rootCallId',
       'ptc parentCallId', 'ptc subCallId', 'ptc orphan', 'ptc closed', 'ptc late', 'ptc wrong-root',
-      'uncommitted', 'busy', 'ledger'].map(mode => [http(503), false, mode]),
+      'outside', 'uncommitted', 'busy', 'ledger'].map(mode => [http(503), false, mode]),
   ]) await t.test(mode ?? JSON.stringify(error), async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
     const notices = []
     const parent = createParent({ steer: message => notices.push(message) })
     const ledger = createRecordingLedger(t, { storageDomain: createTaskLedgerStorage().facility })
@@ -10568,12 +10596,18 @@ test('background wait window returns a same-child receipt only for structured re
           if (mode !== 'busy') live.setStatus('idle')
           if (mode === 'uncommitted') tools.toolCall('write')
           else if (mode && mode !== 'ledger' && mode !== 'busy') recoveryWrite(commit, mode)
-        }, error)
+        }, { ...error, providerRetryAfterMs: 1500 })
       },
     } })
     t.after(() => env.dispatcher.dispose())
     const scope = ['src/a.js']
-    const result = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('wait', 10_000))
+    env.ctx.agents.add(parent)
+    const job = env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('wait', 10_000))
+    await advanceRecovery(t)
+    await advanceRecovery(t, 1499)
+    assert.deepEqual(env.host.sends, [])
+    await advanceRecovery(t, 1)
+    const result = await job
     assert.equal(env.host.starts.length, 1)
     assert.equal(env.host.sends.length, recover ? 1 : 0, result.message)
     assert.equal(result.status, recover ? 'accepted' : 'failed')
@@ -10589,6 +10623,512 @@ test('background wait window returns a same-child receipt only for structured re
   })
 })
 
+test('fallback preflight does not consume the one recovery, even after the 10s receipt window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const notices = []
+  const agents = createAgentsService()
+  const parent = agents.add(createParent({ steer: m => notices.push(m) }))
+  const ledger = createRecordingLedger(t)
+  let live, commit
+  const error = { code: 'RATE_LIMIT', providerRetryAfterMs: 120_000 }
+  const env = environment({ parent, ledger, agents, config: writeConfig(), llm: { catalog: (_, model) => model !== 'm1' }, host: {
+    start(spec, tools) {
+      return providerFailure(env, spec, tools, (log, agent) => {
+        live = agent
+        commit = log
+        live.setStatus('idle')
+      }, error)
+    },
+  } })
+  t.after(() => env.dispatcher.dispose())
+  const scope = ['src/a.js']
+  const job = env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('preflight', 10_000))
+  await advanceRecovery(t)
+  await advanceRecovery(t, 10_000)
+  const receipt = await job
+  const { childId, taskId } = receipt
+  assert.equal(receipt.status, 'accepted')
+  assert.equal(receipt.recoveryPending, true)
+  assert.equal(receipt.attemptId, 'a2')
+  assert.equal(receipt.selection.model, 'm2')
+  assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a2'), true)
+  assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+  await advanceRecovery(t, 109_999)
+  assert.equal(ledger.begins.length, 2)
+  assert.deepEqual(env.host.sends, [])
+  assert.deepEqual(notices, [])
+  await advanceRecovery(t, 1)
+  assert.deepEqual(env.host.sends.map(send => send.childId), [childId])
+  assert.deepEqual(env.registry.calls.resume.map(r => [r.role, r.scope, r.selection.model]), [['fixer', scope, 'm2']])
+  assert.deepEqual(ledger.begins.map(b => [b.taskId, b.stage, b.expectedAttemptId, b.resumeFromAttemptId]), [
+    [taskId, 'spawn', undefined, undefined], [taskId, 'spawn', undefined, undefined], [taskId, 'continue', 'a2', 'a2'],
+  ])
+  expectScopeConflict(env.registry, scope, 'fallback recovery')
+  const run = { childId, runId: 'fallback-recovery' }
+  live.setStatus('running')
+  emitRun(env, 'subagent/start', run)
+  commit('turn/start', { turn: 2 })
+  const message = initialMessage('message-1')
+  env.events.emit('agent/inbox/claimed', { agent: live.child, message, turn: 2 })
+  commit('user/message', message)
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error } })
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+  await advanceRecovery(t)
+  await advanceRecovery(t, 120_000)
+  assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).state, 'failed')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 1)
+  assert.deepEqual(notices, [])
+  expectScopeAvailable(env.registry, scope, 'fallback recovery ended')
+})
+
+test('recovery uses local delay bands or declines an over-budget provider wait', async t => {
+  for (const [error, min, max] of [
+    [{ code: 'RATE_LIMIT' }, 15_000, 18_000], [{ status: 429 }, 15_000, 18_000],
+    [{ status: 408 }, 3000, 5000], [{ code: 'TRANSPORT' }, 3000, 5000],
+    [{ status: 499 }, 5000, 6000], [{ status: 504 }, 5000, 10_000], [{ status: 512 }, 10_000, 15_000],
+    [{ code: 'SERVER', providerRetryAfterMs: 120_001, provider: 'PRIVATE_PROVIDER', message: 'PRIVATE_MESSAGE' }],
+  ]) await t.test(JSON.stringify(error), async t => {
+    const { env, parent, receipt, commit, gate, events, live, notices, ledger } = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, receipt.childId, 'a1'), !!min)
+    if (!min) {
+      await advanceRecovery(t, 120_001)
+      assert.equal(notices.length, 1)
+      assert.match(noticeText(notices[0]), /exceed.*budget.*no .*recovery/i)
+      assert.doesNotMatch(JSON.stringify([notices, ledger.observes]), /PRIVATE_/)
+    } else await advanceRecovery(t, min - 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.equal(ledger.begins.length, 1)
+    if (!min) return
+    await advanceRecovery(t, max - min + 1)
+    assert.deepEqual(env.host.sends.map(send => send.childId), [receipt.childId])
+    assert.deepEqual(notices, [])
+  })
+})
+
+test('foreground and pipeline fallback never replay a transient first route after a hard second failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const pipeline of [false, true]) {
+    const env = environment({ config: writeConfig(), ledger: createRecordingLedger(t), agents: createAgentsService(), host: {
+      start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'),
+        { status: spec.agentOptions.model === 'm1' ? 503 : 403, providerRetryAfterMs: 500 }),
+    } })
+    t.after(() => env.dispatcher.dispose())
+    env.ctx.agents.add(env.parent)
+    const args = { role: 'fixer', prompt: 'Fix A.' }
+    const job = env.dispatcher.execute(env.parent, pipeline ? { pipeline: [args, args] } : args)
+    await advanceRecovery(t)
+    await advanceRecovery(t, 120_000)
+    const result = await job
+    assert.deepEqual(env.host.starts.map(s => s.agentOptions.model), ['m1', 'm2'])
+    assert.equal(result.status, 'failed')
+    assert.equal(result.childId, env.host.starts[1].childId)
+    assert.deepEqual(env.host.sends, [])
+  }
+})
+
+test('statusless RATE_LIMIT never enables automatic foreground or pipeline fallback', async t => {
+  for (const pipeline of [false, true]) {
+    const env = environment({ config: writeConfig(), ledger: createRecordingLedger(t), agents: createAgentsService(), host: {
+      start: (spec, tools) => providerFailure(env, spec, tools, () => {}, { code: 'RATE_LIMIT' }),
+    } })
+    t.after(() => env.dispatcher.dispose())
+    const args = { role: 'fixer', prompt: 'Fix A.' }
+    const result = await env.dispatcher.execute(env.parent, pipeline ? { pipeline: [args, args] } : args)
+    assert.equal(result.status, 'failed')
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends, [])
+  }
+})
+
+test('only internal execution metadata can add a dependency check, never override the idle project check', async t => {
+  const { env, agents } = dependencyEnvironment(t)
+  const parent = agents.add(env.parent)
+  const first = await env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read A.' })
+  const live = createLiveChildAgent(first.childId, { status: 'idle' })
+  agents.add(live.child)
+  const dependency = { taskId: first.taskId, attemptId: first.attemptId }
+  const task = { role: 'explorer', prompt: 'Read B.', dependsOn: [dependency] }
+  assert.equal(env.dispatcher.inSameIdleProject(parent, parent.session.id, first), true)
+  assert.equal((await env.dispatcher.execute(parent, task, undefined, { verifyDependency: () => false })).code, 'DEPENDENCY_NOT_READY')
+  live.setStatus('running')
+  assert.equal((await env.dispatcher.execute(parent, task, undefined, { verifyDependency: () => true })).code, 'DEPENDENCY_NOT_READY')
+  live.setStatus('idle')
+  assert.equal((await env.dispatcher.execute(parent, { ...task, verifyDependency: () => false })).status, 'completed')
+  assert.equal(env.host.starts.length, 2)
+})
+
+test('automatic recovery never follows a superseded prerequisite attempt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { env, agents, ledger } = dependencyEnvironment(t, { host: {
+    start: (spec, tools) => env.host.starts.length === 1 ? settledActivation(spec.childId, 'A')
+      : providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'), { status: 503, providerRetryAfterMs: 2000 }),
+  } })
+  const parent = agents.add(env.parent)
+  const first = await env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read A.' })
+  agents.add(createLiveChildAgent(first.childId, { status: 'idle' }).child)
+  const dependent = await env.dispatcher.execute(parent, {
+    role: 'explorer', prompt: 'Read B.', dependsOn: [{ taskId: first.taskId, attemptId: first.attemptId }],
+  }, undefined, confirmedBackgroundExec('dependent'))
+  await advanceRecovery(t)
+  assert.equal(env.dispatcher.isRecoveryPending(parent, dependent.childId, dependent.attemptId), true)
+  assert.deepEqual(await ledger.beginAttempt({ taskId: first.taskId, requestId: 'updated-a', continuation: true,
+    continuationChildId: first.childId, parentId: parent.session.id, role: first.role }), { ok: true, attemptId: 'a2' })
+  await advanceRecovery(t, 2000)
+  assert.equal(env.dispatcher.isRecoveryPending(parent, dependent.childId, dependent.attemptId), false)
+  assert.deepEqual((await ledger.inspectTask(dependent.taskId)).task.attempts.map(a => a.state), ['failed'])
+  assert.equal(env.host.starts.length, 2)
+  assert.deepEqual(env.host.sends, [])
+})
+
+test('cold recovery verifies the stored owner and rejects intervening activation or input', async t => {
+  for (const mode of ['idle', 'wrong parent', 'revision', 'missing revision', 'late tail', 'input', 'reactivated', 'claimed', 'inserted']) await t.test(mode, async t => {
+    const { env, parent, live, agents, gate, events, ledger, commit, receipt, notices } = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { childId, role, attemptId } = receipt
+    let revision = mode === 'missing revision' ? undefined : 'initial'
+    let owner = parent.id
+    const reads = []
+    env.ctx.sessionPersistence = { async stat(id) {
+      reads.push(id)
+      return { header: { id, origin: 'subagent', parentSession: owner }, revision, eventCount: mode === 'late tail' && reads.length === 3 ? 4 : 3 }
+    } }
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 2000 } } })
+    agents.remove(childId)
+    Object.defineProperty(live.child, 'session', { get() { throw new Error('disposed child') } })
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), mode !== 'missing revision')
+    await advanceRecovery(t, 1999)
+    assert.equal(ledger.begins.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    if (mode === 'wrong parent') owner = 'other-parent'
+    if (mode === 'revision') revision = 'changed'
+    if (mode === 'input') env.events.emit('session/event', { id: childId }, { type: 'user/message' })
+    if (mode === 'claimed' || mode === 'inserted') env.events.emit(`agent/inbox/${mode}`, { agent: { id: childId }, message: initialMessage('manual') })
+    if (mode === 'reactivated') {
+      const other = { childId, runId: 'manual' }
+      agents.add(createLiveChildAgent(childId).child)
+      emitRun(env, 'subagent/start', other)
+      agents.remove(childId)
+      emitRun(env, 'subagent/end', { ...other, stopReason: 'completed' })
+    }
+    if (['reactivated', 'input', 'claimed', 'inserted'].includes(mode)) assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), false)
+    await advanceRecovery(t, 1)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), false)
+    assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'idle' ? [childId] : [])
+    if (mode !== 'missing revision') assert.deepEqual(notices, [], 'never publish the obsolete attempt over a new owner or a new input')
+    if (mode === 'idle' || mode === 'late tail') {
+      assert.deepEqual(reads, [childId, childId, childId], 'before waiting, on resume and after admission')
+      assert.equal(env.registry.calls.resume[0].role, role)
+      assert.equal(ledger.begins[1].resumeFromAttemptId, attemptId)
+      if (mode === 'late tail') assert.equal(ledger.observes.at(-1).noSend, true)
+    } else assert.equal(ledger.begins.length, 1)
+    await env.dispatcher.dispose()
+    assert.equal(env.events.total(), 0)
+  })
+})
+
+test('cold recovery requires the failed turn at the durable tail even with a stable revision', async t => {
+  for (const mode of ['short', 'long', 'missing', 'read', 'read short', 'read long', 'read error', 'read wrong turn']) await t.test(mode, async t => {
+    const { env, parent, agents, gate, events, commit, receipt: { childId } } = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const end = commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 408, providerRetryAfterMs: 500 } } })
+    agents.remove(childId)
+    const header = { id: childId, origin: 'subagent', parentSession: parent.id }
+    const reads = []
+    let closes = 0
+    env.ctx.sessionPersistence = { stat: async () => ({ header, revision: 'same', eventCount: { short: 2, long: 4 }[mode] }) }
+    if (mode.startsWith('read')) env.ctx.sessionPersistence.open = async (id, access) => ({
+      header,
+      async read(offset, length) {
+        reads.push([id, access, offset, length])
+        if (mode === 'read error') throw new Error('read failed')
+        return { events: mode === 'read short' ? [] : mode === 'read long' ? [end, { seq: 3 }]
+          : mode === 'read wrong turn' ? [{ ...end, data: { ...end.data, turn: 2 } }] : [end] }
+      },
+      async close() { closes++ },
+    })
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'read' ? [childId] : [])
+    assert.equal(reads.length > 0, mode.startsWith('read'))
+    for (const read of reads) assert.deepEqual(read, [childId, 'read', end.seq, 2])
+    assert.equal(closes, reads.length)
+  })
+})
+
+test('recovery watches for cold takeover while the first failure is being recorded', async t => {
+  for (const mode of ['model', 'project', 'inserted', 'claimed', 'start']) await t.test(mode, async t => {
+    const blocked = deferred()
+    const { env, parent, agents, gate, events, ledger, commit, receipt: { childId }, notices } = await runningForCancel(t, {
+      ledgerOptions: { async observe(input, real) {
+        if (input.state === 'failed') await blocked.promise
+        return real.observe(input)
+      } },
+    })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    env.ctx.sessionPersistence = { stat: async id => ({ header: { id, origin: 'subagent', parentSession: parent.id }, revision: 'new', eventCount: 3 }) }
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 408, providerRetryAfterMs: 500 } } })
+    agents.remove(childId)
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    assert.equal(ledger.observes.at(-1).state, 'failed')
+    if (mode === 'model') env.events.emit('session/event', { id: childId }, { type: 'model/selection', data: { model: 'other' } })
+    else if (mode === 'project') env.events.emit('session/event', parent.session, { type: 'workspace-root/change' })
+    else if (mode === 'start') emitRun(env, 'subagent/start', { childId, runId: 'manual' })
+    else env.events.emit(`agent/inbox/${mode}`, { agent: { id: childId }, message: initialMessage('manual') })
+    blocked.resolve()
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(notices, [])
+    assert.equal(ledger.begins.length, 1)
+    assert.equal(env.events.total(), 0)
+  })
+})
+
+test('recovery retains the confirmed child effort and temperature while the parent changes effort', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const parent = createParent()
+  parent.session.requestHeader = () => ({ config: parent.model.current() })
+  const env = environment({ parent, agents: createAgentsService(), ledger: createRecordingLedger(t),
+    config: makeConfig({ explorer: assignment({ effort: 'inherit', model: { provider: 'p', model: 'm1', temperature: 0.3 } }) }),
+    host: { start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'),
+      { status: 408, providerRetryAfterMs: 500 }) },
+  })
+  t.after(() => env.dispatcher.dispose())
+  env.ctx.agents.add(parent)
+  const job = env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read.' }, undefined, confirmedBackgroundExec('inherit', 10_000))
+  await advanceRecovery(t)
+  parent.model.current().reasoningEffort = 'low'
+  await advanceRecovery(t, 500)
+  const result = await job
+  assert.equal(result.status, 'accepted')
+  assert.deepEqual(env.host.selects, [])
+  assert.deepEqual(env.host.sends.map(s => s.childId), [result.childId])
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'high' })
+  assert.equal(env.registry.calls.resume[0].temperature, 0.3)
+  assert.deepEqual(env.llm.configCalls.map(c => c.reasoningEffort), ['high', 'high'])
+})
+
+test('recovery of unscoped legacy writers allows reads but never completed writes', async t => {
+  for (const [role, mode] of [['fixer', 'write'], ['designer', 'ptc'], ['fixer', 'read']]) await t.test(`${role} ${mode}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const env = environment({ agents: createAgentsService(), ledger: createRecordingLedger(t), config: makeConfig({ [role]: assignment() }),
+      host: { start: (spec, tools) => providerFailure(env, spec, tools, (commit, live) => {
+        live.setStatus('idle')
+        if (mode !== 'read') return recoveryWrite(commit, mode)
+        commit('tool/call', { turn: 1, step: 1, name: 'read', callId: 'read' })
+        commit('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'read', isError: false } })
+      }, { status: 503, providerRetryAfterMs: 500 }) },
+    })
+    t.after(() => env.dispatcher.dispose())
+    env.ctx.agents.add(env.parent)
+    const job = env.dispatcher.execute(env.parent, { role, prompt: 'Legacy task.' }, undefined, confirmedBackgroundExec('legacy', 10_000))
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    const result = await job
+    assert.equal(result.status, mode === 'read' ? 'accepted' : 'failed')
+    assert.equal(env.host.sends.length, mode === 'read' ? 1 : 0)
+  })
+})
+
+test('recovery listener failure preserves the verified failure and cleans up partial subscriptions', async t => {
+  const { env, live, gate, events, commit, notices } = await runningForCancel(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const on = env.ctx.on
+  env.ctx.on = (name, listener) => {
+    if (name === 'agent/inbox/claimed') throw new Error('subscription unavailable')
+    return on(name, listener)
+  }
+  commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+  live.setStatus('idle')
+  events.endEvent('error')
+  gate.resolve({ stopReason: 'error', output: [] })
+  await advanceRecovery(t)
+  await advanceRecovery(t, 500)
+  assert.deepEqual(env.host.sends, [])
+  assert.equal(env.events.total(), 0)
+  assert.equal(notices.length, 1)
+  assert.match(noticeText(notices[0]), /CHILD_ERROR/)
+})
+
+test('aborting the initial wait cancels the pending delay without reporting a completion', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const controller = new AbortController()
+  const ledger = createRecordingLedger(t)
+  const env = environment({ ledger, agents: createAgentsService(), host: {
+    start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'), { status: 429 }),
+  } })
+  t.after(() => env.dispatcher.dispose())
+  env.ctx.agents.add(env.parent)
+  const job = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read.' }, controller.signal, confirmedBackgroundExec('abort', 10_000))
+  await advanceRecovery(t)
+  const { childId } = env.host.starts[0]
+  assert.equal(env.dispatcher.isRecoveryPending(env.parent, childId, 'a1'), true)
+  controller.abort()
+  assert.equal((await job).status, 'aborted')
+  assert.equal(env.dispatcher.isRecoveryPending(env.parent, childId, 'a1'), false)
+  await advanceRecovery(t, 120_000)
+  assert.deepEqual(env.host.sends, [])
+  assert.equal(ledger.begins.length, 1)
+  assert.equal(env.events.total(), 0)
+})
+
+test('recovery still cancels or rolls back without delivery while its new admission is blocked', async t => {
+  for (const mode of ['cancel', 'takeover', 'capacity']) await t.test(mode, async t => {
+    const blocked = deferred()
+    let running = 0
+    const { env, parent, live, gate, events, ledger, commit, receipt: { childId }, cancel, interrupts, notices } = await runningForCancel(t, {
+      capacity: () => ({ running, limit: 1 }),
+      ledgerOptions: { async observe(input, real) {
+        if (input.attemptId === 'a2' && input.state === 'admitted') await blocked.promise
+        return real.observe(input)
+      } },
+    })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const original = env.registry.lookup(childId)
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    const lock = env.registry.activeTaskIdOf(childId)
+    assert.ok(lock)
+    assert.notEqual(env.registry.lookup(childId), original)
+    let cancelled
+    if (mode === 'cancel') {
+      assert.equal((await cancel('foreign', { ...parent })).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal((await cancel('wrong-role', parent, { role: 'explorer' })).code, 'CHILD_RUN_STATE_CHANGED')
+      cancelled = await cancel('cancel-admission')
+      assert.equal((await cancel('repeat')).code, 'CHILD_RUN_STATE_CHANGED')
+    } else if (mode === 'takeover') commit('model/selection', { model: 'manual' })
+    else running = 1
+    blocked.resolve()
+    await advanceRecovery(t)
+    assert.deepEqual(interrupts, [])
+    assert.deepEqual(env.host.sends, [])
+    if (mode === 'cancel') {
+      assert.equal(cancelled.code, 'RECOVERY_CANCELLED')
+      assert.equal(cancelled.attemptId, 'a2')
+    }
+    if (mode !== 'capacity') assert.deepEqual(notices, [])
+    assert.deepEqual(env.registry.calls.rollback, [{ id: lock }])
+    assert.equal(env.registry.lookup(childId), original)
+    assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    assert.deepEqual(ledger.observes.filter(o => o.noSend).map(o => [o.attemptId, o.state]), [['a2', 'failed']])
+    assert.equal(env.events.total(), 0)
+  })
+})
+
+test('recovery cannot take a slot reserved or queued for another local spawn', async t => {
+  for (const mode of ['reserved', 'queued', 'sending']) await t.test(mode, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let running = 0
+    const blocked = deferred()
+    const ledger = createRecordingLedger(t, { async observe(input, real) {
+      if (mode === 'reserved' && input.state === 'admitted' && input.taskId !== ledger.begins[0].taskId) await blocked.promise
+      return real.observe(input)
+    } })
+    const env = environment({ agents: createAgentsService(), ledger, host: {
+      capacity: () => ({ running, limit: 1 }),
+      start: (spec, tools) => env.host.starts.length > 1 ? settledActivation(spec.childId, 'done')
+        : providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'), { status: 503, providerRetryAfterMs: 500 }),
+      async send() { await blocked.promise; return 'receipt' },
+    } })
+    t.after(() => env.dispatcher.dispose())
+    env.ctx.agents.add(env.parent)
+    const { childId } = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'A' }, undefined, confirmedBackgroundExec('first'))
+    await advanceRecovery(t)
+    if (mode === 'sending') await advanceRecovery(t, 500)
+    if (mode === 'queued') running = 1
+    const other = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'B' }, undefined, EXEC_INFO.spawn('other'))
+    await advanceRecovery(t)
+    running = 0
+    if (mode !== 'sending') await advanceRecovery(t, 500)
+    const starts = env.host.starts.length
+    blocked.resolve()
+    if (mode === 'queued') emitRun(env, 'subagent/end', { runId: 'other', childId: 'external', stopReason: 'completed' })
+    await advanceRecovery(t)
+    assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'sending' ? [childId] : [])
+    if (mode !== 'sending') assert.equal(ledger.begins.some(b => b.continuation), false)
+    assert.equal(starts, 1)
+    assert.equal((await other).status, 'completed')
+    assert.equal(env.host.starts.length, 2)
+  })
+})
+
+test('pending recovery can be cancelled or superseded without interrupting a settled child', async t => {
+  for (const mode of ['cancel', 'resume', 'continue rollback', 'overlap', 'dispose', 'new turn', 'child', 'parent', 'identity', 'revision', 'busy', 'attempt']) await t.test(mode, async t => {
+    const { env, parent, live, agents, gate, events, ledger, commit, receipt, cancel, interrupts, notices } = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { childId, role, attemptId } = receipt
+    const pending = () => env.dispatcher.isRecoveryPending(parent, childId, attemptId)
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 2000 } } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    assert.equal((await cancel('old-call')).code, 'CHILD_RUN_STATE_CHANGED')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    assert.equal(pending(), true)
+    await advanceRecovery(t, 1999)
+    if (mode === 'cancel') {
+      assert.equal((await cancel('old-call')).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal((await cancel('foreign', { ...parent })).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal((await cancel('wrong', parent, { role: 'explorer' })).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal(pending(), true)
+      const result = await cancel('stop-backoff')
+      assert.equal(result.code, 'RECOVERY_CANCELLED')
+      assert.match(result.message, /no interrupt was sent/i)
+      assert.equal((await cancel('stop-backoff')).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal(pending(), false)
+    } else if (mode === 'resume' || mode === 'continue rollback') {
+      const claim = env.registry.lookup(childId)
+      const result = await env.dispatcher.execute(parent, { role, childId, intent: 'continue', prompt: 'My manual increment.' }, undefined,
+        { callId: 'manual', ...(mode === 'resume' ? { resumeFromAttemptId: attemptId } : {}) })
+      assert.equal(result.status, mode === 'resume' ? 'accepted' : 'failed')
+      if (mode === 'continue rollback') assert.equal(env.registry.lookup(childId), claim)
+      assert.equal(pending(), false)
+    } else if (mode === 'overlap') {
+      expectScopeAvailable(env.registry, ['unrelated.js'], 'unrelated reservation')
+      assert.equal(pending(), true)
+      expectScopeAvailable(env.registry, ['src'], 'intervening write')
+      assert.equal(pending(), false)
+    } else if (mode === 'dispose') await env.dispatcher.dispose()
+    else if (mode === 'new turn') commit('turn/start', { turn: 2 })
+    else if (mode === 'child') agents.add({ ...live.child })
+    else if (mode === 'parent') agents.add({ ...parent })
+    else if (mode === 'identity') env.registry.identityOf = id => ({ ...env.registry.inner.identityOf(id) })
+    else if (mode === 'revision') env.store.revision = () => 99
+    else if (mode === 'busy') live.setStatus('running')
+    else ledger.inspectTask = async id => {
+      const snapshot = await ledger.real.inspectTask(id)
+      snapshot.task.attempts.push({ ...snapshot.task.attempts.at(-1), attemptId: 'a2', state: 'succeeded' })
+      return snapshot
+    }
+    await advanceRecovery(t, 120_000)
+    assert.equal(pending(), false)
+    assert.deepEqual(interrupts, [])
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.sends.length, mode === 'resume' ? 1 : 0)
+    if (mode === 'resume') assert.match(env.host.sends[0].content[0].text, /My manual increment/)
+    if (['resume', 'attempt', 'new turn'].includes(mode)) assert.deepEqual(notices, [])
+    if (!['resume', 'continue rollback'].includes(mode)) assert.equal(ledger.begins.length, 1)
+  })
+})
+
 test('recovery never overrides cancellation, another turn, lost ownership, shutdown or uncertain delivery', async t => {
   for (const mode of ['interrupt', 'later turn', 'foreign end', 'lock', 'claim', 'shutdown', 'delivery unknown']) await t.test(mode, async t => {
     const { env, live, gate, events, receipt: { childId }, cancel, notices, commit, last } = await runningForCancel(t)
@@ -10596,6 +11136,7 @@ test('recovery never overrides cancellation, another turn, lost ownership, shutd
     if (mode === 'lock') env.registry.activeTaskIdOf = () => 'still-owned'
     if (mode === 'claim') env.registry.lookup = id => ({ ...env.registry.inner.lookup(id) })
     if (mode === 'delivery unknown') {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
       const send = env.ctx.subagents.sendMessage
       env.ctx.subagents.sendMessage = async (...args) => { await send(...args); throw new Error('receipt missing') }
     }
@@ -10609,7 +11150,8 @@ test('recovery never overrides cancellation, another turn, lost ownership, shutd
     gate.resolve({ stopReason: 'error', output: [] })
     if (mode === 'shutdown') await env.dispatcher.dispose()
     else if (mode === 'delivery unknown') {
-      await waitFor(() => env.host.sends.length || notices.length, 'recovery sent')
+      await advanceRecovery(t)
+      await advanceRecovery(t, 5000)
       assert.equal(env.host.sends.length, 1)
       assert.equal((await last()).state, 'unreconciled')
       assert.deepEqual(notices, [])
