@@ -152,7 +152,10 @@ export function matchesPtcSignature(systemText, version, name) {
     'pipeline?: {', 'role: string;', 'prompt: string;', '}[];', 'childId?: string;',
     'intent?: "spawn" | "append" | "continue" | "cancel" | "result" | "ack";', 'taskId?: string;', 'offset?: number;',
     'messageId?: string;', 'waitMode?: "background";', 'replaceMessageId?: string;', 'expectedAttemptId?: string;',
-    'dependsOn?: {', 'taskId: string;', 'attemptId: string;', '}[];', 'inheritContext?: boolean;',
+    'dependsOn?: {', 'taskId: string;', 'attemptId: string;', '}[];',
+    'failureSource?: {', 'taskId: string;', 'attemptId: string;', '};',
+    'handoff?: {', 'taskId: string;', 'attemptId: string;', 'summary?: string;', '};',
+    'inheritContext?: boolean;',
   ])
 }
 

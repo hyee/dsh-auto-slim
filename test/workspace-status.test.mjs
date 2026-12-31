@@ -6,6 +6,8 @@ import {
   WORKSPACE_STATUS_TOOL_NAME,
   WorkspaceStatusInputError,
   inspectWorkspaceStatus,
+  scopeRereadHint,
+  snapshotScopeFiles,
   validateWorkspaceStatusArgs,
 } from '../lib/workspace-status.js'
 
@@ -1019,4 +1021,161 @@ test('inspectWorkspaceStatus revalidates paths before any work and rejects unsaf
   assert.equal(h.calls.fs.length, 0)
   assert.equal(h.calls.policy.length, 0)
   assert.equal(h.calls.spawn.length, 0)
+})
+
+test('scope hints compare contents only within the new scope, not versions or Git status', async () => {
+  const file = { type: 'file', size: 3, version: 'v1' }
+  const files = { src: { type: 'directory' }, 'src/a': file, same: file, gone: file, prior: file }
+  const { ctx, agent, calls } = makeHarness({ files })
+  let content = 'abc'
+  ctx.fs.readBytes = async target => Buffer.from(target.displayPath === CWD + '/src/a' ? content : 'abc')
+  const snap = paths => snapshotScopeFiles(ctx, agent, paths)
+  const paths = ['src/a', 'same', 'gone', 'new"file', 'missing']
+  const before = await snap([...paths, 'prior'])
+  files.same = { ...file, version: 'v2' }
+  assert.equal(scopeRereadHint(before, await snap(paths)), '')
+  delete files.gone
+  files['new"file'] = file
+  content = 'xyz'
+  const after = await snap([...paths, 'extra', 'extra'])
+  const hint = scopeRereadHint(before, after)
+  assert.match(hint, /^\n.*reread/)
+  assert.ok(hint.endsWith('modified "src/a", deleted "gone", added "new\\"file", unknown "extra"'))
+  assert.doesNotMatch(hint, /prior|abc|xyz|[a-f0-9]{64}/)
+  assert.equal(scopeRereadHint(before, await snap([])), '')
+  assert.equal(scopeRereadHint(before, undefined), '')
+  assert.match(scopeRereadHint(undefined, after), /unknown "src\/a", unknown "same", unknown "gone"/)
+  assert.equal(calls.resolve.length + calls.spawn.length + calls.policy.length, 0)
+})
+
+test('scope snapshots compare Windows separators and verified absolute paths under the same relative name', async () => {
+  const files = { src: { type: 'directory' }, 'src/a.js': { type: 'file', size: 1, version: 'v1' } }
+  for (const cwd of ['C:\\work\\repo', CWD]) {
+    const { ctx, agent, calls } = makeHarness({ cwd, files })
+    let value = 1
+    ctx.fs.readBytes = async () => Uint8Array.of(value)
+    const snap = path => snapshotScopeFiles(ctx, agent, [path])
+    const before = await snap(cwd === CWD ? 'src/a.js' : 'src\\a.js')
+    assert.equal(scopeRereadHint(before, await snap('src/a.js')), '')
+    value++
+    const after = await snap(cwd === CWD ? '/work/repo/src/a.js' : 'c:\\work\\repo\\src/a.js')
+    assert.match(scopeRereadHint(before, after), /\nmodified "src\/a\.js"$/)
+    assert.ok(calls.fs.every(call => ['.', 'src', 'src/a.js'].includes(call.path) && call.cwd === cwd))
+  }
+})
+
+test('ambiguous paths share one anonymous unknown without file access or guessing a missing cwd', async () => {
+  const cwd = 'C:\\work\\repo'
+  for (const [options, paths] of [
+    [{ cwd }, ['D:\\work\\repo\\bad', 'C:bad', '\\\\host\\share\\bad', 'C:\\work\\repo2\\bad', '\\bad',
+      'C:/work/repo/../repo/bad', 'src\\..\\bad', 'src\\bad:stream', 'src\\bad\nline', 'src\\<bad>']],
+    [{}, ['src\\bad', '/work/repo/../repo/bad', '/work/repo2/bad', '//host/share/bad']],
+    [{ cwd, omit: ['fs'] }, ['src\\bad', 'C:/work/repo/bad']],
+  ]) {
+    const { ctx, agent, fsService, calls } = makeHarness(options)
+    fsService.readBytes = async () => Buffer.alloc(0)
+    const result = await snapshotScopeFiles(ctx, agent, paths)
+    assert.match(scopeRereadHint(result, result), /^\n.*reread.*\nunknown \(paths omitted\)$/)
+    assert.deepEqual(calls.fs, [])
+    if (options.omit) assert.deepEqual(calls.wdGet, [])
+  }
+})
+
+test('scope snapshots reject unsafe text, links, escapes and unverified entries without reading through them', async () => {
+  const file = { type: 'file', size: 1, version: 'v1' }
+  const files = {
+    link: { type: 'symlink' }, 'link/sub': file, dir: { type: 'directory' }, pipe: { type: 'other' },
+    outside: file, unversioned: { ...file, version: '' }, race: { ...file }, denied: file, short: file,
+  }
+  const { ctx, agent, calls } = makeHarness({ files, escapes: ['outside'], fsErrors: { locked: 'FS_PERMISSION_DENIED' } })
+  const reads = []
+  ctx.fs.readBytes = async target => {
+    const path = target.displayPath.slice(CWD.length + 1)
+    reads.push(path)
+    if (path === 'denied') throw new Error('secret-token')
+    if (path === 'race') files.race.version = 'v2'
+    return Buffer.alloc(path === 'short' ? 0 : 1)
+  }
+  const unsafe = ['../bad', '/root', 'C:\\root', 'a//b', '*.js', 'x\ny', 'x\u2028y', 'x\u202ey', '~/private', '<tag>', 'dir/', 'a'.repeat(4097)]
+  assert.match(scopeRereadHint(null, await snapshotScopeFiles(ctx, agent, unsafe)), /^\n.*reread.*\nunknown \(paths omitted\)$/)
+  assert.deepEqual(calls.fs, [])
+  const paths = [...Object.keys(files), 'locked']
+  const snapshot = await snapshotScopeFiles(ctx, agent, paths)
+  const hint = scopeRereadHint(snapshot, snapshot)
+  assert.match(hint, /\nunknown "unversioned", unknown "race", unknown "denied", unknown "short", unknown "locked", unknown \(paths omitted\)$/)
+  assert.doesNotMatch(hint, /secret-token|link|outside/)
+  assert.deepEqual(reads, ['race', 'denied', 'short'])
+  assert.ok(!calls.fs.some(call => call.path === 'link/sub' || (call.op === 'lstat' && call.path === 'outside')))
+})
+
+test('scope snapshots fail closed for missing services, remote cwd, cancellation and a different workspace', async () => {
+  const snap = (h, signal) => snapshotScopeFiles(h.ctx, h.agent, ['a'], signal)
+  for (const options of [{ workingDirectory: false }, { hostProjection: 'remote' }, { hostProjection() { throw new Error() } },
+    { cwd: '\\\\server\\share' }, { liveGetThrows: true }, { omit: ['fs'] }, { remote: true },
+    ...['readBytes', 'resolve', 'lstat', 'contains', 'host'].map(missing => ({ missing }))]) {
+    const h = makeHarness(options)
+    h.fsService.readBytes = async () => Buffer.alloc(0)
+    if (options.remote) h.agent.host = 'remote'
+    if (options.missing === 'host') delete h.ctx.workingDirectory.host
+    else if (options.missing) delete h.fsService[options.missing]
+    const result = await snap(h)
+    assert.match(scopeRereadHint(result, result), /unknown "a"/)
+    assert.deepEqual(h.calls.fs, [])
+    if (!options.cwd && !options.liveGetThrows) assert.deepEqual(h.calls.wdGet, [])
+  }
+  const h = makeHarness()
+  h.fsService.readBytes = async () => Buffer.alloc(0)
+  const cancelled = await snap(h, AbortSignal.abort())
+  assert.deepEqual(h.calls.fs, [])
+  const before = await snap(h)
+  h.ctx.workingDirectory.get = () => '/other'
+  assert.match(scopeRereadHint(before, await snap(h)), /unknown "a"/)
+  assert.match(scopeRereadHint(cancelled, before), /unknown "a"/)
+  h.fsService.resolve = async path => ({ targetKey: path === '.' ? 'root' : 1 })
+  h.fsService.contains = () => true
+  const invalid = await snap(h)
+  assert.match(scopeRereadHint(invalid, invalid), /\nunknown \(paths omitted\)$/)
+})
+
+test('scope snapshots bound path count, individual reads and aggregate byte costs', async () => {
+  const size = 256 * 1024
+  const file = { type: 'file', size, version: 'v1' }
+  const paths = Array.from({ length: 17 }, (_, i) => `item-${i}`)
+  const files = Object.fromEntries(paths.map(path => [path, file]))
+  let tailReads = 0
+  Object.defineProperty(paths, 16, { get() { tailReads++; return 'item-16' } })
+  files['item-0'] = { ...file, size: size + 1 }
+  const { ctx, agent, calls } = makeHarness({ files })
+  const limits = []
+  ctx.fs.readBytes = async (target, signal, maxBytes) => {
+    limits.push(maxBytes)
+    return Buffer.alloc(size)
+  }
+  const result = await snapshotScopeFiles(ctx, agent, paths)
+  assert.deepEqual(limits, [size, size, size, size])
+  const hint = scopeRereadHint(result, result)
+  assert.match(hint, /unknown "item-0", unknown "item-5"/)
+  assert.match(hint, /unknown "item-15", unknown \(paths omitted\)$/)
+  assert.equal(tailReads, 0)
+  assert.doesNotMatch(hint, /item-16/)
+  assert.ok(!calls.fs.some(call => call.path === 'item-16'))
+  const long = await snapshotScopeFiles(ctx, agent, ['a'.repeat(3000), 'b'.repeat(3000), 'c'])
+  assert.match(scopeRereadHint(null, long), /unknown "a{3000}", unknown \(path omitted\), unknown "c"$/)
+})
+
+test('one scope deadline and caller abort both release a non-cooperative host read', { timeout: 3000 }, async () => {
+  for (const cancel of [true, false]) {
+    const { ctx, agent, calls } = makeHarness()
+    const caller = new AbortController()
+    let received
+    ctx.fs.readBytes = (target, signal) => {
+      received = signal
+      if (cancel) caller.abort()
+      return new Promise(() => {})
+    }
+    const result = await snapshotScopeFiles(ctx, agent, ['package.json', 'remaining'], caller.signal)
+    assert.equal(received.aborted, true)
+    assert.match(scopeRereadHint(result, result), /unknown "package.json", unknown "remaining"/)
+    assert.ok(!calls.fs.some(call => call.path === 'remaining'))
+  }
 })

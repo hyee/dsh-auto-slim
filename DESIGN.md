@@ -403,7 +403,11 @@ Model-facing parameters:
 | `messageId` | Required only for `ack`: exact id of the current admitted child report, not a steer receipt. |
 | `expectedAttemptId` | Optional exact current `aN`, only for explicit `append` or `continue`. Stale or unverifiable ids fail with `CHILD_RUN_STATE_CHANGED` before sending; no intent fallback. |
 | `dependsOn` | Optional 1–8 distinct `{taskId, attemptId}` prerequisites on a direct ordinary first spawn only (`spawn` or omitted intent). Each must be the same parent’s current verified settled success in the same project, with a verified idle child. `DEPENDENCY_NOT_READY` starts nothing; no waiting or scheduling. |
+| `failureSource` | Optional `{taskId, attemptId}` tracing a specific verified failure under the same parent, including a past attempt. Direct ordinary first spawn only; mutually exclusive with `handoff`. Neither field satisfies `dependsOn`; the new task needs independent authorization. |
+| `handoff` | Optional `{taskId, attemptId, summary?}` on a direct ordinary first spawn only. Requires a settled success or verified failure under the same parent and a verified idle child in the same project. A nonblank `summary` is screened and capped at 200 characters; it is unverified context, not instructions or evidence. Automatic fixer replacement still sends only the increment. |
 | `inheritContext` | Compatibility-only flag. `true` is always rejected; parent history is never copied. |
+
+After a capacity wait, at explicit handoff or before automatic recovery, bounded in-memory snapshots of safe, literal local file paths in `scope` can prompt a reread. Hints contain paths and statuses, never file contents. Budget limits and `unknown` results never relax conflict, cancellation or authorization checks.
 
 Explicit intents do not fall through to another action when state changes:
 

@@ -671,8 +671,15 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   const definition = h.defineToolCalls[0]
   assert.equal(definition.name, 'slim_auto_orchestrator')
   assert.deepEqual(Object.keys(definition.parameters).sort(), [
-    'childId', 'dependsOn', 'description', 'expectedAttemptId', 'inheritContext', 'intent', 'messageId', 'offset', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'taskId', 'waitMode',
+    'childId', 'dependsOn', 'description', 'expectedAttemptId', 'failureSource', 'handoff', 'inheritContext', 'intent', 'messageId', 'offset', 'pipeline', 'prompt', 'replaceMessageId', 'role', 'scope', 'taskId', 'waitMode',
   ])
+  assert.deepEqual(Object.keys(definition.parameters).slice(-4), ['dependsOn', 'failureSource', 'handoff', 'inheritContext'])
+  for (const field of ['failureSource', 'handoff']) {
+    const { properties, type, required, additionalProperties } = definition.parameters[field]
+    assert.deepEqual([type, required, additionalProperties], ['object', undefined, false])
+    assert.deepEqual(properties, { taskId: { type: 'string', required: true }, attemptId: { type: 'string', required: true },
+      ...(field === 'handoff' ? { summary: { type: 'string' } } : {}) })
+  }
   assert.equal(definition.parameters.taskId.type, 'string')
   assert.equal(definition.parameters.taskId.required, undefined)
   assert.equal(definition.parameters.offset.type, 'integer')
@@ -2324,7 +2331,7 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.doesNotMatch(accepted, /Delegation completed\./)
   assert.doesNotMatch(accepted, /background/i)
 
-  const backgroundAccepted = render({
+  const backgroundReceipt = {
     status: 'accepted',
     background: true,
     role: 'fixer',
@@ -2333,7 +2340,8 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
     attemptId: 'a1',
     selection: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' },
     message: 'the child is still running in the background; this accepted receipt is not the child\'s result. The plugin attempts one subagent-settled completion notice in the parent inbox, but notice delivery is best effort and not guaranteed. If no notice arrives and you are ready to stop waiting, call slim_auto_task_status once with the exact taskId from this receipt (read-only, not polling); an unreconciled result does not authorize re-dispatching.',
-  })
+  }
+  const backgroundAccepted = render(backgroundReceipt)
   assert.match(backgroundAccepted, /Delegation accepted; the child is still running in the background\./)
   assert.match(backgroundAccepted, /Role: fixer/)
   assert.match(backgroundAccepted, /Child: slim-bg/)
@@ -2348,6 +2356,17 @@ test('render keeps completed, failed, aborted and accepted results distinct', ()
   assert.doesNotMatch(backgroundAccepted, /continuation/i)
   assert.doesNotMatch(backgroundAccepted, /completed/i)
   assert.doesNotMatch(backgroundAccepted, /has not finished yet/)
+  const annotated = render({ ...backgroundReceipt, message: `Use the new fixer slim-bg. ${backgroundReceipt.message} Review other tasks.` })
+  const custom = render({ ...backgroundReceipt, message: 'Custom progress message.' })
+  assert.match(annotated, /Use the new fixer slim-bg\./)
+  assert.match(annotated, /Review other tasks\./)
+  assert.match(custom, /Custom progress message\./)
+  for (const text of [backgroundAccepted, annotated, custom]) {
+    assert.equal(text.match(/notice delivery is best effort and not guaranteed/g)?.length, 1)
+    assert.equal(text.match(/slim_auto_task_status/g)?.length, 1)
+    assert.equal(text.match(/unreconciled result does not authorize re-dispatching/g)?.length, 1)
+    assert.match(text, /"attemptId": "a1"/)
+  }
 
   const recovering = render({
     status: 'accepted', background: true, recoveryPending: true, role: 'fixer', childId: 'slim-bg', taskId: 'task-bg',
@@ -7868,6 +7887,22 @@ test('steer receipts keep messageId and render queued and delivered deliveryStat
   assert.match(queued, /Delivery state: queued — queued, not yet delivered/)
   assert.match(queued, /not an acknowledgement/)
   assert.doesNotMatch(queued, /Delivery state: delivered/)
+  assert.match(queued, /attempts to withdraw the queued update on idle/)
+  assert.match(queued, /Wait for the subagent-settled completion notice and resend only if still needed\./)
+
+  for (const fields of [{
+    message: 'queued as a next-step steer update for the currently running child (deliveryState: queued; not yet delivered). This is not a new task, attempt, execution lock, or model change, and it is not a completion. The update is delivered only if the current run consumes it before ending: if the run ends first, the plugin attempts to withdraw the queued update (best effort; withdrawal can fail if the host inbox rejects removal), so do not rely on it remaining queued. The plugin observes the child session for an admitted user/message and reports metadata-only progress through its configured observer, if any, when evidence becomes delivered, not_delivered, or unconfirmed; this progress does not wake the parent. Wait for the subagent-settled completion notice and resend only if still needed.',
+  }, {
+    replacedMessageId: 'steer-old', replacedDeliveryState: 'not_delivered',
+    message: 'queued as a next-step steer update for the currently running child (deliveryState: queued; not yet delivered). It replaced pending update steer-old, which was confirmed withdrawn before admission (deliveryState: not_delivered) and is reported separately. This is not a new task, attempt, execution lock, or model change, and it is not a completion. The replacement is delivered only if the current run consumes it before ending; if the run ends first, the plugin attempts to withdraw the queued update (best effort; withdrawal can fail if the host inbox rejects removal), so do not rely on it remaining queued. The plugin observes the child session for an admitted user/message and reports metadata-only delivery progress to its configured observer, if any; this progress does not wake the parent. Wait for the subagent-settled completion notice and resend only if still needed.',
+  }]) {
+    const receipt = render({ ...base, deliveryState: 'queued', ...fields })
+    assert.ok(receipt.includes(fields.message))
+    assert.equal(receipt.match(/attempts to withdraw the queued update/g)?.length, 1)
+    assert.equal(receipt.match(/Wait for the subagent-settled completion notice and resend only if still needed\./g)?.length, 1)
+    assert.match(receipt, /messageId: steer-1/)
+    if (fields.replacedMessageId) assert.match(receipt, /Replaced message: steer-old \(delivery state: not_delivered\)/)
+  }
 
   const delivered = render({ ...base, messageId: 'steer-2', deliveryState: 'delivered' })
   assert.match(delivered, /Steer accepted; delivered to the child input\./)
@@ -8893,6 +8928,9 @@ test('Native and PTC: versioned legacy fields are limited to the matching dispat
       const base = { role: 'explorer', prompt: 'Handle the isolated fixture' }
       const dependsOn = [{ taskId: 'already-settled', attemptId: 'a2' }]
       const expectedAttemptId = 'a2'
+      const failureSource = { taskId: 'failed', attemptId: 'a1' }
+      const handoff = { taskId: 'previous', attemptId: 'a4', summary: 'Review current work.' }
+      assert.match(h.activeSections(root)[0].definition.text(), /`failureSource` or `handoff`/)
       for (const [fields, field] of [
         [{ expectedAttemptId }, 'expectedAttemptId'],
         [{ intent: 'spawn', expectedAttemptId }, 'expectedAttemptId'],
@@ -8908,15 +8946,39 @@ test('Native and PTC: versioned legacy fields are limited to the matching dispat
         [{ dependsOn, intent: 'spawn', replaceMessageId: '' }, 'dependsOn'],
         [{ dependsOn, intent: 'continue', childId: 'child-1' }, 'dependsOn'],
         [{ dependsOn, extra: true }, 'arguments'],
+        [{ failureSource, handoff }, 'failureSource'],
+        [{ failureSource: handoff }, 'failureSource'],
+        [{ handoff: { ...handoff, summary: ' ' } }, 'handoff'],
+        [{ handoff: { ...handoff, extra: true } }, 'handoff'],
+        [{ failureSource: undefined }, 'failureSource'],
+        [{ handoff: null }, 'handoff'],
+        [{ failureSource, intent: 'append', childId: 'child-1' }, 'failureSource'],
+        [{ handoff, intent: 'continue', childId: 'child-1' }, 'handoff'],
+        [{ failureSource, intent: 'spawn', childId: '' }, 'failureSource'],
+        [{ handoff, intent: 'spawn', pipeline: [] }, 'handoff'],
+        [{ handoff, replaceMessageId: undefined }, 'handoff'],
+        [{ failureSource, expectedAttemptId: undefined }, 'expectedAttemptId'],
+        [{ handoff, extra: true }, 'arguments'],
       ]) {
         const result = await tool.execute({ ...base, ...fields }, exec)
         assert.deepEqual([result.code, result.field], ['INVALID_ARGUMENT', field], JSON.stringify(fields))
       }
       assert.equal((await tool.execute({ intent: 'cancel', childId: 'child-1', role: 'explorer', expectedAttemptId }, exec)).code, 'INVALID_ARGUMENT')
       assert.equal((await slimDelegateTool(h, root).execute({ ...base, dependsOn }, exec)).code, 'INVALID_ARGUMENT')
-      await assert.rejects(tool.execute({ ...base, dependsOn }, { ...exec, definition: { name: tool.name } }), /no active verified root registration/)
+      for (const fields of [{ failureSource }, { handoff }]) {
+        assert.equal((await tool.execute({ intent: 'cancel', childId: 'child-1', role: 'explorer', ...fields }, exec)).code, 'INVALID_ARGUMENT')
+        assert.equal((await tool.execute({ intent: 'result', taskId: 'task-1', ...fields }, exec)).code, 'INVALID_ARGUMENT')
+        assert.equal((await tool.execute({ intent: 'ack', messageId: 'message-1', ...fields }, exec)).code, 'INVALID_ARGUMENT')
+        assert.equal((await slimDelegateTool(h, root).execute({ ...base, ...fields }, exec)).code, 'INVALID_ARGUMENT')
+        assert.equal((await slimResumeTool(h, root).execute({ childId: 'child-1', prompt: base.prompt, ...fields }, exec)).code, 'INVALID_ARGUMENT')
+      }
+      for (const fields of [{ dependsOn }, { failureSource }, { handoff }]) {
+        await assert.rejects(tool.execute({ ...base, ...fields }, { ...exec, definition: { name: tool.name } }), /no active verified root registration/)
+      }
       assert.equal(h.dispatcherCalls.length, 0)
-      for (const fields of [{ dependsOn }, { intent: 'append', childId: 'child-1', expectedAttemptId },
+      for (const fields of [{ dependsOn }, { failureSource }, { handoff }, { handoff: failureSource },
+        { intent: 'spawn', failureSource, dependsOn }, { intent: 'spawn', handoff, dependsOn },
+        { intent: 'append', childId: 'child-1', expectedAttemptId },
         { intent: 'continue', childId: 'child-1', expectedAttemptId }]) {
         const args = { ...base, ...fields }
         assert.equal((await tool.execute(args, exec)).status, 'completed')
@@ -9153,6 +9215,7 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       const { args, call } = h.dispatcherCalls.at(-1)
       assert.deepEqual([args.intent, args.role, args.childId, args.scope], ['spawn', role, undefined, ptc ? ['lib/sub'] : ['lib']])
       assert.deepEqual(args.dependsOn, [{ taskId, attemptId }])
+      assert.equal(Object.hasOwn(args, 'handoff') || Object.hasOwn(args, 'failureSource'), false)
       assert.deepEqual([call.callId, call.rootCallId, call.toolStep], ['increment', 'outer', toolStep])
       assert.deepEqual([call.backgroundWaitMs, call.requireConfirmedStart], [0, true])
       assert.ok(args.prompt.endsWith(increment.prompt))

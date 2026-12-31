@@ -95,7 +95,10 @@ for (const version of versions) {
       'pipeline?: {', '  role: string;', '  prompt: string;', '}[];', 'childId?: string;',
       'intent?: "spawn" | "append" | "continue" | "cancel" | "result" | "ack";', 'taskId?: string;', 'offset?: number;',
       'messageId?: string;', 'waitMode?: "background";', 'replaceMessageId?: string;', 'expectedAttemptId?: string;',
-      'dependsOn?: {', '  taskId: string;', '  attemptId: string;', '}[];', 'inheritContext?: boolean;']
+      'dependsOn?: {', '  taskId: string;', '  attemptId: string;', '}[];',
+      'failureSource?: {', '  taskId: string;', '  attemptId: string;', '};',
+      'handoff?: {', '  taskId: string;', '  attemptId: string;', '  summary?: string;', '};',
+      'inheritContext?: boolean;']
     const orchestrator = 'slim_auto_orchestrator'
     const input = sdk(orchestrator, pipeline)
     assert.ok(matchesPtcSignature(input, version, orchestrator))
@@ -103,6 +106,8 @@ for (const version of versions) {
     assert.equal(matchesPtcSignature(input.replace('childId?: string;', '/** childId?: string; */'), version, orchestrator), false)
     assert.equal(matchesPtcSignature(input.replace('expectedAttemptId?: string;', 'expectedAttemptId: string;'), version, orchestrator), false)
     assert.equal(matchesPtcSignature(input.replace('attemptId: string;', 'attemptId?: string;'), version, orchestrator), false)
+    assert.equal(matchesPtcSignature(input.replace('failureSource?: {', 'failureSource: {'), version, orchestrator), false)
+    assert.equal(matchesPtcSignature(input.replace('summary?: string;', 'summary: string;'), version, orchestrator), false)
   })
 }
 

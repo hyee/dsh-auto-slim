@@ -15,6 +15,8 @@ import {
   logicalTaskAttempt,
   createTaskLedger,
   getTaskLedger,
+  parseTaskDependencies,
+  parseTaskSource,
   stableTaskId,
 } from '../lib/task-ledger.js'
 
@@ -2920,6 +2922,26 @@ test('guarded begin compares the effective exact attempt in the task chain befor
   assert.deepEqual(winner, { ok: true, attemptId: 'a3' })
   assert.deepEqual(loser, changed)
   assert.equal(recordOf(storage, taskId).attemptSeq, 3)
+})
+
+test('task sources copy exact dependency references; only handoff allows a nonblank summary', () => {
+  const ref = { taskId: 'A', attemptId: 'a12' }
+  const handoff = { ...ref, summary: `  ${'x'.repeat(4096)}  ` }
+  for (const field of ['failureSource', 'handoff']) {
+    const parsed = parseTaskSource(ref, field)
+    assert.deepEqual(parsed, ref)
+    assert.notEqual(parsed, ref)
+    for (const value of [undefined, null, [ref], Object.create(ref), { ...ref, taskId: ' A' },
+      { ...ref, taskId: 'x'.repeat(513) }, { ...ref, attemptId: 'a01' }, { ...ref, extra: undefined },
+      { ...ref, [Symbol()]: true }]) assert.equal(parseTaskSource(value, field), undefined)
+  }
+  assert.deepEqual(parseTaskSource(handoff, 'handoff'), handoff)
+  for (const summary of [undefined, null, 1, '', '  \n']) {
+    assert.equal(parseTaskSource({ ...ref, summary }, 'handoff'), undefined)
+  }
+  assert.equal(parseTaskSource(ref, 'unknown'), undefined)
+  assert.equal(parseTaskSource(handoff, 'failureSource'), undefined)
+  assert.equal(parseTaskDependencies([handoff]), undefined)
 })
 
 test('dependent begins share a succeeded prerequisite until its own write is queued', async t => {
