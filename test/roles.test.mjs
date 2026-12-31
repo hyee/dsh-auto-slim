@@ -453,37 +453,53 @@ test('routingPrompt follows conservative, balanced, and aggressive strategies', 
 
   for (const prompt of [conservative, balanced, aggressive]) {
     assert.match(prompt, /own the goal, plan, review, integration and final decisions/i)
-    assert.match(prompt, /handle simple read-only work .*lookups, analysis and diagnosis.*yourself without delegation/i)
+    assert.match(prompt, /Assess the whole goal before starting, not individual tool calls/)
+    assert.match(prompt, /For code changes, include writing and running the required tests and any other verification/)
+    assert.match(prompt, /yourself only if you can finish the whole goal quickly without splitting it/)
+    assert.match(prompt, /Handle simple read-only goals that meet both conditions without delegation/)
     assert.match(prompt, /dedicated read-only tools such as `read`, `grep` or `glob`/)
-    assert.match(prompt, /takes precedence over strategy defaults and role selection/)
-    assert.match(prompt, /more involved lookups, analysis and diagnosis, prefer matching enabled read-only specialists/)
-    assert.match(prompt, /Delegate difficult analysis and diagnosis to `oracle` with verified evidence for a recommendation/)
-    assert.match(prompt, /If delegating reproduction, edits, test writing or execution, use only an enabled write-capable role/)
+    assert.doesNotMatch(prompt, /takes precedence over strategy defaults|Otherwise delegate it to a matching enabled role/)
+    assert.match(prompt, /Delegate all other lookups, analysis and diagnosis up front to a matching enabled read-only specialist/)
+    assert.match(prompt, /tracing across files, repeated searches, long logs and cross-checking multiple sources/)
+    assert.match(prompt, /quick check expands, hand off only the remaining work with the evidence already gathered/)
+    assert.match(prompt, /Delegate difficult analysis and diagnosis to `oracle` with verified evidence.*Review the recommendation and make the decision yourself/)
+    assert.match(prompt, /Delegate authorized reproduction, edits, test writing or execution only to a matching enabled write-capable role/)
+    assert.match(prompt, /Split mixed tasks into non-overlapping deliverables.*Reproduction or verification alone never authorizes fixes/)
+    assert.match(prompt, /Prefer `fixer` for reproduction and tests.*request commands and results first/)
     assert.doesNotMatch(prompt, /reserve the main model|must go to an enabled write-capable role|Triggers:/i)
   }
-  assert.match(conservative, /execution work yourself.*only when.*clear, self-contained.*benefit/)
-  assert.match(balanced, /whether to delegate execution by workload, context cost, specialist expertise.*parallel work/)
+  assert.match(conservative, /Prefer doing quick goals yourself when they need no split.*Delegate longer or multi-part work up front/)
+  assert.match(balanced, /By default, delegate self-contained changes, reproduction, test writing and execution, and lengthy verification up front/)
+  assert.match(balanced, /Bundle related edits with their checks; dispatch independent tasks in parallel/)
+  assert.doesNotMatch(balanced, /Choose whether to delegate/i)
   assert.match(aggressive, /Delegate execution first.*independent tasks in parallel/)
   assert.match(aggressive, /runtime requires a completed or accepted delegation in this user turn before.*edit, write, shell, code execution.*read-only lookups remain available/)
   for (const prompt of [conservative, balanced]) assert.doesNotMatch(prompt, /runtime requires a completed or accepted delegation/)
   assert.equal(routingPrompt(make('unknown')), balanced)
 })
 
-test('role selection never invents a missing specialist or forces execution delegation', () => {
+test('role selection limits delegation to matching enabled readers and writers', () => {
   for (const role of ROLE_IDS) {
-    const prompt = routingPrompt(configFor(role))
-    assert.match(prompt, /simple read-only work .*yourself without delegation/)
+    const config = defaultConfig()
+    for (const candidate of ROLE_IDS) config.schemes[0].specialists[candidate].enabled = candidate === role
+    const prompt = routingPrompt(config)
+    assert.match(prompt, /simple read-only goals that meet both conditions without delegation/)
+    assert.match(prompt, /If no enabled role matches, do not invent a role or delegate unrelated work/)
     for (const candidate of ROLE_IDS) {
       assert.equal(new RegExp(`\\b${candidate}\\b`, 'i').test(prompt), candidate === role)
     }
     if (READ_ONLY_ROLES.has(role)) {
-      assert.match(prompt, /prefer matching enabled read-only specialists/)
+      assert.match(prompt, /Delegate .*up front to a matching enabled read-only specialist/)
       assert.match(prompt, /Read-only roles .*They may use host-provided shells .*read-only analysis.*They must never modify files.*or run tests/)
       assert.doesNotMatch(prompt, /\. Never modify files/)
       assert.match(prompt, /No enabled role can take reproduction, edits, test writing or execution.*If delegation is required, report the blockage/)
+      assert.doesNotMatch(prompt, /write-capable role|delegate self-contained changes/)
+      const aggressive = routingPrompt({ ...config, delegationStrategy: 'aggressive' })
+      assert.doesNotMatch(aggressive, /Delegate execution first/)
+      assert.match(aggressive, /runtime requires a completed or accepted delegation/)
     } else {
-      assert.doesNotMatch(prompt, /read-only specialists|No enabled role can take/)
-      assert.match(prompt, /If delegating reproduction.*only an enabled write-capable role/)
+      assert.doesNotMatch(prompt, /read-only specialist|repeated searches|quick check expands|No enabled role can take/)
+      assert.match(prompt, /Execution with a matching enabled write-capable role: By default, delegate self-contained changes/)
     }
   }
 })
@@ -683,7 +699,7 @@ test('feedback guidance separates urgent blockers, quiet evidence and unverified
 test('report a consequential tool gap once per child session and exact tool, never once per attempt', () => {
   for (const role of ROLE_IDS) {
     const prompt = rolePrompt(role, 'Task')
-    assert.match(prompt, /Only if a missing required tool blocks a step \(no permitted alternative: `blocker`\) or forces an authorized workaround \(important, quiet `evidence`\)/)
+    assert.match(prompt, /Only if a missing required tool blocks or interferes a step \(no permitted alternative: `blocker`\) or forces an authorized workaround \(important, quiet `evidence`\)/)
     assert.match(prompt, /immediately via `slim_auto_feedback`.*Start `message` with `\[missing-tool:NAME\]`.*exact tool name; one tool per message/)
     assert.match(prompt, /step and impact or workaround.*Never use this marker for other feedback/)
     assert.match(prompt, /each missing tool once per child session across steps, retries and later increments.*Never resend/)

@@ -364,7 +364,7 @@ test('aggressive self-work requires verified delegation while native substitutio
   proof = { route: 'native', state: 'own', stale: false }
   const nativeBash = gate.check(exec('bash', { callId: 'c1' }))
   assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active.*no completed or accepted delegation yet/)
-  assert.match(nativeBash, /Handle simple read-only work yourself.*do not delegate just to unlock a tool/)
+  assert.match(nativeBash, /Handle simple, quick read-only work yourself.*do not delegate just to unlock a tool/)
   assert.match(nativeBash, /For a real subtask, call `slim_auto_orchestrator` with role and a self-contained prompt.*scope for writes/)
   assert.match(nativeBash, /acceptance is not completion/)
   assert.match(nativeBash, /Do not run bash yourself/)
@@ -467,7 +467,7 @@ test('aggressive shell denials recommend status only with exact verified ownersh
 
   statusProof = { route: 'native', state: 'own', stale: false, registered: true }
   let denied = gate.check(exec('bash'))
-  assert.match(denied, /simple read-only work yourself.*call `slim_auto_delegate`/)
+  assert.match(denied, /simple, quick read-only work yourself.*call `slim_auto_delegate`/)
   assert.doesNotMatch(denied, /slim_auto_orchestrator/)
   assert.match(denied, /call `slim_auto_workspace_status` with optional `paths` instead of a shell command/)
   assert.doesNotMatch(denied, /tools\.slim_auto_workspace_status/)

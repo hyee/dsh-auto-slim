@@ -1753,11 +1753,11 @@ const delegationGuide = (section, lang) => textOf(findNode(section, node => node
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
-    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /执行任务.*保守.*主代理自己做.*均衡.*交接成本.*委派收益.*积极.*优先并行委派/,
-      [/执行任务.*主代理自己做.*任务明确.*委派收益明显/, /默认.*工作量.*上下文交接成本.*专家能力.*并行收益/, /优先并行委派.*独立任务.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/]],
+    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /执行任务.*保守.*符合条件.*优先自办.*均衡（默认）先委派.*独立交付.*积极.*优先并行委派/,
+      [/符合上述条件.*主代理优先自办.*耗时任务.*委派/, /默认先委派.*独立交付.*改动.*复现.*编写和运行测试.*耗时验证.*改动与对应验证一并委派.*独立任务并行/, /优先并行委派.*独立任务.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/]],
     ['en', 'Slim Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
-      /Execution.*Conservative.*main agent.*Balanced.*handoff costs.*benefits.*Aggressive.*parallel delegation/,
-      [/main agent handles execution by default.*only when the task is clear.*benefit is substantial/i, /default.*workload.*context handoff costs.*specialist expertise.*benefits of parallel work/i, /independent tasks in parallel first.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i]],
+      /Execution.*Conservative.*direct work when eligible.*Balanced \(default\) delegates self-contained tasks first.*Aggressive.*parallel delegation/,
+      [/main agent prefers to handle eligible tasks itself.*delegates time-consuming work/i, /by default.*delegate self-contained changes.*reproduction.*writing and running tests.*time-consuming checks.*group each change with its checks.*independent tasks in parallel/i, /independent tasks in parallel first.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i]],
   ]) {
     const section = host.render(lang)
     assert.equal(section['aria-label'], heading)
@@ -1770,11 +1770,11 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(select['aria-label'], undefined)
     assert.match(select['aria-description'], explanation)
     const direct = lang === 'zh'
-      ? /主代理直接完成简单的查阅、分析和诊断等只读工作，不委派/
-      : /main agent handles simple read-only tasks.*lookup, analysis and diagnosis.*without delegation/i
+      ? /完整目标.*单次工具调用.*改代码.*编写和运行.*测试.*只有简单、无需拆分且能快速完成的目标才可直接处理/
+      : /whole goal.*not each tool call.*code changes.*writing and running.*tests.*only simple, quick goals that need no splitting/i
     const assistance = lang === 'zh'
-      ? /其他只读工作.*优先.*已启用且匹配的只读专家.*高难度分析和诊断.*已启用的 Oracle 提出方案/
-      : /other read-only work.*prefer enabled read-only specialists.*match the task.*difficult analysis and diagnosis.*Oracle proposes solutions when enabled/i
+      ? /否则一开始就委派给已启用且匹配的专家.*跨文件追查.*长日志分析.*只读专家.*高难度分析和诊断.*已启用的 Oracle 提出方案.*已有证据.*只交接剩余工作/
+      : /otherwise, delegate up front to a matching enabled specialist.*read-only specialists.*across files.*long logs.*difficult analysis and diagnosis.*Oracle proposes solutions when enabled.*evidence.*delegate only the remaining work/i
     const reserve = lang === 'zh' ? /主代理负责规划、复核和最终决策/ : /main agent plans.*reviews results.*final decisions/i
     for (const text of [select['aria-description'], ...select.children.map(option => option.title)]) {
       assert.match(text, direct)
@@ -1800,11 +1800,11 @@ test('delegation guide follows the chosen strategy and explains which entry poin
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /主会话.*隐藏.*原生.*专家优先.*开关本身不强制/)
-  assert.match(guide('zh'), /工作量.*上下文交接成本.*专家能力.*并行收益/)
+  assert.match(guide('zh'), /默认先委派.*编写和运行测试.*耗时验证/)
   assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
   assert.match(guide('en'), /main session.*hide.*native.*prefer specialists.*switch itself does not force/i)
   host.change('Strategy', 'conservative')
-  assert.match(guide('en'), /handles execution by default.*only when the task is clear.*benefit is substantial/i)
+  assert.match(guide('en'), /prefers to handle eligible tasks itself.*delegates time-consuming work/i)
   host.change('Strategy', 'aggressive')
   assert.match(guide('en'), /delegate clear, independent tasks in parallel.*accepted or completed/i)
   host.click('Prefer specialists')

@@ -836,6 +836,7 @@ for (const ptc of [false, true]) {
       const text = section.definition.text()
       assert.equal(text.startsWith('PTC transport:'), ptc)
       assert.ok(text.includes(routingPrompt(config)), 'the common role guidance is included unchanged')
+      assert.doesNotMatch(text, /Choose whether to delegate execution|takes precedence over strategy defaults and role selection/)
       if (hidden) assert.equal(text.includes(hidden), false)
       assert.equal(/verified[^\n]{0,100}\bslim_auto_delegate\b|\bslim_auto_delegate\b[^\n]{0,100}\bverified\b/i.test(text), hidden !== SLIM_AUTO_DELEGATE_TOOL_NAME)
       if (hidden !== SLIM_AUTO_DELEGATE_TOOL_NAME) {
@@ -5311,7 +5312,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
     assert.equal(notices?.length, 1)
     const [notice] = notices
     assert.ok(notice.startsWith(PARENT_TOOL_GAP_GUIDANCE))
-    assert.match(notice, /missing tool blocked work or forced a workaround.*one separate progress update per child session and tool.*设置 → Slim委派 → 成员权限 .*Settings → Slim Delegation → Member permissions/)
+    assert.match(notice, /missing tool blocked\/interfered work or forced a workaround.*one separate progress update per child session and tool.*设置 → Slim委派 → 成员权限 .*Settings → Slim Delegation → Member permissions/)
     assert.match(notice, /child session and exact tool name.*steps, retries, increments.*final delivery.*Different children may each report the same tool once.*Omit the marker/)
     assert.match(notice, /cannot override host or read-only restrictions.*Do not pause work, cancel tasks or require permission changes/)
     assert.match(notice, /progress updates are unavailable or you are about to finish.*only previously unreported pairs once.*separate message before the synthesis.*Never include notices in the synthesis/)
