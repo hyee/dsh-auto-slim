@@ -129,6 +129,12 @@ function quote(text) {
   return JSON.stringify(text)
 }
 
+export function matchesDispatchGuidance(systemText, route) {
+  const entry = route === 'ptc' ? '`tools.slim_auto_orchestrator` inside `run_code`' : '`slim_auto_orchestrator`'
+  return systemText.includes('Use ' + entry)
+    && /\{\s*role,\s*prompt\s*\}.*non-empty `scope` array for writes.*Omit `childId` and `pipeline`.*Optional `intent: "spawn"`/.test(systemText)
+}
+
 export function matchesPtcSignature(systemText, version, name) {
   const legacy = version === '0.3.0-rc.4'
   const text = legacy ? systemText.match(/^interface ToolArgsMap \{\n((?:  .*\n)+)\}$/m)?.[1] : systemText
@@ -450,9 +456,8 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     expect(typeof paths?.description === 'string' && paths.description.includes('Optional')
       && paths.description.includes('relative literal') && paths.description.includes('Omit'),
     label + ': slim_auto_workspace_status paths description does not document optional literal relative paths')
-    expect(typeof tool.description === 'string' && /read-only/i.test(tool.description)
-      && tool.description.includes('Only a root (main) session may call it')
-      && tool.description.includes('delegated children cannot use it'),
+    expect(typeof tool.description === 'string' && /^root[- ]only\b/i.test(tool.description)
+      && /\bread[- ]only\b/i.test(tool.description),
     label + ': slim_auto_workspace_status description lacks root-only/read-only meaning: ' + JSON.stringify(tool.description))
     for (const key of ['command', 'cwd', 'workdir', 'host', 'shell']) {
       expect(properties[key] === undefined, label + ': slim_auto_workspace_status schema leaks input ' + key)
@@ -1539,10 +1544,16 @@ export async function probeDelegationEntry(ctx, hostRequire) {
       const h = addHandler(sessionId, async function* ({ n, call, options }) {
         if (n === 0) {
           const schema = options.tools.find(tool => tool.name === 'slim_auto_orchestrator')
-          expect(schema?.description?.includes('Minimal ordinary first dispatch') === true, 'native p2: model schema did not advertise the minimum')
+          const args = schema?.parameters?.properties
+          expect(/^root[- ]only\b.*\bomit unused keys\b/i.test(schema?.description)
+            && args?.role?.type === 'string' && /specialist id for a new task/i.test(args.role.description)
+            && args?.prompt?.type === 'string' && /self-contained goal and success criteria/i.test(args.prompt.description),
+          'native p2: model schema lacks root-only dispatch, omission or role/prompt guidance')
+          const systemText = options.messages.filter(message => message.role === 'system')
+            .map(message => contentText(message.content)).join('\n')
+          expect(matchesDispatchGuidance(systemText, 'native'), 'native p2: model prompt lacked minimal dispatch guidance')
           expect(schema?.parameters?.properties?.childId !== undefined && schema?.parameters?.properties?.pipeline !== undefined
             && !schema.parameters.required?.some(name => name === 'childId' || name === 'pipeline'), 'native p2: placeholders were not optional in model schema')
-          const args = schema?.parameters?.properties
           expect(args?.expectedAttemptId?.type === 'string' && args?.dependsOn?.items?.additionalProperties === false
             && isDeepStrictEqual(args?.dependsOn?.items?.required, ['taskId', 'attemptId']), 'native p2: versioned legacy schema mismatch')
           const status = options.tools.find(tool => tool.name === 'slim_auto_task_status')?.parameters
@@ -1634,7 +1645,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_orchestrator'),
             'ptc p2: SDK did not declare the versioned legacy inputs and required pipeline stage/dependency fields')
           expect(matchesPtcSignature(systemText, hostVersion, 'slim_auto_task_status'), 'ptc p2: SDK exact task status signature mismatch')
-          expect(systemText.includes('Minimal ordinary first dispatch'), 'ptc p2: model prompt lacked minimal dispatch guidance')
+          expect(matchesDispatchGuidance(systemText, 'ptc'), 'ptc p2: model prompt lacked minimal dispatch guidance')
           const validArgs = { role: 'explorer', prompt: childMarker }
           const lines = [
             "let guardState = 'not-caught'",

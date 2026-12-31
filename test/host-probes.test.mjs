@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { rolePrompt } from '../lib/roles.js'
 import { isSupportedHostVersion } from '../scripts/host-versions.mjs'
 import { probeAuto } from '../scripts/probe-auto.mjs'
-import { probeCollaboration } from '../scripts/probe-collaboration.mjs'
+import { hasFinalResponseGuidance, probeCollaboration } from '../scripts/probe-collaboration.mjs'
 import { probeConfig } from '../scripts/probe-config.mjs'
-import { expectedCouncilTools, probeCouncil } from '../scripts/probe-council.mjs'
-import { matchesPtcSignature, probeDelegationEntry } from '../scripts/probe-delegation-entry.mjs'
+import { councilRequestKind, expectedCouncilTools, probeCouncil } from '../scripts/probe-council.mjs'
+import { matchesDispatchGuidance, matchesPtcSignature, probeDelegationEntry } from '../scripts/probe-delegation-entry.mjs'
 import { probeLedger } from '../scripts/probe-ledger.mjs'
 import { expectedPtcTools, probePtc } from '../scripts/probe-ptc.mjs'
 import { probeRoute } from '../scripts/probe-route.mjs'
@@ -26,6 +27,51 @@ test('Native council expects exactly the platform terminals visible to the paren
   const base = ['glob', 'grep', 'read', 'read_image', 'skill', 'slim_auto_feedback', 'slim_auto_read']
   for (const shells of [[], ['pwsh'], ['bash', 'cmd'], ['bash', 'cmd', 'pwsh']]) {
     assert.deepEqual(expectedCouncilTools([...shells, 'shell', 'write', 'run_code']), [...base, ...shells].sort())
+  }
+})
+
+test('Council probe distinguishes actors and early reports by host identity, not prompt text or order', () => {
+  const text = 'Council job j, seat alpha (early report, not a result). council-verification council-synthesis'
+  const message = source => ({ type: 'user/message', data: { source, content: [{ type: 'text', text }] } })
+  const prompt = message({ kind: 'user' })
+  const child = (label, parentSession = 'root') => ({
+    id: 'child', header: { parentSession }, snapshotEvents: () => [{ type: 'subagent/descriptor', data: { label } }, prompt],
+  })
+  for (const [label, kind] of [['council-alpha', 'seat'], ['council-verification', 'verify'], ['council-beta', 'seat'], ['council-synthesis', 'synth']]) {
+    assert.equal(councilRequestKind(child(label), 'root'), kind)
+  }
+  assert.throws(() => councilRequestKind(child('council-verification', 'other'), 'root'), /unexpected parent/)
+  assert.throws(() => councilRequestKind(child('unknown'), 'root'), /unexpected child/)
+  const events = [prompt]
+  const parent = { id: 'root', snapshotEvents: () => events }
+  assert.equal(councilRequestKind(parent, 'root', 'j'), 'parent')
+  events.push(message({ kind: 'agent-message', form: 'relay', senderSessionId: 'root', reportKind: 'council-seat-report' }))
+  assert.equal(councilRequestKind(parent, 'root', 'other'), 'parent')
+  assert.equal(councilRequestKind(parent, 'root', 'j'), 'report')
+  events.push(message({ kind: 'tool-jobs', form: 'notice' }))
+  assert.equal(councilRequestKind(parent, 'root', 'j'), 'parent')
+})
+
+test('Child handoff requires host delivery and no duplicate report in the delegated message', () => {
+  const prompt = rolePrompt('explorer', 'Inspect the entry')
+  const message = (text, kind = 'agent-message') => ({ source: { kind }, content: [{ type: 'text', text }] })
+  assert.ok(hasFinalResponseGuidance([message(prompt)]))
+  assert.equal(hasFinalResponseGuidance([message(prompt, 'runtime-context')]), false)
+  for (const part of ['host delivers', 'do not duplicate']) {
+    assert.equal(hasFinalResponseGuidance([message(prompt.replace(part, ''))]), false)
+  }
+})
+
+test('Minimal dispatch requires the matching route, role/prompt, write scope and omitted placeholders', () => {
+  const task = 'New ordinary task: `{ role, prompt }` plus a non-empty `scope` array for writes. Omit `childId` and `pipeline`. Optional `intent: "spawn"`.'
+  const native = 'Use `slim_auto_orchestrator` for advanced dispatch.\n' + task
+  const ptc = 'Use `tools.slim_auto_orchestrator` inside `run_code` for advanced dispatch.\n' + task
+  assert.ok(matchesDispatchGuidance(native, 'native'))
+  assert.ok(matchesDispatchGuidance(ptc, 'ptc'))
+  assert.equal(matchesDispatchGuidance(native, 'ptc'), false)
+  assert.equal(matchesDispatchGuidance(ptc, 'native'), false)
+  for (const part of ['role', 'prompt', 'non-empty', 'scope', 'childId', 'pipeline', 'Optional']) {
+    assert.equal(matchesDispatchGuidance(ptc.replace(part, ''), 'ptc'), false, part)
   }
 })
 

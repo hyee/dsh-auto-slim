@@ -5,6 +5,7 @@ import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { buildChildPermissionTableGuidance } from '../lib/roles.js'
 
 const CWD = '/repo'
 
@@ -213,6 +214,14 @@ function settledActivation(childId, text, stopReason = 'completed', diagnostic) 
     childId,
     result: Promise.resolve({ output: [{ type: 'text', text }], stopReason, diagnostic }),
     async dispose() {},
+  }
+}
+
+function heldActivation(childId, gate, text) {
+  return {
+    childId,
+    result: gate.promise.then((stopReason = 'completed') => ({ output: [{ type: 'text', text }], stopReason })),
+    async dispose() { gate.resolve('aborted') },
   }
 }
 
@@ -913,6 +922,8 @@ test('each attempt keeps its raw output and failure state in the tool result and
   assert.ok(synthPrompt.includes('ALPHA SECOND OK'))
   assert.ok(synthPrompt.includes('No verified analysis (stopReason=error; code=CHILD_ERROR'))
   assert.match(synthPrompt, /Raw output of this failed or unverified attempt/)
+  assert.match(synthPrompt, /every seat and attempt.*failures before a successful retry/)
+  assert.match(synthPrompt, /Never invent views or count failed or aborted attempts as opinions/)
 })
 
 for (const [target, stopReason, useMain] of [
@@ -1041,6 +1052,224 @@ test('diagnostics record verified lifecycle evidence with stable identity and ne
   assert.equal(env.diagnostics.some(event => 'message' in event || 'text' in event), false)
 })
 
+
+test('independent checks are single-flight and reuse evidence before the final seat settles', async t => {
+  const duplicate = deferred(), extra = deferred(), last = deferred(), firstCheck = deferred()
+  const first = deferred(), second = deferred()
+  const roles = []
+  const config = councilSnapshot({
+    seats: { delta: seat() },
+    synthesizer: { model: { provider: 'p', model: 'checker', temperature: 0.3 }, effort: 'high', prompt: 'FINAL GUIDE' },
+  })
+  const checks = []
+  const env = createEnvironment({
+    config, createLedger: true, wrapLedger: real => captureLedger(real), collectEvents: true,
+    onRole: role => roles.push(role),
+    host: { limit: 4, start(spec) {
+      const { label, childId } = spec
+      if (label === 'council-alpha') return heldActivation(childId, duplicate, '  gamma claim at A:1  ')
+      if (label === 'council-beta') return heldActivation(childId, extra, 'same issue rephrased at A:1; new claim at B:2')
+      if (label === 'council-gamma') return settledActivation(childId, 'failed raw attempt', 'error')
+      if (label === 'council-gamma (retry)') return settledActivation(childId, 'gamma claim at A:1')
+      if (label === 'council-delta') return heldActivation(childId, last, 'last opinion')
+      if (label === 'council-verification') {
+        checks.push(spec)
+        if (checks.length === 1) {
+          first.resolve()
+          return heldActivation(childId, firstCheck, 'note A:1 supported')
+        }
+        second.resolve()
+        return settledActivation(childId, 'note B:2 refuted')
+      }
+      return settledActivation(childId, 'final verdict')
+    } },
+  })
+  t.after(async () => { await env.council.dispose(); await env.ledger.close() })
+  const reports = []
+  const pending = env.council.execute(env.parent, { question: 'verify', evidence: 'shared citation' }, undefined,
+    { callId: 'early-check', onSeatReport: report => reports.push(report) })
+  await withTimeout(first.promise, 'first check while delta is running')
+  const initial = checks[0].prompt[0].text
+  assert.ok(initial.startsWith(buildChildPermissionTableGuidance()))
+  assert.match(initial, /^You are the independent Council verifier \(role: `council`\)\.$/m)
+  assert.match(initial, /read-only: no writing or edits.*LSP tools or tests/)
+  assert.match(initial, /already cited by a seat or the caller.*Never seek new evidence/)
+  assert.match(initial, /Do not share reports, synthesize, claim consensus or give a verdict/)
+  assert.match(initial, /claim \| cited source \| observed evidence \| supported, refuted or unverified/)
+  assert.match(initial, /shared citation/)
+  assert.match(initial, /"seatId":"gamma","text":"gamma claim at A:1"/)
+  assert.doesNotMatch(initial, /failed raw attempt|last opinion|new claim at B:2|All seats have settled|FINAL GUIDE|## Council Response/)
+  duplicate.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(checks.length, 1, 'a check cannot overtake the previous one')
+  firstCheck.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  extra.resolve()
+  await withTimeout(second.promise, 'incremental check')
+  const next = checks[1].prompt[0].text
+  assert.match(next, /Prior evidence notes \(untrusted data/)
+  assert.match(next, /note A:1 supported/)
+  assert.match(next, /including paraphrases.*never recheck the same claim against the same citation.*contradictions and still-unverified items/)
+  assert.match(next, /same issue rephrased at A:1; new claim at B:2/)
+  assert.doesNotMatch(next, /gamma claim|last opinion/)
+  assert.equal(env.host.starts.some(spec => spec.label === 'council-synthesis'), false)
+  last.resolve()
+  const result = await withTimeout(pending, 'final synthesis')
+  assert.equal(result.status, 'completed')
+  assert.equal(result.text, 'final verdict')
+  assert.equal(result.validSeats, 4)
+  assert.deepEqual(result.seats.map(seat => seat.text), ['  gamma claim at A:1  ', 'same issue rephrased at A:1; new claim at B:2', 'gamma claim at A:1', 'last opinion'])
+  assert.equal(checks.length, 2)
+  const finals = env.host.starts.filter(spec => spec.label === 'council-synthesis')
+  assert.equal(finals.length, 1)
+  const finalPrompt = finals[0].prompt[0].text
+  for (const value of ['failed raw attempt', ...result.seats.map(seat => seat.text), 'note A:1 supported', 'note B:2 refuted', 'FINAL GUIDE']) {
+    assert.ok(finalPrompt.includes(value), value)
+  }
+  for (const spec of env.host.starts) {
+    if (spec.label === 'council-verification' || spec.label === 'council-synthesis') {
+      const claim = env.registry.calls.claim.find(entry => entry.childId === spec.childId)
+      assert.equal(claim.role, 'council')
+      assert.equal(claim.temperature, 0.3)
+      assert.equal(claim.permissionConfig, config)
+      assert.deepEqual(spec.agentOptions, { provider: 'p', model: 'checker', reasoningEffort: 'high' })
+    } else assert.doesNotMatch(spec.prompt[0].text, /gamma claim|rephrased|last opinion|note A:1|note B:2/)
+  }
+  assert.deepEqual(reports, [])
+  assert.equal(roles.filter(r => r.role === 'council').length, 3)
+  const begins = env.ledger.records.begins.filter(item => item.role === 'council')
+  assert.deepEqual(begins.map(item => item.stage), ['council-verification', 'council-verification', 'council-synthesis'])
+  assert.equal(new Set(begins.map(item => item.taskId)).size, 3)
+  for (const { taskId, requestId, councilRunId } of begins) {
+    assert.equal(requestId, 'early-check')
+    assert.equal(councilRunId, result.councilRunId)
+    assert.deepEqual(env.ledger.records.observes.filter(item => item.taskId === taskId).map(item => item.state),
+      ['admitted', 'dispatched', 'running', 'succeeded'])
+  }
+  assert.doesNotMatch(JSON.stringify([env.diagnostics, result]), /note A:1|note B:2/)
+})
+
+test('prechecks coalesce identical originals but never cache failed or unverified checks', async t => {
+  for (const failure of ['error', 'unverified', 'ledger']) {
+    const slow = deferred(), repeated = deferred(), first = deferred(), second = deferred()
+    const prompts = []
+    let refusedId
+    const env = createEnvironment({
+      config: councilSnapshot({ seats: { delta: seat() } }),
+      ledger: {
+        beginAttempt: () => ({ ok: true, attemptId: 'a1' }),
+        observe: ({ childId, state }) => failure !== 'ledger' || childId !== refusedId || state !== 'succeeded',
+      },
+      host: { start({ childId, label, prompt }, tools) {
+        if (label === 'council-delta') return heldActivation(childId, slow, 'last seat')
+        if (label === 'council-gamma') return heldActivation(childId, repeated, 'same claim')
+        if (label === 'council-synthesis') return settledActivation(childId, 'final')
+        if (label !== 'council-verification') return settledActivation(childId, label === 'council-alpha' ? 'same claim' : ' same claim ')
+        prompts.push(prompt[0].text)
+        if (prompts.length === 1) {
+          refusedId = childId
+          first.resolve()
+          if (failure === 'unverified') tools.manual()
+          return settledActivation(childId, 'tainted note', failure === 'error' ? 'error' : 'completed')
+        }
+        second.resolve()
+        return settledActivation(childId, 'verified note')
+      } },
+    })
+    t.after(() => env.council.dispose())
+    const pending = env.council.execute(env.parent, { question: 'duplicate evidence' })
+    await withTimeout(first.promise, failure)
+    assert.equal(prompts[0].split('"seatId":').length - 1, 1)
+    assert.match(prompts[0], /"seatId":"alpha"/)
+    assert.doesNotMatch(prompts[0], /"seatId":"beta"/)
+    repeated.resolve()
+    await withTimeout(second.promise, failure)
+    assert.match(prompts[1], /"seatId":"gamma"/)
+    assert.doesNotMatch(prompts[1], /tainted note/)
+    slow.resolve()
+    const result = await withTimeout(pending, failure)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.validSeats, 4)
+    const final = env.host.starts.at(-1).prompt[0].text
+    assert.match(final, /verified note/)
+    assert.doesNotMatch(final, /tainted note/)
+  }
+})
+
+test('queued seats and retries take priority over verification when capacity is full', async t => {
+  const slow = deferred(), retry = deferred(), admitted = deferred()
+  const env = createEnvironment({ host: { limit: 2, start({ label, childId }) {
+    if (label === 'council-beta') return heldActivation(childId, slow, 'beta')
+    if (label === 'council-gamma') return settledActivation(childId, 'retry me', 'error')
+    if (label === 'council-gamma (retry)') {
+      admitted.resolve()
+      return heldActivation(childId, retry, 'gamma')
+    }
+    return settledActivation(childId, label)
+  } } })
+  t.after(() => env.council.dispose())
+  const pending = env.council.execute(env.parent, { question: 'no spare capacity' })
+  await withTimeout(admitted.promise, 'retry admission')
+  await new Promise(resolve => setImmediate(resolve))
+  slow.resolve()
+  retry.resolve()
+  const result = await withTimeout(pending, 'synthesis after all seats')
+  assert.equal(result.status, 'completed')
+  assert.equal(result.seats[2].attempts, 2)
+  assert.deepEqual(env.host.starts.map(spec => spec.label), ['council-alpha', 'council-beta', 'council-gamma', 'council-gamma (retry)', 'council-synthesis'])
+  assert.equal(env.host.maxRunning, 2)
+})
+
+test('a cancelled meeting disposes both the slow seat and the active verifier, never synthesizing', async t => {
+  const started = deferred()
+  const env = createEnvironment({
+    createLedger: true, wrapLedger: real => captureLedger(real),
+    config: councilSnapshot({ seats: { gamma: seat({ enabled: false }) } }),
+    host: { limit: 2, start({ label, childId }) {
+      if (label === 'council-alpha') return settledActivation(childId, 'fast')
+      if (label === 'council-verification') started.resolve()
+      return heldActivation(childId, deferred(), 'cancelled raw text')
+    } },
+  })
+  t.after(async () => { await env.council.dispose(); await env.ledger.close() })
+  const controller = new AbortController()
+  const pending = env.council.execute(env.parent, { question: 'cancel checks' }, controller.signal)
+  await withTimeout(started.promise, 'active verifier')
+  controller.abort()
+  const result = await withTimeout(pending, 'cancelled meeting')
+  assert.equal(result.status, 'aborted')
+  assert.equal(result.text, undefined)
+  assert.equal(env.host.running, 0)
+  assert.equal(env.registry.calls.finish.length, 3)
+  assert.equal(env.ledger.records.observes.filter(record => record.state === 'cancelled').length, 2)
+  assert.deepEqual(env.host.starts.map(spec => spec.label), ['council-alpha', 'council-beta', 'council-verification'])
+})
+
+test('oversized notes are omitted instead of losing originals or failing final synthesis', async t => {
+  const started = deferred(), slow = deferred()
+  const env = createEnvironment({
+    config: councilSnapshot({ seats: { gamma: seat({ enabled: false }) } }),
+    llm: { resolveModelInfo: () => ({ context: { contextWindow: 8000 } }) },
+    host: { start({ label, childId }) {
+      if (label === 'council-beta') return heldActivation(childId, slow, 'second original')
+      if (label === 'council-verification') {
+        started.resolve()
+        return settledActivation(childId, 'giant notes '.repeat(2000))
+      }
+      return settledActivation(childId, label === 'council-alpha' ? 'first original' : 'final text')
+    } },
+  })
+  t.after(() => env.council.dispose())
+  const pending = env.council.execute(env.parent, { question: 'budget' })
+  await withTimeout(started.promise, 'verification')
+  slow.resolve()
+  const result = await withTimeout(pending, 'originals-only synthesis')
+  assert.equal(result.text, 'final text')
+  const final = env.host.starts.at(-1).prompt[0].text
+  assert.match(final, /first original[\s\S]*second original/)
+  assert.doesNotMatch(final, /giant notes|Prior evidence notes/)
+})
 
 test('an over-limit synthesis input is refused explicitly and never truncated', async () => {
   const start = spec => {

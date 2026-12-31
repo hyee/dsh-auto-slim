@@ -123,3 +123,27 @@ B08 的 81 B 仅是该项独立改动的差值；本次 [PTC delegation + identi
 - [x] [首屏工具清单原文](../lib/roles.js#L20-L35)保留。缺工具导致阻塞或必须绕行时，[子代理及时上报，主代理逐项告知用户](../lib/roles.js#L14-L16)，必要时提示「设置 → Slim委派 → 成员权限」，不为报告停工。进度无法发送或即将结束时，[普通委派](../lib/roles.js#L363)在最终答复补报，[议会](../lib/orchestrator.js#L253)在综合报告前单独告知。[普通](../test/roles.test.mjs#L767-L789)与[议会](../test/orchestrator.test.mjs#L5261-L5269)阶段回归 270/270 通过。
 
 **B10–B12 发布门禁（2026-12-31，DSH 0.4.0-rc.1）：** `DSH_HOST_ROOT=F:/dsh` 下 `npm run check:release` 退出码 0，单测 2117/2117，隔离宿主 smoke PASS，Native/PTC 2/2，无跳过。本次 [PTC delegation + identity](../test/orchestrator.test.mjs#L4287-L4289) 实测 25620 字节（UTF-8）；B08、B09 字节数均为各自阶段的历史值。
+
+### B13｜精简入口与可用续派入口并存时，身份提示误称无后续入口（本地已修复）
+
+- [x] 完整编排器不可用时，即使 `slim_auto_resume` 已单独核验，`subagent:identity` 仍否定所有后续入口。[身份提示](../lib/communication-guidance.js#L31-L43)现仅说明精简入口只用于新派，后续操作只用本步另行核验的入口，不猜测。[Native/PTC 刷新回归](../test/communication-guidance.test.mjs#L415-L430)：修前复现误报，修后本地 `node --test test/communication-guidance.test.mjs` 通过 7/7。
+
+### B14｜已确认丢弃的缺工具通知仍抑制后续上报（本地已修复）
+
+- [x] 缺工具通知在[同一子会话内按工具名去重](../lib/orchestrator.js#L4498-L4504)，不同子会话可各报一次。确认 `not_delivered` 后[解除该工具的去重](../lib/orchestrator.js#L1493-L1499)，不自动重发。回归：[会话隔离](../test/orchestrator.test.mjs#L7461-L7482)、[确认丢弃](../test/orchestrator.test.mjs#L7950-L7967)。
+
+### B15｜议会通知与逐字报告冲突，交接误指未核验的完整入口（本地已修复）
+
+- [x] 未告知的缺工具事项在[综合报告前单独补报](../lib/orchestrator.js#L263)，独立合成结果逐字呈现；[主代理交接](../lib/orchestrator.js#L129-L133)后只用已核验的入口委派。回归：[逐字报告](../test/orchestrator.test.mjs#L5251)、[通知与交接提示](../test/orchestrator.test.mjs#L5273-L5290)、[交接回执](../test/orchestrator.test.mjs#L5578-L5579)。
+
+### B16｜普通委派排队或预检期间保存设置，仍按旧配置启动（本地已修复）
+
+- [x] 普通委派曾在排队前就确定模型、角色提示和授权。现在[取得名额后重读设置](../lib/dispatcher.js#L4200-L4225)，[预检后、创建子代理前再次核对并采用最新授权](../lib/dispatcher.js#L3289-L3304)。若[路由、角色提示或相关动态 Auto 设置已变](../lib/dispatcher.js#L4166-L4172)，不再按旧预检结果启动。回归：[排队后更新路由、提示和授权](../test/dispatcher.test.mjs#L15932-L15976)、[排队期间停用角色](../test/dispatcher.test.mjs#L15978-L15999)、[普通委派与流水线预检后复核](../test/dispatcher.test.mjs#L16001-L16040)。
+
+### B17｜同一用户轮次切换到积极策略，委派门控未生效（本地已修复）
+
+- [x] 过去只在收到用户消息时判断是否启用积极策略。现在[按轮记录已接受或完成的委派](../lib/delegation-gate.js#L240-L264)，[在相关工具调用时检查当前策略](../lib/delegation-gate.js#L286-L292)。本轮已接受或完成的委派仍有效，失败的委派不解锁。回归：[同轮切换、停用与重新启用、跨轮重置](../test/delegation-gate.test.mjs#L200-L234)。
+
+### B18｜授权摘要可能显示疑似凭据的工具名或 MCP 服务名（本地已修复）
+
+- [x] 工具名或 MCP 服务名含不允许的分隔符或带有凭据特征时，[授权摘要](../lib/roles.js#L164-L176)只将其计入 `omitted`，不显示原文，不改变实际权限。回归：[工具名与 MCP 服务名脱敏](../test/roles.test.mjs#L336-L352)。

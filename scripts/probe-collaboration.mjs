@@ -15,7 +15,6 @@ const FORBIDDEN_CHILD_TOOLS = ['write', 'edit', 'shell', 'slim_auto_orchestrator
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
-const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const CREATE_TIMEOUT_MS = 15_000
 const FLOW_TIMEOUT_MS = 40_000
 const DISPOSE_TIMEOUT_MS = 5_000
@@ -44,6 +43,11 @@ function contentText(content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map(block => block !== null && typeof block === 'object' && typeof block.text === 'string' ? block.text : '').join('\n')
+}
+
+export function hasFinalResponseGuidance(messages) {
+  return Array.isArray(messages) && messages.some(message => message?.source?.kind === 'agent-message'
+    && /\bhost delivers your final answer to the caller\b.*\bdo not duplicate it via feedback or messaging\b/i.test(contentText(message.content)))
 }
 
 function eventText(event) {
@@ -104,7 +108,7 @@ function modelInputFacts(messages) {
       ordinaryReportGuidance: identity.includes('use slim_auto_feedback only when appropriate'),
     },
     reportGuidance: messageText.includes(REPORT_TOOL),
-    finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
+    finalResponseGuidance: hasFinalResponseGuidance(messages),
   }
 }
 

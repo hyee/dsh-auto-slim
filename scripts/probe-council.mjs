@@ -28,11 +28,12 @@ const MAIN_SEATS = [
   'WRONG_CONSENSUS: 2 + 2 = 5 (alpha seat)',
   'WRONG_CONSENSUS: 2 + 2 = 5 (beta seat)',
 ]
-const INDEPENDENT_SEATS = [
-  'INDEPENDENT_ALPHA_OPINION',
-  'INDEPENDENT_BETA_OPINION',
-]
 const SYNTH_FIXTURE_FILENAME = 'council-synthesis-read-fixture-i6.txt'
+const INDEPENDENT_SEATS = [
+  'INDEPENDENT_ALPHA_OPINION: the caller reports two agreeing notes.',
+  `INDEPENDENT_BETA_OPINION: the caller reports two agreeing notes. Check the arithmetic in ${SYNTH_FIXTURE_FILENAME}.`,
+]
+const VERIFICATION_NOTE = 'EARLY_CHECK: caller evidence confirms two agreeing notes, not the arithmetic.'
 const SYNTH_FIXTURE_TOKEN = 'COUNCIL_SYNTH_READ_FIXTURE_TOKEN_I6'
 const SYNTH_FIXTURE_FACT = '2 + 2 = 4'
 const SYNTH_FIXTURE_FINDING = 'Fixture fact: 2 + 2 = 4 (seat claim 2 + 2 = 5 is refuted)'
@@ -67,6 +68,23 @@ function textBlocks(content) {
 function runningCouncilJobId(text) {
   return /^Council review is running as job (\S+)\. /.exec(text)?.[1]
 }
+export function councilRequestKind(session, parentId, jobId) {
+  const events = session.snapshotEvents()
+  if (session.id === parentId) {
+    const input = events.findLast(event => event.type === 'user/message'
+      && ['user', 'agent-message', 'tool-jobs'].includes(event.data?.source?.kind))?.data
+    const source = input?.source
+    return source?.kind === 'agent-message' && source.form === 'relay' && source.reportKind === 'council-seat-report'
+      && source.senderSessionId === parentId && jobId && textBlocks(input.content).startsWith(`Council job ${jobId}, seat `)
+      ? 'report' : 'parent'
+  }
+  const label = events.find(event => event.type === 'subagent/descriptor')?.data?.label
+  if (session.header?.parentSession !== parentId) throw new Error(`council probe unexpected parent of ${session.id}`)
+  if (label === 'council-verification') return 'verify'
+  if (label === 'council-synthesis') return 'synth'
+  if (label === 'council-alpha' || label === 'council-beta') return 'seat'
+  throw new Error(`council probe unexpected child ${session.id} (${label})`)
+}
 async function withTimeout(promise, milliseconds, label) {
   let timer
   try {
@@ -83,7 +101,7 @@ function blockedStream(reason) {
     yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROBE_BLOCKED', message: `council probe blocked ${reason}` } } }
   })()
 }
-function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
+function createMockAdapter(LlmAdapter, calls, state, identifyRequest) {
   return new (class CouncilProbeAdapter extends LlmAdapter {
     async listModels(provider) {
       return Object.entries(MODELS).map(([id]) => ({ provider, id, name: id, description: 'council probe in-memory mock' }))
@@ -106,13 +124,7 @@ function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
       const toolMessagesText = JSON.stringify(Array.isArray(options?.messages)
         ? options.messages.filter(message => message?.role === 'tool')
         : [])
-      const isTurnParent = sessionId !== null && typeof state.parentSessionId === 'string' && sessionId === state.parentSessionId
-      const isKnownSeat = state.seatCalls.some(seat => seat.sessionId === sessionId)
-      const kind = isTurnParent
-        ? 'parent'
-        : state.mode === 'independent' && (state.synthSessionId === sessionId || (!isKnownSeat && state.seatIndex >= 2))
-          ? 'synth'
-          : 'seat'
+      const kind = identifyRequest(sessionId, tools, options.tools, messagesText)
       const callIndex = calls.length
       const usage = {
         inputTokens: 10 + callIndex,
@@ -122,13 +134,12 @@ function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
         reasoningTokens: kind === 'synth' ? 2 : kind === 'parent' ? 2 : 1,
       }
       const call = { sessionId, model: options?.model, provider: options?.provider, reasoningEffort, tools, kind, usage, finished: false }
-      if (kind !== 'parent') checkMemberSurface(call, options.tools)
+      call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
       calls.push(call)
-      if (options?.provider !== MOCK_PROVIDER) throw new Error(`council probe mock adapter received non-local provider "${String(options?.provider)}"`)
+      if (options?.provider !== MOCK_PROVIDER || options.model !== EXEC_MODEL) throw new Error(`council probe received unexpected route ${options?.provider}/${options?.model}`)
       if (kind === 'parent') {
         state.parentCalls = (state.parentCalls ?? 0) + 1
         call.parentCall = state.parentCalls
-        call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
         if (state.parentCalls === 1 || (state.parentCalls === 3 && state.parentInlineNotice !== true)) {
           const start = state.parentCalls === 1
           const name = start ? TOOL_NAME : JOB_OUTPUT
@@ -156,8 +167,12 @@ function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
           : state.parentCalls === 2 ? 'MAIN_COUNCIL_RUNNING_ACK' : 'MAIN_COUNCIL_HANDOFF_ACK'
       }
       let text
-      if (kind === 'synth') {
-        call.seatsFinishedBeforeStart = state.seatCalls.length === 2 && state.seatCalls.every(seat => seat.finished === true)
+      if (kind === 'report') {
+        text = 'MAIN_COUNCIL_EVIDENCE_NOTED'
+      } else if (kind === 'verify') {
+        state.verification = call
+        text = VERIFICATION_NOTE
+      } else if (kind === 'synth') {
         call.fixturePathVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_FILENAME)
         call.fixtureTokenVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_TOKEN)
         call.fixtureFindingVisibleInMessages = toolMessagesText.includes(SYNTH_FIXTURE_FINDING)
@@ -215,12 +230,13 @@ function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
         const ownIndex = state.seatIndex
         text = texts[ownIndex]
         if (text === undefined) throw new Error(`council probe saw unexpected seat call ${state.seatIndex + 1}`)
-        call.seesPeerOpinion = texts.some((peerText, index) => index !== ownIndex && messagesText.includes(peerText))
+        call.seesPeerOpinion = messagesText.includes(VERIFICATION_NOTE) || texts.some((peerText, index) => index !== ownIndex && messagesText.includes(peerText))
         call.text = text
         state.seatIndex += 1
         state.seatCalls.push(call)
         state.seatStarted?.()
         await state.seatGate
+        if (ownIndex === 1) await state.slowSeat
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
@@ -228,6 +244,7 @@ function createMockAdapter(LlmAdapter, calls, state, checkMemberSurface) {
       yield { type: 'usage', usage }
       yield { type: 'finish', reason: { kind: 'stop' } }
       call.finished = true
+      if (kind === 'verify' || kind === 'report') state.checked?.()
     }
   })()
 }
@@ -294,21 +311,42 @@ export async function probeCouncil(ctx, hostRequire) {
         || (inlineParentSessionId !== undefined && sessionId === inlineParentSessionId)
       const allowParent = (allowMainTurnParent && sessionId === mainTurnParentSessionId)
         || (allowInlineParent && sessionId === inlineParentSessionId)
+        || (sessionId === parentSessionId && adapterState.mode === 'main' && adapterState.parentJobId
+          && councilRequestKind(parent.session, parentSessionId, adapterState.parentJobId) === 'report')
       if (provider === MOCK_PROVIDER && marked && !hasPurpose && (!isParent || allowParent)) return next()
       if (provider !== MOCK_PROVIDER) guard.blockedNonLocal++
       else guard.blockedOther++
       return blockedStream(provider !== MOCK_PROVIDER ? 'non-local provider' : isParent ? 'parent-session request' : hasPurpose ? 'auxiliary purpose' : 'unmarked request')
     }, { global: true, prepend: true })
 
-    function checkMemberSurface({ sessionId, kind, tools }, offered) {
+    function identifyRequest(sessionId, tools, offered, messagesText) {
+      const child = agents.get(sessionId)
+      if (!child || child.session.id !== sessionId) throw new Error(`council probe ${sessionId} is not live for scoped tool lookup`)
+      const kind = councilRequestKind(child.session, adapterState.parentSessionId, adapterState.parentJobId)
       const actor = `${adapterState.mode}: ${kind} ${sessionId}`
+      if (kind === 'parent') return kind
+      if (kind === 'report') {
+        expect(adapterState.mode === 'main' && messagesText.includes('(early report, not a result).')
+          && MAIN_SEATS.filter(text => messagesText.includes(text)).length === 1,
+        `${actor}: expected one early original, not a handoff`)
+        return kind
+      }
+      if (kind === 'verify') {
+        expect(adapterState.mode === 'independent' && !adapterState.verification && !adapterState.synthCalls.length
+          && INDEPENDENT_SEATS.filter(text => messagesText.includes(text)).length === 1
+          && messagesText.includes('Other seats are still working.') && !messagesText.includes('All seats have settled.'),
+        `${actor}: expected a single early evidence check, not a verdict`)
+      }
+      if (kind === 'synth' && !adapterState.synthCalls.length) {
+        expect(adapterState.mode === 'independent' && adapterState.seatCalls.length === 2
+          && adapterState.seatCalls.every(seat => seat.finished && messagesText.includes(seat.text))
+          && messagesText.includes('All seats have settled.'), `${actor}: missing settled seat originals`)
+        expect(messagesText.includes(VERIFICATION_NOTE) === Boolean(adapterState.verification?.finished),
+          `${actor}: prior evidence note missing or invented`)
+      }
+      expect(messagesText.includes('## Session-start tool permissions table'), `${actor}: missing initial permissions table instructions`)
       expect(isDeepStrictEqual([...tools].sort(), expectedTools),
         `${actor} tools ${JSON.stringify(tools)} are not exactly ${JSON.stringify(expectedTools)}`)
-      const child = agents.get(sessionId)
-      if (!child || child.session.id !== sessionId) {
-        failures.push(`${actor} is not live for scoped tool lookup`)
-        return
-      }
       for (const name of expectedTools) {
         try {
           const definition = child.ctx.tools.get(name, child)
@@ -318,9 +356,10 @@ export async function probeCouncil(ctx, hostRequire) {
           failures.push(`${actor} ${name} tool lookup: ${errorMessage(error)}`)
         }
       }
+      return kind
     }
 
-    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, adapterState, checkMemberSurface))
+    const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, adapterState, identifyRequest))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
     offEvidence = ctx.on('auto-slim/evidence', (record) => {
       if (record !== null && typeof record === 'object') evidence.push({ ...record })
@@ -435,10 +474,13 @@ export async function probeCouncil(ctx, hostRequire) {
       const childCalls = calls.filter(call => call.sessionId !== null && call.sessionId !== parentSessionId)
       const seatCalls = childCalls.filter(call => call.kind === 'seat')
       const synthCalls = childCalls.filter(call => call.kind === 'synth')
+      const verificationCalls = childCalls.filter(call => call.kind === 'verify')
+      const expectedTotal = expectedUsageForCalls(calls)
       const expectedChild = expectedUsageForCalls(childCalls)
       const expectedSeat = expectedUsageForCalls(seatCalls)
-      const expectedSynth = expectedUsageForCalls(synthCalls)
-      const expectedRoot = expectedUsageForCalls([])
+      // Usage groups both independent actors under their registered council role.
+      const expectedSynth = expectedUsageForCalls([...synthCalls, ...verificationCalls])
+      const expectedRoot = expectedUsageForCalls(calls.filter(call => call.sessionId === parentSessionId))
       for (const [group, entries] of [['byModel', byModel], ['byEffort', byEffort], ['byAgent', byAgent]]) {
         for (const entry of entries) expect(typeof entry?.label === 'string', `${label}: ${group} entry has no label`)
       }
@@ -458,11 +500,11 @@ export async function probeCouncil(ctx, hostRequire) {
       checkAggregate(`${label} byAgent council`, councilEntries, expectedChild)
       checkAggregate(`${label} byAgent seats`, seatEntries, expectedSeat)
       checkAggregate(`${label} byAgent synth`, synthEntries, expectedSynth)
-      checkBucket(`${label} totals`, report?.totals, expectedChild)
+      checkBucket(`${label} totals`, report?.totals, expectedTotal)
       checkBucket(`${label} subagentTotals`, report?.subagentTotals, expectedChild)
       checkBucket(`${label} rootTotals`, report?.rootTotals, expectedRoot)
-      checkAggregate(`${label} byModel`, byModel, expectedChild)
-      checkAggregate(`${label} byEffort`, byEffort, expectedChild)
+      checkAggregate(`${label} byModel`, byModel, expectedTotal)
+      checkAggregate(`${label} byEffort`, byEffort, expectedTotal)
       if (report?.totals && report?.rootTotals && report?.subagentTotals) {
         expect(report.totals.totalTokens === report.rootTotals.totalTokens + report.subagentTotals.totalTokens,
           `${label}: totals.totalTokens does not equal rootTotals + subagentTotals`)
@@ -480,7 +522,8 @@ export async function probeCouncil(ctx, hostRequire) {
         rootCalls: report?.rootTotals?.calls ?? null,
         rootTotalTokens: report?.rootTotals?.totalTokens ?? null,
         seatCalls: expectedSeat.calls,
-        synthCalls: expectedSynth.calls,
+        synthCalls: synthCalls.length,
+        verificationCalls: verificationCalls.length,
         byAgent: byAgent.map(entry => ({ label: entry.label, ...pickBucket(entry) })),
         judges: { entries: judges.length, calls: judgeCalls, totalTokens: judgeTokens },
         warnings: Array.isArray(report?.warnings) ? report.warnings : [],
@@ -562,15 +605,20 @@ export async function probeCouncil(ctx, hostRequire) {
       }
     }
     const runCouncil = async (label, expectedStatus, useMain) => {
+      adapterState.parentSessionId = parentSessionId
       adapterState.mode = useMain ? 'main' : 'independent'
       adapterState.seatIndex = 0
       adapterState.seatCalls = []
       adapterState.synthCalls = []
       adapterState.synthSessionId = undefined
+      adapterState.verification = undefined
       const before = calls.length
       const controller = new AbortController()
       const seatGate = Promise.withResolvers()
+      const slowSeat = useMain ? undefined : Promise.withResolvers()
       adapterState.seatGate = seatGate.promise
+      adapterState.slowSeat = slowSeat?.promise
+      adapterState.checked = slowSeat?.resolve
       let job
       let contentText
       try {
@@ -593,15 +641,22 @@ export async function probeCouncil(ctx, hostRequire) {
         expect(receipt?.status === 'running' && runningCouncilJobId(receiptText) === receipt?.jobId
           && /job_output/.test(receiptText) && !receiptText.includes('ready_for_main'),
         `${label}: expected a nonterminal Council receipt with job_output guidance, got ${JSON.stringify(receipt)}`)
+        adapterState.parentJobId = receipt?.jobId
         job = await waitForCouncil(label, receipt?.jobId, parentSessionId, seatGate.resolve)
+        await withTimeout(parent.whenIdle(), RUN_TIMEOUT_MS, `${label} parent idle`)
         contentText = jobs.read(job.id, parentSessionId).result
         if (typeof contentText !== 'string') throw new Error(`${label}: completed job did not return terminal text`)
       } finally {
         controller.abort()
         seatGate.resolve()
+        slowSeat?.resolve()
+        adapterState.parentJobId = undefined
+        adapterState.slowSeat = adapterState.checked = undefined
       }
       const modeCalls = calls.slice(before)
       const seatCalls = modeCalls.filter(call => call.kind === 'seat')
+      const reports = modeCalls.filter(call => call.kind === 'report')
+      const checks = modeCalls.filter(call => call.kind === 'verify')
       const synthCalls = modeCalls.filter(call => call.kind === 'synth')
       const synthToolCalls = synthCalls.filter(call => call.toolCall === true)
       const [synthGlobCall, synthGrepCall, synthReadCall, synthFinalCall] = synthCalls
@@ -625,7 +680,8 @@ export async function probeCouncil(ctx, hostRequire) {
         expect(seatCalls.length === 2, `${label}: seat calls ${seatCalls.length}, expected 2`)
         expect(synthCalls.length === 0, `${label}: main mode made ${synthCalls.length} independent synthesis call(s)`)
         expect(childIds.size === 2, `${label}: child sessions ${childIds.size}, expected 2`)
-        expect(modeCalls.length === 2, `${label}: mode calls ${modeCalls.length}, expected 2`)
+        expect(reports.length <= 1 && modeCalls.length === 2 + reports.length,
+          `${label}: expected only two seats and at most one early report`)
         expect(contentText.split('\n')[1] === 'Mode: main', `${label}: terminal text did not identify main mode`)
         const resultSeats = [...contentText.matchAll(/^- Seat (\w+) \[(\w+)\] \(childId ([^)\n]+)\)\n([^\n]+)$/gm)]
         expect(isDeepStrictEqual(resultSeats.map(seat => seat[1]).sort(), ['alpha', 'beta']),
@@ -644,14 +700,17 @@ export async function probeCouncil(ctx, hostRequire) {
       } else {
         expect(seatCalls.length === 2, `${label}: seat calls ${seatCalls.length}, expected 2`)
         expect(synthCalls.length === 4, `${label}: synth model calls ${synthCalls.length}, expected 4 for glob, grep, read and one final answer`)
-        expect(childIds.size === 3, `${label}: child sessions ${childIds.size}, expected 3`)
-        expect(modeCalls.length === 6, `${label}: mode calls ${modeCalls.length}, expected 6`)
+        expect(checks.length === 1 && checks[0].seatsFinishedBeforeStart === false && checks[0].finished
+          && sameRoute(projectRoute(checks[0]), projectRoute(synthGlobCall)),
+        `${label}: expected one early verifier on the synthesis route before the slow seat finished`)
+        expect(childIds.size === 4, `${label}: child sessions ${childIds.size}, expected 4`)
+        expect(modeCalls.length === 7, `${label}: mode calls ${modeCalls.length}, expected 7`)
         expect(contentText.startsWith('Council review status: completed (mode: independent).\n'),
           `${label}: terminal text did not identify completed independent mode`)
         expect(contentText.split('\n\n')[1] === SYNTH_TEXT,
           `${label}: terminal text did not present exactly the synthesis with the verified fixture token, fact and refutation`)
-        expect(!contentText.includes(INDEPENDENT_SEATS[0]) && !contentText.includes(INDEPENDENT_SEATS[1]),
-          `${label}: completed content replayed raw seat originals`)
+        expect(![...INDEPENDENT_SEATS, VERIFICATION_NOTE].some(text => contentText.includes(text)),
+          `${label}: completed content replayed raw seat originals or private evidence notes`)
         expect(synthToolCalls.length === 3,
           `${label}: synthesis issued ${synthToolCalls.length} tool call request(s), expected exactly three`)
         for (let index = 0; index < synthExpectedToolCalls.length; index += 1) {
@@ -696,7 +755,6 @@ export async function probeCouncil(ctx, hostRequire) {
         }
         expect(synthGlobCall !== undefined && seatCalls.every(seat => seat.sessionId !== synthGlobCall.sessionId), `${label}: synthesis reused a seat session`)
       }
-      await withTimeout(parent.whenIdle(), RUN_TIMEOUT_MS, `${label} parent idle`)
       const usage = await checkUsage(label, useMain)
       return {
         status,
@@ -791,8 +849,12 @@ export async function probeCouncil(ctx, hostRequire) {
       const blockedBefore = { nonLocal: guard.blockedNonLocal, other: guard.blockedOther }
       const seatGate = Promise.withResolvers()
       const seatStarted = Promise.withResolvers()
+      const slowSeat = Promise.withResolvers()
+      const checked = Promise.withResolvers()
       adapterState.seatGate = seatGate.promise
       adapterState.seatStarted = seatStarted.resolve
+      adapterState.slowSeat = slowSeat.promise
+      adapterState.checked = checked.resolve
       let job
       let settlement
       let receiptText
@@ -813,16 +875,21 @@ export async function probeCouncil(ctx, hostRequire) {
         expect(adapterState.seatCalls.every(call => call.finished === false), 'main-effort turn: a seat finished before the receipt turn ended')
         expect(turnParent.status === 'idle', 'main-effort turn: parent did not yield idle before releasing seats')
         afterReceipt = projectRoute(turnParent.model.current())
-        settlement = await waitForSettlement(mainTurnParentSessionId, seatGate.resolve, 'main-effort turn')
+        seatGate.resolve()
+        await withTimeout(checked.promise, RUN_TIMEOUT_MS, 'main-effort early report')
+        await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort evidence-only turn')
+        settlement = await waitForSettlement(mainTurnParentSessionId, slowSeat.resolve, 'main-effort turn')
         job = settlement.job
         afterSettlement = projectRoute(turnParent.model.current())
         await withTimeout(turnParent.whenIdle(), RUN_TIMEOUT_MS, 'main-effort completion wake turn')
       } finally {
         allowMainTurnParent = false
         seatGate.resolve()
+        slowSeat.resolve()
       }
       const scenarioCalls = calls.slice(callsBefore)
-      const parentCalls = scenarioCalls.filter(call => call.sessionId === mainTurnParentSessionId)
+      const allParentCalls = scenarioCalls.filter(call => call.sessionId === mainTurnParentSessionId)
+      const parentCalls = allParentCalls.filter(call => call.kind !== 'report')
       const childCalls = scenarioCalls.filter(call => call.sessionId !== null && call.sessionId !== mainTurnParentSessionId)
       const seatCalls = childCalls.filter(call => call.kind === 'seat')
       const synthCalls = childCalls.filter(call => call.kind === 'synth')
@@ -831,14 +898,15 @@ export async function probeCouncil(ctx, hostRequire) {
       const streams = parentEvidence.filter(record => record.event === 'llm/stream')
       const afterHandoff = projectRoute(turnParent.model.current())
       for (const [label, routes] of [
-        ['adapter', parentCalls], ['header evidence', headers], ['stream evidence', streams],
+        ['adapter', allParentCalls], ['header evidence', headers], ['stream evidence', streams],
         ['current selection', [afterReceipt, afterSettlement, afterHandoff]],
       ]) {
         expect(routes.length > 0 && routes.every(route => sameRoute(projectRoute(route), originalRoute)),
           `main-effort turn: ${label} did not stay on the original route: ${JSON.stringify(routes.map(projectRoute))}`)
       }
-      expect(parentCalls.length === 4 && streams.length === 4, `main-effort turn: parent calls ${parentCalls.length}, streams ${streams.length}, expected 4 each`)
-      expect(parentCalls.every(call => call.kind === 'parent'), 'main-effort turn: unexpected parent call kind')
+      expect(isDeepStrictEqual(allParentCalls.map(call => call.kind), ['parent', 'parent', 'report', 'parent', 'parent'])
+        && allParentCalls[2].seatsFinishedBeforeStart === false && streams.length === 5,
+      'main-effort turn: expected a single evidence-only request between receipt and collection')
       expect(parentCalls[0]?.tools.includes(TOOL_NAME) && parentCalls[2]?.tools.includes(JOB_OUTPUT),
         'main-effort turn: Native council or job_output was not visible to the parent model')
       expect(parentCalls[1]?.seatsFinishedBeforeStart === false && parentCalls[1]?.seenToolResult === receiptText
@@ -865,16 +933,18 @@ export async function probeCouncil(ctx, hostRequire) {
       'main-effort turn: successful Native tool results are missing or do not match their tool calls')
       const turns = parentEvents.filter(event => event.type === 'turn/end')
       const notices = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'tool-jobs')
+      const reports = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.reportKind === 'council-seat-report')
       const prompts = parentEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
       const registered = parentEvents.find(event => event.type === 'job/registered' && event.data?.jobId === job.id)
       const settled = parentEvents.find(event => event.type === 'job/settled' && event.data?.jobId === job.id)
       expect(settlement.awaited === false && settlement.cause === 'producer' && settlement.job.status === 'completed',
         'main-effort turn: settlement was not an unawaited completed producer result')
-      expect(turns.length === 2 && turns.every(event => event.data?.reason?.kind === 'completed')
+      expect(turns.length === 3 && turns.every(event => event.data?.reason?.kind === 'completed')
         && registered?.data?.toolCall?.callId === toolCallEvents[0]?.data?.callId
         && registered?.seq < toolResultEvents[0]?.seq && toolResultEvents[0]?.seq < turns[0]?.seq
-        && turns[0]?.seq < settled?.seq && settled?.seq < toolCallEvents[1]?.seq,
-      'main-effort turn: expected owned job registration, receipt, first turn end, settlement, then collection')
+        && reports.length === 1 && turns[0]?.seq < reports[0]?.seq && reports[0]?.seq < turns[1]?.seq
+        && turns[1]?.seq < settled?.seq && settled?.seq < toolCallEvents[1]?.seq,
+      'main-effort turn: expected owned job registration, receipt, early report turn, settlement, then collection')
       expect(notices.length === 1 && notices[0]?.data?.source?.form === 'notice' && prompts.length === 1
         && textBlocks(notices[0]?.data?.content).includes(job.id)
         && settled?.seq < notices[0]?.seq && notices[0]?.seq < toolCallEvents[1]?.seq,
@@ -894,7 +964,8 @@ export async function probeCouncil(ctx, hostRequire) {
         selectionAfterReceipt: afterReceipt ?? null,
         selectionAfterSettlement: afterSettlement ?? null,
         selectionAfterHandoff: afterHandoff ?? null,
-        parentCalls: parentCalls.map(call => ({
+        parentCalls: allParentCalls.map(call => ({
+          kind: call.kind,
           parentCall: call.parentCall ?? null,
           route: projectRoute(call) ?? null,
           toolCall: call.toolCallName ?? null,
@@ -935,7 +1006,7 @@ export async function probeCouncil(ctx, hostRequire) {
           failures.push(`inline notice: could not pin the session title: ${errorMessage(error)}`)
         }
         Object.assign(adapterState, {
-          parentSessionId: owner, parentCalls: 0, parentInlineNotice: true,
+          parentSessionId: owner, parentCalls: 0, parentInlineNotice: true, verification: undefined,
           mode: 'independent', seatIndex: 0, seatCalls: [], synthCalls: [], synthSessionId: undefined,
           seatGate: seatGate.promise, seatStarted: seatStarted.resolve,
         })
@@ -1066,12 +1137,12 @@ export async function probeCouncil(ctx, hostRequire) {
     },
     notes: [
       'The direct Native tool receipts identify real owned Council jobs. A scoped wait suppresses completion wakes before collecting the exact terminal text.',
-      `Seats and the independent synthesis actor expose exactly ${expectedTools.join(', ')}, checked against the scoped schemas of each live child. The synthesizer uses native glob, grep and read to verify a real fixture; it must observe the path, grep line, token and finding before returning the synthesis that refutes the seats' 2 + 2 = 5 claim.`,
+      `Seats, verifier and final synthesizer expose exactly ${expectedTools.join(', ')}, checked against the scoped schemas of each live child. The verifier checks the caller notes while a seat is gated. The final synthesizer receives that evidence note and both originals, then uses native glob, grep and read to check the new fixture citation.`,
       'Seats remain independent: neither seat request contains a peer opinion, synthesis follows both terminal seats in its own session, and the completed independent content does not replay raw seat originals; main keeps its original handoff.',
-      'The separate Native parent finishes the receipt turn with mock seats still gated, then is woken by one unawaited completion notice and collects ready_for_main via real job_output. Its routes stay low despite the configured high council effort; no independent synthesis runs.',
+      'The separate Native parent handles one early report while the second seat is gated. Only the unawaited completion notice triggers real job_output for ready_for_main. Routes stay low despite the configured high council effort; no independent synthesis runs.',
       'A second Native parent lets the short independent completed job settle unawaited after its receipt turn ends; its single tool-jobs notice carries the complete synthesis inline, with no job_output call.',
       'Usage is read from the plugin tracker report(parentSessionId, {refresh:true}) for the original direct scenarios only; the main-effort and inline-notice turns use separate parents and do not alter those reports.',
-      'No external provider or network; the mock adapter and global llm/stream guard keep all calls local, and parent-session mock requests are allowed only during the main-effort and inline-notice scenarios.',
+      'No external provider or network; parent-session mock requests are limited to owned early reports or the main-effort and inline-notice scenarios.',
     ],
     failures,
   }

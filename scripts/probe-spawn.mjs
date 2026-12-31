@@ -7,6 +7,7 @@ import { isAttemptId } from '../lib/task-ledger.js'
 import { MEMBER_SHELL_TOOL_NAMES } from '../lib/tool-names.js'
 import { memberToolSelection } from '../lib/tool-policy.js'
 import { assertHostManifest } from './host-versions.mjs'
+import { hasFinalResponseGuidance } from './probe-collaboration.mjs'
 
 const MOCK_PROVIDER = 'spawn-probe'
 const MODEL_A = 'spawn-a'
@@ -43,7 +44,6 @@ const ACTIVE_STATUS_NEXT_ACTION = 'A local execution lock is held for this child
 const HOST_CHILD_IDENTITY = 'You are a subagent delegated by agent '
 const HOST_ROOT_IDENTITY = 'You are the root agent. Your name is '
 const HOST_CHILD_FINISH_GUIDANCE = 'When you finish, use send_message to send a self-contained result to the agent that delegated you.'
-const PLUGIN_FINAL_RESPONSE_GUIDANCE = 'Your ordinary result is your final answer in this turn'
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'workflow', 'slim_auto_orchestrator', 'slim_auto_delegate', 'slim_auto_council']
 const LIBRARIAN_TOOLS = [...ORDINARY_READONLY_TOOLS, 'web_search', 'web_fetch', 'exa_search', 'exa_fetch', 'platform_search']
 const ROLE_PROMPT_KEYS = {
@@ -201,7 +201,7 @@ function modelInputFacts(messages) {
       ordinaryReportGuidance: identity.includes('use slim_auto_feedback only when appropriate'),
     },
     reportGuidance: messageText.includes(FEEDBACK_TOOL),
-    finalResponseGuidance: messageText.includes(PLUGIN_FINAL_RESPONSE_GUIDANCE),
+    finalResponseGuidance: hasFinalResponseGuidance(messages),
   }
 }
 function ambiguityNoticeFacts(message) {

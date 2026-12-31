@@ -1748,13 +1748,16 @@ test('reverting one field preserves other pending edits and fully reverting clea
   assert.equal(host.writes.length, 1)
 })
 
+const delegationGuide = (section, lang) => textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === (lang === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
+
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
   for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
-    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守.*均衡.*积极/,
-      [/高推理.*上下文.*低难度/, /高推理.*独立.*并行/, /高推理.*并行/]],
+    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /执行任务.*保守.*主代理自己做.*均衡.*交接成本.*委派收益.*积极.*优先并行委派/,
+      [/执行任务.*主代理自己做.*任务明确.*委派收益明显/, /默认.*工作量.*上下文交接成本.*专家能力.*并行收益/, /优先并行委派.*独立任务.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/]],
     ['en', 'Slim Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
-      /Conservative.*Balanced.*Aggressive/, [/higher-reasoning.*low-difficulty/i, /higher-reasoning.*independent.*parallel/i, /higher-reasoning.*parallel/i]],
+      /Execution.*Conservative.*main agent.*Balanced.*handoff costs.*benefits.*Aggressive.*parallel delegation/,
+      [/main agent handles execution by default.*only when the task is clear.*benefit is substantial/i, /default.*workload.*context handoff costs.*specialist expertise.*benefits of parallel work/i, /independent tasks in parallel first.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i]],
   ]) {
     const section = host.render(lang)
     assert.equal(section['aria-label'], heading)
@@ -1766,12 +1769,23 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(select.tag, 'select')
     assert.equal(select['aria-label'], undefined)
     assert.match(select['aria-description'], explanation)
-    const reserve = lang === 'zh' ? /主模型只.*重要.*高推理/ : /main model.*only.*important.*reasoning/i
-    assert.match(select['aria-description'], reserve)
+    const direct = lang === 'zh'
+      ? /主代理直接完成简单的查阅、分析和诊断等只读工作，不委派/
+      : /main agent handles simple read-only tasks.*lookup, analysis and diagnosis.*without delegation/i
+    const assistance = lang === 'zh'
+      ? /其他只读工作.*优先.*已启用且匹配的只读专家.*高难度分析和诊断.*已启用的 Oracle 提出方案/
+      : /other read-only work.*prefer enabled read-only specialists.*match the task.*difficult analysis and diagnosis.*Oracle proposes solutions when enabled/i
+    const reserve = lang === 'zh' ? /主代理负责规划、复核和最终决策/ : /main agent plans.*reviews results.*final decisions/i
+    for (const text of [select['aria-description'], ...select.children.map(option => option.title)]) {
+      assert.match(text, direct)
+      assert.match(text, assistance)
+      assert.match(text, reserve)
+    }
     assert.deepEqual(select.children.map(option => option.children[0]), names)
     select.children.forEach((option, i) => {
       assert.match(option.title, variants[i])
-      assert.match(option.title, reserve)
+      host.change(strategy, option.value)
+      assert.ok(delegationGuide(host.render(lang), lang).includes(option.title), `${lang}: ${option.value}`)
     })
   }
   assert.equal(host.calls, 0)
@@ -1782,17 +1796,17 @@ test('settings describe delegation choices in both languages without changing co
 test('delegation guide follows the chosen strategy and explains which entry points the switches affect', t => {
   const host = fixture(t)
   const visible = language => readingView(host.tab('specialists', language))
-  const guide = language => textOf(findNode(host.render(language), node => node.tag === 'details' && textOf(node.children[0]) === (language === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
+  const guide = language => delegationGuide(host.render(language), language)
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
-  assert.match(guide('zh'), /主会话.*隐藏.*原生.*不强制/)
-  assert.match(guide('zh'), /独立子任务.*并行/)
+  assert.match(guide('zh'), /主会话.*隐藏.*原生.*专家优先.*开关本身不强制/)
+  assert.match(guide('zh'), /工作量.*上下文交接成本.*专家能力.*并行收益/)
   assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
-  assert.match(guide('en'), /main session.*hide.*native.*does not force/i)
+  assert.match(guide('en'), /main session.*hide.*native.*prefer specialists.*switch itself does not force/i)
   host.change('Strategy', 'conservative')
-  assert.match(guide('en'), /low-difficulty.*parent context/)
+  assert.match(guide('en'), /handles execution by default.*only when the task is clear.*benefit is substantial/i)
   host.change('Strategy', 'aggressive')
-  assert.match(guide('en'), /delegate clear tasks in parallel/i)
+  assert.match(guide('en'), /delegate clear, independent tasks in parallel.*accepted or completed/i)
   host.click('Prefer specialists')
   assert.match(guide('en'), /native.*alongside.*slim_auto_orchestrator/i)
   assert.match(guide('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
@@ -2037,9 +2051,9 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
   const host = fixture(t)
   for (const [lang, lead, guideTitle, purposes, details] of [
     ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/, /截图.*图表.*PDF/, /官方.*版本.*引用/],
-      [/调用.*文件/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/]],
+      [/调用.*文件/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试.*仅要求复现或验证.*不改代码/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/]],
     ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i],
-      [/calls.*files/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i]],
+      [/calls.*files/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests.*only to reproduce or verify.*without changing code/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i]],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
@@ -2300,7 +2314,10 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*bash、cmd、pwsh.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
-  assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
+  assert.match(zh, /两种模式.*首份确认完成的报告.*边等边只读核对引用/)
+  assert.match(zh, /本场按主张和证据复用.*其他席位换种说法.*不重复查同一引用.*只查新主张、新增或矛盾证据及未核实项.*通知或资源不可用.*补核/)
+  assert.match(zh, /保留每份报告原文和席位归属.*所有选定席位均已启动.*结束状态已核实.*至少一份意见有效.*一次最终合成.*不委派验证、不宣布共识/)
+  assert.match(zh, /同一独立合成器配置预核验早到报告.*可能增加模型调用.*可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
   assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
   assert.doesNotMatch(zh, /只能用宿主的 read/)
   assert.doesNotMatch(zh, /不使用 MCP|仅最终答复|不能使用 MCP/)
@@ -2309,15 +2326,18 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
   assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools and the bash, cmd, and pwsh terminals.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
+  assert.match(en, /both modes.*read-only citation checks.*first confirmed completed report.*while other seats work/i)
+  assert.match(en, /within this meeting.*reuse notes by claim and evidence.*do not recheck the same citation.*another seat rephrases.*only new claims, new or conflicting evidence and unverified items.*notifications or resources are unavailable.*outstanding checks/i)
+  assert.match(en, /each original report.*seat attribution.*single final synthesis.*all selected seats.*started.*all outcomes.*confirmed.*at least one valid opinion.*no delegated checks or consensus claims/i)
+  assert.match(en, /early checks.*same independent synthesizer settings.*may add model calls.*can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
   assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
   assert.match(en, /loading a skill grants no extra tools or permissions/i)
   assert.doesNotMatch(en, /no MCP|final-only/i)
   assert.doesNotMatch(en, /only the host’s read/i)
   const limits = [
-    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /可用 bash、cmd、pwsh 终端运行命令或测试.*不可使用写入工具.*LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
+    ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /可用 bash、cmd、pwsh 终端只读核对引用.*不可运行测试、使用写入工具.*LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
       /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*slim_auto_feedback.*查找与核对仅限已引用来源，不扩大调查范围.*未核实/],
-    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /can use bash, cmd, and pwsh terminals to run commands or tests.*cannot use write tools.*LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
+    ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /can use bash, cmd, and pwsh terminals for read-only citation checks.*cannot run tests, use write tools.*LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
       /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*slim_auto_feedback.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
@@ -2449,16 +2469,16 @@ test('settings describe read-only council seats and explain why independent cont
   assert.match(mainMode['aria-description'], /delegat.*check/i)
   mainMode.onChange({ target: { checked: true } })
   const english = textOf(host.render())
-  assert.match(english, /available.*permission.*fixer.*oracle.*designer/i)
+  assert.match(english, /background job sends reports to this session.*confirm completion.*read-only.*only after the final handoff.*available.*permission.*fixer.*oracle.*designer/i)
   assert.match(english, /main model.*review.*evidence.*decid/i)
-  assert.match(english, /Native and PTC.*background.*job ID is not a result.*job_output.*job_kill/i)
+  assert.match(english, /Native and PTC.*background.*job ID is not a result.*yield for notifications without blocking or polling.*job_output.*job_kill/i)
   assert.match(english, /Overall council wait limit.*default 99999.*stops only the council/)
   assert.match(english, /uses its current effort at synthesis.*previously saved.*retained but has no effect/i)
   assert.doesNotMatch(english, /restored after synthesis/i)
   const chinese = textOf(host.render('zh'))
-  assert.match(chinese, /角色可用.*权限允许.*fixer.*oracle.*designer/)
+  assert.match(chinese, /后台任务尽快.*确认完成的报告送至本会话.*只读核对引用.*最终交接后.*角色可用.*权限允许.*fixer.*oracle.*designer/)
   assert.match(chinese, /主模型.*审查证据.*裁决/)
-  assert.match(chinese, /原生和 PTC.*后台.*任务 ID 不是结果.*job_output.*job_kill/)
+  assert.match(chinese, /原生和 PTC.*后台.*任务 ID 不是结果.*让出本轮等待通知.*不阻塞或轮询.*job_output.*job_kill/)
   assert.match(chinese, /整场议会.*默认 99999.*只停止议会/)
   assert.match(chinese, /沿用合成时的推理强度.*以前保存.*保留.*不影响后台议会/)
   assert.doesNotMatch(chinese, /合成后.*恢复/)
@@ -5642,9 +5662,10 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.equal(cssRule(rules, '.das.settings .preset-fields>.preset-controls').width, '100%')
   assert.equal(cssRule(rules, '.das.settings .tool-scope select').width, '5rem')
   const scopeGroup = cssRule(rules, '.das.settings .tool-scope-group')
-  assert.equal(scopeGroup.display, 'flex')
-  assert.equal(scopeGroup['flex-direction'], 'column')
-  assert.equal(scopeGroup['min-width'], '0')
+  assert.equal(scopeGroup.display, 'contents')
+  const scopeIds = cssRule(rules, '.das.settings .tool-scope-ids')
+  assert.equal(scopeIds.display, 'block')
+  assert.equal(scopeIds.flex, '1 0 100%')
   assert.equal(cssRule(rules, '.das.settings .setting-line.prompt-tools')['align-items'], 'baseline')
   assert.equal(cssRule(rules, '.das.settings .tab-count', 'width < 430px').display, 'none')
   assert.equal(cssRule(rules, '.das.settings .trigger-options', 'width < 430px')['flex-direction'], 'column')

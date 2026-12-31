@@ -197,6 +197,42 @@ test('delegation gate resets per turn and only accepts completed or accepted del
   assert.ok(NATIVE_DELEGATION_TOOL_NAMES.includes('subagent'))
 })
 
+test('same-turn strategy changes use current policy and preserve only successful handoffs', () => {
+  const session = { id: 'session-live-policy' }
+  let config = { enabled: true, delegationStrategy: 'balanced' }
+  let configReads = 0
+  const gate = createDelegationGate({
+    effectiveConfigFor: () => { configReads += 1; return config },
+    routingPrompt: () => 'Delegate.',
+    surfaceOf: () => ({ toolRegistered: true }),
+  })
+  const exec = name => ({ agent: { session }, name })
+  gate.observeUserMessage(session, 'fix the issue')
+  assert.equal(gate.check(exec('slim_auto_task_status')), undefined)
+  assert.equal(configReads, 0, 'ordinary queries need no policy lookup')
+  assert.equal(gate.check(exec('bash')), undefined)
+  gate.noteDelegationResult(session, { status: 'failed' })
+  config = { enabled: true, delegationStrategy: 'aggressive' }
+  assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
+  assert.match(gate.check(exec('subagent')), /aggressive delegation is active/)
+  config.delegationStrategy = 'balanced'
+  assert.equal(gate.check(exec('bash')), undefined)
+  config = { enabled: false, delegationStrategy: 'aggressive' }
+  assert.equal(gate.check(exec('bash')), undefined)
+  config.enabled = true
+  assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
+
+  for (const status of ['accepted', 'completed']) {
+    config.delegationStrategy = 'conservative'
+    gate.observeUserMessage(session, 'delegate this change')
+    gate.noteDelegationResult(session, { status })
+    config.delegationStrategy = 'aggressive'
+    assert.equal(gate.check(exec('bash')), undefined, status)
+    gate.observeUserMessage(session, 'next change')
+    assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
+  }
+})
+
 test('council-first lock is limited to explicit requests and lifted by the council tool', () => {
   const session = { id: 'session-main' }
   const config = { enabled: true, delegationStrategy: 'balanced', council: { enabled: true } }
@@ -214,6 +250,11 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   assert.equal(gate.check({ ...ptc, name: 'slim_auto_council' }), undefined)
   assert.match(gate.check(exec('bash')), /slim_auto_council/)
   assert.match(gate.check(exec('read')), /slim_auto_council/)
+  config.enabled = false
+  assert.equal(gate.check(exec('read')), undefined)
+  config.enabled = true
+  gate.noteDelegationResult(session, { status: 'accepted' })
+  assert.match(gate.check(exec('read')), /slim_auto_council/, 'a handoff cannot satisfy the council request')
   assert.equal(gate.check(exec('slim_auto_council')), undefined)
   gate.noteCouncilStarted(session)
   assert.equal(gate.check(exec('bash')), undefined)
@@ -322,25 +363,26 @@ test('aggressive self-work requires verified delegation while native substitutio
 
   proof = { route: 'native', state: 'own', stale: false }
   const nativeBash = gate.check(exec('bash', { callId: 'c1' }))
-  assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active and the user turn has no completed slim_auto_orchestrator delegation yet\./)
-  assert.match(nativeBash, /First call slim_auto_orchestrator for the clear subtask/)
+  assert.match(nativeBash, /^dsh-auto-slim: aggressive delegation is active.*no completed or accepted delegation yet/)
+  assert.match(nativeBash, /Handle simple read-only work yourself.*do not delegate just to unlock a tool/)
+  assert.match(nativeBash, /For a real subtask, call `slim_auto_orchestrator` with role and a self-contained prompt.*scope for writes/)
+  assert.match(nativeBash, /acceptance is not completion/)
   assert.match(nativeBash, /Do not run bash yourself/)
   const nativeObserved = observed.at(-1)
   assert.equal(nativeObserved[0], session)
   assert.equal(nativeObserved[1].callId, 'c1')
-  assert.match(gate.check(exec('subagent')), /call slim_auto_orchestrator with role and a complete prompt/)
+  assert.match(gate.check(exec('subagent')), /call `slim_auto_orchestrator` with role and a self-contained prompt/)
 
   proof = { route: 'ptc', state: 'own', stale: false }
   const ptcBash = gate.check(exec('bash'))
   assert.match(ptcBash, /aggressive delegation is active/)
   assert.match(ptcBash, /Do not run bash yourself/)
-  assert.match(ptcBash, /Inside run_code, first call tools\.slim_auto_orchestrator/)
-  assert.doesNotMatch(ptcBash, /First call slim_auto_orchestrator/)
-  assert.doesNotMatch(ptcBash, /Do not call an outer slim_auto_orchestrator/)
+  assert.match(ptcBash, /call `tools\.slim_auto_orchestrator` inside `run_code`/)
+  assert.doesNotMatch(ptcBash, /call `slim_auto_orchestrator`|slim_auto_delegate/)
   const ptcNative = gate.check(exec('subagent_fork'))
   assert.match(ptcNative, /Do not use subagent_fork/)
-  assert.match(ptcNative, /inside run_code, call tools\.slim_auto_orchestrator with role/)
-  assert.match(ptcNative, /Do not call an outer slim_auto_orchestrator tool directly/)
+  assert.match(ptcNative, /call `tools\.slim_auto_orchestrator` inside `run_code` with role/)
+  assert.doesNotMatch(ptcNative, /call `slim_auto_orchestrator`|slim_auto_delegate/)
 
   proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper' }
   assert.equal(gate.check(exec('bash')), undefined)
@@ -360,7 +402,7 @@ test('aggressive self-work requires verified delegation while native substitutio
       assert.match(denied, /stale because the effective tool surface changed during this model step/)
       assert.match(denied, new RegExp(`Do not use ${name};`))
       assert.match(denied, /do not replay this call/)
-      assert.doesNotMatch(denied, /First call slim_auto_orchestrator|call slim_auto_orchestrator with role|tools\.slim_auto_orchestrator|slim_auto_orchestrator tool is available/)
+      assert.doesNotMatch(denied, /slim_auto_orchestrator|slim_auto_delegate/)
     }
   }
 
@@ -381,7 +423,7 @@ test('aggressive self-work requires verified delegation while native substitutio
       assert.match(denied, /no delegation entry is currently confirmed available/)
       assert.match(denied, /do not substitute built-in subagent or workflow tools/)
       assert.match(denied, /Wait for the next model step to re-resolve the current tool surface/)
-      assert.doesNotMatch(denied, /First call slim_auto_orchestrator|call slim_auto_orchestrator with role|tools\.slim_auto_orchestrator|slim_auto_orchestrator tool is available|Inside run_code/)
+      assert.doesNotMatch(denied, /slim_auto_orchestrator|slim_auto_delegate|Inside run_code/)
     }
   }
 
@@ -389,7 +431,7 @@ test('aggressive self-work requires verified delegation while native substitutio
   assert.equal(gate.check(exec('bash')), undefined)
   assert.match(gate.check(exec('subagent')), /could not be verified/)
   proof = { route: 'ptc', state: 'own', stale: false }
-  assert.match(gate.check(exec('bash')), /first call tools\.slim_auto_orchestrator/)
+  assert.match(gate.check(exec('bash')), /call `tools\.slim_auto_orchestrator` inside `run_code`/)
 
   const before = observed.length
   assert.equal(gate.check(exec('read')), undefined)
@@ -425,6 +467,8 @@ test('aggressive shell denials recommend status only with exact verified ownersh
 
   statusProof = { route: 'native', state: 'own', stale: false, registered: true }
   let denied = gate.check(exec('bash'))
+  assert.match(denied, /simple read-only work yourself.*call `slim_auto_delegate`/)
+  assert.doesNotMatch(denied, /slim_auto_orchestrator/)
   assert.match(denied, /call `slim_auto_workspace_status` with optional `paths` instead of a shell command/)
   assert.doesNotMatch(denied, /tools\.slim_auto_workspace_status/)
   assert.match(denied, /does not satisfy the aggressive-delegation handoff/)

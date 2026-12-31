@@ -502,11 +502,14 @@ function environment({
   dispatcherOptions,
 } = {}) {
   const parentAgent = parent ?? createParent()
+  const events = createEventBus()
+  const subagents = createSubagents(events, parentAgent.session.id, host)
   const sequence = configs ?? [config ?? makeConfig({ explorer: assignment() })]
   let reads = 0
   const store = providedStore ?? {
     current() {
-      const index = Math.min(reads, sequence.length - 1)
+      // A subsequent configuration takes effect between child starts, not between safety checks.
+      const index = Math.min(subagents.starts.length, sequence.length - 1)
       reads += 1
       return sequence[index]
     },
@@ -516,8 +519,6 @@ function environment({
   }
   const registry = createRegistrySpy(registryOptions)
   const llmService = createLlm(llm)
-  const events = createEventBus()
-  const subagents = createSubagents(events, parentAgent.session.id, host)
   const ctx = {
     on: (name, listener) => events.on(name, listener),
     subagents: subagents.api,
@@ -782,7 +783,7 @@ test('first dispatch pre-claims the generated child, forwards the role prompt, a
   assert.equal(spec.delivery, 'caller')
   assert.equal(spec.maxDepth, 1)
   assert.ok(spec.signal instanceof AbortSignal)
-  assert.equal(env.store.reads, 1)
+  assert.equal(env.store.reads, 3, 'initial check, capacity admission, and final check before claim')
   assert.equal(env.events.total(), 0)
 })
 
@@ -1502,7 +1503,7 @@ test('pipeline rereads config per stage and passes only the previous stage text'
   assert.equal(result.text, 'FINAL_RESULT')
   assert.equal(result.stages.length, 2)
   assert.deepEqual(result.stages.map(stage => stage.status), ['completed', 'completed'])
-  assert.equal(env.store.reads, 2)
+  assert.equal(env.store.reads, 4, 'each stage checks before preflight and before claim')
   assert.equal(env.host.starts.length, 2)
   assert.deepEqual(env.host.starts.map(spec => spec.agentOptions.model), ['m1', 'm2'])
   assert.deepEqual(env.host.starts.map(spec => spec.agentOptions.reasoningEffort), ['low', 'high'])
@@ -1577,23 +1578,13 @@ test('every pipeline stage reads effective config for parent.session.id', async 
   const globalConfig = makeConfig({
     explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
   })
-  const calls = []
-  let reads = 0
-  const store = {
-    current() {
-      return globalConfig
-    },
-    effectiveConfig(sessionId) {
-      calls.push(sessionId)
-      reads += 1
-      return reads === 1 ? globalConfig : { ...globalConfig, enabled: false }
-    },
-  }
+  const store = createSessionStore(globalConfig)
   const env = environment({
     store,
     parent,
     host: {
       start(spec) {
+        store.overrides.set('session-A', { enabled: false })
         return settledActivation(spec.childId, 'STAGE_ONE')
       },
     },
@@ -1607,7 +1598,7 @@ test('every pipeline stage reads effective config for parent.session.id', async 
   })
   assert.equal(result.status, 'failed')
   assert.equal(result.code, 'ROLE_CONFIG_DISABLED')
-  assert.deepEqual(calls, ['session-A', 'session-A'])
+  assert.deepEqual(store.calls, ['session-A', 'session-A', 'session-A'])
   assert.equal(env.host.starts.length, 1)
   assert.equal(result.stages.length, 2)
   assert.equal(result.stages[0].status, 'completed')
@@ -1640,7 +1631,7 @@ test('a session switch during an in-flight dispatch does not release its task lo
   const execution = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'long task' })
   const spec = await started.promise
   store.overrides.set('parent-1', { enabled: false })
-  assert.ok(env.registry.inner.lookup(spec.childId))
+  assert.equal(env.registry.inner.lookup(spec.childId).permissionConfig, globalConfig)
   assert.equal(env.registry.calls.finish.length, 0)
 
   const blocked = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'new task' })
@@ -1692,7 +1683,7 @@ test('pipeline stops at the first failed stage and reports the completed prefix'
   assert.equal(result.stages[1].status, 'failed')
   assert.equal(result.stages[1].stopReason, 'error')
   assert.equal(env.host.starts.length, 2)
-  assert.equal(env.store.reads, 2)
+  assert.equal(env.store.reads, 4)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'failed'])
 })
 
@@ -2507,7 +2498,7 @@ test('each pipeline stage receives only its own role custom guidance from that s
   })
 
   assert.equal(result.status, 'completed')
-  assert.equal(env.store.reads, 2)
+  assert.equal(env.store.reads, 4)
   assert.equal(env.host.starts.length, 2)
   const [first, second] = env.host.starts
   assert.match(first.name, /^explorer-[0-9a-f]{8}$/)
@@ -2591,30 +2582,43 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
   })
   t.after(() => env.dispatcher.dispose())
 
-  const spawned = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Spawn body.' })
+  env.parent.session.messages = [{ role: 'user', content: 'PRIVATE_PARENT_CONVERSATION' }]
+  const prompt = [
+    'Title: Trace parser behavior',
+    'Goal: identify the empty-input branch. Done when its location and behavior are known.',
+    'Background: the parser was migrated. Evidence: src/parser.js:12 returns null.',
+    'Scope: inspect src/parser.js only. Do not edit. Return the matching line.',
+  ].join('\n')
+  const spawned = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt })
   assert.equal(spawned.status, 'completed')
   assert.equal(env.host.starts.length, 1)
   const spawnPrompt = env.host.starts[0].prompt[0].text
-  assert.ok(spawnPrompt.startsWith(buildChildPermissionTableGuidance()))
-  assert.ok(spawnPrompt.includes(requiredTitle))
-  assert.ok(spawnPrompt.includes('Spawn body.'))
-  for (const token of ['内置工具', 'Each plugin', 'MCP · <service>', 'slim_auto_feedback', 'final Handoff']) {
-    assert.ok(spawnPrompt.includes(token), `spawn prompt missing guidance token: ${token}`)
-  }
+  assert.ok(spawnPrompt.includes(`## Task\n${prompt}\n`))
 
+  const verify = 'Title: Verify empty input\nVerification only: run node --test test/parser.test.js and report the exit code. Do not fix failures.'
   const pipeline = await env.dispatcher.execute(env.parent, {
     pipeline: [
-      { role: 'explorer', prompt: 'PIPELINE_ONE_TASK' },
-      { role: 'fixer', prompt: 'PIPELINE_TWO_TASK' },
+      { role: 'explorer', prompt },
+      { role: 'fixer', prompt: verify },
     ],
+    scope: ['test/parser.test.js'],
   })
   assert.equal(pipeline.status, 'completed')
   assert.equal(env.host.starts.length, 3)
-  for (const spec of env.host.starts.slice(1)) {
+  for (const spec of env.host.starts) {
+    assert.equal(spec.provider, 'spawn')
+    assert.equal(spec.prompt.length, 1)
     const text = spec.prompt[0].text
     assert.ok(text.startsWith(buildChildPermissionTableGuidance()))
-    assert.ok(text.includes(requiredTitle))
+    assert.equal(text.split(requiredTitle).length, 2)
+    assert.doesNotMatch(text, /PRIVATE_PARENT_CONVERSATION/)
   }
+  assert.ok(env.host.starts[1].prompt[0].text.includes(prompt))
+  const verifyPrompt = env.host.starts[2].prompt[0].text
+  assert.ok(verifyPrompt.includes(verify))
+  assert.ok(verifyPrompt.includes(`done:${env.host.starts[1].childId}`))
+  assert.ok(verifyPrompt.includes('["test/parser.test.js"]'))
+  assert.match(verifyPrompt, /reproduction-only or verification-only.*do not edit code or tests/i)
 
   const continued = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -2625,6 +2629,7 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
   assert.equal(env.host.sends.length, 1)
   const continueText = env.host.sends[0].content[0].text
   assert.equal(continueText.includes(requiredTitle), false)
+  assert.doesNotMatch(continueText, /PRIVATE_PARENT_CONVERSATION|Trace parser behavior/)
   assert.ok(continueText.includes('CONTINUE_INCREMENT'))
 
   const context = await setupSteerable(t, { callId: 'permission-guidance-steer' })
@@ -15921,6 +15926,116 @@ test('capacity wait rechecks scope and cancellation after the second file read',
     assert.equal(env.host.starts.length, 0)
     lock?.finish('completed')
     assert.equal((await env.dispatcher.execute(env.parent, task)).status, 'completed')
+  })
+})
+
+test('queued spawn reads one effective route, prompt and permission snapshot after the last scope read', async t => {
+  const store = createSessionStore(makeConfig({ fixer: assignment({ prompt: 'OLD_GUIDE' }) }))
+  const ledger = createRecordingLedger(t)
+  const requests = []
+  let running = 1, reads = 0, readsAtStart
+  const after = deferred()
+  const env = environment({
+    store, ledger, host: {
+      capacity: () => ({ running, limit: 1 }),
+      start(spec) {
+        readsAtStart = reads
+        return settledActivation(spec.childId, 'done')
+      },
+    },
+    llm: { catalog: (_, model) => model !== 'missing' },
+    recordEvent(event) { if (event.type === 'dispatch.requested') requests.push(event) },
+  })
+  t.after(() => env.dispatcher.dispose())
+  scopeFiles(env, () => ++reads === 1 ? Uint8Array.of(1) : after.promise)
+  const queued = env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Fix A.', scope: ['src/a.js'] })
+  await waitFor(() => reads === 1, 'queued sample')
+  running = 0
+  emitRun(env, 'subagent/end', { childId: 'external', runId: 'outside', stopReason: 'completed' })
+  await waitFor(() => reads === 2, 'admission sample')
+  const latest = makeConfig({ fixer: assignment({
+    model: { provider: 'q', model: 'missing' }, prompt: 'NEW_GUIDE',
+    fallbacks: [{ provider: 'q', model: 'available', effort: 'high', temperature: 0.25 }],
+  }) })
+  latest.schemes[0].memberPermissions = { fixer: ['read'] }
+  store.overrides.set('parent-1', { ...latest, revision: 3 })
+  after.resolve(Uint8Array.of(2))
+  assert.equal((await withTimeout(queued, 'changed queue admission')).status, 'completed')
+  assert.deepEqual(ledger.begins.map(entry => entry.revision), [3, 3])
+  assert.deepEqual(requests.map(event => event.revision), [3])
+  assert.deepEqual(env.llm.catalogCalls.map(call => call.model), ['missing', 'available'])
+  assert.equal(env.llm.configCalls.length, 1)
+  assert.equal(readsAtStart, 2, 'only the queued baseline and admission sample precede launch')
+  const [spec] = env.host.starts
+  assert.deepEqual(spec.agentOptions, { provider: 'q', model: 'available', reasoningEffort: 'high' })
+  assert.match(spec.prompt[0].text, /NEW_GUIDE/)
+  assert.match(spec.prompt[0].text, /modified "src\/a\.js"/)
+  assert.doesNotMatch(spec.prompt[0].text, /OLD_GUIDE/)
+  assert.equal(env.registry.calls.claim[0].temperature, 0.25)
+  assert.equal(env.registry.inner.lookup(spec.childId).permissionConfig.schemes, latest.schemes)
+})
+
+test('a role disabled while queued is refused before reservation and releases its permit', async t => {
+  const store = createSessionStore(makeConfig({ explorer: assignment() }))
+  const waiting = deferred()
+  let running = 1
+  const env = environment({
+    store, host: { capacity: () => ({ running, limit: 1 }) },
+    onProgress(event) { if (event.stage === 'waiting') waiting.resolve() },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const execute = () => env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' })
+  const queued = execute()
+  await withTimeout(waiting.promise, 'queued')
+  store.overrides.set('parent-1', makeConfig({ explorer: assignment({ enabled: false }) }))
+  running = 0
+  emitRun(env, 'subagent/end', { childId: 'external', runId: 'outside', stopReason: 'completed' })
+  assert.equal((await withTimeout(queued, 'disabled role')).code, 'ROLE_DISABLED')
+  assert.equal(env.registry.calls.reserve.length, 0)
+  assert.equal(env.llm.catalogCalls.length, 0)
+  assert.equal(env.host.starts.length, 0)
+  store.overrides.clear()
+  assert.equal((await withTimeout(execute(), 'released permit')).status, 'completed')
+})
+
+test('spawn and pipeline recheck the effective role after preflight without rejudging or trying stale fallbacks', async t => {
+  for (const change of ['permissions', 'pipeline permissions', 'prompt', 'temperature', 'disabled', 'failed route']) await t.test(change, async t => {
+    const original = makeConfig({ fixer: assignment({ fallbacks: [{ provider: 'p', model: 'backup' }] }) })
+    original.schemes[0].memberPermissions = { fixer: ['read', 'write'] }
+    const latest = structuredClone(original)
+    const role = latest.schemes[0].specialists.fixer
+    latest.schemes[0].memberPermissions = { fixer: ['read'] }
+    if (change === 'prompt') role.prompt = 'changed guidance'
+    if (change === 'temperature') role.model.temperature = 0.5
+    if (change === 'disabled') latest.enabled = false
+    if (change === 'failed route') role.fallbacks = []
+    const store = createSessionStore(original)
+    const ledger = createRecordingLedger(t)
+    const env = environment({ store, ledger, host: { capacity: () => ({ running: 0, limit: 1 }) }, llm: {
+      catalog() {
+        store.overrides.set('parent-1', latest)
+        return change !== 'failed route'
+      },
+    } })
+    t.after(() => env.dispatcher.dispose())
+    const task = { role: 'fixer', prompt: 'Check A.' }
+    const args = change === 'pipeline permissions' ? { pipeline: [task] } : task
+    const result = await env.dispatcher.execute(env.parent, { ...args, scope: ['src/a.js'] })
+    assert.equal(env.llm.catalogCalls.length, 1)
+    assert.equal(env.llm.configCalls.length, change === 'failed route' ? 0 : 1)
+    assert.equal(ledger.begins.length, 1)
+    if (change.endsWith('permissions')) {
+      assert.equal(result.status, 'completed')
+      assert.equal(env.registry.inner.lookup(result.childId).permissionConfig.schemes, latest.schemes)
+      assert.equal(env.host.starts.length, 1)
+    } else {
+      assert.equal(result.code, change === 'disabled' ? 'ROLE_CONFIG_DISABLED' : 'CHILD_ROUTE_CHANGED')
+      assert.equal(env.registry.calls.claim.length, 0)
+      assert.equal(env.host.starts.length, 0)
+      assert.equal(ledger.observes.at(-1).state, 'failed')
+      if (change !== 'failed route') assert.equal(ledger.observes.at(-1).noSend, true)
+      assert.equal(env.registry.calls.finish[0].status, 'failed')
+    }
   })
 })
 
