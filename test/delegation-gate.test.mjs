@@ -468,6 +468,7 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   const councilDenied = gate.check(exec('slim_auto_workspace_status'))
   assert.match(councilDenied, /explicitly requested a council review/)
   assert.match(councilDenied, /Call slim_auto_council now as your first tool call/)
+  assert.match(councilDenied, /seats may use host-provided `bash`, `cmd`, or `pwsh` for read-only Git operations such as `git diff`/)
   assert.doesNotMatch(councilDenied, /For read-only workspace and task status/)
   assert.equal(statusCalls, before)
 })

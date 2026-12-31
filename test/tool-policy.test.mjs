@@ -117,6 +117,27 @@ test('permission keys distinguish inheritance, ignore unrelated changes and requ
   assert.throws(() => memberPermissionKey(null, 'fixer'), TypeError)
 })
 
+test('permission keys track denied MCP targets and implicit loaders only for selected services', () => {
+  const loader = 'mcp__docs__load_tools'
+  const lookup = 'mcp__docs__lookup'
+  const list = 'mcp__docs__list'
+  const other = 'mcp__docs2__lookup'
+  for (const [role, group] of [['fixer', 'fixer'], ['librarian', 'librarian'], ['oracle', 'readOnly']]) {
+    const key = (allow, deny = []) => {
+      const scheme = { id: 'a', memberPermissions: { [group]: { allow, deny } } }
+      return memberPermissionKey({ activeScheme: 'a', schemes: [scheme] }, role)
+    }
+    assert.notEqual(key([loader]), key([loader], [lookup]), role)
+    assert.notEqual(key([lookup]), key([lookup], [loader]), role)
+    assert.notEqual(key([loader], [lookup]), key([loader, lookup], [lookup]), role)
+    assert.equal(key([loader, lookup], [lookup]), key([lookup, loader, lookup], [lookup]), role)
+    assert.equal(key([loader], [lookup]), key([loader, other], [lookup, other]), role)
+    assert.notEqual(key([loader], [lookup]), key([loader], [lookup, list]), role)
+    assert.equal(key([loader], [lookup, list]), key([loader], [list, lookup, list]), role)
+    assert.equal(key([loader]), key([loader], ['git', other, `plugin:vendor#${lookup}`]), role)
+  }
+})
+
 test('permission keys include only selected read-only services allowed for the actual role', () => {
   const oracle = { externalTools: ['docs'] }
   const scheme = { id: 'a', specialists: { oracle } }

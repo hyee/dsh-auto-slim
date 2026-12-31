@@ -677,6 +677,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.equal(definition.parameters.taskId.required, undefined)
   assert.equal(definition.parameters.offset.type, 'integer')
   assert.equal(definition.parameters.offset.required, undefined)
+  assert.match(definition.parameters.offset.description, /nonnegative integer cursor bound to one attempt/)
   assert.equal(typeof definition.projectContent, 'function')
   assert.equal(definition.finalizeContent, undefined)
   assert.equal(definition.parameters.waitMode.type, 'string')
@@ -1342,12 +1343,13 @@ test('result reads a page only for the original parent on Native and PTC without
     const success = { isError: false, value: { ...a } }
     const rendered = tool.projectContent(exec, success)[0].text
     assert.ok(rendered.startsWith(first))
-    assert.match(rendered.slice(first.length), /nextOffset: 8191/)
+    assert.match(rendered.slice(first.length), /nextOffset: 8191.*unchanged.*same taskId and attempt/)
     assert.equal(tool.projectContent(exec, success), undefined)
 
     const other = createRoot(h, 'other', { ptc })
     const miss = await tool.execute(args, { agent: other.agent })
     assert.equal(miss.code, 'RESULT_UNAVAILABLE')
+    assert.match(miss.message, /Cursors from earlier attempts are invalid/)
     assert.doesNotMatch(tool.output.render(args, miss)[0].text, /Delegation failed/)
     assert.deepEqual(reads.at(-1), [other.agent, taskId, 0])
     assert.deepEqual(await tool.execute({ ...args, taskId: taskId.normalize() }, exec), miss)
@@ -3131,6 +3133,182 @@ test('Native and PTC: read-only visibility matches guards; only librarians add f
     }
     assert.deepEqual(toolsFor('librarian').sort(), [...seat, ...research].sort())
   }
+  h.dispose()
+})
+
+function mockMcpLoader(offered) {
+  const loads = new WeakMap()
+  return {
+    name: 'mcp__docs__load_tools',
+    guidance: { section: 'mcp:docs:tools', order: 'MCP_SERVERS', text: assert.fail },
+    async execute({ tools }, { agent }) {
+      if (!loads.has(agent)) loads.set(agent, new Set())
+      const registered = loads.get(agent)
+      const names = []
+      const present = []
+      for (const raw of new Set(tools)) {
+        const entry = offered.get(raw)
+        if (!entry) throw new Error('not offered')
+        if (registered.has(raw)) {
+          present.push(entry.name)
+          continue
+        }
+        agent.ctx.tools.register(entry)
+        registered.add(raw)
+        names.push(entry.name)
+      }
+      return [names.length && `Loaded: ${names.join(', ')}.`, present.length && `Already loaded: ${present.join(', ')}.`]
+        .filter(Boolean).join('\n')
+    },
+  }
+}
+
+test('trusted Native and PTC readers expose only tools their own MCP loader added successfully', async () => {
+  const loader = 'mcp__docs__load_tools'
+  const lookup = 'mcp__docs__lookup'
+  const page = 'mcp__docs__get_page_c9a58550464f'
+  const policies = { docs: 'read-only', other: 'read-only' }
+  for (const ptc of [false, true]) {
+    for (const role of ['oracle', 'librarian', 'councillor-alpha', 'council']) {
+      const config = makeConfig({ policies })
+      const h = createHarness({ config, lookup: () => childRecord('parent', role) })
+      let check
+      h.registry.bindPermissionCheck = (id, verify) => {
+        if (id === 'child') check = verify
+        return verify
+      }
+      const offered = new Map([['lookup', { name: lookup }], ['get.page', { name: page }]])
+      const hostLoader = mockMcpLoader(offered)
+      const add = id => {
+        const child = h.addAgent({ id, parentId: 'parent', ptc, hostTools: ['read', loader], hostDefinitions: { [loader]: hostLoader } })
+        child.agent.ctx.on = h.ctx.on
+        h.emit('agent/created', child)
+        return child
+      }
+      const child = add('child')
+      const sibling = add('sibling')
+      const { agent, state } = child
+      const { tools } = agent.ctx
+      const guard = h.activeGuards(child)[0]
+      const get = name => tools.get(name, agent)
+      const definition = { ...get(loader), origin: get(loader) }
+      const args = { tools: ['lookup', 'get.page', 'lookup'] }
+      const exec = { agent, name: loader, definition, arguments: args }
+      assert.equal(guard(exec), undefined)
+      assert.equal(get(lookup), undefined)
+      const value = await definition.execute(args, exec)
+      assert.equal(get(lookup), undefined)
+      h.emit('tools/result', { ...exec }, { isError: false, value })
+      assert.equal(get(lookup), undefined)
+      h.emit('tools/result', exec, { isError: false, value })
+      const entry = offered.get('lookup')
+      assert.equal(tools.registrations.get(lookup, agent), entry)
+      assert.equal(get(lookup), entry, `${role} ptc=${ptc}`)
+      assert.equal(guard({ agent, name: lookup, definition: { name: lookup, origin: entry } }), undefined)
+      assert.equal(get(page), offered.get('get.page'))
+      assert.deepEqual(tools.getAll(agent).map(tool => tool.name).sort(), ['read', loader, lookup, page, REPORT_TO_PARENT_TOOL_NAME].sort())
+      assert.equal(guard({ agent, name: lookup, definition: entry }), undefined)
+      assert.equal(typeof guard({ agent, name: lookup, definition: { name: lookup } }), 'string')
+      assert.equal(tools.get(lookup, sibling.agent), undefined)
+      sibling.agent.ctx.tools.register(entry)
+      assert.equal(sibling.agent.ctx.tools.get(lookup, sibling.agent), undefined)
+      assert.equal(typeof h.activeGuards(sibling)[0]({ agent: sibling.agent, name: lookup, definition: entry }), 'string')
+      if (role === 'oracle' || role === 'librarian') assert.equal(check(), true)
+      h.setConfig(makeConfig())
+      if (check) assert.equal(check(), false)
+      assert.equal(get(lookup), undefined)
+      assert.equal(typeof guard({ agent, name: lookup, definition: entry }), 'string')
+      h.setConfig(config)
+      state.globalRegistrations.set(loader, { name: loader })
+      assert.equal(get(lookup), undefined)
+      state.globalRegistrations.set(loader, hostLoader)
+      const shadow = tools.register({ name: loader, origin: hostLoader })
+      assert.equal(get(loader), undefined)
+      assert.equal(get(lookup), undefined)
+      shadow()
+      assert.equal(get(lookup), entry)
+      state.toolRegistrations.find(reg => reg.tool === entry).active = false
+      assert.equal(get(lookup), undefined)
+      tools.register({ name: lookup, origin: entry })
+      assert.equal(get(lookup), undefined)
+      assert.equal(typeof guard({ agent, name: lookup, definition: entry }), 'string')
+      if (check) assert.equal(check(), false)
+      h.dispose()
+    }
+  }
+})
+
+test('a failed, mismatched or forged MCP load cannot publish child-local definitions', async () => {
+  const offered = new Map(['failed', 'wrong', 'replaced', 'local', 'forged'].map(raw => [raw, { name: `mcp__docs__${raw}` }]))
+  offered.set('cross', { name: 'mcp__other__cross' })
+  const hostLoader = mockMcpLoader(offered)
+  const name = hostLoader.name
+  const config = makeConfig({ policies: { docs: 'read-only', other: 'read-only' } })
+  const h = createHarness({ config, lookup: () => childRecord('parent', 'oracle') })
+  const child = h.addAgent({ parentId: 'parent', hostTools: ['read', name], hostDefinitions: { [name]: hostLoader } })
+  const { agent, state } = child
+  const { tools } = agent.ctx
+  agent.ctx.on = h.ctx.on
+  h.emit('agent/created', child)
+  const definition = tools.get(name, agent)
+  const guard = h.activeGuards(child)[0]
+  for (const [raw, entry] of offered) {
+    const args = { tools: [raw] }
+    const exec = { agent, name, definition, arguments: args }
+    assert.equal(guard(exec), undefined)
+    if (raw === 'local') {
+      tools.register({ name: entry.name })
+      await assert.rejects(definition.execute(args, exec), /no permitted MCP tools/)
+      assert.equal(tools.get(entry.name, agent), undefined)
+      continue
+    }
+    const value = await (raw === 'forged' ? hostLoader : definition).execute(args, exec)
+    if (raw === 'replaced') {
+      state.toolRegistrations.find(reg => reg.tool === entry).active = false
+      tools.register({ name: entry.name })
+    }
+    h.emit('tools/result', exec, { isError: raw === 'failed', value: raw === 'wrong' ? 'Loaded: mcp__docs__another.' : value })
+    h.emit('tools/result', exec, { isError: false, value })
+    assert.equal(tools.get(entry.name, agent), undefined, raw)
+    assert.equal(typeof guard({ agent, name: entry.name, definition: entry }), 'string', raw)
+    if (raw === 'replaced' || raw === 'forged') {
+      await assert.rejects(definition.execute(args, { ...exec }), /no permitted MCP tools/)
+    }
+  }
+  h.dispose()
+})
+
+test('a verified MCP registration can recover from a cancelled final result only on explicit successful retry', async () => {
+  const offered = new Map(['first', 'second', 'later'].map(raw => [raw, { name: `mcp__docs__${raw}` }]))
+  const hostLoader = mockMcpLoader(offered)
+  const name = hostLoader.name
+  const config = makeConfig({ policies: { docs: 'read-only' } })
+  const h = createHarness({ config, lookup: () => childRecord('parent', 'oracle') })
+  const child = h.addAgent({ parentId: 'parent', hostTools: [name], hostDefinitions: { [name]: hostLoader } })
+  const { agent } = child
+  const { tools } = agent.ctx
+  agent.ctx.on = h.ctx.on
+  h.emit('agent/created', child)
+  const definition = tools.get(name, agent)
+  const load = async (raw, cancelled = false) => {
+    const args = { tools: raw }
+    const exec = { agent, name, definition, arguments: args }
+    const value = await definition.execute(args, exec)
+    if (cancelled) exec.signal = AbortSignal.abort()
+    h.emit('tools/result', exec, cancelled ? { isError: true } : { isError: false, value })
+    return value
+  }
+  await load(['first', 'second'], true)
+  const first = offered.get('first')
+  const second = offered.get('second')
+  assert.equal(tools.registrations.get(first.name, agent), first)
+  assert.equal(tools.get(first.name, agent), undefined)
+  assert.equal(await load(['first']), `Already loaded: ${first.name}.`)
+  assert.equal(tools.get(first.name, agent), first)
+  assert.equal(tools.get(second.name, agent), undefined)
+  await load(['second', 'later'])
+  assert.equal(tools.get(second.name, agent), second)
+  assert.equal(tools.get('mcp__docs__later', agent), offered.get('later'))
   h.dispose()
 })
 
@@ -4933,6 +5111,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   const independentPrompt = councilSection.text()
   assert.match(independentPrompt, /explicitly invokes `\/council`/)
   assert.match(independentPrompt, /slim_auto_council/)
+  assert.match(independentPrompt, /seats may use host-provided `bash`, `cmd`, or `pwsh` for read-only Git operations such as `git diff`/)
   assert.match(independentPrompt, /every selected seat/i)
   assert.match(independentPrompt, /never synthesize while seats are still running/i)
   assert.match(independentPrompt, /Native and PTC both return a background job ID immediately/)
@@ -10273,35 +10452,84 @@ test('custom member selections allow selected names without MCP policy or anchor
   }
 })
 
-test('custom Native and PTC roots follow only selected MCP tools loaded for this child', () => {
+test('an eager MCP tool named load_tools is an ordinary tool, not a loader', () => {
+  const name = 'mcp__docs__load_tools'
+  const lookup = 'mcp__docs__lookup'
+  const eager = { name, execute: assert.fail }
+  for (const ptc of [false, true]) {
+    for (const selected of [[lookup], [name], [lookup, name]]) {
+      const config = makeConfig({ policies: { docs: 'read-only' } })
+      config.schemes[0].memberPermissions = { readOnly: selected }
+      const h = createHarness({ config, lookup: () => childRecord('parent', 'oracle') })
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: [name, lookup], hostDefinitions: { [name]: eager } })
+      const { agent, state } = child
+      h.emit('agent/created', child)
+      for (const tool of [name, lookup]) {
+        const definition = state.globalRegistrations.get(tool)
+        assert.equal(agent.ctx.tools.get(tool, agent), selected.includes(tool) ? definition : undefined)
+        assert.equal(h.activeGuards(child)[0]({ agent, name: tool, definition }) === undefined, selected.includes(tool))
+      }
+      h.dispose()
+    }
+  }
+})
+
+test('custom Native and PTC members need only a loader or specific MCP selections, and explicit denies win', async () => {
   const loader = 'mcp__docs__load_tools'
   const lookup = 'mcp__docs__lookup'
-  const selected = [loader, lookup, 'mcp__docs__missing', 'late_plugin']
-  const config = makeConfig({ policies: { docs: 'read-only' } })
-  config.schemes[0].memberPermissions = { readOnly: selected, fixer: selected }
+  const other = 'mcp__docs__other'
+  const offered = new Map([['lookup', { name: lookup }], ['other', { name: other }]])
+  const hostLoader = mockMcpLoader(offered)
   for (const ptc of [false, true]) {
     for (const role of ['oracle', 'fixer', 'council']) {
-      const h = createHarness({ config, lookup: () => childRecord('parent', role, { permissionConfig: config }) })
-      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', loader] })
-      const { agent } = child
-      const { tools } = agent.ctx
-      h.emit('agent/created', child)
-      const visible = () => tools.getAll(agent).map(tool => tool.name).sort()
-      const before = ['read', loader, REPORT_TO_PARENT_TOOL_NAME].sort()
-      assert.deepEqual(visible(), before)
-      const entry = { name: lookup }
-      const unload = tools.register(entry)
-      tools.register({ name: 'mcp__docs__other' })
-      tools.register({ name: 'late_plugin' })
-      assert.equal(tools.registrations.get(lookup, agent), entry)
-      assert.deepEqual(visible(), [...before, lookup].sort(), `${role} ptc=${ptc}`)
-      assert.equal(tools.get(lookup, agent), entry)
-      assert.equal(tools.get(lookup, {}), undefined)
-      assert.equal(h.activeGuards(child)[0]({ agent, name: lookup, definition: entry }), undefined)
-      unload()
-      assert.equal(tools.get(lookup, agent), undefined)
-      assert.deepEqual(visible(), before)
-      h.dispose()
+      for (const [selected, expected] of [
+        [[loader], [lookup, other]],
+        [[lookup], [lookup]],
+        [[loader, lookup, 'late_plugin'], [lookup]],
+        [{ allow: [loader], deny: [other] }, [lookup]],
+        [{ allow: [loader, lookup], deny: [lookup] }, []],
+        [{ allow: [lookup], deny: [loader] }, null],
+      ]) {
+        const config = makeConfig()
+        config.schemes[0].memberPermissions = { readOnly: selected, fixer: selected }
+        const h = createHarness({ config, lookup: () => childRecord('parent', role, { permissionConfig: config }) })
+        const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', loader], hostDefinitions: { [loader]: hostLoader } })
+        const { agent } = child
+        const { tools } = agent.ctx
+        agent.ctx.on = h.ctx.on
+        h.emit('agent/created', child)
+        const guard = h.activeGuards(child)[0]
+        const visible = () => tools.getAll(agent).map(tool => tool.name).sort()
+        const before = ['read', REPORT_TO_PARENT_TOOL_NAME]
+        const args = { tools: ['lookup', 'other'] }
+        const exec = { agent, name: loader, definition: tools.get(loader, agent), arguments: args }
+        assert.equal(guard(exec) === undefined, !!expected)
+        if (expected) before.push(loader)
+        assert.deepEqual(visible(), before.sort())
+        if (expected?.length === 0) {
+          await assert.rejects(exec.definition.execute(args, exec), /no permitted MCP tools/)
+          for (const entry of offered.values()) assert.equal(tools.registrations.get(entry.name, agent), undefined)
+        } else if (expected) {
+          const value = await exec.definition.execute(args, exec)
+          assert.equal(value, `Loaded: ${expected.join(', ')}.`)
+          tools.register({ name: 'mcp__docs__extra' })
+          tools.register({ name: 'late_plugin' })
+          h.emit('tools/result', exec, { isError: false, value })
+          assert.deepEqual(visible(), [...before, ...expected].sort(), `${role} ptc=${ptc}`)
+          for (const entry of offered.values()) {
+            const allowed = expected.includes(entry.name)
+            assert.equal(tools.registrations.get(entry.name, agent), allowed ? entry : undefined)
+            assert.equal(tools.get(entry.name, agent), allowed ? entry : undefined)
+            assert.equal(guard({ agent, name: entry.name, definition: entry }) === undefined, allowed)
+          }
+          assert.equal(typeof guard({ agent, name: lookup, definition: { name: lookup } }), 'string')
+          assert.equal(typeof guard({ agent, name: 'mcp__docs__extra' }), 'string')
+          h.setConfig(makeConfig())
+          assert.equal(tools.get(lookup, agent), undefined)
+          assert.equal(typeof guard({ agent, name: lookup, definition: offered.get('lookup') }), 'string')
+        }
+        h.dispose()
+      }
     }
   }
 })

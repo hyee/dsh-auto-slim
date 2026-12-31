@@ -126,6 +126,77 @@ test('production slim_auto_read registration follows real PTC and Native roots w
   for (const agent of [existing, root, ...writers]) assert.ok(program.bindings(agent, capture(agent)).includes(foreign))
 })
 
+for (const mode of ['PTC', 'Native']) {
+  test(`read-only child loads only the requested MCP tool for its next step on a real ${mode} host`, hostProbe, async t => {
+    const registry = makeRegistry()
+    const { anchor, ctx, defineTool, program, removePtc, NativeToolRegistry, create, capture } = await hostFixture(t, registry)
+    if (mode === 'Native') {
+      removePtc()
+      ctx.tools.setRoot(new NativeToolRegistry())
+    }
+
+    // shortcut: DSH 0.4.0-rc.1 ships these modules beside its types entry, use public exports if added.
+    const mcp = pathToFileURL(createRequire(anchor).resolve('@deepseek-ai/dsh-mcp-client/types'))
+    const { McpToolLoader } = await import(new URL('./tool-loading.js', mcp))
+    const { McpStatusCell } = await import(new URL('./status.js', mcp))
+    const loader = 'mcp__docs__load_tools'
+    const target = raw => defineTool({ name: `mcp__docs__${raw}`, description: 'Offline document lookup', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      execute: async (_, { agent }) => `${raw} for ${agent.id}` })
+    const page = target('get_page')
+    const unused = target('unused')
+    let withdraw
+    await ctx.inject(['tools'], server => {
+      const docs = new McpToolLoader(server, 'docs', 80, new McpStatusCell(assert.fail))
+      withdraw = docs.publish(new Map([['get_page', page], ['unused', unused]]))
+    })
+
+    const { mountOrchestrator } = await import('../lib/orchestrator.js')
+    const config = defaultConfig()
+    config.externalToolPolicies.docs = 'read-only'
+    const unmount = mountOrchestrator(ctx, { current: () => config }, { defineTool, registry, dispatcher: { execute: assert.fail } })
+    ctx.effect(() => () => { unmount(); registry.dispose() })
+    const root = await create('docs-parent')
+    assert.equal(program.declaredBy(capture(root)), mode === 'PTC')
+    const child = await create('explorer', root.id)
+    const mcpNames = step => step.declarations.map(tool => tool.name).filter(name => name.startsWith('mcp__')).sort()
+    async function invoke(toolStep, id, name, args = {}) {
+      const { results } = await ctx.tools.execute({ agent: child, toolStep, signal: AbortSignal.timeout(10_000),
+        calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify(args) }] })
+      return results[0].result
+    }
+    async function denied(step, id) {
+      const result = await invoke(step, id, page.name)
+      assert.equal(result.isError, true)
+      assert.equal(result.error.message, `auto-slim: role "explorer" has no verified ${page.name} tool available.`)
+    }
+
+    const before = capture(child)
+    assert.deepEqual(mcpNames(before), [loader])
+    assert.equal(ctx.tools.getRegistration(page.name, child), undefined)
+    const load = await invoke(before, 'load', loader, { tools: ['get_page'] })
+    assert.equal(load.isError, false, load.error?.message)
+    assert.equal(load.value, `Loaded: ${page.name}.`)
+    assert.equal(ctx.tools.getRegistration(page.name, child), page)
+    assert.equal(ctx.tools.getRegistration(unused.name, child), undefined)
+    await denied(before, 'too-early')
+
+    const next = capture(child)
+    assert.deepEqual(mcpNames(next), [page.name, loader])
+    const read = await invoke(next, 'read-page', page.name)
+    assert.equal(read.isError, false, read.error?.message)
+    assert.equal(read.value, `get_page for ${child.id}`)
+    const sibling = await create('oracle', root.id)
+    assert.equal(ctx.tools.getRegistration(page.name, root), undefined)
+    assert.equal(ctx.tools.getRegistration(page.name, sibling), undefined)
+    assert.deepEqual(mcpNames(capture(sibling)), [loader])
+
+    withdraw()
+    assert.deepEqual(mcpNames(capture(child)), [])
+    await denied(next, 'withdrawn')
+  })
+}
+
 test('background result body follows post-execute content in real PTC and Native calls', hostProbe, async t => {
   const registry = makeRegistry()
   const { ctx, defineTool, removePtc, NativeToolRegistry, create, capture } = await hostFixture(t, registry)

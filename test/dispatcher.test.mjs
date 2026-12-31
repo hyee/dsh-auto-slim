@@ -452,7 +452,8 @@ function initialMessage(id, senderSessionId = 'parent-1') {
 }
 
 function providerFailure(env, spec, tools, beforeEnd = () => {}, error = { status: 504 }) {
-  const { child } = createLiveChildAgent(spec.childId, { parentId: env.parent.session.id })
+  const live = createLiveChildAgent(spec.childId, { parentId: env.parent.session.id })
+  const { child } = live
   env.ctx.agents.add(child)
   const commit = committedSession(env.events, child.session)
   const receipt = initialMessage('receipt-' + spec.childId, env.parent.session.id)
@@ -460,7 +461,7 @@ function providerFailure(env, spec, tools, beforeEnd = () => {}, error = { statu
   tools.startEvent()
   commit('turn/start', { turn: 1 })
   commit('user/message', receipt)
-  beforeEnd()
+  beforeEnd(commit, live)
   commit('turn/end', { turn: 1, reason: { kind: 'error', error } })
   tools.endEvent('error')
   return { ...settledActivation(spec.childId, '', 'error'), messageId: receipt.id }
@@ -572,6 +573,7 @@ function createRecordingLedger(t, { recordEvent, beginAttempt, observe, storageD
     begins,
     observes,
     hasRequest: real.hasRequest,
+    inspectTask: real.inspectTask,
     isRunningAttempt: real.isRunningAttempt,
     get mode() {
       return real.mode
@@ -8497,7 +8499,11 @@ function dependencyEnvironment(t, options) {
   return { env, agents, ledger, storage }
 }
 
-async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed', lateEnd = false, missingStart = false } = {}) {
+function assistantAnswer(turn, text) {
+  return { turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }, { type: 'thinking', text: 'private' }] } }
+}
+
+async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'completed', laterReason, lateEnd = false, missingStart = false } = {}) {
   const started = deferred()
   const gate = deferred()
   let live, commit, events
@@ -8533,16 +8539,18 @@ async function dispatchTurns(t, { pipeline, followup = true, firstReason = 'comp
     assert.equal(steer.delivery, 'steer')
     commit('user/message', steerMessageOf(live, steer.messageId))
   }
+  if (laterReason) commit('assistant/message', assistantAnswer(1, 'A answer'))
   commit('turn/end', { turn: 1, reason: { kind: firstReason } })
   if (followup) {
     commit('turn/start', { turn: 2 })
     commit('user/message', live.inbox.nextTurn.shift())
-    commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    commit('assistant/message', assistantAnswer(2, 'foreign B answer'))
+    commit('turn/end', { turn: 2, reason: { kind: laterReason ?? 'completed' } })
   }
   const output = [{ type: 'text', text: followup ? 'foreign B answer' : 'steered A answer' }]
   live.setStatus('idle')
-  if (!lateEnd) events.endEvent('completed', { lastAssistantMessage: output })
-  gate.resolve({ stopReason: 'completed', output })
+  if (!lateEnd) events.endEvent(laterReason ?? 'completed', { lastAssistantMessage: output })
+  gate.resolve({ stopReason: laterReason ?? 'completed', output })
   return { env, ledger, result: await job, events, dispatch }
 }
 
@@ -8573,6 +8581,36 @@ test('a queued turn cannot supply the initial answer inside the wait budget', as
   assert.equal((await ledger.inspectTask(result.taskId)).task.attempts.at(-1).state, 'succeeded')
   assert.doesNotMatch(result.text ?? '', /foreign B answer/)
 })
+
+for (const laterReason of ['completed', 'max-tokens']) {
+  test(`dispatch keeps the committed answer and dependency when the queued turn ends ${laterReason}`, async t => {
+    const { env, ledger, result } = await dispatchTurns(t, { laterReason })
+    const { taskId, attemptId } = result
+    assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).state, 'succeeded')
+    assert.equal(result.text, 'A answer')
+    const dependent = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Use A.', dependsOn: [{ taskId, attemptId }] })
+    assert.equal(dependent.status, 'completed', dependent.code)
+  })
+
+  test(`continuation keeps the committed answer and dependency when the queued turn ends ${laterReason}`, async t => {
+    const context = await runningForCancel(t, { ledgerOptions: { storageDomain: createTaskLedgerStorage().facility } })
+    const { env, parent, agents, receipt: { childId, taskId }, ledger, last } = context
+    const { run, commit } = await continueForCancel(context, true)
+    commit('assistant/message', assistantAnswer(2, 'A answer'))
+    commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    commit('turn/start', { turn: 3 })
+    commit('user/message', { id: 'queued-b', role: 'user' })
+    const b = assistantAnswer(3, 'foreign B answer')
+    commit('assistant/message', b)
+    commit('turn/end', { turn: 3, reason: { kind: laterReason } })
+    agents.remove(childId)
+    emitRun(env, 'subagent/end', { ...run, stopReason: laterReason, lastAssistantMessage: b.message.content })
+    await waitFor(() => env.registry.activeTaskIdOf(childId) === undefined, 'continuation released')
+    assert.equal((await last()).state, 'succeeded')
+    assert.equal(ledger.real.checkDependencies([{ taskId, attemptId: 'a2' }], parent.id, () => true), true)
+    assert.equal(env.dispatcher.readBackgroundResult(parent, taskId)?.text, 'A answer')
+  })
+}
 
 test('a missing first turn start cannot promote a queued answer or satisfy dependencies', async t => {
   const { env, ledger, result } = await dispatchTurns(t, { missingStart: true, firstReason: 'max-tokens' })
@@ -10399,6 +10437,191 @@ async function runningForCancel(t, { role = 'fixer', noStart = false, noTurn = f
   return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit, first }
 }
 
+function recoveryWrite(commit, mode) {
+  const native = { turn: 1, step: 1 }
+  const args = { file_path: 'src/a.js' }
+  const ptc = mode.startsWith('ptc')
+  const name = ptc ? 'run_code' : mode === 'unknown' ? 'pwsh' : mode === 'edit' ? 'edit' : 'write'
+  const result = { ...native, message: { role: 'tool', toolCallId: mode === 'wrong id' ? 'other' : 'outer', isError: mode === 'error' } }
+  if (mode !== 'ptc orphan') commit('tool/call', { ...native, name, callId: 'outer', arguments: JSON.stringify(args) })
+  if (mode === 'pending') return
+  if (ptc) {
+    const call = { rootCallId: 'outer', parentCallId: 'outer', subCallId: 'outer:ptc:1', name: 'edit', arguments: args }
+    commit('tool/ptc-dispatch-start', call)
+    if (mode === 'ptc late') commit('tool/result', result)
+    const field = mode.split(' ')[1]
+    if (field !== 'pending') commit('tool/ptc-dispatch', { ...call, ...(Object.hasOwn(call, field) ? { [field]: 'other' } : {}), isError: field === 'error' })
+    if (mode === 'ptc orphan' || mode === 'ptc late') return
+    if (mode === 'ptc closed' || mode === 'ptc wrong-root') {
+      if (mode === 'ptc closed') commit('tool/result', result)
+      const second = { ...call, subCallId: 'outer:ptc:2', rootCallId: mode === 'ptc closed' ? 'outer' : 'wrong' }
+      commit('tool/ptc-dispatch-start', second)
+      commit('tool/ptc-dispatch', { ...second, isError: false })
+      if (mode === 'ptc closed') return
+    }
+  }
+  commit('tool/result', result)
+}
+
+test('same-child recovery sends only one increment after a verified background failure, including committed writes', async t => {
+  for (const [code, mode, stopReason] of [
+    ['TRANSPORT', '', 'completed'], ['TRANSPORT', 'write', 'error'], ['SERVER', '', 'error'],
+    ['SERVER', 'edit', 'completed'], ['SERVER', 'ptc', 'aborted'],
+  ]) await t.test(`${code} ${mode || 'no write'}`, async t => {
+    const context = await runningForCancel(t)
+    const { env, parent, live, gate, events, ledger, receipt, notices, commit, last, agents, cancel } = context
+    const { taskId, childId, role } = receipt
+    const scope = ['src/a.js']
+    const firstLock = env.registry.activeTaskIdOf(childId)
+    if (mode) recoveryWrite(commit, mode)
+    const error = code === 'TRANSPORT' ? { code } : { code, status: 503 }
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    assert.equal(env.host.sends.length, 0)
+    gate.resolve({ stopReason: 'error', output: [] })
+    await waitFor(() => env.host.sends.length || notices.length, 'delegation outcome')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.sends.length, 1)
+    assert.deepEqual(notices, [])
+    const [send] = env.host.sends
+    assert.equal(send.childId, childId)
+    assert.equal(send.parent, parent)
+    assert.match(send.content[0].text, /only unfinished work.*do not repeat completed writes/)
+    assert.doesNotMatch(send.content[0].text, /Fix A\.|Session-start tool permissions/)
+    assert.deepEqual(env.registry.calls.finish, [{ id: firstLock, status: 'failed' }])
+    assert.deepEqual(env.registry.calls.resume.map(r => [r.childId, r.role, r.scope, r.selection.model]), [[childId, role, scope, 'm1']])
+    assert.equal(ledger.begins.length, 2)
+    assert.notEqual(ledger.begins[1].requestId, ledger.begins[0].requestId)
+    assert.deepEqual(ledger.begins.map(b => [b.taskId, b.stage, b.expectedAttemptId, b.resumeFromAttemptId]),
+      [[taskId, 'spawn', undefined, undefined], [taskId, 'continue', 'a1', 'a1']])
+    assert.notEqual(env.registry.activeTaskIdOf(childId), firstLock)
+    expectScopeConflict(env.registry, scope, 'recovery running')
+    const replay = () => env.dispatcher.execute(parent, { role, prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('first'))
+    assert.equal((await replay()).code, 'TASK_IN_PROGRESS')
+    live.setStatus('running')
+    const run = { childId, runId: 'recovered' }
+    emitRun(env, 'subagent/start', run)
+    const start = commit('turn/start', { turn: 2 })
+    agents.turnBoundaryOf = () => ({ openTurnStartSeq: start.seq })
+    const message = initialMessage('message-1')
+    env.events.emit('agent/inbox/claimed', { agent: live.child, message, turn: 2 })
+    commit('user/message', message)
+    await waitFor(() => ledger.observes.some(o => o.attemptId === 'a2' && o.state === 'running'), 'recovery started')
+    if (stopReason === 'aborted') assert.equal((await cancel('stop-recovery')).status, 'pending')
+    commit('turn/end', { turn: 2, reason: { kind: stopReason, ...(stopReason === 'error' ? { error } : {}) } })
+    emitRun(env, 'subagent/end', { ...run, stopReason, lastAssistantMessage: [{ type: 'text', text: 'recovered' }] })
+    await waitFor(() => env.registry.calls.finish.length === 2, 'recovery settled')
+    assert.equal((await last()).state, { completed: 'succeeded', aborted: 'cancelled', error: 'failed' }[stopReason])
+    assert.equal((await replay()).taskStatus, { completed: 'completed', aborted: 'aborted', error: 'failed' }[stopReason])
+    if (stopReason === 'completed') assert.equal(env.dispatcher.readBackgroundResult(parent, taskId).text, 'recovered')
+    expectScopeAvailable(env.registry, scope, 'recovery settled')
+    assert.equal(env.host.sends.length, 1)
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(notices, [], 'the host, not a stale first-attempt notice, reports the continuation')
+  })
+})
+
+test('explorer recovery after HTTP 503 requires the owned slim_auto_read definition', async t => {
+  const owned = { name: 'slim_auto_read' }
+  for (const definition of [owned, { ...owned }]) {
+    const env = environment({ agents: createAgentsService(), ledger: createRecordingLedger(t),
+      dispatcherOptions: { getSlimAutoReadTool: () => owned },
+      host: { start(spec, tools) {
+        return providerFailure(env, spec, tools, (commit, live) => {
+          const call = { callId: 'batch', name: owned.name }
+          commit('tool/call', { turn: 1, step: 1, ...call })
+          env.events.emit('tools/result', { agent: live.child, ...call, definition }, { isError: false })
+          commit('tool/result', { turn: 1, step: 1, message: { role: 'tool', toolCallId: call.callId, isError: false } })
+          live.setStatus('idle')
+        }, { status: 503 })
+      } },
+    })
+    t.after(() => env.dispatcher.dispose())
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' }, undefined, confirmedBackgroundExec('read', 10_000))
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends.map(send => send.childId), definition === owned ? [result.childId] : [])
+    assert.equal(result.status, definition === owned ? 'accepted' : 'failed')
+  }
+})
+
+test('background wait window returns a same-child receipt only for structured recoverable errors and verified actions', async t => {
+  const supported = [408, 429, 499, 500, 501, 502, 503, 504, 512, 550, 599]
+  const excluded = [498, 505, 506, 507, 508, 509, 510, 511, 600, '503', 503.5, null]
+  const http = status => ({ code: status === 408 ? 'HTTP_408' : status === 429 ? 'RATE_LIMIT' : 'SERVER', status })
+  for (const [error, recover, mode] of [
+    ...supported.map(status => [http(status), true]), ...excluded.map(status => [http(status), false]),
+    ...['AUTH', 'CANCELLED', 'ABORTED', 'AMBIGUOUS_DELIVERY', 'CONTEXT_WINDOW_EXCEEDED', 'TIMEOUT', 'STREAM_CLOSED']
+      .map(code => [{ code, status: 503 }, false]),
+    [{ message: 'HTTP 503' }, false],
+    ...['pending', 'error', 'wrong id', 'unknown', 'ptc pending', 'ptc error', 'ptc name', 'ptc rootCallId',
+      'ptc parentCallId', 'ptc subCallId', 'ptc orphan', 'ptc closed', 'ptc late', 'ptc wrong-root',
+      'uncommitted', 'busy', 'ledger'].map(mode => [http(503), false, mode]),
+  ]) await t.test(mode ?? JSON.stringify(error), async t => {
+    const notices = []
+    const parent = createParent({ steer: message => notices.push(message) })
+    const ledger = createRecordingLedger(t, { storageDomain: createTaskLedgerStorage().facility })
+    if (mode === 'ledger') ledger.inspectTask = () => ({ ok: false })
+    const env = environment({ parent, ledger, agents: createAgentsService(), config: writeConfig(), host: {
+      start(spec, tools) {
+        return providerFailure(env, spec, tools, (commit, live) => {
+          if (mode !== 'busy') live.setStatus('idle')
+          if (mode === 'uncommitted') tools.toolCall('write')
+          else if (mode && mode !== 'ledger' && mode !== 'busy') recoveryWrite(commit, mode)
+        }, error)
+      },
+    } })
+    t.after(() => env.dispatcher.dispose())
+    const scope = ['src/a.js']
+    const result = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix A.', scope }, undefined, confirmedBackgroundExec('wait', 10_000))
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.sends.length, recover ? 1 : 0, result.message)
+    assert.equal(result.status, recover ? 'accepted' : 'failed')
+    assert.equal(result.attemptId, recover ? 'a2' : 'a1')
+    assert.equal(result.childId, env.host.starts[0].childId)
+    assert.deepEqual(notices, [])
+    if (recover) {
+      assert.equal(result.messageId, 'message-1')
+      assert.equal(result.background, true)
+      assert.equal(ledger.observes.find(o => o.state === 'failed').failureClass, 'transient-provider')
+      expectScopeConflict(env.registry, scope, 'accepted recovery')
+    } else expectScopeAvailable(env.registry, scope, 'ineligible recovery')
+  })
+})
+
+test('recovery never overrides cancellation, another turn, lost ownership, shutdown or uncertain delivery', async t => {
+  for (const mode of ['interrupt', 'later turn', 'foreign end', 'lock', 'claim', 'shutdown', 'delivery unknown']) await t.test(mode, async t => {
+    const { env, live, gate, events, receipt: { childId }, cancel, notices, commit, last } = await runningForCancel(t)
+    if (mode === 'interrupt') assert.equal((await cancel('stop')).status, 'pending')
+    if (mode === 'lock') env.registry.activeTaskIdOf = () => 'still-owned'
+    if (mode === 'claim') env.registry.lookup = id => ({ ...env.registry.inner.lookup(id) })
+    if (mode === 'delivery unknown') {
+      const send = env.ctx.subagents.sendMessage
+      env.ctx.subagents.sendMessage = async (...args) => { await send(...args); throw new Error('receipt missing') }
+    }
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'TRANSPORT' } } })
+    if (mode === 'later turn') {
+      commit('turn/start', { turn: 2 })
+      commit('turn/end', { turn: 2, reason: { kind: 'error' } })
+    }
+    live.setStatus('idle')
+    events.endEvent('error', { local: mode !== 'foreign end' })
+    gate.resolve({ stopReason: 'error', output: [] })
+    if (mode === 'shutdown') await env.dispatcher.dispose()
+    else if (mode === 'delivery unknown') {
+      await waitFor(() => env.host.sends.length || notices.length, 'recovery sent')
+      assert.equal(env.host.sends.length, 1)
+      assert.equal((await last()).state, 'unreconciled')
+      assert.deepEqual(notices, [])
+      expectScopeConflict(env.registry, ['src/a.js'], mode)
+      return
+    } else await waitFor(() => notices.length || env.host.sends.length, 'first run settled')
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(env.registry.calls.resume, [])
+  })
+})
+
 test('classified background failure requires the committed turn and a durable terminal write', async t => {
   for (const mode of ['denied', 'delivery-unknown', 'provider-transport', 'forged', 'other-turn', 'pending read', 'write-failed', 'result-rejected']) await t.test(mode, async t => {
     const { facility, control, records } = createTaskLedgerStorage()
@@ -10420,12 +10643,14 @@ test('classified background failure requires the committed turn and a durable te
     if (mode === 'pending read') live.child.session.readEvents = () => pending.promise
     if (mode === 'forged') env.events.emit('session/event', live.child.session, { type: 'turn/end', seq: 2, data })
     else commit('turn/end', data)
+    live.setStatus('idle')
     events.endEvent('error')
     if (mode === 'result-rejected') gate.reject(Object.assign(new Error(error.message), { code: 'PRIVATE_REJECTION_CODE' }))
     else gate.resolve({ output: [], stopReason: 'error' })
     await waitFor(() => env.registry.calls.finish.length === 1, 'the failed attempt settles').finally(() => pending.resolve([]))
     await env.dispatcher.dispose()
     assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends, [])
     assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_/)
     if (mode === 'write-failed') {
       assert.deepEqual(notices, [])
@@ -10764,7 +10989,7 @@ for (const fault of ['control', 'stale turn', 'corrupt', 'unknown-state']) test(
     { reads: 0, state: 'succeeded', senders: [b.childId], resume: 'accepted', interrupts: [] })
 })
 
-for (const outcome of ['completed', 'error', 'other parent']) {
+for (const outcome of ['completed', 'independent question', 'error', 'other parent']) {
   test(`P2: quick fixer handoff: ${outcome}`, async t => {
     const { env, parent, agents, receipt, interrupts, notices, last, cancel, commit, events, gate } =
       await runningForCancel(t, { role: 'explorer' })
@@ -10787,6 +11012,9 @@ for (const outcome of ['completed', 'error', 'other parent']) {
     }
     const target = /(?<role>explorer) \(childId: (?<childId>[^)]+)\)/.exec(b.message)?.groups
     assert.equal(target?.childId, receipt.childId, b.message ?? 'missing explorer review')
+    assert.match(b.message, /handoff, on new evidence, before waiting, and before final delivery/)
+    assert.match(b.message, /independent open question.*without new evidence, ask for a summary first/)
+    assert.match(b.message, /intent "cancel".*exact role and childId.*Do not repeat a pending request/)
     assert.ok(env.dispatcher.runningTaskReview(parent).includes(receipt.childId))
     if (failed) {
       assert.equal(b.code, 'CHILD_ERROR')
@@ -10797,7 +11025,19 @@ for (const outcome of ['completed', 'error', 'other parent']) {
 
     const lock = env.registry.inner.activeTaskIdOf(receipt.childId)
     assert.ok(lock)
+    if (outcome === 'independent question') {
+      commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      events.endEvent('completed')
+      gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Independent evidence.' }] })
+      await waitFor(() => notices.length === 1, 'explorer finished naturally')
+      assert.deepEqual(interrupts, [])
+      assert.equal((await last()).state, 'succeeded')
+      assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
+      return
+    }
     assert.equal((await cancel('answered-by-fixer', parent, target)).status, 'pending')
+    assert.equal(env.dispatcher.runningTaskReview(parent), '')
+    assert.equal((await cancel('already-pending', parent, target)).status, 'failed')
     assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
     assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), lock)
     assert.equal((await last()).state, 'running')
@@ -11264,7 +11504,7 @@ async function continueForCancel(context, committed = false, sender = context.pa
   return { child, run }
 }
 
-test('a claimed continuation only settles without user/message on a matching pre-step refusal', async t => {
+test('a claimed continuation before step/start only settles without user/message on a matching refusal', async t => {
   for (const mode of ['blocked', 'late receipt', 'wrong receipt', 'wrong sender', 'other agent', 'other session',
     'other turn', 'other run', 'entered step', 'not blocked', 'not refused', 'missing end']) await t.test(mode, async t => {
     const context = await runningForCancel(t)
@@ -11307,8 +11547,124 @@ test('a claimed continuation only settles without user/message on a matching pre
   })
 })
 
-test('only a verified single-turn continuation retains its answer without a second notice', async t => {
-  for (const mode of ['same turn', 'later turn', 'later end only', 'wrong source', 'pending read', 'cancel', 'failed', 'nonlocal', 'write refused']) {
+test('a claimed continuation settles exactly once after a verified failed step without user/message', async t => {
+  for (const mode of ['error', 'aborted', 'late receipt', 'wrong receipt', 'wrong step', 'wrong turn', 'wrong run', 'wrong reason',
+    'uncommitted end', 'completed', 'missing step end', 'queued', 'returned before step', 'returned then error',
+    'returned then aborted', 'returned wrong receipt', 'returned wrong parent', 'returned uncommitted step',
+    'returned still queued']) await t.test(mode, async t => {
+    const context = await runningForCancel(t)
+    const { env, parent, agents, ledger, last, receipt: { childId } } = context
+    const kind = mode === 'aborted' || mode === 'completed' ? mode : 'error'
+    const returned = mode.startsWith('returned')
+    const run = { childId, runId: 'claimed' }
+    const message = initialMessage('message-1', parent.id)
+    const fail = () => {
+      const child = agents.add(createLiveChildAgent(childId).child)
+      const commit = committedSession(env.events, child.session)
+      emitRun(env, 'subagent/start', run)
+      commit('turn/start', { turn: 2 })
+      env.events.emit('agent/inbox/claimed', { agent: child, message, turn: 2 })
+      if (!returned) {
+        commit('step/start', { turn: 2, step: 1 })
+        if (mode !== 'missing step end') commit('step/end', { turn: 2, step: mode === 'wrong step' ? 2 : 1 })
+      }
+      if (mode === 'queued' || returned) child.inbox.nextTurn.push(message)
+      const data = { turn: mode === 'wrong turn' ? 3 : 2, reason: { kind } }
+      const end = mode === 'uncommitted end' ? { type: 'turn/end', seq: child.session.seq, data } : commit('turn/end', data)
+      env.events.emit('session/event', child.session, end)
+      agents.remove(childId)
+      const info = { childId, runId: mode === 'wrong run' ? 'other' : run.runId, stopReason: mode === 'wrong reason' ? 'aborted' : kind }
+      emitRun(env, 'subagent/end', info)
+      emitRun(env, 'subagent/end', info)
+      return mode === 'wrong receipt' ? 'other' : message.id
+    }
+    if (mode === 'late receipt' || mode === 'wrong receipt') env.ctx.subagents.sendMessage = fail
+    const next = await sendContinuation(context)
+    if (mode !== 'late receipt' && mode !== 'wrong receipt') assert.equal(fail(), next.messageId)
+    await settle()
+    const settled = ['error', 'aborted', 'late receipt'].includes(mode)
+    assert.equal((await last()).state, settled ? (kind === 'aborted' ? 'cancelled' : 'failed') : 'running')
+    assert.equal(ledger.events.filter(e => e.type === 'attempt.terminal' && e.attemptId === 'a2').length, Number(settled))
+    assert.equal(env.registry.calls.finish.length, settled ? 2 : 1)
+    if (settled) expectScopeAvailable(env.registry, ['src/a.js'], mode)
+    else expectScopeConflict(env.registry, ['src/a.js'], mode)
+    if (mode === 'returned before step') {
+      settleContinuationRun(env, { childId, messageId: next.messageId, runId: 'redelivery', turn: 3 })
+      await waitFor(() => env.registry.calls.finish.length === 2, 'redelivered receipt settled')
+      assert.equal((await last()).state, 'succeeded')
+    } else if (returned) {
+      const child = agents.add(createLiveChildAgent(childId).child)
+      const commit = committedSession(env.events, child.session)
+      const stopReason = mode === 'returned then aborted' ? 'aborted' : 'error'
+      const retry = { childId, runId: 'redelivery' }
+      emitRun(env, 'subagent/start', mode === 'returned wrong parent' ? { ...retry, parentId: 'other' } : retry)
+      commit('turn/start', { turn: 3 })
+      env.events.emit('agent/inbox/claimed', { agent: child, turn: 3,
+        message: mode === 'returned wrong receipt' ? initialMessage('other', parent.id) : message })
+      commit('step/start', { turn: 3, step: 1 })
+      if (mode === 'returned uncommitted step') {
+        env.events.emit('session/event', child.session, { type: 'step/end', seq: child.session.seq, data: { turn: 3, step: 1 } })
+      } else commit('step/end', { turn: 3, step: 1 })
+      if (mode === 'returned still queued') child.inbox.nextTurn.push(message)
+      commit('turn/end', { turn: 3, reason: { kind: stopReason } })
+      agents.remove(childId)
+      emitRun(env, 'subagent/end', { ...run, stopReason })
+      await settle()
+      assert.equal((await last()).state, 'running', 'late end from original run')
+      emitRun(env, 'subagent/end', { ...retry, stopReason })
+      emitRun(env, 'subagent/end', { ...retry, stopReason })
+      await settle()
+      const consumed = mode.startsWith('returned then')
+      assert.equal((await last()).state, consumed ? (stopReason === 'aborted' ? 'cancelled' : 'failed') : 'running')
+      assert.equal(ledger.events.filter(e => e.type === 'attempt.terminal' && e.attemptId === 'a2').length, Number(consumed))
+      assert.equal(env.registry.calls.finish.length, consumed ? 2 : 1)
+      if (consumed) expectScopeAvailable(env.registry, ['src/a.js'], mode)
+      else expectScopeConflict(env.registry, ['src/a.js'], mode)
+    }
+  })
+})
+
+test('background result cursors cannot cross attempts or split a surrogate pair', async t => {
+  const { env, parent, agents, live, receipt: { childId, taskId }, gate, events, commit, notices } = await runningForCancel(t)
+  const read = offset => env.dispatcher.readBackgroundResult(parent, taskId, offset)
+  const first = 'A'.repeat(9000)
+  commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  events.endEvent('completed')
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: first }] })
+  await waitFor(() => notices.length === 1, 'first answer stored')
+  const old = read(0)
+  assert.equal(old.nextOffset, 8192)
+  assert.equal(old.attemptId, 'a1')
+  assert.equal(old.text + read(old.nextOffset).text, first)
+  live.setStatus('idle')
+  const next = await env.dispatcher.execute(parent, { role: 'fixer', childId, prompt: 'Continue.' }, undefined, EXEC_INFO.spawn('next'))
+  assert.equal(next.status, 'accepted')
+  live.setStatus('running')
+  const run = { childId, runId: 'new-answer' }
+  emitRun(env, 'subagent/start', run)
+  commit('turn/start', { turn: 2 })
+  const message = initialMessage(next.messageId)
+  env.events.emit('agent/inbox/claimed', { agent: live.child, message, turn: 2 })
+  commit('user/message', message)
+  commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  agents.remove(childId)
+  const second = 'B'.repeat(8191) + '😀' + 'B'.repeat(807)
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: second }] })
+  await waitFor(() => env.registry.calls.finish.length === 2, 'second answer stored')
+  const page = read(0)
+  assert.equal(page.text, 'B'.repeat(8191))
+  assert.ok(Number.isSafeInteger(page.nextOffset))
+  const tail = read(page.nextOffset)
+  assert.deepEqual(tail, { childId, taskId, attemptId: 'a2', offset: page.nextOffset, totalLength: 9000, text: second.slice(8191) })
+  assert.equal(page.attemptId, tail.attemptId)
+  assert.equal(page.text + tail.text, second)
+  for (const offset of [old.nextOffset, page.nextOffset + 1, 2 ** 32, 2 ** 32 + 9000, 2 ** 33 + 1, 2 ** 53]) {
+    assert.equal(read(offset), undefined, `unavailable cursor ${offset}`)
+  }
+})
+
+test('only a verified continuation retains its answer without a second notice', async t => {
+  for (const mode of ['same turn', 'later turn', 'later end only', 'later pending', 'wrong source', 'pending read', 'cancel', 'failed', 'nonlocal', 'write refused']) {
     await t.test(mode, async t => {
       const context = await runningForCancel(t, { ledgerOptions: {
         observe: (input, real) => mode === 'write refused' && input.attemptId === 'a2' && input.state === 'succeeded'
@@ -11322,15 +11678,17 @@ test('only a verified single-turn continuation retains its answer without a seco
       if (mode === 'cancel') assert.equal((await cancel('stop')).status, 'pending')
       const stopReason = mode === 'failed' ? 'error' : 'completed'
       const end = commit('turn/end', { turn: 2, reason: { kind: stopReason } })
-      if (mode === 'later turn') commit('turn/start', { turn: 3 })
-      if (mode.startsWith('later')) commit('turn/end', { turn: 3, reason: { kind: 'completed' } })
+      if (mode === 'later pending') child.session.readEvents = () => pending.promise
+      if (mode === 'later turn' || mode === 'later pending') commit('turn/start', { turn: 3 })
+      if (mode.startsWith('later')) commit('turn/end', { turn: 3, reason: { kind: mode === 'later pending' ? 'max-tokens' : 'completed' } })
       agents.remove(childId)
       const lastAssistantMessage = [{ type: 'text', text: 'answer' }, { type: 'thinking', text: 'not output' }]
-      emitRun(env, 'subagent/end', { ...run, stopReason, local: mode !== 'nonlocal', lastAssistantMessage })
+      emitRun(env, 'subagent/end', { ...run, stopReason: mode === 'later pending' ? 'max-tokens' : stopReason, local: mode !== 'nonlocal', lastAssistantMessage })
       const read = owner => env.dispatcher.readBackgroundResult(owner, taskId)
       assert.equal(read(parent), undefined, 'not visible before the terminal write')
       if (mode === 'write refused') await waitFor(() => context.ledger.observes.some(o => o.state === 'unreconciled'), 'write refused')
       else await waitFor(() => env.registry.activeTaskIdOf(childId) === undefined, 'normal continuation release')
+      if (mode === 'later pending') assert.equal((await last()).state, 'failed')
       pending.resolve([end])
       await last()
       assert.equal(notices.length, 1)
