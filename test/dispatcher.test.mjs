@@ -4979,6 +4979,28 @@ test('an early activation rejection is handled during startup writes even if the
   }
 })
 
+test('ledger: a transient fact write retries the same attempt without a second activation', async t => {
+  const failures = new Set(['admitted', 'dispatched', 'running', 'succeeded'])
+  const ledger = createRecordingLedger(t, {
+    async observe(input, real) {
+      if (failures.delete(input.state)) {
+        if (input.state === 'succeeded') await real.observe(input)
+        throw new Error('temporary storage error')
+      }
+      return real.observe(input)
+    },
+  })
+  const env = environment({ config: ledgerConfig(), ledger })
+  t.after(() => env.dispatcher.dispose())
+  const result = await env.dispatcher.execute(env.parent, {
+    role: 'explorer', prompt: 'Read once.', description: 'd',
+  }, undefined, EXEC_INFO.spawn('transient-observe'))
+  assert.equal(result.status, 'completed')
+  assert.equal(failures.size, 0)
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(ledger.events.filter(e => e.type === 'attempt.terminal').length, 1)
+})
+
 test('ledger: observe failures stop a dispatch conservatively instead of falling back or reporting completion', async (t) => {
   {
     const ledger = createRecordingLedger(t, {
@@ -6942,7 +6964,7 @@ test('a background completion whose terminal write is refused sends no settled n
   assert.equal(env.registry.calls.finish[0].status, 'failed')
   assert.deepEqual(
     ledger.observes.filter(entry => entry.attemptId === accepted.attemptId).map(entry => entry.state),
-    ['admitted', 'dispatched', 'running', 'succeeded'],
+    ['admitted', 'dispatched', 'running', 'succeeded', 'succeeded', 'succeeded'],
   )
   await env.dispatcher.dispose()
   assert.deepEqual(notices, [])
@@ -18068,50 +18090,52 @@ test('an AbortError from an already-invoked continuation send is not proof of no
   assert.equal(typeof env.registry.inner.activeTaskIdOf(childId), 'string')
 })
 
-test('a caller abort keeps a verified completed host outcome instead of recording cancelled', async (t) => {
-  const ledger = createRecordingLedger(t)
-  const terminal = deferred()
-  let tools
-  const env = environment({
-    config: makeConfig({
-      explorer: assignment({
-        model: { provider: 'p', model: 'm1' },
-        effort: 'low',
-        fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+for (const cleanup of ['success', 'rejected']) {
+  test(`a caller abort keeps verified completion with ${cleanup} cleanup`, async (t) => {
+    const ledger = createRecordingLedger(t)
+    const terminal = deferred()
+    let tools
+    const env = environment({
+      config: makeConfig({
+        explorer: assignment({
+          model: { provider: 'p', model: 'm1' },
+          effort: 'low',
+          fallbacks: [{ provider: 'p', model: 'm2', effort: 'high' }],
+        }),
       }),
-    }),
-    ledger,
-    host: {
-      start(spec, captured) {
-        tools = captured
-        tools.manual()
-        tools.startEvent()
-        return {
-          childId: spec.childId,
-          result: terminal.promise,
-          async dispose() {},
-        }
+      ledger,
+      host: {
+        start(spec, captured) {
+          tools = captured
+          tools.manual()
+          tools.startEvent()
+          return {
+            childId: spec.childId,
+            result: terminal.promise,
+            async dispose() { if (cleanup === 'rejected') throw new Error('cleanup failed') },
+          }
+        },
       },
-    },
-  })
-  t.after(() => env.dispatcher.dispose())
-  const controller = new AbortController()
-  const execution = env.dispatcher.execute(env.parent, {
-    role: 'explorer', prompt: 'Completed just before the caller abort.', description: 'd',
-  }, controller.signal, EXEC_INFO.spawn('call-cancel-after-completed'))
-  await waitFor(() => tools !== undefined, 'completed cancellation race start')
-  tools.endEvent('completed')
-  terminal.resolve({ output: [{ type: 'text', text: 'finished despite cancel' }], stopReason: 'completed' })
-  controller.abort(new Error('parent cancelled after completion'))
-  const result = await withTimeout(execution, 'completed cancellation race')
+    })
+    t.after(() => env.dispatcher.dispose())
+    const controller = new AbortController()
+    const execution = env.dispatcher.execute(env.parent, {
+      role: 'explorer', prompt: 'Completed just before the caller abort.', description: 'd',
+    }, controller.signal, EXEC_INFO.spawn('call-cancel-after-completed'))
+    await waitFor(() => tools !== undefined, 'completed cancellation race start')
+    tools.endEvent('completed')
+    terminal.resolve({ output: [{ type: 'text', text: 'finished despite cancel' }], stopReason: 'completed' })
+    controller.abort(new Error('parent cancelled after completion'))
+    const result = await withTimeout(execution, 'completed cancellation race')
 
-  assert.equal(result.status, 'completed')
-  assert.equal(result.text, 'finished despite cancel')
-  assert.equal(env.registry.calls.finish.at(-1).status, 'completed')
-  assert.equal(ledger.observes.at(-1).state, 'succeeded')
-  assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal').at(-1).state, 'succeeded')
-  assert.equal(env.host.starts.length, 1, 'no fallback is started after a cancelled caller')
-})
+    assert.equal(result.status, 'completed')
+    assert.equal(result.text, 'finished despite cancel')
+    assert.equal(env.registry.calls.finish.at(-1).status, 'completed')
+    assert.equal(ledger.observes.at(-1).state, 'succeeded')
+    assert.equal(ledger.events.filter(event => event.type === 'attempt.terminal').at(-1).state, 'succeeded')
+    assert.equal(env.host.starts.length, 1, 'no fallback is started after a cancelled caller')
+  })
+}
 
 test('a caller abort preserves a verified host error as failed without cancellation or a fallback', async (t) => {
   const ledger = createRecordingLedger(t)

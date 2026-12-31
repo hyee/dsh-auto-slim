@@ -33,7 +33,7 @@ import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { DOCUMENT_TOOLS, isChildDeniedToolName, memberPermissionKey, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
 import { buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, PARENT_TOOL_GAP_GUIDANCE, routingPrompt } from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
@@ -9954,6 +9954,126 @@ test('task status rechecks the root, claim, attempt, lock and route after host v
       }
     }
   }
+})
+
+test('cold recovery reconciles the exact interrupted turn, never a later user turn or pending input', async t => {
+  for (const full of [false, true]) await t.test(full ? 'exact continue' : 'slim resume', async t => {
+    const h = createHarness()
+    const { ctx, store } = h
+    const parentId = 'root-1', childId = 'cold-child', taskId = 'cold-task'
+    const role = full ? 'fixer' : 'explorer'
+    const cwd = process.cwd()
+    const root = createRoot(h, parentId, { header: { cwd } })
+    const { agent } = root
+    const exec = { agent, signal: new AbortController().signal }
+    const selection = agent.model.current()
+    const key = memberPermissionKey(store.current(), role)
+    const records = new Map()
+    records.put = (k, v) => records.set(k, structuredClone(v))
+    ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+    ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+    ctx.agents = { get: id => id === parentId ? agent : undefined }
+    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
+      (_id, role, config = store.current()) => memberPermissionKey(config, role))
+    Object.assign(h.registry, registry)
+    const scope = full ? ['lib'] : []
+    const original = registry.reserve({ parentId, role, cwd, scope, prompt: 'Old work' })
+    const old = createTaskLedger(ctx)
+    const { attemptId } = await old.beginAttempt({ taskId, parentId, role, scopeKeys: original.scopeKeys, stage: 'spawn', requestId: 'first', revision: 1 })
+    original.finish('failed')
+    const recoveryKey = stableTaskId(key, selection.provider, selection.model, 'consumed')
+    assert.ok(await old.observe({ taskId, attemptId, state: 'admitted' }))
+    assert.ok(await old.observe({ taskId, attemptId, state: 'dispatched', childId, recoveryKey }))
+    assert.ok(await old.observe({ taskId, attemptId, state: 'running', childId }))
+    if (full) assert.ok(await old.observe({ taskId, attemptId, state: 'unreconciled', childId, reason: 'stop-unconfirmed' }))
+    await old.close()
+    const ledger = createTaskLedger(ctx)
+    const dispatcher = createDispatcher(ctx, store, registry, { ledger })
+    h.setDispatcherResult(dispatcher.execute)
+    h.dispatcher.inspectInterrupted = dispatcher.inspectInterrupted
+    t.after(h.dispose)
+    t.after(dispatcher.dispose)
+    t.after(registry.dispose)
+    t.after(ledger.close)
+    agent.session.inheritedEventCount = 4
+    agent.session.firstLifecycleSeq = 5
+    agent.session.readEvents = async from => from === 4 ? [{ type: 'tool/ptc-dispatch', data: { name: SLIM_AUTO_DELEGATE_TOOL_NAME, arguments: { role, scope } } }] : []
+    const header = { id: childId, cwd, origin: 'subagent', parentSession: parentId }
+    const events = [
+      { type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
+      { type: 'model/selection', data: selection },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: { id: 'consumed', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } },
+      { type: 'tool/call', data: { callId: 'old' } },
+      { type: 'tool/result', data: { message: { toolCallId: 'old' } } },
+    ]
+    if (full) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } })
+    ctx.sessionPersistence = {
+      async stat() { return { header, revision: 'r1' } },
+      async open() { return { header, inheritedEventCount: 0, async read() { return { events } }, async close() {} } },
+    }
+    const sent = []
+    ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
+    ctx.subagents = {
+      capacityOf: () => ({ running: 0, limit: 2 }),
+      async sendMessage(parent, id, content) {
+        sent.push({ id, content })
+        h.emit('subagent/start', { id, parentSessionId: parentId, local: true, provider: 'spawn', runId: 'fresh' })
+        return 'next-message'
+      },
+    }
+    const status = (id, attemptId) => taskStatusTool(h, root).execute({ id, ...(attemptId && { attemptId }) }, exec)
+    const increment = { childId, prompt: 'Inspect progress first.' }
+    const run = callId => full
+      ? orchestratorTool(h, root).execute({ ...increment, role, expectedAttemptId: attemptId, intent: 'continue' }, { ...exec, callId })
+      : slimResumeTool(h, root).execute(increment, { ...exec, callId })
+    const before = structuredClone(records)
+    assert.notEqual((await status(childId, 'a9')).availability, 'available')
+    for (const id of [childId, taskId]) {
+      const view = await status(id, attemptId)
+      assert.equal(view.availability, 'available', JSON.stringify(view))
+      assert.equal(view.interrupted, true)
+      assert.equal(view.status, 'settled')
+      assert.equal(view.ledger, full ? 'unreconciled' : 'pending')
+    }
+    assert.equal(registry.lookup(childId), undefined)
+    assert.deepEqual(structuredClone(records), before)
+    for (const event of [
+      { type: 'agent/inbox/spliced', data: { inserted: [{ id: 'queued' }] } },
+      { type: 'tool/call', data: { callId: 'unfinished' } },
+      { type: 'user/message', data: { id: 'manual', source: { kind: 'user' } } },
+      { type: 'turn/start', data: { turn: 3 } },
+    ]) {
+      events.push(event)
+      assert.notEqual((await status(childId)).availability, 'available')
+      assert.equal((await run(event.type)).status, 'failed')
+      events.pop()
+    }
+    events.unshift({ type: 'agent/inbox/spliced', data: { inserted: [{ id: 'pending-before-turn' }] } })
+    assert.notEqual((await status(childId)).availability, 'available')
+    events.shift()
+    h.setConfig(makeConfig({ disabled: [role] }))
+    assert.notEqual((await status(childId)).availability, 'available')
+    h.setConfig({ ...makeConfig(), slimAutoRead: false })
+    assert.notEqual((await status(childId)).availability, 'available')
+    h.setConfig(makeConfig())
+    if (full) {
+      const conflict = registry.reserve({ parentId, role, cwd, scope, prompt: 'Another task' })
+      assert.equal((await run('conflict')).code, 'SCOPE_CONFLICT')
+      conflict.finish('completed')
+      assert.deepEqual(structuredClone(records), before, 'preflight rejection must not consume the interrupted attempt')
+    }
+    assert.equal(sent.length, 0)
+    const receipt = await run('resume-now')
+    assert.equal(receipt.attemptId, 'a2', JSON.stringify(receipt))
+    assert.deepEqual(sent.map(s => s.id), [childId])
+    assert.match(sent[0].content[0].text, /Inspect progress first/)
+    assert.equal(registry.identityOf(childId).taskId, taskId)
+    const next = records.get(taskId).attempts.at(-1)
+    assert.equal(next.recoveryKey, stableTaskId(key, selection.provider, selection.model, 'next-message'))
+    await run('duplicate')
+    assert.equal(sent.length, 1)
+  })
 })
 
 test('task status and resume distinguish a reopened pending attempt from a local one without a lock', async t => {

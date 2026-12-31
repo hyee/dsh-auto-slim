@@ -11,6 +11,7 @@ import {
   TASK_LEDGER_DOMAIN,
   VERIFIED_CHILD_FAILURE,
   VERIFIED_CONTINUATION_FAILURE,
+  VERIFIED_INTERRUPTED_FAILURE,
   isNoSendRejectedAttempt,
   logicalTaskAttempt,
   createTaskLedger,
@@ -1067,6 +1068,115 @@ test('explicit resume only admits the exact verified failed attempt and a new re
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'first' })).reason, 'duplicate')
   assert.equal((await ledger.beginAttempt(request)).ok, true)
   assert.equal((await ledger.beginAttempt({ ...request, requestId: 'concurrent' })).reason, 'attempt-active')
+})
+
+test('persistent interruption lookup uses the latest task or child identity without exposing recovery data', async t => {
+  const storage = createStorage()
+  const events = []
+  const ledger = createTaskLedger(ctxFor(storage), { recordEvent: event => events.push(event) })
+  const parentId = 'parent'
+  const recoveryKey = stableTaskId('private-turn')
+  for (const state of ['dispatched', 'running', 'unreconciled']) {
+    const taskId = `task-${state}`
+    const attempt = { taskId, childId: `child-${state}`, attemptId: 'a1' }
+    const stage = state === 'unreconciled' ? 'continue' : 'spawn'
+    assert.equal((await ledger.beginAttempt({ taskId, parentId, stage, role: 'fixer', requestId: 'first', revision: 0,
+      scopeKeys: ['private-path'] })).ok, true)
+    assert.equal(await ledger.observe({ ...attempt, state: 'dispatched',
+      recoveryKey: state === 'dispatched' ? 'private-turn' : recoveryKey }), true)
+    if (state !== 'dispatched') assert.equal(await ledger.observe({ ...attempt, state: 'running', recoveryKey: '0'.repeat(64) }), true)
+    assert.equal(await ledger.findInterrupted(parentId, taskId), undefined)
+    if (state === 'unreconciled') assert.equal(await ledger.observe({ ...attempt, state, reason: RUNTIME_REASONS.STOP_UNCONFIRMED }), true)
+    assert.equal(recordOf(storage, taskId).attempts[0].recoveryKey, state === 'dispatched' ? undefined : recoveryKey)
+  }
+  assert.equal(JSON.stringify(events).includes(recoveryKey), false)
+  const snapshot = clone(storage.medium)
+  const next = await reopen(ledger, storage, storage.medium)
+  t.after(() => next.ledger.close())
+  for (const state of ['dispatched', 'running', 'unreconciled']) {
+    const taskId = `task-${state}`
+    const childId = `child-${state}`
+    const found = await next.ledger.findInterrupted(parentId, childId)
+    assert.deepEqual(found, { taskId, ...recordOf(next.storage, taskId).attempts[0] })
+    assert.equal(found.scopeDigest, stableTaskId('private-path'))
+    assert.deepEqual(await next.ledger.findInterrupted(parentId, taskId), found)
+    assert.equal(await next.ledger.findInterrupted('other', taskId), undefined)
+    assert.equal(await next.ledger.findInterrupted('other', childId), undefined)
+    assert.equal('recoveryKey' in (await next.ledger.inspectTask(taskId)).task.attempts[0], false)
+    const request = { taskId, parentId, role: 'fixer', stage: 'continue', continuation: true, requestId: 'next',
+      resumeFromAttemptId: 'a1', resumeChildId: childId }
+    assert.equal((await next.ledger.beginAttempt(request)).reason, 'unreconciled')
+    assert.equal((await next.ledger.beginAttempt({ taskId, requestId: 'first', retry: true })).reason, 'unreconciled')
+  }
+  assert.deepEqual(storage.medium, snapshot)
+})
+
+test('verified interrupted continuation rechecks the anchor, deduplicates and commits both attempts once', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const task = { taskId: 'interrupted', parentId: 'parent', role: 'fixer', revision: 2 }
+  const childId = 'child'
+  const recoveryKey = stableTaskId('turn')
+  for (const [stage, requestId, attemptId] of [['spawn', 'first', 'a1'], ['continue', 'second', 'a2']]) {
+    assert.deepEqual(await ledger.beginAttempt({ ...task, stage, requestId, continuation: stage === 'continue' }), { ok: true, attemptId })
+    const attempt = { taskId: task.taskId, childId, attemptId }
+    assert.equal(await ledger.observe({ ...attempt, state: 'dispatched', recoveryKey }), true)
+    assert.equal(await ledger.observe({ ...attempt, state: stage === 'spawn' ? 'succeeded' : 'unreconciled',
+      ...(stage === 'continue' ? { reason: RUNTIME_REASONS.STOP_UNCONFIRMED } : {}) }), true)
+  }
+  const next = await reopen(ledger, storage, storage.medium)
+  const resumed = next.ledger
+  t.after(() => resumed.close())
+  const request = { ...task, stage: 'continue', requestId: 'third', continuation: true, resumeInterrupted: true,
+    resumeFromAttemptId: 'a2', resumeChildId: childId }
+  const guarded = { ...request, expectedAttemptId: 'a2', continuationChildId: childId, verifyCurrent: () => true }
+  const snapshot = clone(storage.medium)
+  for (const extra of [{ parentId: 'other' }, { role: 'other' }, { stage: 'spawn' }, { councilRunId: 'council' },
+    { resumeFromAttemptId: 'a1' }, { resumeChildId: 'other' }, { continuation: false }, { retry: true },
+    { expectedAttemptId: 'a1' }, { continuationChildId: 'other' }, { verifyCurrent: () => false }, { verifyCurrent: undefined }]) {
+    assert.equal((await resumed.beginAttempt({ ...guarded, ...extra })).ok, false)
+  }
+  for (const requestId of ['first', 'second']) assert.equal((await resumed.beginAttempt({ ...request, requestId })).reason, 'duplicate')
+  next.storage.control.rejectReads = true
+  assert.equal(await resumed.findInterrupted(task.parentId, childId), undefined)
+  next.storage.control.rejectReads = false
+  next.storage.control.failPutAfter = 0
+  assert.equal((await resumed.beginAttempt(request)).reason, 'persistence')
+  assert.deepEqual(storage.medium, snapshot)
+  let writes = 0
+  next.storage.control.beforePut = () => { writes += 1 }
+  const results = await Promise.all(['third', 'fourth'].map(requestId => resumed.beginAttempt({ ...guarded, requestId })))
+  assert.deepEqual(results, [{ ok: true, attemptId: 'a3' }, { ok: false, reason: 'attempt-changed' }])
+  assert.equal(writes, 1)
+  const attempts = recordOf(next.storage, task.taskId).attempts
+  assert.deepEqual(attempts[1], { ...snapshot.tables.get(TABLE).get(task.taskId).attempts[1],
+    state: 'failed', reason: VERIFIED_INTERRUPTED_FAILURE })
+  assert.equal(attempts[2].state, 'planned')
+  assert.equal(await resumed.findInterrupted(task.parentId, childId), undefined)
+  assert.equal((await resumed.beginAttempt(request)).ok, false)
+})
+
+test('interruption lookup and resume reject ambiguous, cancelled, unknown, council and stale attempts', async t => {
+  const storage = createStorage()
+  const base = { parentId: 'parent', role: 'fixer', stage: 'spawn', requestId: 'first', revision: 1,
+    attemptId: 'a1', scopeDigest: stableTaskId(), state: 'running' }
+  for (const [taskId, extra] of Object.entries({
+    cancelled: { state: 'cancelled' }, uncertain: { state: 'unreconciled', reason: 'cancel-unconfirmed' },
+    missing: { role: undefined }, council: { councilRunId: 'council' }, other: { stage: 'review' },
+    one: { childId: 'shared' }, two: { childId: 'shared' }, stale: {},
+  })) seed(storage.medium, taskId, { schema: 1, taskId, attemptSeq: 1, attempts: [{ ...base, childId: `child-${taskId}`, ...extra }] })
+  const ledger = createTaskLedger(ctxFor(storage))
+  t.after(() => ledger.close())
+  for (const { taskId, attempts: [{ childId }] } of storage.medium.tables.get(TABLE).values()) {
+    if (taskId === 'stale') {
+      assert.equal((await ledger.findInterrupted(base.parentId, childId)).taskId, taskId)
+      assert.equal(await ledger.observe({ taskId, childId, attemptId: 'a1', state: 'succeeded' }), true)
+    }
+    assert.equal(await ledger.findInterrupted(base.parentId, childId), undefined)
+    assert.equal(await ledger.findInterrupted(base.parentId, taskId), undefined)
+    assert.equal((await ledger.beginAttempt({ taskId, parentId: base.parentId, role: base.role, requestId: 'next',
+      stage: 'continue', continuation: true, resumeFromAttemptId: 'a1', resumeChildId: childId, resumeInterrupted: true })).ok, false)
+  }
 })
 
 test('a provably no-send rejected continuation is skipped as logical predecessor without weakening dedupe or general failures', async t => {

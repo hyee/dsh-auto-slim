@@ -21,6 +21,7 @@ function checkSchemeSave(host, revision, expected) {
 
 const script = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 const specialists = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
+const roleOrder = ['explorer', 'observer', 'librarian', 'oracle', 'designer', 'fixer']
 const catalog = { ok: true, value: {
   groups: [{ id: 'p', name: 'Provider', models: [
     { id: 'a', name: 'A', reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'auto', name: 'Auto' }] } },
@@ -2060,10 +2061,10 @@ function readingView(node) {
 test('collapsed settings keep role rows compact while purpose and deeper guidance stay available', t => {
   const host = fixture(t)
   for (const [lang, lead, guideTitle, purposes, details] of [
-    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/, /截图.*图表.*PDF/, /官方.*版本.*引用/],
-      [/调用.*文件/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试.*仅要求复现或验证.*不改代码/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/]],
-    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i],
-      [/calls.*files/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests.*only to reproduce or verify.*without changing code/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i]],
+    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /截图.*图表.*PDF/, /官方.*版本.*引用/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/],
+      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试.*仅要求复现或验证.*不改代码/]],
+    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i],
+      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests.*only to reproduce or verify.*without changing code/i]],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
@@ -2073,6 +2074,7 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
     const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     const roles = descendants(section).filter(item => hasClass(item, 'role'))
     assert.equal(rows.length, 6)
+    if (lang === 'zh') assert.deepEqual(rows.map(row => textOf(row.children[0])), ['探索', '观察', '文献检索', '顾问', '设计', '实现'])
     for (const [i, row] of rows.entries()) {
       assert.match(row['aria-description'], purposes[i])
       assert.match(row['aria-description'], details[i])
@@ -2103,11 +2105,11 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   host.render()
   host.click('Fixer · fixer')
   host.render()
-  host.expand(2)
+  host.expand(4)
   const writing = textOf(host.render())
   assert.match(writing, /write.*Shell.*MCP.*automatic retry/i)
   assert.match(writing, /instructions.*permissions/i)
-  host.expand(4)
+  host.expand(2)
   const librarian = textOf(host.render())
   assert.match(librarian, /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search/)
   assert.match(librarian, /read-only MCP under existing policy/i)
@@ -2120,11 +2122,11 @@ test('settings explain every specialist, role-level access, prompts and each fal
   const host = fixture(t)
   const rows = descendants(host.render()).filter(node => node['aria-expanded'] === false && hasClass(node, 'role-toggle'))
   assert.equal(rows.length, 6)
-  for (const [i, purpose] of [/code/i, /advice/i, /design/i, /implement/i, /review/i, /read-only.*documentation/i].entries()) {
+  for (const [i, purpose] of [/code/i, /review/i, /read-only.*documentation/i, /advice/i, /design/i, /implement/i].entries()) {
     assert.match(rows[i]['aria-description'], purpose)
   }
   assert.match(host.find('button', 'Librarian · librarian')['aria-description'], /preset/)
-  rows[5].onClick()
+  rows[2].onClick()
   host.render()
   await setImmediate()
   host.render()
@@ -2283,8 +2285,8 @@ test('settings explain role model priorities and Fixer test ownership in both la
     for (const pattern of roles) assert.match(guide, pattern)
     const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     assert.match(rows[0]['aria-description'], lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
-    assert.match(rows[4]['aria-description'], lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
-    host.expand(3)
+    assert.match(rows[1]['aria-description'], lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
+    host.expand(5)
     const opened = host.render(lang)
     const expanded = textOf(opened)
     assert.match(expanded, fixerDetail)
@@ -2380,7 +2382,7 @@ test('every role shows an inline MCP scope control and saving preserves service 
   const host = fixture(t, config)
   const open = (language, role) => {
     const root = host.render(language)
-    const toggle = descendants(root).filter(node => hasClass(node, 'role-toggle'))[specialists.indexOf(role)]
+    const toggle = descendants(root).filter(node => hasClass(node, 'role-toggle'))[roleOrder.indexOf(role)]
     if (toggle['aria-expanded'] !== true) toggle.onClick()
     return host.render(language)
   }
@@ -3024,7 +3026,7 @@ test('inherited models offer real manual levels for each role, seat and synthesi
   assert.equal(host.calls, 1)
   const choices = id => host.find('select', `${id} · Reasoning effort`).children.map(o => o.value)
   const expected = ['default', 'inherit', 'dynamic', 'high', 'auto', 'low']
-  for (const [index, id] of specialists.entries()) {
+  for (const [index, id] of roleOrder.entries()) {
     host.render()
     host.expand(index ? index - 1 : 0)
     host.render()
@@ -3053,6 +3055,8 @@ test('inherited models offer real manual levels for each role, seat and synthesi
     assert.equal(seat.prompt, `Guidance: ${id}`)
   }
   assert.equal(active(saved).council.synthesizer.prompt, 'Guidance: Independent synthesizer')
+  host.render()
+  host.expand(roleOrder.indexOf('librarian'))
   host.render()
   host.choose('librarian · Routing', 'fixed')
   host.choose('librarian · Provider', 'p')
@@ -3097,7 +3101,7 @@ test('five-role presets gain Librarian without rewriting other assignments or co
   assert.equal(textOf(findNode(host.render(), n => n.id === 'das-tab-specialists')), 'Specialists 5/6')
   assert.deepEqual(Object.keys(host.page().config.schemes[0].specialists), specialists)
   assert.equal(host.writes.length, 0)
-  host.expand(specialists.indexOf('librarian'))
+  host.expand(roleOrder.indexOf('librarian'))
   assert.match(JSON.stringify(host.render('zh')), /文献检索.*官方文档.*API 版本.*源码示例.*引用/)
   await setImmediate()
   assert.match(JSON.stringify(host.render()), /Librarian.*official documentation.*API versions.*source code examples.*cite sources/)
@@ -6038,7 +6042,7 @@ test('member permission defaults reflect each role preset external tool scope', 
   assert.equal(box.checked, false)
   assert.equal(box['aria-checked'], undefined)
   host.tab('specialists')
-  descendants(host.render('en')).filter(node => hasClass(node, 'role-toggle'))[2].onClick()
+  descendants(host.render('en')).filter(node => hasClass(node, 'role-toggle'))[roleOrder.indexOf('designer')].onClick()
   host.render('en')
   host.choose('External tools', 'all')
   host.tab('memberPermissions')

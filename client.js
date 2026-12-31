@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const ns = 'auto-slim'
     const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
+    const roleOrder = ['explorer', 'observer', 'librarian', 'oracle', 'designer', 'fixer']
     const strategies = ['conservative', 'balanced', 'aggressive']
     const effortModes = ['default', 'inherit', 'dynamic']
     const mainModes = ['follow', 'default', 'dynamic']
@@ -2361,7 +2362,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'guide' }, note(t(entryHint)), note(t('timing')), note(t('dispatch')), note(t('manualHint')),
                   config.enabled && enabledCount > 0 && note(helpFor(t, scheme.delegationStrategy)), note(t('modelPriority'))))),
             (!config.enabled || !enabledCount) && note(t(entryHint)),
-            roles.map(role => h(Role, { key: `${scheme.id}:${role}`, t, catalog, role, assignment: scheme.specialists[role], editScheme,
+            roleOrder.map(role => h(Role, { key: `${scheme.id}:${role}`, t, catalog, role, assignment: scheme.specialists[role], editScheme,
               issue: issues.find(item => item.scheme === scheme && item.role === role), expanded: open === role, expand: () => setOpen(open === role ? null : role) })))),
         panel('council', h(Council, { key: scheme.id, t, catalog, council, edit: editScheme, editMany: editSchemeMany,
           issues: issues.filter(item => item.scheme === scheme) })),
