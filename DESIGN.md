@@ -1119,7 +1119,7 @@ Progress is an in-memory, session-scoped, read-only projection available for dia
 
 Stages are a closed set: `waiting`, `judging`, `starting`, `running`, `retrying`, `fallback`, `completed`, `failed`, `cancelled`, `unreconciled`. Allowed roles are the six ordinary roles, `councillor-alpha`…`councillor-epsilon`, and `council`. Reason codes are restricted to a large but closed allowlist of safe codes; arbitrary error text is never stored.
 
-**Silence is advisory.** For a verified local ordinary child with a matching live pair, host start and running ledger attempt, a one-shot timer sends a best-effort `silence` reminder via the original parent’s `steer` after 10 minutes without observed activity. Model routing or stream chunks, tool calls/results and host retries restart the timer, including after a reminder. While the original parent model is still in a tool (for example, a foreground `pipeline`), it cannot consume the reminder before its next model step; immediate wake-up is not guaranteed. The read-only progress snapshot remains available independently. The tracker rechecks ownership and running state before notifying; it never polls, forces a stop, releases a lock or re-dispatches. End, eviction or disposal clears the timer; activity listeners are shared until the last watch stops.
+**Running-task snapshots.** The progress tracker derives activity from existing model, native tool, nested PTC and retry events for verified local ordinary attempts. It reads only a short, filtered label from the child’s own `subagent` projection. `agent/pre-step` appends a separate `auto-slim:progress` snapshot to an admitted parent step, including an empty tool continuation, never to a rejected, emptied or aborted proposal. Only a matching committed `user/message` advances the session’s deduplication key (tasks, attempts and action labels, not elapsed seconds). Ten minutes without activity is an advisory state, evaluated on the next request. No timer, inbox write, model call or polling is needed. End, eviction or disposal releases observation; activity listeners are shared until the last watch stops.
 
 Only `running` items can expose `lastActivityAt` (epoch ms), `phase` (`start`, `model`, `tool`, `retry`), validated `model`/`toolName` and `retryCount`. The internal `updated` sequence is not a timestamp. No activity payloads, arguments or internal run IDs are projected.
 
@@ -1133,7 +1133,7 @@ Non-settled outcomes should be read from this projection using the exact task/ch
 
 ### Conversation history
 
-Delegation uses the host conversation history for agent messages, tool results, and `subagent-settled` notices. The composer dock reads the current conversation’s host inbox projection (next-step and next-turn); it indicates only pending silence reminders and disappears when they are consumed or withdrawn. It does not poll the progress API. Quiet steer receipt updates stay in diagnostics and add no history message or wake-up.
+Delegation uses the host conversation history for agent messages, tool results, and `subagent-settled` notices. The composer dock reads the current conversation’s host inbox projection (next-step and next-turn); it indicates only pending legacy silence reminders and disappears when they are consumed or withdrawn. It does not poll the progress API. Quiet steer receipt updates stay in diagnostics and add no history message or wake-up.
 
 ### Session settings API
 

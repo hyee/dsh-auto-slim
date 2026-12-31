@@ -63,7 +63,7 @@ function assertCompleteArgs(guidance) {
   assert.ok(guidance.includes('without a new model call using only {intent: "result", taskId}'))
   assert.match(guidance, /offset: nextOffset only when nextOffset is present/)
   assert.match(guidance, /model output limit means no further text was generated/)
-  assert.match(guidance, /Long silence is a reminder only/)
+  assert.match(guidance, /Running-task snapshots are automatic; do not poll[.] Silence is not a failure/)
   assert.match(guidance, /Do not retry automatically.*verify settlement and lock release.*side effects.*Never bypass permission denial/)
 }
 

@@ -362,6 +362,8 @@ test('child activity reads only route, tool and retry metadata without changing 
   host.sessionEvent(session, { type: 'tool/result', seq: 14, data: { message: { role: 'tool', content: 'SECRET' } } })
   host.sessionEvent(session, { type: 'llm/retry', seq: 15, data: { retry: 1, failure: 'SECRET' } })
   host.sessionEvent(session, { type: 'llm/retry-started', seq: 16, data: { retry: -1 } })
+  host.sessionEvent(session, { type: 'tool/ptc-dispatch-start', seq: 17, data: { name: 'read', arguments: 'SECRET' } })
+  host.sessionEvent(session, { type: 'tool/ptc-dispatch', seq: 18, data: { name: 'read', content: 'SECRET' } })
   assert.deepEqual(seen, [
     { phase: 'model', model: 'm', seq: undefined },
     { phase: 'model', model: 'model-selection', seq: 11 },
@@ -369,6 +371,8 @@ test('child activity reads only route, tool and retry metadata without changing 
     { phase: 'tool', toolName: 'read', seq: 13 },
     { phase: 'tool', seq: 14 },
     { phase: 'retry', retryCount: 1, seq: 15 },
+    { phase: 'tool', toolName: 'read', seq: 17 },
+    { phase: 'tool', toolName: 'read', seq: 18 },
   ])
   assert.equal(evidence.length, 5)
   assert.doesNotMatch(JSON.stringify(evidence), /SECRET/)

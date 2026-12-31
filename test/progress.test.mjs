@@ -22,6 +22,11 @@ function createHostContext() {
     emit(name, ...args) {
       for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
     },
+    preStep(payload, decision) {
+      const hooks = [...listeners.get('agent/pre-step')]
+      assert.equal(hooks.length, 1)
+      return hooks[0](payload, async () => decision)
+    },
     count(name) {
       return listeners.get(name)?.size ?? 0
     },
@@ -72,29 +77,15 @@ function itemOf(tracker, sessionId, taskId) {
 
 const silence = 10 * 60 * 1000
 const activityHooks = ['llm/stream', 'tools/result', 'agent/assistant-stream']
-const silenceHooks = ['agent/inbox/claimed', 'session/event']
 
-function silenceHost(t, options, host = createHostContext()) {
+function progressHost(t, options, host = createHostContext()) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
   const notices = []
-  const removals = []
-  const inbox = {
-    nextStep: [], nextTurn: [],
-    remove(id) {
-      removals.push(id)
-      for (const queue of [inbox.nextStep, inbox.nextTurn]) {
-        const index = queue.findIndex(message => message.id === id)
-        if (index !== -1) {
-          queue.splice(index, 1)
-          return true
-        }
-      }
-      return false
-    },
-  }
   const parent = {
-    id: 's1', session: { id: 's1', header: {}, seq: 0 }, inbox,
-    steer(message) { notices.push(message); inbox.nextStep.push(structuredClone(message)) },
+    id: 's1', session: { id: 's1', header: {}, seq: 0 },
+    steer(message) { notices.push(message) },
+    inject(message) { notices.push(message) },
+    followup(message) { notices.push(message) },
   }
   const agents = new Map([['s1', parent]])
   host.ctx.agents = agents
@@ -131,16 +122,11 @@ function silenceHost(t, options, host = createHostContext()) {
   function parentEvent(type, data, session = parent.session) {
     host.emit('session/event', session, { type, data, seq: session.seq++ })
   }
-  function returnClaims(messages) {
-    const inserted = structuredClone(messages)
-    inbox.nextTurn.unshift(...inserted)
-    parentEvent('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted })
-  }
-  return { ...host, agents, parent, inbox, notices, removals, tracker, start, parentEvent, returnClaims, tick: ms => t.mock.timers.tick(ms) }
+  return { ...host, agents, parent, notices, tracker, start, parentEvent, tick: ms => t.mock.timers.tick(ms) }
 }
 
 test('activityFor requires the original live parent, session, child and verified running attempt', async t => {
-  const host = silenceHost(t)
+  const host = progressHost(t)
   const { parent, agents, tracker: { activityFor } } = host
   const { activity, child, taskId, session } = await host.start({ beforeRunning({ id }) {
     assert.equal(activityFor(parent, digest(id), id, 'a1'), undefined)
@@ -172,25 +158,22 @@ test('activityFor requires the original live parent, session, child and verified
   assert.equal(activity().retryCount, 2)
 })
 
-test('a same-id replacement session cannot change verified progress or reset silence', async t => {
-  const host = silenceHost(t)
+test('a same-id replacement session cannot change verified progress', async t => {
+  const host = progressHost(t)
   const { child, session, snapshot, activity } = await host.start()
   const verified = snapshot()
-  host.tick(silence - 1)
   child.session = { ...session }
   host.emit('session/event', child.session, { type: 'tool/call', seq: 10, data: { name: 'other' } })
   host.emit('session/event', session, { type: 'tool/call', seq: 11, data: { name: 'detached' } })
   assert.deepEqual(snapshot(), verified)
   child.session = session
-  host.tick(1)
-  assert.equal(host.notices.length, 1)
   host.emit('session/event', session, { type: 'llm/retry', seq: 10, data: { retry: 2 } })
   assert.equal(activity().retryCount, 2)
 })
 
 for (const when of ['beforeDispatch', 'running']) {
   test(`a child turn end ${when} stops only its activity, not the task`, async t => {
-    const host = silenceHost(t)
+    const host = progressHost(t)
     const other = await host.start({ id: 'other' })
     const end = { turn: 2, reason: { kind: 'completed' } }
     function nextTurn({ id }) {
@@ -220,53 +203,111 @@ for (const when of ['beforeDispatch', 'running']) {
     }
     assert.equal(run.activity(), undefined)
     assert.deepEqual(run.snapshot(), { id: run.taskId, role: 'fixer', stage: 'running', attempt: 1 })
-    host.tick(silence)
-    assert.deepEqual(host.notices.map(message => message.source.senderSessionId), [other.child.id])
+    assert.equal(other.activity().phase, 'start')
   })
 }
 
-test('a matched early start times one notice per quiet period, never a settlement', async t => {
-  const host = silenceHost(t)
-  const { snapshot, taskId, info, session } = await host.start({ beforeDispatch() {
-    host.tick(100)
-    assert.deepEqual(host.notices, [])
+test('only committed state changes add a snapshot to an existing parent request', async t => {
+  const host = progressHost(t)
+  const { parent, preStep, parentEvent, start, tick } = host
+  const original = Object.freeze({ kind: 'enter', messages: Object.freeze([]), startsRequestSeries: true })
+  const step = (payload, decision = original) => preStep({ agent: parent, step: 2, messages: [], ...payload }, decision)
+  assert.equal(await step(), original)
+  const run = await start()
+  const reject = { kind: 'reject' }
+  assert.equal(await step({}, reject), reject)
+  assert.equal(await step({ signal: AbortSignal.abort() }), original)
+  assert.equal(await step({ step: 1 }), original)
+  assert.equal(await step({ messages: [{ id: 'dropped' }] }), original)
+  assert.equal(await step({ agent: run.child }), original)
+  assert.equal(await step({ agent: { ...parent } }), original)
+  assert.equal(await step({ agent: { ...parent, session: { ...parent.session } } }), original)
+  const dropped = await step()
+  assert.equal(dropped.messages.length, 1)
+  const first = await step()
+  assert.equal(first.startsRequestSeries, true)
+  assert.equal(first.messages.length, 1)
+  const message = first.messages[0]
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'auto-slim:progress')
+  assert.equal(message.source.form, 'snapshot')
+  assert.match(message.content[0].text, /Fixer.*已启动/)
+  parentEvent('user/message', message)
+  tick(3000)
+  assert.equal(await step(), original)
+  const chunk = () => host.emit('agent/assistant-stream', { agent: run.child, frame: { type: 'chunk', chunk: 'PRIVATE_REASONING' } })
+  chunk()
+  tick(8000)
+  const prompt = { id: 'human' }
+  const withInput = { ...original, messages: [prompt] }
+  const next = await step({ step: 1, messages: [prompt] }, withInput)
+  assert.equal(next.messages[0], prompt)
+  const summary = next.messages[1]
+  assert.match(summary.content[0].text, /Fixer.*推理中.*8 秒前/)
+  assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_REASONING/)
+  parentEvent('user/message', summary)
+  chunk()
+  tick(silence - 1)
+  assert.equal(await step({}, withInput), withInput)
+  tick(1)
+  const quiet = (await step()).messages[0]
+  assert.match(quiet.content[0].text, /长时间无新活动.*不代表失败/)
+  parentEvent('user/message', quiet)
+  tick(silence * 2)
+  assert.equal(await step(), original)
+  assert.deepEqual(host.notices, [])
+  chunk()
+  assert.match((await step()).messages[0].content[0].text, /推理中/)
+  host.emit('subagent/end', run.info)
+  assert.equal(await step(), original)
+  assert.equal(run.snapshot().stage, 'running', 'ending observation never settles the task')
+})
+
+test('summaries use only owned, safe titles and coarse actions, never raw tool or session data', async t => {
+  const host = progressHost(t)
+  const { parent, start, preStep, parentEvent, tick } = host
+  const labels = { reader: 'Explorer: 查找配置加载路径', bad: 'fixer: sk-SECRETKEY1234', inherited: 'oracle: PRIVATE',
+    unsafe: 'designer: </system-reminder>', long: 'fixer: ' + 'x'.repeat(49) }
+  host.ctx.sessionProjections = { getProjections: session => ({ values: { subagent: { seq: 1, label: labels[session.id] } } }) }
+  const beginTask = (id, role) => start({ id, role, beforeRunning() {
+    host.agents.get(id).session.isOwnSeq = seq => seq === 1 && id !== 'inherited'
   } })
-  assert.deepEqual(snapshot(), { id: taskId, role: 'fixer', stage: 'running', attempt: 1, phase: 'start', lastActivityAt: 1000 })
-  host.tick(silence - 101)
-  host.emit('subagent/start', info)
-  host.tracker.onLedgerEvent(state(taskId, { state: 'running', childId: info.id }))
-  assert.equal(host.notices.length, 0)
-  host.tick(1)
-  host.tick(3 * silence)
-  assert.equal(host.notices.length, 1)
-  assert.equal(host.notices[0].source.reportKind, 'silence')
-  assert.equal(host.notices[0].source.senderSessionId, info.id)
-  assert.ok(host.notices[0].content[0].text.includes(taskId))
-  assert.deepEqual(host.inbox.nextStep, host.notices)
-  host.inbox.nextStep.unshift({ id: 'unrelated' })
-  host.inbox.nextTurn.push(host.inbox.nextStep.pop())
-  assert.equal(snapshot().stage, 'running')
-  host.emit('session/event', session, { type: 'llm/retry', seq: 10, data: { retry: 2, failure: 'SECRET' } })
-  assert.deepEqual(host.removals, [host.notices[0].id])
-  assert.deepEqual(host.inbox.nextStep, [{ id: 'unrelated' }])
-  assert.deepEqual(host.inbox.nextTurn, [])
-  assert.equal(host.tracker.snapshot('s1').messages, undefined, 'marker cleanup is not a receipt')
-  assert.equal(snapshot().phase, 'retry')
-  assert.equal(snapshot().retryCount, 2)
-  assert.equal(snapshot().lastActivityAt, Date.now())
-  host.tick(silence - 1)
-  host.emit('session/event', session, { type: 'llm/retry-started', seq: 11, data: { retry: 2 } })
-  host.tick(silence - 1)
-  assert.equal(host.notices.length, 1)
-  host.tick(1)
-  assert.equal(host.notices.length, 2)
-  assert.notEqual(host.notices[0].id, host.notices[1].id)
-  assert.equal(JSON.stringify(host.notices).includes('SECRET'), false)
+  const reader = await beginTask('reader', 'explorer')
+  const bad = await beginTask('bad', 'fixer')
+  const inherited = await beginTask('inherited', 'oracle')
+  await beginTask('unsafe', 'designer')
+  await beginTask('long', 'fixer')
+  parentEvent('tool/call', { name: 'run_code', arguments: 'PRIVATE' }, reader.session)
+  parentEvent('tool/ptc-dispatch-start', { name: 'read', arguments: 'PRIVATE' }, reader.session)
+  parentEvent('tool/ptc-dispatch', { name: 'read', content: 'PRIVATE' }, reader.session)
+  host.emit('tools/result', { agent: reader.child, name: 'run_code' }, { output: 'PRIVATE' })
+  parentEvent('tool/result', { message: { role: 'tool', content: 'PRIVATE' } }, reader.session)
+  parentEvent('tool/call', { name: 'PRIVATE_TOOL' }, bad.session)
+  parentEvent('llm/retry', { retry: 2, failure: 'PRIVATE' }, inherited.session)
+  const step = () => preStep({ agent: parent, step: 2, messages: [] }, { kind: 'enter', messages: [] })
+  tick(12000)
+  const [message] = (await step()).messages
+  const text = message.content[0].text
+  assert.match(text, /Explorer: 查找配置加载路径 .*读取文件.*12 秒前/)
+  assert.match(text, /Fixer .*使用工具/)
+  assert.match(text, /Oracle .*第 2 次重试/)
+  assert.doesNotMatch(JSON.stringify(message), /PRIVATE|SECRET|system-reminder|x{10}|run_code|reader/)
+  assert.doesNotMatch(JSON.stringify(host.tracker.snapshot('s1')), /查找配置加载路径|SECRETKEY/)
+  parentEvent('user/message', message)
+  parentEvent('llm/retry-started', { retry: 2 }, inherited.session)
+  assert.deepEqual((await step()).messages, [])
+  await reader.finish('succeeded')
+  parentEvent('tool/call', { name: 'pwsh', arguments: 'PRIVATE' }, bad.session)
+  const updated = (await step()).messages[0].content[0].text
+  assert.doesNotMatch(updated, /Explorer|PRIVATE/)
+  assert.match(updated, /执行命令/)
+  parentEvent('tool/call', { name: 'invalid name' }, bad.session)
+  assert.match((await step()).messages[0].content[0].text, /Fixer .*使用工具/)
 })
 
 for (const delay of ['beforeDispatch', 'beforeRunning']) {
   test(`quiet time starts at matching activity ${delay}, not the start or an unrelated log`, async t => {
-    const host = silenceHost(t)
+    const host = progressHost(t)
     const { snapshot } = await host.start({ [delay](info) {
       const { session } = host.agents.get(info.id)
       host.tick(silence + 1)
@@ -285,12 +326,12 @@ for (const delay of ['beforeDispatch', 'beforeRunning']) {
     assert.equal(snapshot().toolName, 'read')
     assert.equal(snapshot().lastActivityAt, Date.now() - silence + 1)
     host.tick(1)
-    assert.equal(host.notices.length, 1)
+    assert.equal(host.notices.length, 0)
   })
 }
 
-test('idle at the deadline skips one notice but later activity in the same run rearms it', async t => {
-  const host = silenceHost(t)
+test('idle children do not wake the parent and matching run end clears activity', async t => {
+  const host = progressHost(t)
   const { child, info, snapshot } = await host.start()
   child.status = 'idle'
   host.tick(silence)
@@ -302,7 +343,7 @@ test('idle at the deadline skips one notice but later activity in the same run r
   host.tick(silence - 1)
   assert.equal(host.notices.length, 0)
   host.tick(1)
-  assert.equal(host.notices.length, 1)
+  assert.equal(host.notices.length, 0)
   host.emit('subagent/end', info)
   assert.equal(snapshot().lastActivityAt, undefined)
   for (const name of activityHooks) assert.equal(host.count(name), 0)
@@ -331,7 +372,7 @@ test('installed DSH session publishes activity across ledger writes to the read-
   const detach = ctx.sessions.enter(session)
   t.after(async () => { detach(); await data.close() })
   ctx.sessions.announce(session)
-  const host = silenceHost(t, {}, { ctx: { on: ctx.on.bind(ctx) }, emit: ctx.emit.bind(ctx) })
+  const host = progressHost(t, {}, { ctx: { on: ctx.on.bind(ctx) }, emit: ctx.emit.bind(ctx) })
   const { info } = await host.start({ session, beforeDispatch() {
     host.tick(500)
     session.append('model/selection', { provider: 'offline', model: 'early' })
@@ -345,7 +386,7 @@ test('installed DSH session publishes activity across ledger writes to the read-
   host.tick(silence - 1)
   assert.equal(host.notices.length, 0)
   host.tick(1)
-  assert.equal(host.notices.length, 1)
+  assert.equal(host.notices.length, 0)
   const item = await progress()
   assert.equal(item.model, 'early')
   assert.equal(Date.now() - item.lastActivityAt, silence)
@@ -355,8 +396,8 @@ test('installed DSH session publishes activity across ledger writes to the read-
   assert.equal((await progress()).lastActivityAt, undefined)
 })
 
-test('live child routes, stream chunks and tools reset silence without retaining payloads', async t => {
-  const host = silenceHost(t)
+test('live child routes, stream chunks and tools update activity without retaining payloads', async t => {
+  const host = progressHost(t)
   const { snapshot, activity, session, child, taskId } = await host.start({ early: false })
   host.tick(silence - 1)
   host.emit('session/event', session, { type: 'request/header', seq: 10, data: { header: {
@@ -373,21 +414,22 @@ test('live child routes, stream chunks and tools reset silence without retaining
     id: taskId, role: 'fixer', stage: 'running', attempt: 1, lastActivityAt: Date.now(),
     phase: 'tool', toolName: 'read', model: 'test-model',
   })
-  host.tick(silence - 1)
-  assert.equal(host.notices.length, 0)
-  host.tick(1)
-  assert.equal(host.notices.length, 1)
-  assert.doesNotMatch(JSON.stringify(host.notices), /SECRET|test-model|read/)
+  host.tick(2 * silence)
+  assert.deepEqual(host.notices, [])
+  assert.doesNotMatch(JSON.stringify(snapshot()), /SECRET/)
 })
 
 test('wrong, replayed and late events cannot renew or stop a continuation or wake a replacement parent', async t => {
-  const host = silenceHost(t)
+  const host = progressHost(t)
+  const step = () => host.preStep({ agent: host.parent, step: 2, messages: [] }, { kind: 'enter', messages: [] })
   const first = await host.start()
+  host.parentEvent('user/message', (await step()).messages[0])
   host.emit('subagent/end', { ...first.info, stopReason: 'completed' })
   assert.equal(await first.finish('succeeded'), true)
   const next = await host.start({ runId: 'r2', continuation: true })
   assert.equal(first.activity(), undefined)
   assert.deepEqual(next.activity(), { phase: 'start', lastActivityAt: 1000 })
+  assert.match((await step()).messages[0].content[0].text, /已启动/, 'a new attempt is a new snapshot')
   host.tick(silence - 1)
   host.emit('subagent/start', first.info)
   host.emit('subagent/end', { ...first.info, stopReason: 'error' })
@@ -399,18 +441,20 @@ test('wrong, replayed and late events cannot renew or stop a continuation or wak
   host.emit('tools/result', { agent: first.child, name: 'old' })
   assert.equal(next.snapshot().lastActivityAt, 1000)
   host.tick(1)
-  assert.equal(host.notices.length, 1)
+  assert.match((await step()).messages[0].content[0].text, /长时间无新活动/)
   host.emit('subagent/end', first.info)
-  assert.deepEqual(host.inbox.nextStep, host.notices, 'an old run cannot withdraw the continuation marker')
+  assert.equal(next.activity().phase, 'start')
   host.emit('session/event', next.session, { type: 'tool/call', seq: 12, data: { name: 'read' } })
   host.agents.set('s1', { ...host.parent })
   host.tick(silence)
-  assert.equal(host.notices.length, 1)
+  assert.deepEqual((await step()).messages, [])
+  assert.deepEqual(host.notices, [])
+  host.emit('subagent/end', next.info)
   for (const name of activityHooks) assert.equal(host.count(name), 0)
 })
 
 test('end before dispatch, unverified pairs and council seats never arm a notice', async t => {
-  const host = silenceHost(t)
+  const host = progressHost(t)
   await host.start({ id: 'early-end', beforeDispatch: info => host.emit('subagent/end', { ...info, stopReason: 'aborted' }) })
   await host.start({ id: 'failed-write', beforeDispatch({ id }) {
     host.tracker.onLedgerEvent(state(digest(id), { type: 'attempt.write-failure', childId: id, state: 'dispatched' }))
@@ -424,7 +468,7 @@ test('end before dispatch, unverified pairs and council seats never arm a notice
 })
 
 test('a new attempt releases an idle watch and session eviction releases a pending start', async t => {
-  const host = silenceHost(t, { maxSessions: 1 })
+  const host = progressHost(t, { maxSessions: 1 })
   const { child, taskId } = await host.start()
   child.status = 'idle'
   host.tick(silence)
@@ -440,193 +484,40 @@ test('a new attempt releases an idle watch and session eviction releases a pendi
   assert.deepEqual(host.notices, [])
 })
 
-test('end, terminal ledger state, eviction and disposal release shared activity listeners and timers', async t => {
-  const host = silenceHost(t, { maxItems: 2, maxSessions: 1 })
+test('end, terminal ledger state, eviction and disposal release shared activity listeners', async t => {
+  const host = progressHost(t, { maxItems: 2, maxSessions: 1 })
   const first = await host.start()
   const second = await host.start({ id: 'second' })
   host.tick(silence)
-  assert.equal(host.inbox.nextStep.length, 2)
   for (const name of activityHooks) assert.equal(host.count(name), 1)
   assert.equal(host.count('session/event'), 2)
   host.emit('subagent/end', { ...first.info, stopReason: 'aborted', lastAssistantMessage: 'SECRET' })
   assert.equal(first.activity(), undefined)
   assert.equal(first.snapshot().lastActivityAt, undefined)
-  assert.deepEqual(host.inbox.nextStep.map(message => message.source.senderSessionId), [second.info.id])
+  assert.equal(second.activity().phase, 'start')
   for (const name of activityHooks) assert.equal(host.count(name), 1)
   assert.equal(await second.finish('failed'), true)
   assert.equal(second.activity(), undefined)
-  assert.deepEqual(host.inbox.nextStep, [])
   for (const name of activityHooks) assert.equal(host.count(name), 0)
   assert.equal(host.count('session/event'), 1)
   const evicted = await host.start({ id: 'evicted' })
-  host.tick(silence)
-  assert.equal(host.inbox.nextStep.length, 1)
   await host.start({ id: 'next' })
   await host.start({ id: 'last' })
   assert.equal(evicted.snapshot(), undefined)
   assert.equal(evicted.activity(), undefined)
-  assert.deepEqual(host.inbox.nextStep, [])
-  host.tick(silence)
-  assert.equal(host.inbox.nextStep.length, 2)
   host.tracker.onProgress({ parentId: 'other', taskId: 't', role: 'fixer', stage: 'waiting' })
-  assert.deepEqual(host.inbox.nextStep, [])
   for (const name of activityHooks) assert.equal(host.count(name), 0)
   const unload = await host.start({ id: 'unload' })
-  host.tick(silence)
-  assert.equal(host.inbox.nextStep.length, 1)
   host.tracker.dispose()
   host.tracker.dispose()
   assert.equal(unload.activity(), undefined)
-  for (const name of [...activityHooks, ...silenceHooks, 'subagent/start', 'subagent/end']) assert.equal(host.count(name), 0)
+  for (const name of [...activityHooks, 'agent/pre-step', 'session/event', 'subagent/start', 'subagent/end']) {
+    assert.equal(host.count(name), 0)
+  }
   const now = Date.now()
   t.mock.timers.runAll()
   assert.equal(Date.now(), now, 'no delayed callback survived cleanup')
-  assert.deepEqual(host.inbox.nextStep, [])
-  assert.deepEqual(new Set(host.removals), new Set(host.notices.map(message => message.id)))
-  assert.equal(host.removals.length, 6)
-})
-
-test('silence cleanup leaves consumed, edited, and replacement-parent input alone', async t => {
-  const host = silenceHost(t)
-  const { info, session } = await host.start()
-  host.tick(silence)
-  host.inbox.nextStep.shift()
-  host.emit('session/event', session, { type: 'tool/call', seq: 10, data: { name: 'read' } })
-  assert.deepEqual(host.removals, [], 'the first marker was already consumed')
-  host.tick(silence)
-  host.inbox.nextStep[0].content[0].text = 'edited by user'
-  host.emit('session/event', session, { type: 'tool/call', seq: 11, data: { name: 'read' } })
-  assert.deepEqual(host.removals, [], 'the second marker retains its ID after an edit')
-  host.tick(silence)
-  host.agents.set('s1', { ...host.parent })
-  host.emit('subagent/end', info)
-  assert.deepEqual(host.removals, [], 'matching IDs and even the same inbox do not prove parent identity')
-  assert.deepEqual(host.inbox.nextStep.map(message => message.id), host.notices.slice(1).map(message => message.id))
-})
-
-const stopped = { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }
-
-test('Stop with keepInbox withdraws stale claims once after the original parent turn closes', async t => {
-  const host = silenceHost(t)
-  const { child } = await host.start()
-  const { info } = await host.start({ id: 'second' })
-  const live = await host.start({ id: 'still-quiet' })
-  host.parentEvent('turn/start', { turn: 1 })
-  host.parentEvent('step/start', { turn: 1, step: 1 })
-  host.tick(silence)
-  const messages = host.inbox.nextStep.splice(0)
-  // A child signal can run after the queue splice but before the claim notification.
-  host.emit('tools/result', { agent: child, name: 'read' })
-  for (const message of messages) host.emit('agent/inbox/claimed', { agent: host.parent, message, turn: 1 })
-  host.emit('subagent/end', info)
-  const user = { id: 'unrelated', role: 'user' }
-  host.returnClaims([user, ...messages])
-  host.parentEvent('turn/end', stopped)
-  host.parentEvent('turn/end', stopped)
-  assert.deepEqual(host.removals, [], 'no write during turn/end publication')
-  await Promise.resolve()
-  assert.deepEqual(host.removals, messages.slice(0, 2).map(message => message.id))
-  assert.deepEqual(host.inbox.nextTurn, [user, messages[2]], 'a still-valid notice is not stale on Stop')
-  host.emit('subagent/end', live.info)
-  assert.deepEqual(host.removals, messages.map(message => message.id))
-  assert.deepEqual(host.inbox.nextTurn, [user])
-  assert.equal(host.notices.length, 3, 'cleanup does not submit or wake again')
-})
-
-for (const kind of [
-  'edited', 'replaced pending entry', 'different parent', 'different session', 'replaced parent', 'replaced session',
-  'different claim turn', 'different end turn', 'new turn', 'committed', 'no return evidence', 'disposed',
-]) {
-  test(`Stop leaves a claim with ${kind} alone`, async t => {
-    const host = silenceHost(t)
-    const { info } = await host.start()
-    host.parentEvent('turn/start', { turn: 1 })
-    host.tick(silence)
-    const message = host.inbox.nextStep.shift()
-    host.emit('agent/inbox/claimed', {
-      agent: kind === 'different parent' ? { ...host.parent } : host.parent,
-      message, turn: kind === 'different claim turn' ? 2 : 1,
-    })
-    if (kind === 'committed') host.parentEvent('step/start', { turn: 1, step: 1 })
-    const endAfterReturn = kind === 'different claim turn' || kind === 'committed'
-    if (!endAfterReturn) host.emit('subagent/end', info)
-    if (kind === 'edited') message.content[0].text = 'edited by user'
-    if (kind === 'no return evidence') host.inbox.nextTurn.unshift(message)
-    else host.returnClaims([message])
-    if (endAfterReturn) host.emit('subagent/end', info)
-    if (kind === 'replaced pending entry') host.inbox.nextTurn[0] = structuredClone(host.inbox.nextTurn[0])
-    host.parentEvent('turn/end', { ...stopped, turn: kind === 'different end turn' ? 2 : 1 },
-      kind === 'different session' ? { ...host.parent.session } : host.parent.session)
-    if (kind === 'replaced parent') host.agents.set('s1', { ...host.parent })
-    if (kind === 'replaced session') host.parent.session = { ...host.parent.session }
-    if (kind === 'new turn') host.parentEvent('turn/start', { turn: 2 })
-    if (kind === 'disposed') host.tracker.dispose()
-    await Promise.resolve()
-    assert.deepEqual(host.removals, [])
-    assert.deepEqual(host.inbox.nextTurn, [message])
-    assert.equal(host.notices.length, 1)
-  })
-}
-
-for (const queued of [false, true]) {
-  test(`a synchronous steer throw ${queued ? 'after' : 'before'} enqueue does not re-wake the parent`, async t => {
-    const host = silenceHost(t)
-    const { info, snapshot } = await host.start()
-    const steer = host.parent.steer
-    let attempts = 0
-    host.parent.steer = message => {
-      attempts += 1
-      if (queued) steer(message)
-      throw new Error('uncertain steer')
-    }
-    host.tick(silence)
-    host.tick(3 * silence)
-    assert.equal(attempts, 1)
-    assert.equal(host.inbox.nextStep.length, Number(queued))
-    host.emit('subagent/end', info)
-    assert.deepEqual(host.removals, host.notices.map(message => message.id))
-    assert.deepEqual(host.inbox.nextStep, [])
-    assert.equal(snapshot().stage, 'running', 'host end and marker removal do not settle the task')
-  })
-}
-
-test('an end nested inside steer still clears its late pending marker', async t => {
-  const host = silenceHost(t)
-  const { info } = await host.start()
-  const steer = host.parent.steer
-  host.parent.steer = message => {
-    host.emit('subagent/end', info)
-    steer(message)
-    throw new Error('uncertain steer')
-  }
-  host.tick(silence)
-  host.tick(silence)
-  assert.equal(host.notices.length, 1)
-  assert.deepEqual(host.removals, [host.notices[0].id])
-  assert.deepEqual(host.inbox.nextStep, [])
-})
-
-test('unavailable or throwing inbox removal is never retried or counted as settlement', async t => {
-  const host = silenceHost(t)
-  const { child, info } = await host.start()
-  const remove = host.inbox.remove
-  let attempts = 0
-  host.inbox.remove = () => { attempts += 1; throw new Error('uncertain remove') }
-  host.tick(silence)
-  host.emit('tools/result', { agent: child, name: 'read' })
-  assert.equal(attempts, 1)
-  host.tick(silence)
-  host.inbox.remove = id => { remove(id); throw new Error('uncertain remove') }
-  host.emit('tools/result', { agent: child, name: 'read' })
-  host.tick(silence)
-  delete host.inbox.remove
-  host.emit('subagent/end', info)
-  host.tick(2 * silence)
-  assert.equal(attempts, 1)
-  assert.equal(host.notices.length, 3)
-  assert.deepEqual(host.removals, [host.notices[1].id])
-  assert.deepEqual(host.inbox.nextStep, [host.notices[0], host.notices[2]])
-  assert.equal(host.tracker.snapshot('s1').messages, undefined)
+  assert.deepEqual(host.notices, [])
 })
 
 test('snapshot is session-isolated, read-only, and reports only real queue phases', () => {

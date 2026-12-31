@@ -2784,7 +2784,7 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           state.delegateCallId = 'de-native-workspace-status-handoff-' + randomUUID()
           yield* emitToolCall(state.delegateCallId, 'slim_auto_orchestrator', {
             role: 'explorer', intent: 'spawn', prompt: childMarker, scope: [presentPath],
-            waitMode: 'background', description: 'DE_WORKSPACE_STATUS_HANDOFF_' + id,
+            waitMode: 'background', description: 'Check workspace',
           })
           return
         }
@@ -2813,6 +2813,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         followup(parent, 'DE_PARENT_PROMPT_WORKSPACE_STATUS_' + id)
         await waitFor(() => h.calls >= 8, FLOW_TIMEOUT_MS, 'native workspace status: final model step')
         await idle(parent)
+        expect(h.calls === 8, 'native workspace status: progress must not start a ninth parent request')
+        const snapshots = JSON.parse(h.records[7].messages).filter(m => m.source?.kind === 'auto-slim:progress')
+        const phases = snapshots.map(m => /Explorer: Check workspace [|] (已启动|推理中) [|]/.exec(contentText(m.content))?.[1])
+        expect(['已启动', '推理中', '已启动→推理中'].includes(phases.join('→')),
+          'native workspace status: expected the titled handoff once per observed phase, got ' + JSON.stringify(phases))
         expect(state.sawPwsh,
           'native workspace status: real model tools did not expose pwsh for the aggressive gate proof')
         expect(endsForParent(sessionId, startIndex).length === 0,
