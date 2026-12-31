@@ -1825,6 +1825,7 @@ export async function probeSpawn(ctx, hostRequire) {
         gateQueue.push(resumeGate)
         const resumeLifecycleMark = rawLifecycle.length
         const resumeAdapterMark = calls.length
+        const resumeStartedAt = Date.now()
         const resumeExecute = parentTools.execute({
           calls: [{
             type: 'tool-call',
@@ -1868,6 +1869,13 @@ export async function probeSpawn(ctx, hostRequire) {
           childId,
           role: SCOPED_ROLE,
           nextAction: ACTIVE_STATUS_NEXT_ACTION,
+        }
+        // The gate follows llm/stream, but the running ledger write may still be pending.
+        const { lastActivityAt, retryCount } = active ?? {}
+        if (Number.isSafeInteger(lastActivityAt) && lastActivityAt >= resumeStartedAt && lastActivityAt <= Date.now()) {
+          expectedActive.phase = 'model'
+          expectedActive.lastActivityAt = lastActivityAt
+          if (Number.isSafeInteger(retryCount) && retryCount > 0) expectedActive.retryCount = retryCount
         }
         const scopeConflict = await probeActiveScopeConflict('resume retained scope', {
           role: SCOPED_ROLE,

@@ -27,6 +27,7 @@ import {
   mountOrchestrator,
 } from '../lib/orchestrator.js'
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
+import { PTC_RESULT_CALL, PTC_RESULT_GUIDANCE } from '../lib/communication-guidance.js'
 import { createDispatcher } from '../lib/dispatcher.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
@@ -4275,6 +4276,31 @@ test('verified plugin root mounts parent communication guidance once while deleg
   h.dispose()
 })
 
+test('PTC result guidance appears in full once while section and identity can refresh independently', t => {
+  const h = createHarness({ contextApi: true, subagentsApi: true })
+  t.after(h.dispose)
+  const root = createRoot(h, 'root-ptc', { ptc: true, subagentNames: { self: 'lead' } })
+  const section = h.activeSections(root)[0].definition
+  const identity = h.activeContexts(root).find(entry => entry.name === 'subagent:identity')
+  const { agent } = root
+  const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
+  const first = section.text({ toolStep })
+  const combined = first + identity.text()
+  t.diagnostic(`PTC delegation + identity: ${Buffer.byteLength(combined)} UTF-8 bytes`)
+  assert.equal(combined.split(PTC_RESULT_GUIDANCE).length - 1, 1)
+  assert.ok(identity.text().includes(PTC_RESULT_GUIDANCE))
+  assert.equal(first.split(PTC_RESULT_CALL).length - 1, 1)
+
+  const legacy = h.activeTools(root).find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME)
+  legacy.active = false
+  assert.doesNotMatch(identity.text(), /intent: "result"/)
+  assert.doesNotMatch(section.text({ toolStep }), /intent: "result"/)
+  assert.doesNotMatch(section.text(), /intent: "result"/)
+  legacy.active = true
+  assert.ok(identity.text().includes(PTC_RESULT_GUIDANCE))
+  assert.ok(section.text().includes(PTC_RESULT_CALL))
+})
+
 test('root communication failures stay contained and a host without prompt contexts keeps existing policy', () => {
   const unsupported = createHarness({ subagentsApi: true })
   const unsupportedRoot = createRoot(unsupported, 'root-1', { subagentNames: { self: 'lead' } })
@@ -4285,9 +4311,10 @@ test('root communication failures stay contained and a host without prompt conte
   unsupported.dispose()
 
   const failing = createHarness({ contextApi: true, subagentsApi: true, contextRegister: 'throw' })
-  const failingRoot = createRoot(failing, 'root-1', { subagentNames: { self: 'lead' } })
+  const failingRoot = createRoot(failing, 'root-1', { ptc: true, subagentNames: { self: 'lead' } })
   assert.equal(failing.activeTools(failingRoot).length, 5)
   assert.equal(failing.activeContexts(failingRoot).length, 0)
+  assert.match(failing.activeSections(failingRoot)[0].definition.text(), /inspect\(await tools\.slim_auto_orchestrator.*destructure text.*metadata/)
   failing.emit('loader/volatile-update', {})
   assert.equal(failing.activeTools(failingRoot).length, 5)
   failing.dispose()
@@ -5165,7 +5192,7 @@ test('dispose removes listeners, root registrations, masks, and the global guard
 })
 
 
-test('council tool mounts dynamically and its prompt branches on the live mode', () => {
+test('council tool mounts dynamically and its prompt branches on the live mode', t => {
   const council = {
     async execute() {
       return { status: 'completed', mode: 'independent', text: 'synthesis' }
@@ -5210,7 +5237,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.match(independentPrompt, /do not check immediately or poll/)
   assert.match(independentPrompt, /Independent-synthesizer mode is active/)
   assert.match(independentPrompt, /status `completed`/)
-  assert.match(independentPrompt, /present only the synthesized/i)
+  assert.match(independentPrompt, /present only the synthesized text verbatim.*Do not add anything, including permission notices/)
   assert.match(independentPrompt, /zero valid seats/)
   assert.match(independentPrompt, /no path that skips/i)
   assert.doesNotMatch(independentPrompt, /ready_for_main/)
@@ -5231,6 +5258,16 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
     .map(entry => entry.definition)
     .find(definition => definition.name === 'auto-slim:council')
   const mainPrompt = mainSection.text()
+  for (const prompt of [independentPrompt, mainPrompt]) {
+    const notices = prompt.match(/^Missing-tool reports:.*$/gm)
+    assert.equal(notices?.length, 1)
+    const [notice] = notices
+    assert.match(notice, /missing tool blocked work or forced a workaround.*one separate progress update per issue.*设置 → Slim委派 → 成员权限 .*Settings → Slim Delegation → Member permissions/)
+    assert.match(notice, /cannot override host or read-only restrictions.*Do not pause work, cancel tasks or require permission changes/)
+    assert.match(notice, /progress updates are unavailable or you are about to finish.*separate message before the synthesis.*Never add it to the synthesis/)
+    assert.doesNotMatch(notice, /in your final answer/)
+    t.diagnostic(`Council tool-gap guidance: ${Buffer.byteLength(notice)} UTF-8 bytes`)
+  }
   assert.match(mainPrompt, /ready_for_main/)
   assert.match(mainPrompt, /verify the key claims/i)
   assert.match(mainPrompt, /only this root main session may dispatch follow-ups through `slim_auto_orchestrator`/i)
@@ -8843,6 +8880,56 @@ async function seedTaskThrough(t, h, {
   await observe(through, { childId, ...(reason === undefined ? {} : { reason }) })
   return { ledger, taskId, attemptId }
 }
+
+test('task status only adds observed activity for the current locked running attempt', async t => {
+  const taskId = 'activity-task'
+  const childId = 'activity-child'
+  const claim = narrowClaim(childId, 'fixer', taskId)
+  const h = createHarness({ lookup: id => id === childId ? claim : undefined })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const { agent } = root
+  const { agent: child } = h.addAgent({ id: childId, parentId: agent.id })
+  child.status = 'running'
+  child.session.seq = 10
+  h.ctx.agents = new Map([[agent.id, agent], [childId, child]])
+  const tracker = createProgressTracker(h.ctx)
+  t.after(tracker.dispose)
+  createTaskLedger(h.ctx, { onProgress: tracker.onLedgerEvent })
+  const { ledger, attemptId: previous } = await seedTaskThrough(t, h, { taskId, childId })
+  const { attemptId } = await seedTaskThrough(t, h, { taskId, childId, requestId: 'next', continuation: true, through: 'pending' })
+  const tool = taskStatusTool(h, root)
+  const exec = { agent, name: tool.name, definition: tool, toolStep: { agent, declarations: agent.ctx.tools.getAll(agent) } }
+  const read = (id, attemptId) => tool.execute(attemptId === undefined ? { id } : { id, attemptId }, exec)
+  const pending = await read(taskId)
+  assert.equal(pending.status, 'pending')
+  assert.doesNotMatch(JSON.stringify(pending), /attemptId|phase|lastActivityAt|retryCount/)
+
+  h.emit('subagent/start', { id: childId, parentSessionId: agent.id, runId: 'private-run', local: true, provider: 'spawn' })
+  h.emit('session/event', child.session, { type: 'llm/retry', seq: 10, data: { retry: 2, failure: 'private' } })
+  const [{ lastActivityAt }] = tracker.snapshot(agent.id).items
+  assert.ok(Number.isSafeInteger(lastActivityAt))
+  const current = { ...pending, phase: 'retry', lastActivityAt, retryCount: 2 }
+  assert.deepEqual(await read(taskId), current)
+  Object.defineProperty(ledger, 'mode', { value: 'persistent' })
+  for (const id of [taskId, childId]) {
+    assert.deepEqual(await read(id), current)
+    assert.deepEqual(await read(id, attemptId), { ...current, attemptId })
+    const history = await read(id, previous)
+    assert.equal(history.historical, true)
+    assert.doesNotMatch(JSON.stringify(history), /phase|lastActivityAt|retryCount/)
+  }
+  child.status = 'idle'
+  assert.deepEqual(await read(childId), pending)
+  child.status = 'running'
+  const activity = t.mock.method(tracker, 'activityFor')
+  h.registry.activeTaskIdOf = () => undefined
+  assert.equal((await read(taskId)).lock, 'free')
+  h.registry.activeTaskIdOf = () => taskId
+  assert.equal(await ledger.observe({ taskId, attemptId, childId, state: 'succeeded' }), true)
+  assert.equal((await read(childId)).ledger, 'succeeded')
+  assert.equal(activity.mock.callCount(), 0)
+})
 
 test('Native and PTC: exact task status separates historical attempts, current proof and detached locks', async t => {
   for (const ptc of [false, true]) {

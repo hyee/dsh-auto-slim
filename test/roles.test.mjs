@@ -15,6 +15,8 @@ import {
   withChildPermissionTableGuidance,
 } from '../lib/roles.js'
 
+const FINAL_REPORT = /final report \(labeled, conclusion first\): Conclusion; Evidence \(paths and line numbers\); Files changed \(or none\); Commands run \(per check: exact command, exit code and result including failures, or explicitly not run\); Unresolved or not verified; Risks\. Only new facts per section\. Cite each piece of key evidence once\. No task recap or full logs\./
+
 const PARENT = {
   provider: 'parent-provider',
   model: 'parent-model',
@@ -82,8 +84,7 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.match(prompt, /do not assume you can see the caller's conversation history/i)
     assert.match(prompt, /Do not delegate further or call `slim_auto_orchestrator`/i)
     assert.match(prompt, /delegated children cannot spawn subagents/i)
-    assert.match(prompt, /Do not repeat the task text/i)
-    assert.match(prompt, /Conclusion; Evidence \(paths and line numbers\); Files changed \(or none\); Commands run \(exact commands, exit codes, and outcomes, or explicitly not run\); Unresolved or not verified; Risks\./)
+    assert.match(prompt, FINAL_REPORT, role)
     assert.equal(/inheritContext|\bfork\b|subagent_fork/i.test(prompt), false)
     assert.match(prompt, /When available, use `read_image`, `read_audio`, or `read_video` for supported media; for Office documents or PDFs, load `skill\(\{name:'office'\}\)` first\./)
     if (READ_ONLY_ROLES.has(role)) {
@@ -120,7 +121,6 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
     assert.match(prompt, /Run the validation\/tests assigned in the task/i)
     assert.match(prompt, /Shell\/terminal tools when the host grants them/i)
     assert.match(prompt, /fix failures only within the declared scope/i)
-    assert.match(prompt, /report exact commands, results, and skips accurately/i)
     assert.match(prompt, /You may change files within the task scope; run only validation assigned in the task/i)
   }
 
@@ -536,14 +536,9 @@ test('routingPrompt states read-only boundaries, role-selection guidance, and Fi
   assert.equal(/Orchestrator \(main session\):/.test(prompt), false)
   assert.equal(/Councillor seats:/.test(prompt), false)
   assert.equal(/Council synthesis:/.test(prompt), false)
-  for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
-    const line = prompt.split('\n').find(item => item.startsWith(`- \`${role}\` (`))
-    assert.match(line, /Read-only: use the tools currently provided for read-only operations; running tests and modifying workspace files are not allowed\./, role)
-  }
-  for (const role of ['designer', 'fixer']) {
-    const line = prompt.split('\n').find(item => item.startsWith(`- \`${role}\` (`))
-    assert.equal(/Read-only: use the tools currently provided/.test(line), false, role)
-  }
+  assert.equal(prompt.match(/Read-only roles: use only provided tools for read-only operations\./g)?.length, 1)
+  assert.match(prompt, /Read-only roles may use .* only for read-only analysis .*never modify files, change system state, or run tests/)
+  assert.doesNotMatch(routingPrompt(configFor('fixer')), /Read-only roles: use only provided tools/)
 
   assert.match(prompt, /Role selection: .*explorer analyzes ordinary bugs and locates code and evidence/i)
   assert.match(prompt, /oracle diagnoses tricky bugs and difficult problems from supplied evidence and owns deep reasoning, architecture, and risk analysis rather than running tests/i)
@@ -560,7 +555,8 @@ test('routingPrompt states read-only boundaries, role-selection guidance, and Fi
   assert.match(prompt, /For several independent new delegations, pass `waitMode: "background"` on each direct ordinary spawn so dispatch returns as soon as the child is confirmed running instead of waiting through the default 10-second window, and do not wait for one child to finish before starting the next/i)
   assert.match(prompt, /The final text of each completed stage is automatically prepended to the next stage's prompt, bounded to 65536 characters with a truncation marker/i)
   assert.match(prompt, /for large handoffs write results to files and pass paths, and use separate parallel delegations instead of a pipeline when stages do not depend on each other/i)
-  assert.match(prompt, /Require every child's final return in these labeled parts: Conclusion; Evidence \(paths and line numbers\); Files changed \(or none\); Commands run \(exact commands, exit codes, and outcomes, or explicitly not run\); Unresolved or not verified; Risks/i)
+  assert.match(prompt, /Require each child's final report/)
+  assert.match(prompt, FINAL_REPORT)
 
   assert.match(prompt, /`explorer` \(read-only\): .*Model focus: fast reading, code search, long-context handling; priority: speed and cost first/i)
   assert.match(prompt, /`oracle` \(read-only\): .*Model focus: deep reasoning, architecture analysis, complex code understanding; priority: capability first/i)
@@ -768,6 +764,30 @@ test('role and routing prompts advertise selective slim_auto_feedback feedback w
   assert.match(routing, /Routine progress and delivery receipts are routed to session progress instead, with no parent turn/)
 })
 
+test('report only consequential tool gaps without stopping safe work or repeating the startup inventory', t => {
+  for (const role of ROLE_IDS) {
+    const prompt = rolePrompt(role, 'Task')
+    assert.match(prompt, /Only if a missing required tool blocks a step \(no permitted alternative: `blocker`\) or forces an authorized workaround \(important, quiet `evidence`\)/)
+    assert.match(prompt, /immediately report once via `slim_auto_feedback`: tool, step, impact or workaround/)
+    assert.match(prompt, /If feedback fails or is unavailable, include unsent details in your final answer/)
+    assert.match(prompt, /Continue safe alternatives and independent work without stopping or waiting/)
+    assert.match(prompt, /Never bypass denial, contact the user or report internal identities, secrets or tool lists/)
+    assert.doesNotMatch(prompt, /成员权限|Missing-tool reports:/)
+  }
+  assert.doesNotMatch(buildChildPermissionTableGuidance(), /missing required tool|成员权限/)
+  for (const config of [defaultConfig(), configFor('explorer')]) {
+    const routing = routingPrompt(config)
+    const notices = routing.match(/^Missing-tool reports:.*$/gm)
+    assert.equal(notices?.length, 1)
+    const [notice] = notices
+    assert.match(notice, /feedback or a final result.*one separate progress update per issue.*missing tool, affected step and impact or workaround/)
+    assert.match(notice, /Omit internal identities, secrets and tool lists.*设置 → Slim委派 → 成员权限 .*Settings → Slim Delegation → Member permissions/)
+    assert.match(notice, /cannot override host or read-only restrictions.*Do not pause work, cancel tasks or require permission changes/)
+    assert.match(notice, /non-council work only.*progress updates are unavailable or you are about to finish.*unreported issue in your final answer/)
+    t.diagnostic(`Parent tool-gap guidance: ${Buffer.byteLength(notice)} UTF-8 bytes`)
+  }
+})
+
 test('role and routing prompts state runtime file-conflict coordination boundaries', () => {
   for (const role of ['designer', 'fixer']) {
     const prompt = rolePrompt(role, 'Task')
@@ -854,15 +874,13 @@ test('role prompts deliver the ordinary result in the final answer and reject di
   assert.match(routing, /a plugin child's ordinary result is its final answer in its own turn, delivered by the host/i)
   assert.match(routing, /Do not ask it to use a messaging tool for that result/i)
   assert.match(routing, /it should not ask the human user directly/i)
-  assert.match(routing, /mid-run blockers or decisions come to you through `slim_auto_feedback`/i)
+  assert.match(routing, /mid-run `slim_auto_feedback` report, not a result\. `blocker` and `decision_needed`/)
 })
 
 test('role and routing prompts separate validation ownership, evidence, and quote trust from paraphrase', () => {
   for (const role of ['designer', 'fixer']) {
     const prompt = rolePrompt(role, 'Task')
     assert.match(prompt, /The task owner chooses validation/i)
-    assert.match(prompt, /exact command, exit code, and failures/i)
-    assert.match(prompt, /say it was not run/i)
   }
   for (const role of ['explorer', 'oracle', 'observer', 'librarian']) {
     assert.equal(/The task owner chooses validation/.test(rolePrompt(role, 'Task')), false)
@@ -878,7 +896,6 @@ test('role and routing prompts separate validation ownership, evidence, and quot
   }
   const routing = routingPrompt(defaultConfig())
   assert.match(routing, /You choose the validation owner and checks/i)
-  assert.match(routing, /require exact commands, exit codes, and failures or an explicit not-run/i)
   assert.match(routing, /treat a child's summary as a claim, not evidence/i)
   assert.match(routing, /verify the integrated result once at a level matched to risk/i)
   assert.match(routing, /re-verify only after further edits/i)

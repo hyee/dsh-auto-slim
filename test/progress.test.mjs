@@ -124,6 +124,7 @@ function silenceHost(t, options, host = createHostContext()) {
     return {
       child, session, info, taskId,
       snapshot: () => itemOf(tracker, 's1', taskId),
+      activity: () => tracker.activityFor(parent, taskId, id, attempt.attemptId),
       finish: state => ledger.observe({ ...record, childId: id, state }),
     }
   }
@@ -136,6 +137,92 @@ function silenceHost(t, options, host = createHostContext()) {
     parentEvent('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted })
   }
   return { ...host, agents, parent, inbox, notices, removals, tracker, start, parentEvent, returnClaims, tick: ms => t.mock.timers.tick(ms) }
+}
+
+test('activityFor requires the original live parent, session, child and verified running attempt', async t => {
+  const host = silenceHost(t)
+  const { parent, agents, tracker: { activityFor } } = host
+  const { activity, child, taskId, session } = await host.start({ beforeRunning({ id }) {
+    assert.equal(activityFor(parent, digest(id), id, 'a1'), undefined)
+  } })
+  assert.deepEqual(activity(), { phase: 'start', lastActivityAt: 1000 })
+  assert.equal(activityFor(undefined, taskId, child.id, 'a1'), undefined)
+  assert.equal(activityFor({ ...parent }, taskId, child.id, 'a1'), undefined)
+  assert.equal(activityFor(parent, digest('other'), child.id, 'a1'), undefined)
+  assert.equal(activityFor(parent, taskId, 'other', 'a1'), undefined)
+  assert.equal(activityFor(parent, taskId, child.id, 'a2'), undefined)
+  const original = parent.session
+  parent.session = { ...original }
+  assert.equal(activity(), undefined)
+  parent.session = original
+  agents.set(child.id, { ...child })
+  assert.equal(activity(), undefined)
+  agents.set(child.id, child)
+  child.session = { ...session }
+  assert.equal(activity(), undefined)
+  child.session = session
+  child.status = 'idle'
+  assert.equal(activity(), undefined)
+  child.status = 'running'
+  host.tick(10)
+  host.emit('session/event', session, { type: 'llm/retry', seq: 10, data: { retry: 2, failure: 'SECRET' } })
+  const result = activity()
+  assert.deepEqual(result, { phase: 'retry', lastActivityAt: 1010, retryCount: 2 })
+  result.retryCount = 99
+  assert.equal(activity().retryCount, 2)
+})
+
+test('a same-id replacement session cannot change verified progress or reset silence', async t => {
+  const host = silenceHost(t)
+  const { child, session, snapshot, activity } = await host.start()
+  const verified = snapshot()
+  host.tick(silence - 1)
+  child.session = { ...session }
+  host.emit('session/event', child.session, { type: 'tool/call', seq: 10, data: { name: 'other' } })
+  host.emit('session/event', session, { type: 'tool/call', seq: 11, data: { name: 'detached' } })
+  assert.deepEqual(snapshot(), verified)
+  child.session = session
+  host.tick(1)
+  assert.equal(host.notices.length, 1)
+  host.emit('session/event', session, { type: 'llm/retry', seq: 10, data: { retry: 2 } })
+  assert.equal(activity().retryCount, 2)
+})
+
+for (const when of ['beforeDispatch', 'running']) {
+  test(`a child turn end ${when} stops only its activity, not the task`, async t => {
+    const host = silenceHost(t)
+    const other = await host.start({ id: 'other' })
+    const end = { turn: 2, reason: { kind: 'completed' } }
+    function nextTurn({ id }) {
+      const child = host.agents.get(id)
+      const { session } = child
+      const commit = (type, data) => host.parentEvent(type, data, session)
+      commit('turn/start', { turn: 2 })
+      if (when === 'running') {
+        commit('turn/end', { ...end, turn: 1 })
+        commit('turn/end', { turn: 2 })
+        assert.equal(run.activity().phase, 'start')
+      }
+      commit('turn/end', end)
+      commit('turn/start', { turn: 3 })
+      commit('tool/call', { name: 'later' })
+      host.emit('agent/assistant-stream', { agent: child, frame: { type: 'chunk' } })
+    }
+    const run = await host.start(when === 'beforeDispatch' ? { beforeDispatch: nextTurn } : {})
+    if (when === 'running') {
+      const { child, session } = run
+      host.emit('session/event', session, { type: 'turn/end', data: end, seq: session.seq - 1 })
+      child.session = { ...session }
+      host.parentEvent('turn/end', end, child.session)
+      child.session = session
+      assert.equal(run.activity().phase, 'start')
+      nextTurn(run.info)
+    }
+    assert.equal(run.activity(), undefined)
+    assert.deepEqual(run.snapshot(), { id: run.taskId, role: 'fixer', stage: 'running', attempt: 1 })
+    host.tick(silence)
+    assert.deepEqual(host.notices.map(message => message.source.senderSessionId), [other.child.id])
+  })
 }
 
 test('a matched early start times one notice per quiet period, never a settlement', async t => {
@@ -270,7 +357,7 @@ test('installed DSH session publishes activity across ledger writes to the read-
 
 test('live child routes, stream chunks and tools reset silence without retaining payloads', async t => {
   const host = silenceHost(t)
-  const { snapshot, session, child, taskId } = await host.start({ early: false })
+  const { snapshot, activity, session, child, taskId } = await host.start({ early: false })
   host.tick(silence - 1)
   host.emit('session/event', session, { type: 'request/header', seq: 10, data: { header: {
     config: { model: 'test-model', provider: 'SECRET_PROVIDER' }, system: 'SECRET_SYSTEM',
@@ -281,6 +368,7 @@ test('live child routes, stream chunks and tools reset silence without retaining
   host.emit('session/event', session, { type: 'tool/call', seq: 11, data: { name: 'run_code', arguments: 'SECRET_ARGS' } })
   host.tick(silence - 1)
   host.emit('tools/result', { agent: child, name: 'read', arguments: 'SECRET_ARGS' }, { value: 'SECRET_RESULT' })
+  assert.deepEqual(activity(), { phase: 'tool', lastActivityAt: Date.now() })
   assert.deepEqual(snapshot(), {
     id: taskId, role: 'fixer', stage: 'running', attempt: 1, lastActivityAt: Date.now(),
     phase: 'tool', toolName: 'read', model: 'test-model',
@@ -298,6 +386,8 @@ test('wrong, replayed and late events cannot renew or stop a continuation or wak
   host.emit('subagent/end', { ...first.info, stopReason: 'completed' })
   assert.equal(await first.finish('succeeded'), true)
   const next = await host.start({ runId: 'r2', continuation: true })
+  assert.equal(first.activity(), undefined)
+  assert.deepEqual(next.activity(), { phase: 'start', lastActivityAt: 1000 })
   host.tick(silence - 1)
   host.emit('subagent/start', first.info)
   host.emit('subagent/end', { ...first.info, stopReason: 'error' })
@@ -325,7 +415,8 @@ test('end before dispatch, unverified pairs and council seats never arm a notice
   await host.start({ id: 'failed-write', beforeDispatch({ id }) {
     host.tracker.onLedgerEvent(state(digest(id), { type: 'attempt.write-failure', childId: id, state: 'dispatched' }))
   } })
-  await host.start({ id: 'council', role: 'councillor-alpha' })
+  const council = await host.start({ id: 'council', role: 'councillor-alpha' })
+  assert.equal(council.activity(), undefined)
   await host.start({ id: 'mismatch', beforeDispatch: () => { host.agents.get('mismatch').session.header.parentSession = 'other' } })
   for (const name of activityHooks) assert.equal(host.count(name), 0)
   host.tick(2 * silence)
@@ -358,10 +449,12 @@ test('end, terminal ledger state, eviction and disposal release shared activity 
   for (const name of activityHooks) assert.equal(host.count(name), 1)
   assert.equal(host.count('session/event'), 2)
   host.emit('subagent/end', { ...first.info, stopReason: 'aborted', lastAssistantMessage: 'SECRET' })
+  assert.equal(first.activity(), undefined)
   assert.equal(first.snapshot().lastActivityAt, undefined)
   assert.deepEqual(host.inbox.nextStep.map(message => message.source.senderSessionId), [second.info.id])
   for (const name of activityHooks) assert.equal(host.count(name), 1)
   assert.equal(await second.finish('failed'), true)
+  assert.equal(second.activity(), undefined)
   assert.deepEqual(host.inbox.nextStep, [])
   for (const name of activityHooks) assert.equal(host.count(name), 0)
   assert.equal(host.count('session/event'), 1)
@@ -371,17 +464,19 @@ test('end, terminal ledger state, eviction and disposal release shared activity 
   await host.start({ id: 'next' })
   await host.start({ id: 'last' })
   assert.equal(evicted.snapshot(), undefined)
+  assert.equal(evicted.activity(), undefined)
   assert.deepEqual(host.inbox.nextStep, [])
   host.tick(silence)
   assert.equal(host.inbox.nextStep.length, 2)
   host.tracker.onProgress({ parentId: 'other', taskId: 't', role: 'fixer', stage: 'waiting' })
   assert.deepEqual(host.inbox.nextStep, [])
   for (const name of activityHooks) assert.equal(host.count(name), 0)
-  await host.start({ id: 'unload' })
+  const unload = await host.start({ id: 'unload' })
   host.tick(silence)
   assert.equal(host.inbox.nextStep.length, 1)
   host.tracker.dispose()
   host.tracker.dispose()
+  assert.equal(unload.activity(), undefined)
   for (const name of [...activityHooks, ...silenceHooks, 'subagent/start', 'subagent/end']) assert.equal(host.count(name), 0)
   const now = Date.now()
   t.mock.timers.runAll()

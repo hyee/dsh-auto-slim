@@ -91,3 +91,35 @@ Windows 路径和超限尾项可能漏报，后一次取样也可能先于慢基
 - [x] [按可用入口组装](../lib/orchestrator.js#L1906-L1946)，每段标题规则只出现一次；保留中英文示例、安全限制和回退规则，不改独立工具描述或权限。
 
 复核：[Native/PTC × 三种入口](../test/orchestrator.test.mjs#L864-L891)修前 6 项均失败，修后全通过，`node --test test/orchestrator.test.mjs` 通过 194/194。按 UTF-8 计，仅旧入口、双入口、仅 slim 每段分别减少 829、500、511 字节。
+
+### B08 · P3｜PTC 结果读取说明跨通道重复（本地已精简）
+
+**现场（2026-12-31）：** `auto-slim:delegation` 与 `subagent:identity` 各发一次完整说明。DSH 0.4.0-rc.1 可单独刷新上下文，也可替换常驻段；挂载成功不能证明同轮送达。
+
+- [x] [动态上下文](../lib/communication-guidance.js#L29-L38)保留完整原文；[常驻段](../lib/orchestrator.js#L1898-L1907)把调用示例并入读法，保留禁止解构、JSON 仅含元数据和同次尝试翻页限制。两处仍各有一个示例，以便独立使用；不缓存上一轮，不改工具或权限。
+
+复核：[组合计数与路由失效、恢复](../test/orchestrator.test.mjs#L4279-L4302)、[上下文挂载失败](../test/orchestrator.test.mjs#L4313-L4317)。PTC 双入口首轮两段直接拼接，完整说明由 2 次降为 1 次，实测 25833 → 25752 字节（UTF-8，少 81 字节）。`DSH_HOST_ROOT=F:/dsh` 下 `node --test test/orchestrator.test.mjs test/communication-guidance.test.mjs` 通过 202/202。
+
+### B09 · P3｜恢复探针误拒运行中活动字段（隔离宿主复测通过）
+
+**现场（2026-12-31）：** 隔离宿主 `spawnProbe.resume` 在模拟模型流暂停时读到 `phase: model` 和 `lastActivityAt`，旧夹具只接受无活动字段的 `pending`。
+
+- [x] [恢复探针](../scripts/probe-spawn.mjs#L1861-L1879)保留未核实活动时的原形；有活动时要求 `model`、本次恢复至采样间的安全整数毫秒时间戳，可选 `retryCount` 须为正安全整数。[完整深比较](../scripts/probe-spawn.mjs#L1917-L1918)仍拒绝其他字段。
+
+**复测（2026-12-31，DSH 0.4.0-rc.1）：** `DSH_HOST_ROOT=F:/dsh` 下 `npm run check:release` 退出码 0，单测 2114/2114，隔离宿主 smoke（含 `spawnProbe.resume`）通过，Native/PTC 2/2，无跳过。
+
+B08 的 81 B 仅是该项独立改动的差值；本次 [PTC delegation + identity](../test/orchestrator.test.mjs#L4287-L4289) 实测合计 25318 字节（UTF-8），两者均不代表总 token 节省量。
+
+### B10｜同标识替换子会话污染原任务进度（本地已修复）
+
+- [x] 同 ID 的替换会话及已脱离的原会话都可能改写进度、重置静默计时。现在[同时核对原会话和子代理当前会话](../lib/progress.js#L560-L570)，不匹配的事件不计入活动。[阶段回归](../test/progress.test.mjs#L175-L189)：修前 2 项失败，修后 64/64 通过。
+
+### B11｜同一运行跨轮误归属（本地已修复）
+
+- [x] 后一轮可沿用同一 `runId`，活动误记到上一轮。收到[匹配的轮结束事件](../lib/progress.js#L571-L581)后只停止该轮活动跟踪和静默计时；即使派发前已结束，也只保留启动标识，不取消或结算任务、不解锁依赖。[派发前与运行中回归](../test/progress.test.mjs#L191-L225)：修前 2 项失败，修后 262/262 通过。
+
+### B12｜成员权限路径错误，进度未发时可能漏报（本地已修复）
+
+- [x] [首屏工具清单原文](../lib/roles.js#L20-L35)保留。缺工具导致阻塞或必须绕行时，[子代理及时上报，主代理逐项告知用户](../lib/roles.js#L14-L16)，必要时提示「设置 → Slim委派 → 成员权限」，不为报告停工。进度无法发送或即将结束时，[普通委派](../lib/roles.js#L363)在最终答复补报，[议会](../lib/orchestrator.js#L253)在综合报告前单独告知。[普通](../test/roles.test.mjs#L767-L789)与[议会](../test/orchestrator.test.mjs#L5261-L5269)阶段回归 270/270 通过。
+
+**B10–B12 发布门禁（2026-12-31，DSH 0.4.0-rc.1）：** `DSH_HOST_ROOT=F:/dsh` 下 `npm run check:release` 退出码 0，单测 2117/2117，隔离宿主 smoke PASS，Native/PTC 2/2，无跳过。本次 [PTC delegation + identity](../test/orchestrator.test.mjs#L4287-L4289) 实测 25620 字节（UTF-8）；B08、B09 字节数均为各自阶段的历史值。

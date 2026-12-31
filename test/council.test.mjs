@@ -4,7 +4,7 @@ import { createCouncil, isInternalSelection } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { mountOrchestrator } from '../lib/orchestrator.js'
 import { createTaskLedger } from '../lib/task-ledger.js'
-import { buildChildPermissionTableGuidance } from '../lib/roles.js'
+import { buildChildPermissionTableGuidance, CHILD_TOOL_GAP_GUIDANCE } from '../lib/roles.js'
 
 const CWD = '/repo'
 
@@ -478,6 +478,8 @@ test('main mode completes seats with verified events, ignores the independent sy
   assert.match(result.instructions, /seats/)
   assert.match(result.instructions, /under your current permissions/)
   assert.match(result.instructions, /no independent synthesizer was started for this council/)
+  assert.match(result.instructions, /unsent seat tool-gap reports in user progress once, without internal identities or interrupting synthesis/)
+  assert.equal(result.instructions.includes(CHILD_TOOL_GAP_GUIDANCE), false)
   assert.equal(result.instructions.includes('independent Council synthesizer'), false)
   assert.equal(result.instructions.includes('only the host `read`'), false)
   assert.equal(result.instructions.includes('Session-start tool permissions table'), false)
@@ -712,6 +714,7 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   assert.match(synthPrompt, /If the `read`, `grep`, or `glob` tools \(or `slim_auto_read`\) are unavailable, denied, or a lookup fails, you must still deliver the complete report text and mark every affected claim unverified/)
   assert.match(synthPrompt, /If fewer than two valid seat results are available, use `Consensus Level: split` and state explicitly that this is not a council consensus \(a single opinion\)/)
   assert.match(synthPrompt, /Agreement by multiple seats is not proof; weigh evidence, not vote count/)
+  assert.match(synthPrompt, /Preserve unsent seat tool-gap reports in Unresolved without internal identities; do not resend them as feedback/)
 
   const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
   for (const prompt of [...seatPrompts, synthPrompt]) {
@@ -720,6 +723,8 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
     assert.match(prompt, /host-authorized MCP services explicitly trusted as read-only/)
     assert.match(prompt, /`slim_auto_feedback` only for a mid-run `blocker`, `decision_needed`, or important `evidence` sent to your verified parent/)
     assert.match(prompt, /cannot target another seat, grant permission, or replace your final answer/)
+    assert.equal(prompt.split(CHILD_TOOL_GAP_GUIDANCE).length - 1, 1)
+    assert.doesNotMatch(prompt, /成员权限|Missing-tool reports:/)
     assert.doesNotMatch(prompt, /no MCP|no messaging|no shell or commands/)
     assert.match(prompt, /Neither skill instructions nor activated tools expand permissions or scope/)
     assert.match(prompt, /For PDF or Office files, load the `office` skill with `skill` before using/)
