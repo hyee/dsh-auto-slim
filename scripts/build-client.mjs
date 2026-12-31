@@ -30,7 +30,7 @@ function main(args) {
   const block = [
     begin,
     ...embedded.split('\n').map(line => line ? `    ${line}` : ''),
-    '    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })',
+    '    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations, backup, restore } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })',
     end,
   ].join(eol)
   const next = client.slice(0, start) + block + client.slice(finish + end.length)

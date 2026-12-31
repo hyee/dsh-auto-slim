@@ -83,7 +83,10 @@ window.__ModuleLoader__.load({
       presetScope: ['保存后，专家、议会、批量读取和 Auto 将一起切换。', 'Saving switches specialists, council, batch reading and Auto together.'],
       helpNew: ['使用出厂默认值新建方案并切换到它。', 'Start a new preset with factory defaults.'],
       helpCopy: ['复制当前方案的所有设置，包括未保存的修改。', 'Copy the current preset, including all unsaved changes.'],
-      helpName: ['修改显示名称，不影响方案内容。', 'Rename this preset without changing its settings.'],
+      helpName: ['修改显示名称，不影响方案内容或 ID。', 'Rename this preset without changing its settings or ID.'],
+      rename: ['重命名', 'Rename'], renameLabel: ['新名称', 'New name'], confirmRename: ['保存名称', 'Save name'],
+      helpRenameDefault: ['默认方案不能重命名。', 'The default preset cannot be renamed.'],
+      helpRenameCancel: ['取消重命名并保留当前名称。', 'Cancel renaming and keep the current name.'],
       deleteWarning: ['删除「{0}」也会删除其中未保存的更改。', 'Deleting “{0}” removes its unsaved changes too.'],
       duplicateScheme: ['方案 ID 重复。请先修复原配置，以免覆盖同名 ID 的方案。', 'Duplicate preset IDs. Fix them in the source configuration before saving.'],
       unsafeSchemes: ['无法安全还原原始方案。请先检查宿主配置。', 'Cannot safely restore the original presets. Check the host configuration before saving.'],
@@ -102,12 +105,8 @@ window.__ModuleLoader__.load({
       helpCancel: ['取消删除并保留当前方案。', 'Cancel deletion and keep this preset.'],
       helpRefresh: ['重新读取可用的供应商、模型和强度档位，不保存或清空草稿。', 'Refresh providers, models and effort levels without saving or clearing the draft.'],
       helpPolicy: ['只读专家使用 MCP 服务须同时满足此处可信、角色允许和宿主授权。不授予网页访问权。', 'For read-only roles, MCP requires trust, role approval and host permission. This does not enable web access.'],
-      policyScope: ['只读专家使用 MCP 前，服务需在此登记并获角色允许；议员席位与独立合成器无单独选择器，按此全局登记与宿主授权使用只读 MCP。', 'Read-only specialists need a trusted MCP service and role approval; council seats and the independent synthesizer have no separate selector and use this global trust list with host permission.'],
-      previewScope: ['仅在本页统计脱敏 JSON，不写入当前设置。', 'Summarize redacted JSON locally without changing settings.'],
+      policyScope: ['只读专家使用 MCP 前，服务需在此登记并获角色允许；议员席位与独立合成器也须先在此登记，再按各自的外部工具范围筛选。', 'Read-only specialists need a trusted MCP service and role approval; council seats and the independent synthesizer also need trust here, then follow their own external-tool range.'],
       helpTrusted: ['每行只填一个已核实为只读的服务 ID。这不是角色的服务允许列表。', 'Enter one verified read-only service ID per line. This is separate from the role’s allow list.'],
-      helpPreview: ['预览旧方案数、固定模型角色数、备选数及开关。不会读取旧文件、写入配置或合并草稿。', 'Preview counts and switches. This does not import settings, open old files or update your draft.'],
-      helpPaste: ['仅粘贴脱敏的插件 JSON，最多 128 KiB。不要包含密钥。', 'Paste only redacted plugin JSON, up to 128 KiB. Omit secrets.'],
-      helpInspect: ['预览可识别的开关、策略和数量。即使无法识别，也会清空输入。', 'Show recognized switches, strategy and counts. Clear the input even if it cannot be read.'],
       helpSave: ['仅保存改动，下次相关操作生效。不改变已准备或发出的请求，也不影响已开始的会议。', 'Save for the next operation. Prepared or sent requests and ongoing meetings stay unchanged.'],
       helpSaveClean: ['请先更改设置。保存后从下次相关操作生效，不改变已准备或发出的请求和已开始的会议。', 'Change a setting before saving for the next operation. Existing requests and meetings stay unchanged.'],
       helpSaveInvalid: ['请先解决标出的设置问题，再保存草稿。', 'Resolve the reported setting issue before saving the draft.'],
@@ -133,7 +132,6 @@ window.__ModuleLoader__.load({
       retryRoute: ['最多 3 个，按顺序尝试。供应商、模型、强度和温度全部相同才算重复。取消后不重试。', 'Up to 3, tried in order. Only identical provider, model, effort and temperature settings count as duplicates. No retry after cancellation.'],
       retryRead: ['预检失败、启动被拒或只读任务执行失败时，才可能切换备选。', 'A failed preflight, rejected start or failed read-only task may use the next fallback.'],
       retryWrite: ['启动后，只有能核实全程仅查看或搜索文件时才可重试。写入、Shell、MCP 或操作不明时不自动改派。', 'After launch, only verified file reads and searches allow retry. A write, Shell, MCP or unknown action blocks automatic retry.'],
-      toolsRead: ['仅限 MCP。服务还须列入“可信只读服务”并获宿主授权。此处不控制网页检索。', 'MCP only. Services must also be trusted as read-only and permitted by the host. This does not control web search.'],
       helpRoute: ['跟随主模型会随主模型切换。固定模型需另选供应商和模型。', 'Follow the parent as it changes, or choose a fixed provider and model.'],
       helpParent: ['使用委派时主模型的供应商和模型。', 'Use the parent’s provider and model at delegation time.'],
       helpFixed: ['指定供应商与模型，不随主模型切换。', 'Use a specific provider and model even when the parent changes.'],
@@ -148,24 +146,24 @@ window.__ModuleLoader__.load({
       helpAtLimit: ['已有 3 个备选模型。先删除一个，再添加新的备选。', 'All 3 fallback slots are in use. Remove one before adding another.'],
       helpUp: ['将这个备选模型前移一位，让它在允许重试时更早被尝试。', 'Move this fallback one place earlier in the retry order.'],
       helpDeleteFallback: ['只删除这个备选，不改变主选模型和其他备选的相对顺序。', 'Remove this fallback only. Keep the primary model and the order of other fallbacks.'],
-      helpTools: ['允许全部合规的 MCP 服务，或仅允许列表内的服务。两种模式都须通过只读和宿主权限检查。', 'Allow all eligible MCP services or limit them to a list. Both still require read-only trust and host access.'],
-      helpAll: ['允许使用权限范围内的全部外部服务。', 'Allow all external services permitted for this role.'],
-      helpSelected: ['仅允许下方列表中的服务。列表留空时禁用该角色的外部服务。', 'Allow listed services only. An empty list disables external services for this role.'],
-      helpIds: ['每行填写一个允许的服务 ID。留空禁用外部服务，不改变宿主权限。', 'One allowed service ID per line. An empty list disables external services. Host limits still apply.'],
+      helpTools: ['按外部 MCP 服务限制成员可加载的工具，以节省上下文，不是额外权限。选择“全部”或“自选”；自选时在下方列表每行填写一个服务 ID，留空即不使用外部服务。宿主授权和成员权限仍然生效，此处不控制网页检索或其他工具。', 'Limit which external MCP services members load to save context; this is not a permission grant. Choose All or Custom; for Custom, list one service ID per line below, or leave it empty for no external services. Host permissions and member settings still apply, and web search or other tools are unaffected.'],
+      helpAll: ['不按服务过滤；仍遵循宿主授权与成员权限。', 'Do not filter by service; host permissions and member settings still apply.'],
+      helpSelected: ['仅加载下方列出的外部服务；列表留空时不使用外部服务。', 'Load only the listed external services; an empty list uses no external services.'],
+      helpIds: ['每行填写一个外部 MCP 服务 ID。留空禁用外部服务，不改变宿主权限。', 'One external MCP service ID per line. An empty list disables external services. Host limits still apply.'],
       helpCouncil: ['只在用户明确要求时才考虑召开。开会时固定席位、模型和合成设置，中途修改不影响本场。议会综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'Only an explicit request can start a council. Seats, models and synthesis settings are fixed at the start. Council synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       helpCouncilEnable: ['允许主会话按请求召开下一场议会。仅勾选不会开会，关闭也不会中断已开始的会议。', 'Allow the next meeting on request. This switch neither starts a meeting nor stops one in progress.'],
       helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs} 即 30 秒）。仅影响下一场；超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} or 30 s). Next meeting only; a timeout never stops active seats.`],
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
       helpUseMain: ['主模型可委派辅助验证，仍须审查证据并裁决。独立合成器停用，保留原设置。主模型沿用合成时的推理强度。', 'The main model can delegate checks, not decisions. Disable the independent synthesizer but keep its settings. The main model uses its current effort at synthesis.'],
       helpIndependentSynthesis: ['默认方式。由独立合成器汇总全部席位意见，不调用主模型；切换到主模型合成时会保留此处的设置。', 'Default. The independent synthesizer combines the seat replies without calling the main model; main-model synthesis keeps these settings.'],
-      helpSynthesizer: ['独立合成器可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
+      helpSynthesizer: ['独立合成器可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它可用外部工具范围筛选可加载的外部 MCP 服务；这些服务仍须列入全局“可信只读服务”并获宿主授权，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It uses an external-tool range to filter loadable external MCP services; those services must still be trusted under the global “Trusted read-only services” and allowed by the host; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
       councilWaitHelp: ['整场议会的等待上限（1–99999 分钟，默认 99999），从下一场起生效。到期只停止议会，不中止主会话。', 'Overall council wait limit (1–99999 minutes, default 99999), applied from the next review. Expiry stops only the council, not the main session.'],
       councilWaitError: ['最大等待时间须为 1 至 99999 之间的整数分钟。', 'Enter a whole number from 1 to 99999 minutes.'],
       helpCouncilOff: ['请先启用议会，再设置席位和合成方式。', 'Enable council first to edit seats and synthesis.'],
       timing: ['总开关控制专家委派、议会和主模型 Auto。可在模型菜单单独调整当前会话的开关与强度。保存后从下次相关操作生效。', 'This switch controls delegation, council and main-model Auto. The model menu can override the switch and effort per session. Changes apply on the next operation.'],
       scheme: ['当前方案', 'Active preset'], factory: ['默认方案', 'Default'],
-      create: ['新建', 'New'], copy: ['复制', 'Duplicate'], name: ['方案名称', 'Preset name'],
+      create: ['新建', 'New'], copy: ['复制', 'Duplicate'],
       remove: ['删除', 'Delete'], confirm: ['确认删除', 'Confirm deletion'], cancel: ['取消', 'Cancel'],
       roles: ['专家角色', 'Specialists'], explorer: ['探索', 'Explorer'], oracle: ['顾问', 'Oracle'],
       designer: ['设计', 'Designer'], fixer: ['实现', 'Fixer'], observer: ['观察', 'Observer'],
@@ -176,8 +174,8 @@ window.__ModuleLoader__.load({
       choose: ['请选择', 'Select…'], effort: ['推理强度', 'Reasoning effort'], default: ['模型默认', 'Model default'],
       inherit: ['继承主模型强度', 'Inherit parent effort'], native: ['模型原生', 'Model native'],
       fallback: ['备选', 'Fallback'], add: ['添加备选', 'Add fallback'], up: ['上移', 'Move up'],
-      tools: ['外部工具范围', 'External tools'], all: ['全部可用服务', 'All eligible services'],
-      selected: ['仅限列表（留空即禁用）', 'Allow list (empty disables all)'],
+      tools: ['外部工具范围', 'External tools'], all: ['全部', 'All'],
+      selected: ['自选', 'Custom'],
       ids: ['服务 ID，每行一个', 'Service IDs, one per line'], policy: ['可信只读服务', 'Trusted read-only services'],
       policyHelp: ['只登记已核实只读的 MCP 服务。留空时所有只读角色（含议员席位与独立合成器）都无法使用 MCP，即使角色选择了“全部可用服务”。', 'List only verified read-only MCP services. An empty trust list blocks MCP for every read-only role, including council seats and the independent synthesizer, even with “All eligible services”.'],
       refresh: ['刷新模型目录', 'Refresh models'], catalogLoading: ['正在读取模型目录…', 'Loading models…'],
@@ -249,10 +247,10 @@ window.__ModuleLoader__.load({
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
       meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，或等待完成通知。必要时用 job_output 查结果，用 job_kill 取消。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or wait for the completion notice. Use job_output if needed and job_kill to cancel.'],
-      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，可使用 bash、cmd、pwsh 终端只读查找文件；无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and the bash, cmd, and pwsh terminals; seats have no separate external-tool selector and use read-only MCP under the global “Trusted read-only services” and host permission, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
+      meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，可使用 bash、cmd、pwsh 终端只读查找文件；可用各自的外部工具范围筛选可加载的外部 MCP 服务，服务仍须列入全局“可信只读服务”并获宿主授权，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and the bash, cmd, and pwsh terminals; seats use an external-tool range to filter loadable external MCP services, which must still be trusted under the global “Trusted read-only services” and allowed by the host, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它无单独外部工具选择器，按全局“可信只读服务”与宿主授权使用只读 MCP，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals, and the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It has no separate external-tool selector and uses read-only MCP under the global “Trusted read-only services” and host permission; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
+      meetingMode: ['默认等所有席位结束或明确失败后，由独立合成器汇总。它可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它可用外部工具范围筛选可加载的外部 MCP 服务；这些服务仍须列入全局“可信只读服务”并获宿主授权，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'By default, the independent synthesizer combines opinions after all seats finish or explicitly fail. It can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals, and the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It uses an external-tool range to filter loadable external MCP services; those services must still be trusted under the global “Trusted read-only services” and allowed by the host; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
       synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。加载技能不授予额外工具或权限。合成器可用 bash、cmd、pwsh 终端运行命令或测试，但不可使用写入工具、LSP、发送普通消息、调用代理工具或再委派；slim_auto_feedback 仅用于向核实父会话反馈，不得横向联系其他席位。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. Loading a skill grants no extra tools or permissions. The synthesizer can use bash, cmd, and pwsh terminals to run commands or tests, but cannot use write tools, LSP, send ordinary messages, call agent tools or delegate; slim_auto_feedback is only for reporting to the verified parent session, never for lateral contact with other seats. A citation check does not show that a command or test ran.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
       mainUsed: ['主模型沿用合成时的推理强度，不调用独立合成器。以前保存的议会专用强度会保留，但不影响后台议会。', 'The main model uses its current effort at synthesis, without calling the independent synthesizer. A previously saved main synthesis effort is retained but has no effect on background reviews.'],
@@ -266,10 +264,6 @@ window.__ModuleLoader__.load({
       save: ['保存更改', 'Save changes'], discard: ['放弃草稿', 'Discard'], dirty: ['有未保存的更改', 'Unsaved changes'],
       saving: ['正在保存…', 'Saving…'], saved: ['已保存，下次相关操作生效。', 'Saved for the next operation.'],
       failed: ['未能确认保存。草稿已保留，请检查连接后重试。', 'Save not confirmed. Draft retained. Check your connection and retry.'],
-      preview: ['旧配置导入预览', 'Preview legacy settings'],
-      paste: ['只粘贴脱敏后的插件 JSON。仅在本页统计，不读取旧配置文件，也不会导入或写入。', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.'],
-      inspect: ['预览并清空输入', 'Preview and clear input'], invalid: ['无法识别配置。请检查 JSON（最多 128 KiB）。', 'Unrecognized configuration. Check the JSON (128 KiB max).'],
-      count: ['方案数', 'Presets'], fixedCount: ['固定模型角色数', 'Fixed routes'], fallbackCount: ['备选数', 'Fallbacks'],
       seatName: ['席位', 'Seat'], synthesis: ['议会合成', 'Council synthesis'],
       temperature: ['温度', 'Temperature'],
       temperatureDefault: ['供应商默认', 'Provider default'],
@@ -282,12 +276,17 @@ window.__ModuleLoader__.load({
       modelCheckHelp: ['测试主模型、当前方案启用的专家、已配置的备选模型，以及启用的议会席位与合成器。包含未保存改动，不写入设置。', 'Checks the main model, enabled specialists, configured fallbacks in the active preset, and enabled council routes. Includes unsaved edits without saving them.'],
       modelCheckCostShort: ['测试当前草稿，可能产生供应商用量。', 'Tests the current draft and may incur provider usage.'],
       settingsGuide: ['说明与模型选择', 'Guidance and model selection'], settingsHelp: ['使用提示', 'Help'],
-      advanced: ['高级工具', 'Advanced tools'], helpAdvanced: ['管理可信只读服务或在本地预览旧配置，不会自动导入。', 'Manage trusted read-only services or preview legacy settings locally without importing them.'],
+      advanced: ['高级工具', 'Advanced tools'], helpAdvanced: ['管理可信只读服务，备份当前设置，或从 JSON 备份恢复草稿。', 'Manage trusted read-only services, back up current settings, or restore a draft from a JSON backup.'],
+      backup: ['备份设置', 'Back up settings'], restore: ['从 JSON 恢复', 'Restore from JSON'],
+      helpBackup: ['把当前显示的完整设置（含未保存草稿）下载为 JSON，不包含会话覆盖、用量或密钥。', 'Download the complete settings shown here (including unsaved changes) as JSON. Session overrides, usage and secrets are excluded.'],
+      helpRestore: ['选择一个设置备份 JSON 来替换草稿。合法文件仍需点击“保存更改”才会生效；非法文件不会改动当前草稿或设置。', 'Choose a settings backup JSON to replace the draft. A valid file still needs Save changes; invalid files leave the draft and settings untouched.'],
+      restoreConfirm: ['恢复备份会覆盖当前未保存的草稿，是否继续？', 'Restoring will overwrite the current unsaved draft. Continue?'],
+      restoreInvalid: ['无法恢复备份。请选择有效的设置备份 JSON，且不超过 4 MiB。', 'Could not restore the backup. Choose a valid settings backup JSON no larger than 4 MiB.'],
+      restored: ['备份已载入草稿，点击“保存更改”后生效。', 'Backup loaded into the draft. Click Save changes to apply.'],
       roleFallbacks: ['备选与重试', 'Fallbacks and retries'], helpRoleFallbacks: ['配置失败后可尝试的备选模型、顺序与重试规则。', 'Fallback routes, order and retry rules when a call cannot continue.'],
       independentSynthesis: ['独立合成器', 'Independent synthesizer'],
       resetSynthesizer: ['旧合成器格式无效，替换为默认配置', 'Replace invalid legacy synthesizer with defaults'],
       helpSettingsGuide: ['查看范围、策略差异与各角色的模型选择原则。', 'Read the scope, strategy differences and model priorities for each role.'],
-      helpRoleAdvanced: ['展开备选路由、附加提示词和外部工具权限。', 'Expand fallback routes, additional instructions and external tool permissions.'],
       modelCheckCost: ['每项配置最多两次模型可用性采样。请求可能产生用量，不使用会话内容或会话覆盖。', 'Up to two availability probes per configuration. Requests may incur usage and do not use conversation content or overrides.'],
       modelCheckRunning: ['正在测试模型…', 'Testing models…'], modelCheckCancelled: ['测试已取消。', 'Test cancelled.'],
       modelCheckFailed: ['无法完成模型测试，请检查宿主连接后再试。', 'Could not complete the model test. Check the host connection and try again.'],
@@ -451,9 +450,9 @@ window.__ModuleLoader__.load({
 .das .help{display:flex;align-items:center;gap:9px;padding:6px 10px;min-height:calc(3em + 12px);font-size:12px;line-height:1.5;border-radius:10px;background:var(--soft);color:var(--muted)}.das .help[data-active=true]{color:inherit}.das .help:before{content:'i';display:grid;place-items:center;flex:none;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font:600 12px/1 Georgia,serif;color:var(--accent)}
 .das.settings .help{min-height:calc(3em + 10px);padding:5px 10px}.das.settings .settings-help-access{align-self:center}.das.settings .settings-help-access summary{color:var(--muted)}
 .das .check{display:flex;align-items:center;gap:9px;min-height:36px;color:inherit;font-size:14px;cursor:pointer}.das .check input{width:17px;height:17px;min-height:0;padding:0;margin:0;accent-color:var(--accent)}.das .subsection{border-top:1px solid var(--line);padding-top:12px}.das .info{background:var(--soft);padding:10px 12px;border-radius:10px}.das .muted{color:var(--muted)}
-.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label){display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
-.das.settings :is(.preset-select,.preset-name,.delegation-strategy,.effort-controls>label) :is(input,select){margin-top:0;text-overflow:ellipsis}
-.das.settings .delegation-strategy{flex:1 1 9rem;max-width:12rem}.das.settings .preset-name{flex:1 1 9rem;max-width:20rem}
+.das.settings :is(.preset-select,.preset-rename,.delegation-strategy,.effort-controls>label){display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
+.das.settings :is(.preset-select,.preset-rename,.delegation-strategy,.effort-controls>label) :is(input,select){margin-top:0;text-overflow:ellipsis}
+.das.settings .delegation-strategy{flex:1 1 9rem;max-width:12rem}.das.settings .preset-rename{flex:1 1 9rem;max-width:20rem}
 .das.settings .effort-controls>label{width:min(100%,20rem)}
 .das :is(.council-admission-controls,.council-synthesis-controls){gap:4px 16px}.das .council-synthesis-controls{margin-top:6px}
 .das.settings .grid.council-admission-controls{grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))}
@@ -482,10 +481,9 @@ window.__ModuleLoader__.load({
 .das.settings .panel{background:var(--dsw-alias-settings-card-fill,var(--base));background-image:none;border:.5px solid var(--dsw-alias-settings-card-stroke,var(--line));border-radius:var(--dsw-radius-xl,16px);padding:12px 14px}
 .das.settings .panel.stack,.das.settings .stack{gap:6px}
 .das.settings .overview-panel,.das.settings .setting-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px}
-.das.settings .preset-fields{display:contents}
-.das.settings .preset-fields>.row{flex:auto;gap:6px}
-.das.settings .preset-fields>.preset-controls{flex:1 1 16rem;max-width:19rem}
-.das.settings .preset-fields>.note{flex-basis:100%}
+.das.settings .preset-fields{display:grid;gap:6px;min-width:0}
+.das.settings .preset-fields>.row{gap:6px}
+.das.settings .preset-fields>.preset-controls{width:100%}
 .das.settings .setting-line>h3{margin:0}
 .das.settings .inline-help{margin-inline-start:auto}
 .das.settings .inline-help[open]{flex-basis:100%}
@@ -586,6 +584,11 @@ window.__ModuleLoader__.load({
 .das.settings .preset-select{flex:1 1 8rem;max-width:12rem}
 .das.settings .preset-controls{gap:6px;align-items:center}
 .das.settings .preset-controls button{flex:none;padding-inline:8px}
+.das.settings .tool-scope{display:flex;align-items:center;gap:8px;min-width:0}
+.das.settings .tool-scope>label{display:inline-flex;align-items:center;gap:8px;flex:none;white-space:nowrap}
+.das.settings .tool-scope select{width:5rem;margin-top:0}
+.das.settings .tool-scope-ids{display:block}
+.das.settings .council-seat>.seat-config{gap:8px;padding-bottom:4px}
 .das.settings .synthesis-mode{margin:0;padding:0;border:0;min-width:0}
 .das.settings .synthesis-mode legend{float:left;padding:7px 12px 7px 0;font-size:12px;line-height:18px;color:var(--muted)}
 .das.settings .synthesis-choices{display:flex;flex-wrap:wrap;gap:6px}
@@ -828,6 +831,10 @@ window.__ModuleLoader__.load({
       const copyJson = value => JSON.parse(JSON.stringify(value))
       const fresh = () => ({ enabled: true, model: 'inherit', effort: 'default', prompt: '', fallbacks: [], externalTools: 'all' })
       const cleanIds = ids => [...new Set(ids.map(id => id.trim()).filter(Boolean))]
+      const stringIds = ids => Array.isArray(ids) && ids.every(id => typeof id === 'string')
+      const validScope = value => value === 'all' || stringIds(value)
+      const scoped = a => validScope(a.externalTools) ? a : { ...a, externalTools: 'all' }
+      const cleanScope = a => Array.isArray(a?.externalTools) ? { ...a, externalTools: cleanIds(a.externalTools) } : a
       const allowedPermissionIds = ids => ids.filter(id => !isForcedDeniedMemberTool(id))
 
       const work = {
@@ -837,7 +844,7 @@ window.__ModuleLoader__.load({
       }
       const autoDefaults = { trigger: 'adaptive', mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false }
       const councilDefaults = { enabled: true, admissionWaitMs: defaultAdmissionWaitMs, maxWaitMinutes: councilWaitMinutes, useMain: false, mainEffort: 'inherit' }
-      const seatDefaults = { model: 'inherit', effort: 'inherit', prompt: '' }
+      const seatDefaults = { model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }
       const record = v => isContainer(v) && !Array.isArray(v)
       // The host parses value and base; only user preserves original overrides inside the volatile array.
       const storedSchemes = (raw, host) => Object.hasOwn(host?.user ?? {}, 'schemes') ? host.user.schemes
@@ -870,7 +877,7 @@ window.__ModuleLoader__.load({
         for (const [key, fallback] of Object.entries(work)) scheme[key] = source[key] ?? raw[key] ?? fallback
         if (!strategies.includes(scheme.delegationStrategy)) scheme.delegationStrategy = work.delegationStrategy
         for (const role of roles) {
-          const a = scheme.specialists[role] = { ...fresh(), ...scheme.specialists[role] }
+          const a = scheme.specialists[role] = scoped({ ...fresh(), ...scheme.specialists[role] })
           a.fallbacks = list(a.fallbacks).map(route => ({ effort: 'default', ...route }))
         }
         const auto = scheme.auto = { ...autoDefaults, ...raw.auto, ...source.auto }
@@ -881,10 +888,10 @@ window.__ModuleLoader__.load({
         const council = scheme.council = { ...councilDefaults, ...legacy, ...own }
         council.seats = { ...legacy?.seats, ...own?.seats }
         for (const [i, id] of seats.entries()) {
-          council.seats[id] = { enabled: i < 3, ...seatDefaults, ...legacy?.seats?.[id], ...own?.seats?.[id] }
+          council.seats[id] = scoped({ enabled: i < 3, ...seatDefaults, ...legacy?.seats?.[id], ...own?.seats?.[id] })
         }
         if (council.synthesizer === undefined || record(council.synthesizer)) {
-          council.synthesizer = { ...seatDefaults, ...(record(legacy?.synthesizer) && legacy.synthesizer), ...own?.synthesizer }
+          council.synthesizer = scoped({ ...seatDefaults, ...(record(legacy?.synthesizer) && legacy.synthesizer), ...own?.synthesizer })
         }
         return copyJson(scheme)
       }
@@ -897,6 +904,63 @@ window.__ModuleLoader__.load({
           activeScheme: schemes.some(s => s.id === raw.activeScheme) ? raw.activeScheme : 'default', schemes,
           externalToolPolicies: Object.keys(raw.externalToolPolicies || {}).filter(id => raw.externalToolPolicies[id] === 'read-only'),
         }
+      }
+
+      const backup = config => ({ format: 'dsh-auto-slim-settings', version: 1, config })
+
+      function restore(value) {
+        const check = ok => { if (!ok) throw new TypeError('Invalid settings backup') }
+        const text = v => typeof v === 'string' && v.trim()
+        const integer = (v, min, max) => v === undefined || Number.isInteger(v) && v >= min && v <= max
+        function modelRef(route) {
+          check(record(route) && text(route.provider) && text(route.model))
+          const t = route.temperature
+          check(t == null || Number.isFinite(t) && t >= 0 && t <= 2)
+        }
+        function assignment(a, specialist = false) {
+          check(record(a))
+          const { enabled = true, model = 'inherit', effort = 'default', prompt = '', externalTools = 'all', fallbacks = [] } = a
+          check(typeof enabled === 'boolean' && text(effort) && typeof prompt === 'string' && prompt.length <= 8000 && validScope(externalTools))
+          const seen = new Set()
+          function route(ref, level) {
+            modelRef(ref)
+            const key = JSON.stringify([ref.provider, ref.model, level, ref.temperature])
+            check(text(level) && !seen.has(key))
+            seen.add(key)
+          }
+          if (model !== 'inherit') route(model, effort)
+          if (!specialist) return
+          check(Array.isArray(fallbacks) && fallbacks.length <= 3)
+          for (const fallback of fallbacks) route(fallback, fallback?.effort === undefined ? 'default' : fallback.effort)
+        }
+
+        // Check the original fields before draftOf fills defaults or repairs legacy settings.
+        assertJson(value, true)
+        check(record(value) && value.format === 'dsh-auto-slim-settings' && value.version === 1 && record(value.config))
+        const { enabled = true, activeScheme, schemes, externalToolPolicies = [] } = value.config
+        check(typeof enabled === 'boolean' && stringIds(externalToolPolicies) && !cleanIds(externalToolPolicies).some(unsafeKey))
+        check(Array.isArray(schemes) && !projectionIssue(value.config) && schemes.some(s => s.id === activeScheme))
+        for (const s of schemes) {
+          const { auto = {}, council = {} } = s
+          check(!unsafeKey(s.id.trim()) && (s.mainEffort === undefined || text(s.mainEffort)) &&
+            (council.mainEffort === undefined || text(council.mainEffort)))
+          check([s.specialistsFirst, s.slimAutoRead, s.slimAutoReadAlignReadLimit, s.slimAutoReadSpill,
+            auto.taskCard, council.enabled, council.useMain].every(v => v === undefined || typeof v === 'boolean'))
+          check(integer(s.slimAutoReadMaxRequests, 1, 8) && integer(s.slimAutoReadMaxReadLines, 1, 500) &&
+            integer(s.slimAutoReadMaxOutputBytes, 1024, 65536) && integer(auto.timeoutMs, 100, 60000) &&
+            integer(council.admissionWaitMs, 1, 2147483647) && integer(council.maxWaitMinutes, 1, councilWaitMinutes))
+          if (typeof auto.judgeModel === 'string') {
+            const judge = auto.judgeModel.trim(), slash = judge.indexOf('/')
+            check(slash < 0 || text(judge.slice(0, slash)) && text(judge.slice(slash + 1)))
+          } else if (auto.judgeModel !== undefined) modelRef(auto.judgeModel)
+          for (const a of Object.values(s.specialists ?? {})) assignment(a, true)
+          for (const seat of Object.values(council.seats ?? {})) assignment(seat)
+          if (council.synthesizer !== undefined && (!council.useMain || record(council.synthesizer))) assignment(council.synthesizer)
+        }
+        const draft = draftOf({ enabled, activeScheme, schemes })
+        for (const { council } of draft.schemes) check(!council.enabled || seats.filter(id => council.seats[id].enabled).length >= 2)
+        draft.externalToolPolicies = [...externalToolPolicies]
+        return draft
       }
 
       function projectionIssue(raw, host) {
@@ -917,8 +981,7 @@ window.__ModuleLoader__.load({
           if ([s.auto, s.specialists, s.council, s.council?.seats].some(v => v !== undefined && !record(v))) return 'unsafeSchemes'
           if (roles.some(id => {
             const a = s.specialists?.[id]
-            return a !== undefined && (!record(a) || a.fallbacks !== undefined && (!Array.isArray(a.fallbacks) || !a.fallbacks.every(record)) ||
-              a.externalTools !== undefined && a.externalTools !== 'all' && (!Array.isArray(a.externalTools) || a.externalTools.some(v => typeof v !== 'string')))
+            return a !== undefined && (!record(a) || a.fallbacks !== undefined && (!Array.isArray(a.fallbacks) || !a.fallbacks.every(record)))
           })) return 'unsafeSchemes'
           if (seats.some(id => s.council?.seats?.[id] !== undefined && !record(s.council.seats[id]))) return 'unsafeSchemes'
         }
@@ -987,7 +1050,9 @@ window.__ModuleLoader__.load({
         return { value: fields.size ? value : base, dirty: fields }
       }
 
-      function assertJson(value, ancestors = new Set()) {
+      const unsafeKey = key => ['__proto__', 'prototype', 'constructor', '__jsExpr'].includes(key)
+
+      function assertJson(value, restoring = false, ancestors = new Set()) {
         if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return
         const invalid = () => { throw new TypeError('Settings operation must be plain JSON') }
         if (!isContainer(value) || ancestors.has(value)) invalid()
@@ -996,8 +1061,8 @@ window.__ModuleLoader__.load({
         if (Array.isArray(value) && (keys.length !== value.length || keys.some((key, i) => key !== String(i)))) invalid()
         for (const key of keys) {
           const field = Object.getOwnPropertyDescriptor(value, key)
-          if (!Object.hasOwn(field, 'value')) invalid()
-          assertJson(field.value, ancestors)
+          if (!Object.hasOwn(field, 'value') || restoring && unsafeKey(key)) invalid()
+          assertJson(field.value, restoring, ancestors)
         }
         ancestors.delete(value)
       }
@@ -1015,13 +1080,17 @@ window.__ModuleLoader__.load({
           let { specialists } = scheme
           for (const role of roles) {
             const assignment = specialists[role]
-            const next = original?.[role] && sameValue(assignment, before?.[role]) ? original[role] :
-              assignment.externalTools === 'all' ? assignment : { ...assignment, externalTools: cleanIds(assignment.externalTools) }
+            const prior = original?.[role]
+            const next = prior && (prior.externalTools === undefined || validScope(prior.externalTools)) && sameValue(assignment, before?.[role])
+              ? prior : cleanScope(assignment)
             if (assignment === next) continue
             if (specialists === scheme.specialists) specialists = { ...specialists }
             specialists[role] = next
           }
-          let next = specialists === scheme.specialists ? scheme : { ...scheme, specialists }
+          const { council } = scheme
+          const members = { ...council.seats }
+          for (const id of seats) members[id] = cleanScope(members[id])
+          let next = { ...scheme, specialists, council: { ...council, seats: members, synthesizer: cleanScope(council.synthesizer) } }
           if (Object.hasOwn(scheme, 'memberPermissions')) {
             const permissions = permissionsOf(scheme)
             let cleaned = permissions
@@ -1083,32 +1152,10 @@ window.__ModuleLoader__.load({
         return changes
       }
 
-      return { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations }
+      return { cleanIds, completeScheme, projectionIssue, draftOf, backup, restore, updateDraft, setMemberPermissions, operations }
     }
-    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })
+    const { cleanIds, completeScheme, projectionIssue, draftOf, updateDraft, setMemberPermissions, operations, backup, restore } = createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs, councilWaitMinutes })
     // END GENERATED settings-draft
-
-    function preview(text) {
-      if (text.length > 131072) return null
-      try {
-        const input = JSON.parse(text)
-        const old = input['opencode-slim'] ?? input['dsh-opencode-slim'] ?? input
-        const result = {}
-        if (typeof old.enabled === 'boolean') result.enabled = old.enabled
-        if (typeof old.specialistsFirst === 'boolean') result.first = old.specialistsFirst
-        if (strategies.includes(old.delegationStrategy)) result.strategy = old.delegationStrategy
-        if (Array.isArray(old.schemes)) {
-          result.count = old.schemes.length
-          result.fixedCount = result.fallbackCount = 0
-          for (const scheme of old.schemes) for (const role of roles) {
-            const a = scheme?.specialists?.[role]
-            if (a?.model?.model && a.model.provider) result.fixedCount++
-            result.fallbackCount += a?.fallbackModel ? 1 : Math.min(cap, list(a?.fallbacks).length)
-          }
-        }
-        return Object.keys(result).length ? result : null
-      } catch { return null }
-    }
 
     const providerOf = (catalog, route) => catalog.groups.find(g => g.id === route?.provider)
     const modelOf = (catalog, route) => providerOf(catalog, route)?.models.find(m => m.id === route?.model)
@@ -1444,6 +1491,28 @@ window.__ModuleLoader__.load({
         notice = ok ? 'saved' : 'failed'
         publish()
       }
+      function backupSettings() {
+        if (disposed || !snapshot.config) return
+        return backup(snapshot.config)
+      }
+      function restoreSettings(view, value, confirmText) {
+        if (disposed || saving || view.epoch !== epoch || view.revision !== snapshot.revision || !snapshot.writable || snapshot.conflict) return false
+        const restored = restore(value)
+        if (draft && !window.confirm(confirmText)) return false
+        const original = base ?? projection
+        const fields = Object.keys(original).filter(field => Object.hasOwn(restored, field))
+        clearModelCheck()
+        created.clear()
+        if (fields.length) {
+          base = original
+          revision ??= view.revision
+          draft = restored
+          dirtyFields = new Set(fields)
+        } else clear()
+        notice = 'restored'
+        publish()
+        return true
+      }
       async function checkModels(view) {
         if (pendingCheck || view !== snapshot || !view.writable || view.conflict || saving || disposed || !mounted) return
         const plan = view.checkPlan
@@ -1496,11 +1565,11 @@ window.__ModuleLoader__.load({
         publish()
       }
       const actions = {
-        edit, addScheme, save, load, checkModels, cancelModelCheck,
+        edit, addScheme, save, load, checkModels, cancelModelCheck, backup: backupSettings, restore: restoreSettings,
         ensureCatalog() { if (catalog.status === 'idle') void load() },
         refreshMemberTools() { loadMemberTools() },
         discard(view, message) {
-          if (!saving && view.epoch === epoch && view.config === draft && window.confirm(message)) { clearModelCheck(); clear(); publish() }
+          if (!saving && view.epoch === epoch && view.config === draft && window.confirm(message)) { clearModelCheck(); clear(); notice = undefined; publish() }
         },
         mount() {
           mounted++
@@ -1549,37 +1618,63 @@ window.__ModuleLoader__.load({
       spellCheck: false, rows: 2, value: value.join('\n'), onChange: e => change(e.target.value.split('\n')),
     }))
 
-    function Preview({ t }) {
-      const [summary, setSummary] = React.useState()
-      const input = React.useRef(null)
-      return h('details', { className: 'settings-subsection' }, h('summary', describe(t('helpPreview')), t('preview'), caption(t('previewScope'))),
-        h('div', { className: 'stack' }, h('label', null, t('paste'), h('textarea', {
-          ...describe(t('helpPaste')), ref: input, rows: 3, spellCheck: false, autoComplete: 'off', onChange: () => setSummary(undefined),
-        })), button(t('inspect'), () => {
-          setSummary(preview(input.current.value))
-          input.current.value = ''
-        }, describe(t('helpInspect'))), h('div', { role: 'status' }, summary === null ? t('invalid') : summary &&
-          Object.entries(summary).map(([k, v]) => h('p', { key: k }, t(k), ' · ', k === 'strategy' ? t(v) : String(v))))))
+    function ToolScope({ t, value, update, disabled = false, disabledHint }) {
+      const all = !Array.isArray(value)
+      const hint = disabled && disabledHint ? `${t('helpTools')} ${disabledHint}` : t('helpTools')
+      return h(React.Fragment, null,
+        h('div', { className: 'tool-scope' },
+          h('label', null, t('tools'), h('select', {
+            value: all ? 'all' : 'selected', style: { width: '5rem' }, disabled,
+            'aria-label': t('tools'), ...describe(hint),
+            onChange: disabled ? undefined : e => update(e.target.value === 'all' ? 'all' : []),
+          },
+          h('option', { value: 'all', title: t('helpAll') }, t('all')),
+          h('option', { value: 'selected', title: t('helpSelected') }, t('selected'))))),
+        !all && h('label', { className: 'tool-scope-ids' }, t('ids'), h('textarea', {
+          ...describe(disabled && disabledHint ? `${t('helpIds')} ${disabledHint}` : t('helpIds')),
+          spellCheck: false, rows: 2, disabled, value: Array.isArray(value) ? value.join('\n') : '',
+          onChange: disabled ? undefined : e => update(e.target.value.split('\n')),
+        })))
     }
 
-    function Schemes({ t, config, scheme, edit, editScheme, editMany, add }) {
+    function Schemes({ t, config, scheme, edit, editScheme, editMany, add, locked }) {
       const [deleting, setDeleting] = React.useState(false)
+      const [renaming, setRenaming] = React.useState(null)
+      const isDefault = scheme.id === 'default'
+      const disabled = locked || isDefault
       return h('div', { className: 'preset-fields' },
         h('div', { className: 'row preset-controls' },
-          select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => edit(['activeScheme'], id), false,
+          select(t('scheme'), scheme.id, config.schemes.map(s => [s.id, title(s, t)]), id => {
+            setRenaming(null)
+            setDeleting(false)
+            edit(['activeScheme'], id)
+          }, false,
             { labelClass: 'preset-select', ...describe(`${t('helpScheme')} ${t('presetScope')}`) }),
-          button(t('create'), () => add(false), describe(t('helpNew'))), button(t('copy'), () => add(true), describe(t('helpCopy')))),
+          button(t('create'), () => { setRenaming(null); setDeleting(false); add(false) }, describe(t('helpNew'))),
+          button(t('copy'), () => { setRenaming(null); setDeleting(false); add(true) }, describe(t('helpCopy'))),
+          button(t(deleting ? 'confirm' : 'remove'), () => {
+            if (deleting) {
+              editMany(current => [
+                [['schemes'], current.schemes.filter(s => s.id !== scheme.id)],
+                [['activeScheme'], 'default'],
+              ])
+              setDeleting(false)
+              return
+            }
+            setRenaming(null)
+            setDeleting(true)
+          }, { className: 'danger', disabled, ...describe(t(deleting ? 'helpConfirm' : 'helpRemove')) }),
+          deleting ? button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))) : button(t('rename'), () => {
+            setDeleting(false)
+            setRenaming(scheme.name ?? '')
+          }, { disabled, ...describe(t(isDefault ? 'helpRenameDefault' : 'helpName')) })),
         deleting && h('p', { className: 'error full', role: 'alert' }, fill(t('deleteWarning'), title(scheme, t))),
-        scheme.id !== 'default' && row(h('label', { className: 'preset-name' }, t('name'), h('input', {
-          ...describe(t('helpName')), value: scheme.name ?? '', onChange: e => editScheme(['name'], e.target.value),
-        })), deleting && button(t('cancel'), () => setDeleting(false), describe(t('helpCancel'))),
-        button(t(deleting ? 'confirm' : 'remove'), () => {
-          if (!deleting) return setDeleting(true)
-          editMany(current => [
-            [['schemes'], current.schemes.filter(s => s.id !== scheme.id)],
-            [['activeScheme'], 'default'],
-          ])
-        }, { className: 'danger', ...describe(t(deleting ? 'helpConfirm' : 'helpRemove')) })))
+        renaming !== null && row(h('label', { className: 'preset-rename' }, t('renameLabel'), h('input', {
+          ...describe(t('helpName')), value: renaming, onChange: e => setRenaming(e.target.value),
+        })), button(t('confirmRename'), () => {
+          editScheme(['name'], renaming)
+          setRenaming(null)
+        }, describe(t('helpName'))), button(t('cancel'), () => setRenaming(null), describe(t('helpRenameCancel')))))
     }
 
     const assignmentPath = context => roles.includes(context) ? `specialists.${context}` : seats.includes(context) ? `council.seats.${context}` : 'council.synthesizer'
@@ -1667,7 +1762,6 @@ window.__ModuleLoader__.load({
       const purpose = t(`role${role[0].toUpperCase()}${role.slice(1)}`)
       const example = helpFor(t, role)
       const write = role === 'designer' || role === 'fixer'
-      const all = a.externalTools === 'all'
       const roleDetails = () => [
         h('details', { className: 'role-advanced', open: issue && issue.i > 0 ? true : undefined },
         h('summary', describe(t('helpRoleFallbacks')), t('roleFallbacks'), ` · ${a.fallbacks.length}/${cap}`),
@@ -1682,15 +1776,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'guide' }, note(t('retryRoute')), note(t(write ? 'retryWrite' : 'retryRead'))))),
         h('details', { className: 'role-advanced', open: issue && issue.reason === 'promptLimit' ? true : undefined },
         h('summary', describe(t('helpPrompt')), t('prompt')),
-        h(Prompt, { t, context: role, value: a.prompt, update })),
-        !write && h('details', { className: 'role-advanced' },
-        h('summary', describe(t('helpTools')), t('tools')),
-        h('div', { className: 'stack' },
-          select('', all ? 'all' : 'selected', [['all', t('all'), t('helpAll')],
-            ['selected', t('selected'), t('helpSelected')]],
-            mode => update(['externalTools'], mode === 'all' ? 'all' : []), false, { 'aria-label': t('tools'), ...describe(t('helpTools')) }),
-          note(t('toolsRead')),
-          !all && ids(t, a.externalTools, value => update(['externalTools'], value), t('helpIds'))))]
+        h(Prompt, { t, context: role, value: a.prompt, update }))]
       return h('div', { className: `role${a.enabled ? '' : ' is-off'}${expanded ? ' is-open' : ''}` },
         h('div', { className: 'role-head' },
           h('button', {
@@ -1706,6 +1792,7 @@ window.__ModuleLoader__.load({
         expanded && h('div', { className: 'stack body' },
           h('p', { className: 'role-purpose' }, purpose),
           h(Route, { t, catalog, a, context: role, update, hidePrompt: true }),
+          h(ToolScope, { t, value: a.externalTools, update: value => update(['externalTools'], value) }),
           h('div', { className: 'setting-line' }, ...roleDetails()))
       )
     }
@@ -1798,7 +1885,9 @@ window.__ModuleLoader__.load({
                   h('summary', describe(disabledHint || help('helpSeat', 'meetingSeats')), label,
                     h('small', { className: 'caption' }, routeSummary(t, seat)),
                     issue && h('small', { className: 'caption error' }, t(issue.reason))),
-                  seat.enabled && h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint })),
+                  seat.enabled && h('div', { className: 'stack seat-config' },
+                    h(Route, { t, catalog, context: id, a: seat, update: changeSeat(id), disabled: !enabled, disabledHint }),
+                    h(ToolScope, { t, value: seat.externalTools, update: value => changeSeat(id)(['externalTools'], value), disabled: !enabled, disabledHint }))),
                 toggle(label, seat.enabled, () => changeSeat(id)(['enabled'], enabled => !enabled), false, disabledHint || help('helpSeat', 'meetingSeats')))
             }),
             h('div', { className: 'subsection' },
@@ -1822,8 +1911,11 @@ window.__ModuleLoader__.load({
                 helpDetails(t, t('synthesizerLimits'))),
               opaque ? button(t('resetSynthesizer'), () => edit(['council', 'synthesizer'], completeScheme({}).council.synthesizer), {
                 'data-setting': 'council.synthesizer.prompt', ...describe(t('helpIndependentSynthesis')),
-              }) : h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
-                update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) })),
+              }) : h(React.Fragment, null,
+                h(Route, { t, catalog, context: t('synthesizer'), a: synthesizer, disabled: !enabled, disabledHint,
+                  update: (path, value) => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', ...path], value]]) }),
+                h(ToolScope, { t, value: synthesizer.externalTools, disabled: !enabled, disabledHint,
+                  update: value => editMany(c => c.council.useMain ? [] : [[['council', 'synthesizer', 'externalTools'], value]]) }))),
             h('div', { className: 'grid subsection council-admission-controls' },
               h('label', null, h('span', null, t('admissionWait')), h('input', {
                 'data-setting': 'council.admissionWaitMs', type: 'number', min: 1, max: maxAdmissionWaitMs, step: 1, disabled: !enabled,
@@ -1900,19 +1992,53 @@ window.__ModuleLoader__.load({
               h('td', { className: 'model-check-latency', 'data-label': t('modelCheckLatency') }, latency(item.modelCheck))))))),
       )
     }
-    function Advanced({ t, page, edit }) {
+    function downloadSettings(value) {
+      const url = URL.createObjectURL(new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: 'application/json' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'dsh-auto-slim-settings.json'
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 0)
+    }
+    function Advanced({ t, page, edit, actions }) {
       const { config, writable, saving, conflict } = page
       const locked = !writable || saving || conflict
       const trusted = config.externalToolPolicies.length
+      const [restoreError, setRestoreError] = React.useState('')
+      const fileRef = React.useRef(null)
+      async function restoreFile(event) {
+        const input = event.target
+        const file = input.files?.[0]
+        if (!file) return
+        try {
+          if (file.size > 4 * 1024 * 1024) throw new Error('backup too large')
+          actions.restore(page, JSON.parse(await file.text()), t('restoreConfirm'))
+          setRestoreError('')
+        } catch {
+          setRestoreError(t('restoreInvalid'))
+        }
+        if ('value' in input) input.value = ''
+      }
+      function saveBackup() {
+        const value = actions.backup(page)
+        if (value) downloadSettings(value)
+      }
       return h('details', { id: 'auto-slim-advanced-tools', className: 'panel advanced-settings' },
         h('summary', describe(t('helpAdvanced')), t('advanced'),
-          caption(`${t('policy')} ${trusted} · ${t('preview')}`)),
+          caption(`${t('policy')} ${trusted}`)),
         h('div', { className: 'stack advanced-body' },
           h('details', { className: 'settings-subsection' },
             h('summary', describe(t('helpPolicy')), t('policy'), caption(`${t('shared')} · ${t('policyScope')}`)),
             h('fieldset', { className: 'stack', disabled: locked }, note(t('policyHelp')),
               ids(t, config.externalToolPolicies, value => edit(['externalToolPolicies'], value), t('helpTrusted')))),
-          h(Preview, { t })))
+          h('div', { className: 'row backup-controls' },
+            button(t('backup'), saveBackup, { disabled: locked, ...describe(t('helpBackup')) }),
+            button(t('restore'), () => fileRef.current?.click(), { disabled: locked, ...describe(t('helpRestore')) }),
+            h('input', {
+              ref: fileRef, type: 'file', accept: 'application/json,.json', hidden: true, tabIndex: -1,
+              'aria-label': t('restore'), ...describe(t('helpRestore')), onChange: restoreFile,
+            })),
+          restoreError && h('p', { className: 'error', role: 'alert' }, restoreError)))
     }
     function SlimRead({ t, enabled, config, edit, locked }) {
       const slimReadDisabled = locked || !enabled || !config.slimAutoRead
@@ -1971,16 +2097,18 @@ window.__ModuleLoader__.load({
       const roles = memberGroupRoles[group]
       const writeGroup = group === 'designer' || group === 'fixer'
       const trusted = new Set(config.externalToolPolicies)
+      const externalToolsOf = role => role === 'council' ? scheme.council?.synthesizer?.externalTools
+        : role.startsWith('councillor-') ? scheme.council?.seats?.[role.slice('councillor-'.length)]?.externalTools
+          : scheme.specialists?.[role]?.externalTools
       const serviceAllowed = (service, role) => {
-        if (!trusted.has(service)) return false
-        if (role === 'council' || role.startsWith('councillor-')) return true
-        const externalTools = scheme.specialists?.[role]?.externalTools
-        return externalTools === 'all' || (Array.isArray(externalTools) && externalTools.includes(service))
+        if (!writeGroup && !trusted.has(service)) return false
+        const externalTools = externalToolsOf(role)
+        return !Array.isArray(externalTools) || externalTools.includes(service)
       }
       const inheritedRoles = tool => {
         if (tool.required.includes(group)) return roles
         if (!tool.defaults.includes(group)) return []
-        if (tool.kind === 'mcp' && !writeGroup) return roles.filter(role => serviceAllowed(tool.service, role))
+        if (tool.kind === 'mcp') return roles.filter(role => serviceAllowed(tool.service, role))
         return roles
       }
       const isStored = tool => storedSet.has(tool.id) || (typeof tool.grantId === 'string' && storedSet.has(tool.grantId))
@@ -2147,7 +2275,7 @@ window.__ModuleLoader__.load({
       const issue = issues[0]
       const error = conflict ? t('conflict') : notice === 'failed' ? t(notice) : issue &&
         [issue.scheme && title(issue.scheme, t), t(issue.tab), issue.role && t(issue.role), issue.seat, issue.i ? `${t('fallback')} ${issue.i}` : '', t(issue.reason)].filter(Boolean).join(' · ')
-      const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? 'dirty' : notice
+      const status = saving ? 'saving' : !writable ? 'readonly' : dirty ? (notice === 'restored' ? notice : 'dirty') : notice
       const saveHint = saving ? 'saving' : !writable ? 'readonly' : conflict ? 'conflict' : issue ? 'helpSaveInvalid' : checking ? 'catalogLoading' : dirty ? 'helpSave' : 'helpSaveClean'
       const mainLabel = mainEffort === 'follow' ? t('unchanged') : mainEffort === 'default' ? t('default') : mainEffort === 'dynamic' ? t('dynamic') : effortLabel(t, mainEffort, catalog.levels.find(level => level.id === mainEffort)?.name)
       const overview = config.enabled
@@ -2211,10 +2339,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'panel stack overview-panel' },
             row(toggle(t('enabled'), config.enabled, () => edit(['enabled'], enabled => !enabled), true, t('helpEnabled')), note(t('shared'))),
             !config.enabled && note(t('masterOff')),
-            h(Schemes, { key: scheme.id, t, scheme, config, edit, editScheme, editMany,
+            h(Schemes, { key: scheme.id, t, scheme, config, edit, editScheme, editMany, locked,
               add: clone => actions.addScheme(page, clone, clone ? title(scheme, t) : t('scheme')) })),
           h(ModelCheck, { t, page, actions }),
-          h(Advanced, { t, page, edit })),
+          h(Advanced, { t, page, edit, actions })),
         panel('specialists',
           h('div', { className: 'panel stack roles' },
             h('div', { className: 'row delegation-controls' },

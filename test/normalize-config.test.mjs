@@ -24,7 +24,7 @@ const DEFAULT_ASSIGNMENT = {
   fallbacks: [],
   externalTools: 'all',
 }
-const MEMBER = { model: 'inherit', effort: 'inherit', prompt: '' }
+const MEMBER = { model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }
 const DEFAULT_WORK = {
   specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic',
   slimAutoRead: true, slimAutoReadMaxRequests: 4, slimAutoReadMaxReadLines: 80,
@@ -187,6 +187,23 @@ test('empty or non-object input yields a complete default scheme and its project
   assert.notEqual(defaultConfig(), defaultConfig())
   assert.deepEqual(defaultConfig().schemes[0].specialists.librarian, DEFAULT_ASSIGNMENT)
   assert.equal(MAX_FALLBACKS, 3)
+})
+
+test('member MCP scopes inherit per seat, preserve empty lists and default malformed legacy values to all', () => {
+  const config = normalizeConfig({
+    council: { seats: { alpha: { externalTools: ['docs'] } }, synthesizer: { externalTools: [42] } },
+    activeScheme: 'review',
+    schemes: [{ id: 'review', specialists: { fixer: { externalTools: false } }, council: {
+      seats: { alpha: { prompt: 'keep' }, beta: { externalTools: [] }, gamma: { externalTools: 'bad' } },
+      synthesizer: { externalTools: ['search'] },
+    } }],
+  })
+  assert.deepEqual(config.council.seats.alpha.externalTools, ['docs'])
+  assert.deepEqual(config.council.seats.beta.externalTools, [])
+  assert.equal(config.council.seats.gamma.externalTools, 'all')
+  assert.deepEqual(config.council.synthesizer.externalTools, ['search'])
+  assert.equal(config.schemes[0].council.synthesizer.externalTools, 'all')
+  assert.equal(activeSchemeOf(config).specialists.fixer.externalTools, 'all')
 })
 
 test('sparse schemes inherit each member but never splice routes or project private extensions', () => {

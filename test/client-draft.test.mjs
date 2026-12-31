@@ -5,7 +5,7 @@ import createSettingsDraft from '../client-src/settings-draft.js'
 const roles = ['explorer', 'oracle', 'designer', 'fixer', 'observer', 'librarian']
 const strategies = ['conservative', 'balanced', 'aggressive']
 const seats = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
-const { completeScheme, draftOf, projectionIssue, updateDraft, setMemberPermissions, operations } =
+const { backup, restore, completeScheme, draftOf, projectionIssue, updateDraft, setMemberPermissions, operations } =
   createSettingsDraft({ roles, strategies, seats, defaultAdmissionWaitMs: 30000 })
 
 function freeze(value) {
@@ -15,6 +15,80 @@ function freeze(value) {
   }
   return value
 }
+
+test('backups round-trip unsaved presets and restore through the ordinary draft/save path', () => {
+  const stored = { activeScheme: 'old', schemes: [{ id: 'default' }, { id: 'old' }] }
+  const base = freeze(draftOf(stored))
+  const draft = freeze(draftOf({ enabled: false, activeScheme: 'new', externalToolPolicies: { docs: 'read-only' },
+    schemes: [{ id: 'default' }, { id: 'new', name: 'New', future: { preserve: true },
+      specialists: { fixer: { externalTools: [], model: { provider: 'p', model: 'm', temperature: 0 },
+        fallbacks: [{ provider: 'p', model: 'm2', temperature: null }] } },
+      memberPermissions: { fixer: { allow: ['read'], deny: [] } },
+      council: { seats: { alpha: { externalTools: ['docs'] } }, synthesizer: { externalTools: [] } },
+    }] }))
+  const file = JSON.parse(JSON.stringify(backup(draft)))
+  assert.deepEqual(file, { format: 'dsh-auto-slim-settings', version: 1, config: draft })
+  const restored = restore(freeze(file))
+  assert.deepEqual(restored, draft)
+  assert.notEqual(restored.schemes[1], file.config.schemes[1])
+  assert.notEqual(restored.externalToolPolicies, file.config.externalToolPolicies)
+  const edit = updateDraft(base, base, new Set(), Object.entries(restored).map(([field, value]) => [[field], value]))
+  const saved = operations(base, edit.value, edit.dirty, stored)
+  assert.deepEqual(saved.map(op => op.path[0]), ['enabled', 'activeScheme', 'schemes', 'externalToolPolicies'])
+  assert.deepEqual(saved[2].value, draft.schemes)
+  assert.deepEqual(saved[3].value, { docs: 'read-only' })
+  assert.deepEqual(restore(backup({ activeScheme: 'default', schemes: [{ id: 'default' }] })), draftOf({ schemes: [{ id: 'default' }] }))
+})
+
+test('restore rejects an invalid envelope, reference or field in any preset before replacing the draft', () => {
+  const current = freeze(draftOf({ schemes: [{ id: 'default' }, { id: 'other' }] }))
+  const file = backup(current)
+  for (const bad of [null, [], current, { ...file, version: '1' }, { ...file, version: 2 }, { ...file, format: 'other' },
+    backup(null), backup([]), backup({}), backup({ ...current, schemes: {} }), backup({ ...current, schemes: [] }),
+    backup({ ...current, enabled: 1 }), backup({ ...current, activeScheme: 'missing' }),
+    backup({ ...current, externalToolPolicies: {} }), backup({ ...current, externalToolPolicies: [1] }),
+    backup({ ...current, externalToolPolicies: [' __proto__ '] })]) assert.throws(() => restore(bad), TypeError)
+  for (const fields of [
+    { id: 'default' }, { id: '  ' }, { name: null }, { specialistsFirst: 1 }, { delegationStrategy: 'bad' },
+    { mainEffort: {} }, { slimAutoRead: null }, { slimAutoReadMaxRequests: 9 }, { slimAutoReadMaxReadLines: 1.1 },
+    { slimAutoReadMaxOutputBytes: 1023 }, { auto: { timeoutMs: 99 } }, { auto: { mode: 'bad' } },
+    { auto: { judgeModel: 'p/' } }, { auto: { judgeModel: { provider: 'p', model: 'm', temperature: 2.1 } } },
+    { specialists: [] }, { specialists: { oracle: { enabled: 0 } } }, { specialists: { fixer: { externalTools: [false] } } },
+    { specialists: { fixer: { fallbacks: [{ provider: 'p' }] } } }, { specialists: { fixer: { fallbacks: [1, 2, 3, 4] } } },
+    { council: { useMain: 1 } }, { council: { admissionWaitMs: 0 } }, { council: { maxWaitMinutes: 100000 } },
+    { council: { seats: { alpha: { enabled: false }, beta: { enabled: false } } } },
+    { council: { seats: { epsilon: { externalTools: 'none' } } } }, { council: { synthesizer: { externalTools: [null] } } },
+    { council: { synthesizer: { prompt: 'x'.repeat(8001) } } }, { council: { synthesizer: false } },
+    { memberPermissions: { fixer: ['run_code'] } }, { future: { nested: [{ __jsExpr: 'bad' }] } },
+    { future: JSON.parse('{"__proto__":{}}') }, { future: { constructor: {} } }, { future: { prototype: {} } },
+  ]) {
+    const bad = backup({ ...current, schemes: [current.schemes[0], { id: 'other', ...fields }] })
+    assert.throws(() => restore(freeze(bad)), TypeError, JSON.stringify(fields))
+  }
+  assert.deepEqual(restore(file), current)
+})
+
+test('legacy tool scopes default to all and council scope edits clean IDs without losing extensions', () => {
+  const stored = freeze({ schemes: [{ id: 'default', specialists: { fixer: { externalTools: 1 } }, council: {
+    seats: { alpha: { externalTools: [null], future: true }, beta: { externalTools: [] } },
+    synthesizer: { externalTools: 'bad', extra: true },
+  } }] })
+  assert.equal(projectionIssue(stored), undefined)
+  const base = freeze(draftOf(stored))
+  const { council, specialists } = base.schemes[0]
+  assert.equal(specialists.fixer.externalTools, 'all')
+  assert.deepEqual(seats.map(id => council.seats[id].externalTools), ['all', [], 'all', 'all', 'all'])
+  assert.equal(council.synthesizer.externalTools, 'all')
+  const edit = updateDraft(base, base, new Set(), [
+    [['schemes', 0, 'council', 'seats', 'alpha', 'externalTools'], [' docs ', '', 'docs', 'unknown']],
+    [['schemes', 0, 'council', 'synthesizer', 'externalTools'], ['  ', ' smart ', 'smart']],
+  ])
+  const saved = operations(base, freeze(edit.value), edit.dirty, stored)[0].value[0]
+  assert.equal(saved.specialists.fixer.externalTools, 'all')
+  assert.deepEqual(saved.council.seats.alpha, { ...council.seats.alpha, externalTools: ['docs', 'unknown'] })
+  assert.deepEqual(saved.council.seats.beta.externalTools, [])
+  assert.deepEqual(saved.council.synthesizer, { ...council.synthesizer, externalTools: ['smart'] })
+})
 
 test('draft field batches preserve wire order, untouched legacy assignments and the opt-out omission', () => {
   const stored = freeze({

@@ -191,13 +191,13 @@ The effective defaults supplied by `Config` on normal host load are:
 | `specialistsFirst` | `true` | Hide native spawn tools on roots while plugin delegation is available. |
 | `delegationStrategy` | `'balanced'` | `'conservative'`, `'balanced'`, or `'aggressive'`. |
 | `activeScheme` | `'default'` | Falls back to factory scheme when the named id is absent. |
-| `schemes` | One factory scheme | Factory id `'default'` is always present and non-deletable. |
+| `schemes` | One factory scheme | The factory scheme (`'default'`) is always present and cannot be deleted or renamed. |
 | `specialists.*.enabled` | `true` | All six canonical roles start enabled in each scheme. |
 | `specialists.*.model` | `'inherit'` | Or `{ provider, model }`. Inherit snapshots the parent's model at dispatch. |
 | `specialists.*.effort` | `'default'` | `'default'`, `'inherit'`, `'dynamic'`, native `'auto'`, or a manual tier string. |
 | `specialists.*.fallbacks` | `[]` | Up to three `{ provider, model, effort }` entries. |
 | `specialists.*.prompt` | `''` | Advisory instructions appended to role prompt; maximum 8,000 characters. |
-| `specialists.*.externalTools` | `'all'` | MCP service scope for each read-only specialist: `'all'` or an array of service ids. |
+| `specialists.*.externalTools` | `'all'` | MCP service scope for each of the six specialists, including `designer` and `fixer`: `'all'` or an array of service IDs. |
 | `externalToolPolicies` | `{}` | Only entries with value `'read-only'` survive normalization. |
 | `schemes.*.memberPermissions` | absent | Optional per-group `{ allow, deny }` tool-name lists for `readOnly`, `librarian`, `designer`, and `fixer`; no plugin, built-in, or source metadata is stored. An absent map or group keeps the default `tool_policy`/role policy. See §4. |
 | `mainEffort` | `'dynamic'` | Schema accepts string; UI offers `follow`, `default`, `dynamic`, native `auto`, and catalog manual tiers. |
@@ -212,8 +212,10 @@ The effective defaults supplied by `Config` on normal host load are:
 | `council.maxWaitMinutes` | `99999` | Whole minutes `1`–`99999` for the council itself, not a caller's wait. Existing values are unchanged. |
 | `council.useMain` | `false` | `false` uses independent synthesizer; `true` hands synthesis to the main model. |
 | `council.mainEffort` | `'inherit'` | Legacy setting retained on save. Only direct, synchronous coordinator calls can use it; background reviews ignore it. |
-| `council.seats` | `alpha`, `beta`, `gamma` enabled | `delta` and `epsilon` disabled. Every seat defaults `{ model: 'inherit', effort: 'inherit', prompt: '' }`. |
-| `council.synthesizer` | `{ model: 'inherit', effort: 'inherit', prompt: '' }` | Stored value is preserved while `useMain` is true. |
+| `council.seats` | `alpha`, `beta`, `gamma` enabled | `delta` and `epsilon` disabled. Every seat defaults to `{ model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }`. |
+| `council.seats.*.externalTools` | `'all'` | Independent MCP service scope for each of the five seats. |
+| `council.synthesizer` | `{ model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }` | Stored value is preserved while `useMain` is true. |
+| `council.synthesizer.externalTools` | `'all'` | MCP service scope for the independent synthesizer only; unused while `useMain` is true. |
 
 Two normalization layers intentionally differ:
 
@@ -237,9 +239,9 @@ Configuration changes apply to future work according to each subsystem's pinning
 
 The settings page maintains an immutable client draft and a set of dirty top-level paths. Edits use structural sharing and semantic comparison, so reverting a field removes it from the dirty set. Saving submits field-level `set` operations only for dirty fields, never a blind full-document overwrite, and relies on host revision checks to reject concurrent edits from another client. On conflict, the draft is retained and the user is asked to discard and reapply.
 
-Scheme editing preserves untouched legacy role entries and unknown fields rather than materializing defaults everywhere on load. Switching schemes changes all six ordinary specialist assignments together and never alters council settings or running tasks. The factory scheme cannot be deleted; new schemes can be created from defaults, duplicated, renamed, and deleted with confirmation before save.
+Scheme editing preserves untouched legacy role entries and unknown fields rather than materializing defaults everywhere on load. Switching schemes selects specialist and council settings together without changing running tasks or meetings. New schemes use factory defaults; duplicates include unsaved edits. Renaming changes only the display name. Confirming deletion selects the factory scheme in the draft.
 
-An optional legacy-preview box accepts pasted redacted JSON up to 128 KiB and computes a local summary of recognized switches, strategy, scheme counts, fixed routes, and fallback counts. It does not read legacy files, import settings, merge into the draft, or persist pasted input.
+General → Advanced tools exports all schemes and shared plugin settings, including unsaved edits, to a JSON backup. Restore validates the entire file before replacing the draft. Invalid files report an error without changing the draft or saved settings. A successful restore still requires **Save changes**.
 
 ### Session override lifecycle and persistence
 
@@ -291,9 +293,9 @@ For a present group the effective set is `required base ∪ (allow − deny)`:
 - For every other name, deny wins over allow: a name in both lists is denied.
 - Forced non-granted names are always excluded, even when listed in `allow`: `subagent_oar`, `list_subagent_models`, `list_agents`, `wait_agent`, `interrupt_agent`, `send_message`, `session_send_message`, `orchestrator`, `slim_council`, `ask_user_question`, `present`, `todo_write`, `create_goal`, `get_goal`, `update_goal`, and every `slim_auto_*` name except `slim_auto_read` and `slim_auto_feedback`. They are implicitly not granted when absent from the refreshed tool list.
 
-Custom member selection is name-based. Spawn/mount and the runtime guard check only whether the invoked tool name is in the effective set. For selected names they do not check plugin existence, definition ownership, anchors, origin, source, or whether the tool currently exists. A missing selected tool therefore does not fail startup, including for `fixer`. A tool name is global: if any provider enables that name it is selected, and if none does nothing is granted. The settings UI's built-in/plugin/MCP grouping is presentation only: it is neither stored nor used for authorization.
+Custom member selection is name-based. Spawn/mount and the runtime guard check the effective set and, for MCP tools, the member's `externalTools` scope. For selected names they do not check plugin existence, definition ownership, anchors, origin, source, or whether the tool currently exists. A missing selected tool therefore does not fail startup, including for `fixer`. A tool name is global: if any provider enables that name it is selected, and if none does nothing is granted. The settings UI's built-in/plugin/MCP grouping is presentation only: it is neither stored nor used for authorization.
 
-The shared child hard-deny set still rejects tools. `slim_auto_feedback` keeps its parent-session and receipt verification, and `slim_auto_read` still requires the plugin-owned definition. For other explicitly selected names, authorization is by name and the default path's MCP read-only trust, role selectors, provenance, and anchor checks do not apply. Roles whose member group is not customized keep those default checks.
+The shared child hard-deny set still rejects tools. `slim_auto_feedback` keeps its parent-session and receipt verification, and `slim_auto_read` still requires the plugin-owned definition. For other explicitly selected names, the default path's MCP read-only trust, provenance, and anchor checks do not apply. Roles whose member group is not customized keep those default checks.
 
 ### Tool policy enforcement layers
 
@@ -314,15 +316,15 @@ A custom `readOnly` selection authorizes names other than `slim_auto_feedback` a
 
 ### MCP trust model
 
+Each specialist, council seat, and independent synthesizer has its own `externalTools` scope. Missing or invalid legacy values default to `'all'`; an empty list selects no services, and unknown service IDs are ignored. To save context, the scope filters MCP tools in Native, PTC bindings, and on-demand loading under both default and custom member permissions. It grants no access and does not affect built-in tools, shells, skills, or web search. Write roles do not need the read-only trust list.
+
 On the default path (no custom `memberPermissions` entry for the role's group), all read-only specialists, `councillor-*` seats, and the independent `council` synthesizer can use read-only MCP. Existing settings and allowlists are retained without migration. Each call must satisfy the current policy:
 
-- For `explorer`, `oracle`, `observer`, and `librarian`, the service id must pass that role's `externalTools` selector (`'all'` or an explicit list). Seats and the synthesizer have no separate selector; both checks below still apply.
+- The service ID must be within the member's `externalTools` scope.
 - The service must have its own explicit `externalToolPolicies[serviceId] = 'read-only'` entry in the global trust list. Missing, write-enabled, or revoked policies deny access.
 - The host must offer the tool and authorize the call, including any required approval.
 
-On the default path, trust is **service-level**, not inferred from tool names. A valid `mcp__<service>__<tool>` name has exactly one `__` separator after `mcp__` (overlapping occurrences count) and two non-empty parts. Malformed or ambiguous names are denied. Prefixes like `get_`, `list_`, and `search_` do not establish trust. Only mark a service read-only if its **entire** exposed toolset is read-only: the filter does not detect a mislabelled service by inspecting verbs. For write roles on the default path, `externalTools` is stored but does not restrict their tools.
-
-A custom member selection authorizes explicitly selected MCP tool names by name. The service-level trust list, role selector, provenance, and anchor checks above do not apply to those names; the host still decides whether the selected tool exists and may authorize the call. Roles without a custom group keep the default MCP checks.
+On the default path, trust is **service-level**, not inferred from tool names. A valid `mcp__<service>__<tool>` name has exactly one `__` separator after `mcp__` (overlapping occurrences count) and two non-empty parts. Malformed or ambiguous names are denied. Prefixes like `get_`, `list_`, and `search_` do not establish trust. Only mark a service read-only if its **entire** exposed toolset is read-only: the filter does not detect a mislabelled service by inspecting verbs.
 
 With `toolLoading: on-demand`, selecting only `mcp__<service>__load_tools` lets the child load tools it names in its own session without adding the entire service's tool definitions to context up front. Selecting specific tools for that service makes its loader available automatically and limits loading to those targets, even when the loader is also selected. Explicit denials take precedence. Host authorization and the default read-only trust and allowlist checks remain in force on their respective paths.
 

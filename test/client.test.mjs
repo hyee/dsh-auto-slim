@@ -1405,12 +1405,14 @@ test('settings put core controls first and keep diagnostics, policies and role d
   assert.doesNotMatch(visible, /Paste redacted|Service IDs|Fallbacks and retries|Additional instructions/)
 
   const advanced = findNode(root, node => hasClass(node, 'advanced-settings'))
-  assert.match(textOf(advanced.children[0]), /Trusted read-only services 0 · Preview legacy settings/)
+  assert.match(textOf(advanced.children[0]), /Trusted read-only services 0$/)
+  assert.doesNotMatch(textOf(advanced), /Preview legacy settings|Preview and clear input/)
   assert.ok(!advanced.open)
+  assert.equal(findAllNodes(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')).length, 1)
   assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
     && /Trusted read-only services/.test(textOf(node.children[0]))))
-  assert.ok(findNode(advanced, node => node.tag === 'details' && hasClass(node, 'settings-subsection')
-    && /Preview legacy settings/.test(textOf(node.children[0]))))
+  assert.ok(findNode(advanced, node => node.tag === 'button' && textOf(node) === 'Back up settings'))
+  assert.ok(findNode(advanced, node => node.tag === 'button' && textOf(node) === 'Restore from JSON'))
 
   assert.match(readingView(host.tab('specialists')), /Prefer specialists.*Strategy/)
   assert.match(readingView(host.tab('other')), /Main model effort/)
@@ -1426,7 +1428,9 @@ test('settings put core controls first and keep diagnostics, policies and role d
   const role = findNode(opened, node => hasClass(node, 'role') && hasClass(node, 'is-open'))
   const sections = descendants(role).filter(node => node.tag === 'details' && hasClass(node, 'role-advanced'))
   assert.deepEqual(sections.map(node => textOf(node.children[0])),
-    ['Fallbacks and retries · 0/3', 'Additional instructions', 'External tools'])
+    ['Fallbacks and retries · 0/3', 'Additional instructions'])
+  assert.equal(findAllNodes(role, node => node.tag === 'details' && textOf(node.children[0]) === 'External tools').length, 0)
+  assert.equal(findNode(role, node => node.tag === 'select' && node['aria-label'] === 'External tools').style.width, '5rem')
   assert.match(readingView(role), /Fast reading, code search and long context/)
 
   const choices = descendants(opened).filter(node => node.tag === 'input' && node.name === 'das-council-synthesis')
@@ -1803,8 +1807,9 @@ test('disabled delegation never promises an active specialist dispatcher; previe
   const closed = readingView(closedNode)
   assert.match(closed, /总开关已关闭.*已开始/)
   assert.equal(textOf(findNode(closedNode, node => hasClass(node, 'overview-summary'))), '已停用')
-  assert.match(closed, /模型可用性测试.*高级工具.*可信只读服务 0.*旧配置导入预览/)
-  assert.match(textOf(closedNode), /MCP.*旧配置导入预览.*不写入/)
+  assert.match(closed, /模型可用性测试.*高级工具.*可信只读服务 0/)
+  assert.match(textOf(closedNode), /备份设置.*从 JSON 恢复/)
+  assert.doesNotMatch(textOf(closedNode), /旧配置导入预览|预览并清空输入/)
   assert.doesNotMatch(closed, /主会话隐藏原生/)
   host.render()
   host.click('Enable delegation')
@@ -1989,7 +1994,7 @@ test('cross-turn task card explains extra calls, privacy, accounting and local f
   assert.equal(host.writes.length, 0)
 })
 
-test('settings explain preset edits, trusted services, local preview, refresh and saving before any write', t => {
+test('settings explain preset edits, trusted services, backup and restore, refresh and saving before any write', t => {
   const host = fixture(t)
   host.render()
   const hint = (tag, label) => host.find(tag, label)['aria-description']
@@ -1999,12 +2004,16 @@ test('settings explain preset edits, trusted services, local preview, refresh an
   assert.match(hint('button', 'Refresh models'), /providers.*models.*effort/i)
   assert.match(hint('summary', 'Trusted read-only services'), /read-only/)
   assert.match(host.find('label', 'Service IDs, one per line').children[1]['aria-description'], /verified.*read-only/i)
-  assert.match(hint('summary', 'Preview legacy settings'), /not import/i)
-  assert.match(hint('button', 'Preview and clear input'), /clear.*input/i)
+  assert.match(hint('button', 'Back up settings'), /unsaved.*JSON/i)
+  assert.match(hint('button', 'Restore from JSON'), /draft.*Save changes/i)
   assert.match(hint('button', 'Save changes'), /next.*requests.*meetings/i)
   host.click('New')
   host.render()
-  assert.match(host.find('label', 'Preset name').children[1]['aria-description'], /rename/i)
+  assert.match(hint('button', 'Rename'), /rename/i)
+  host.click('Rename')
+  host.render()
+  assert.equal(host.find('label', 'New name').children[1].value, 'Active preset · 1')
+  assert.match(host.find('label', 'New name').children[1]['aria-description'], /rename/i)
   assert.match(hint('button', 'Delete'), /confirm/i)
   host.click('Delete')
   host.render('zh')
@@ -2061,7 +2070,7 @@ test('expanded roles separate model changes, safe retries, MCP permissions and p
   const first = host.render('zh')
   assert.match(textOf(first), /续派.*供应商.*模型.*新建/)
   assert.match(textOf(first), /最多 3.*供应商.*模型.*取消.*不.*重试/)
-  assert.match(textOf(first), /MCP.*可信只读服务.*网页检索/)
+  assert.match(host.find('select', '外部工具范围')['aria-description'], /MCP.*列表.*网页检索/)
   assert.match(textOf(first), /按既有政策使用只读 MCP/)
   assert.match(textOf(first), /可加载宿主可用的任意技能.*加载技能不授予额外工具或权限/)
   assert.match(textOf(first), /slim_auto_feedback.*核实父会话.*反馈不是结果，不代替最终答复/)
@@ -2112,7 +2121,8 @@ test('settings explain every specialist, role-level access, prompts and each fal
   host.click('Add fallback · 1/3')
   host.render()
   assert.match(host.find('button', 'Move up')['aria-description'], /earlier/)
-  assert.match(host.find('button', 'Delete')['aria-description'], /fallback/)
+  assert.ok(findAllNodes(host.render(), node => node.tag === 'button' && textOf(node) === 'Delete'
+    && /fallback/.test(node['aria-description'])).length > 0)
   assert.match(host.find('button', 'Add fallback · 2/3')['aria-description'], /three|3/)
   host.render('zh')
   assert.match(host.find('textarea', 'librarian · 附加提示词')['aria-description'], /8000.*权限/)
@@ -2167,20 +2177,18 @@ test('expanded settings keep disclosure titles out of field labels while preserv
   assert.equal(count(openReading(prompt), 'Additional instructions'), 1)
   assert.match(openReading(prompt), /9\/8000/)
 
-  let tools = advanced(role, 'External tools')
-  assert.equal(count(openReading(tools), 'External tools'), 1)
-  let toolsField = findNode(tools, node => node.tag === 'select')
-  assert.equal(toolsField['aria-label'], 'External tools')
+  let toolsField = host.find('select', 'External tools')
   assert.equal(toolsField.value, 'all')
+  assert.equal(toolsField.style.width, '5rem')
   assert.match(toolsField['aria-description'], /services.*list/i)
   host.choose('External tools', 'selected')
   root = host.render('en')
   role = openRole()
-  tools = advanced(role, 'External tools')
-  assert.equal(count(openReading(tools), 'External tools'), 1)
-  toolsField = findNode(tools, node => node.tag === 'select')
+  assert.equal(findAllNodes(role, node => node.tag === 'details' && hasClass(node, 'role-advanced')
+    && textOf(node.children[0]) === 'External tools').length, 0)
+  toolsField = findNode(role, node => node.tag === 'select' && node['aria-label'] === 'External tools')
   assert.equal(toolsField.value, 'selected')
-  assert.match(openReading(tools), /Service IDs, one per line/)
+  assert.match(openReading(role), /Service IDs, one per line/)
 
   host.click('Add fallback · 0/3')
   root = host.render('en')
@@ -2279,27 +2287,27 @@ test('council clarifies independent permissions, startup failures and which sett
   const zh = report('zh')
   assert.doesNotMatch(zh, /须同时开启总开关|默认使用全部已启用席位|等待超时、有席位未启动/)
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
-  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*bash、cmd、pwsh.*按全局“可信只读服务”与宿主授权使用只读 MCP.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
+  assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*bash、cmd、pwsh.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
   assert.match(zh, /所有席位结束或明确失败后.*独立合成器.*可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
-  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
+  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
   assert.doesNotMatch(zh, /只能用宿主的 read/)
   assert.doesNotMatch(zh, /不使用 MCP|仅最终答复|不能使用 MCP/)
   const en = report('en')
   assert.doesNotMatch(en, /Both the main switch|All enabled seats participate|If a seat times out waiting/)
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
-  assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools and the bash, cmd, and pwsh terminals.*read-only MCP under the global “Trusted read-only services” and host permission.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
+  assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools and the bash, cmd, and pwsh terminals.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
   assert.match(en, /independent synthesizer.*after all seats finish or explicitly fail.*can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
-  assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
+  assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
   assert.match(en, /loading a skill grants no extra tools or permissions/i)
   assert.doesNotMatch(en, /no MCP|final-only/i)
   assert.doesNotMatch(en, /only the host’s read/i)
   const limits = [
     ['zh', '独立合成模型', /查找或核对失败.*工具不可用.*未核实/, /可用 bash、cmd、pwsh 终端运行命令或测试.*不可使用写入工具.*LSP.*发送普通消息.*调用代理工具或再委派.*slim_auto_feedback 仅用于向核实父会话反馈.*不得横向联系其他席位/,
-      /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提.*按全局“可信只读服务”与宿主授权使用只读 MCP.*slim_auto_feedback.*查找与核对仅限已引用来源，不扩大调查范围.*未核实/],
+      /核对引用不代表执行过命令或测试/, /可用宿主的 read、grep、glob.*只读批量包装器 slim_auto_read.*查找并核对已引用来源.*宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*slim_auto_feedback.*查找与核对仅限已引用来源，不扩大调查范围.*未核实/],
     ['en', 'Independent synthesizer', /lookup or check fails.*tool is unavailable.*unverified/i, /can use bash, cmd, and pwsh terminals to run commands or tests.*cannot use write tools.*LSP.*send ordinary messages.*call agent tools or delegate.*slim_auto_feedback is only for reporting to the verified parent session.*never for lateral contact with other seats/i,
-      /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*read-only MCP under the global “Trusted read-only services” and host permission.*slim_auto_feedback.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats.*unverified/i],
+      /citation check does not show that a command or test ran/i, /can use the host’s read, grep, and glob tools.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources.*host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*slim_auto_feedback.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats.*unverified/i],
   ]
   for (const [lang, label, unverified, restricted, noRunClaim, help] of limits) {
     host.render(lang)
@@ -2321,7 +2329,7 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.equal(host.writes.length, 0)
 })
 
-test('only read-only roles show MCP scope controls and saving preserves hidden service lists', async t => {
+test('every role shows an inline MCP scope control and saving preserves service lists', async t => {
   const config = defaultConfig()
   Object.assign(config.schemes[0].specialists.explorer, { externalTools: ['docs'] })
   Object.assign(config.schemes[0].specialists.designer, { externalTools: ['design'] })
@@ -2353,7 +2361,8 @@ test('only read-only roles show MCP scope controls and saving preserves hidden s
       five: /web_search.*web_fetch.*exa_search.*exa_fetch.*platform_search/,
     },
   }
-  const expectedTools = { explorer: ['docs'], oracle: null, observer: ['obs'], librarian: ['docs', 'archive'] }
+  const expectedTools = { explorer: ['docs'], oracle: null, designer: ['design'], fixer: ['build'],
+    observer: ['obs'], librarian: ['docs', 'archive'] }
   for (const language of ['zh', 'en']) {
     const label = language === 'zh' ? '外部工具范围' : 'External tools'
     for (const role of specialists) {
@@ -2363,26 +2372,35 @@ test('only read-only roles show MCP scope controls and saving preserves hidden s
       const summaries = findAllNodes(roleNode, node => node.tag === 'summary' && textOf(node) === label)
       const tools = findAllNodes(roleNode, node => node.tag === 'select' && node['aria-label'] === label)
       const textareas = findAllNodes(roleNode, node => node.tag === 'textarea')
-      if (role === 'designer' || role === 'fixer') {
-        assert.equal(summaries.length, 0, role)
-        assert.equal(tools.length, 0, role)
-        assert.equal(textareas.length, 1, role)
-        continue
-      }
-      assert.equal(summaries.length, 1, role)
+      assert.equal(summaries.length, 0, role)
       assert.equal(tools.length, 1, role)
       assert.ok(!tools[0].disabled)
+      assert.equal(tools[0].style.width, '5rem')
       assert.equal(tools[0].value, expectedTools[role] ? 'selected' : 'all')
+      const idLabels = findAllNodes(roleNode, node => hasClass(node, 'tool-scope-ids'))
+      if (expectedTools[role]) {
+        assert.equal(idLabels.length, 1, role)
+        assert.equal(findNode(idLabels[0], node => node.tag === 'textarea').value, expectedTools[role].join('\n'))
+      } else {
+        assert.equal(idLabels.length, 0, role)
+        assert.equal(textareas.length, 1, role)
+      }
+      if (role === 'designer' || role === 'fixer') continue
       assert.match(text, copy[language].skills)
       assert.match(text, copy[language].mcp)
       assert.match(text, copy[language].feedback)
       assert.doesNotMatch(text, copy[language].forbidden)
       if (copy[language].role[role]) assert.match(text, copy[language].role[role])
       if (role === 'librarian') assert.match(text, copy[language].five)
-      if (expectedTools[role]) assert.equal(textareas.at(-1).value, expectedTools[role].join('\n'))
-      else assert.equal(textareas.length, 1)
     }
   }
+  open('en', 'designer')
+  host.choose('External tools', 'all')
+  open('en', 'fixer')
+  const fixer = findNode(host.render('en'), node => hasClass(node, 'role') && hasClass(node, 'is-open'))
+  findNode(findNode(fixer, node => hasClass(node, 'tool-scope-ids')), node => node.tag === 'textarea')
+    .onChange({ target: { value: 'build\nlint\n' } })
+  host.render()
   for (const role of ['designer', 'fixer']) {
     open('en', role)
     host.prompt(role, 'Keep changes small.')
@@ -2397,8 +2415,8 @@ test('only read-only roles show MCP scope controls and saving preserves hidden s
   assert.equal(saved.librarian.prompt, 'Cite primary docs.')
   assert.deepEqual(saved.explorer.externalTools, ['docs'])
   assert.equal(saved.oracle.externalTools, 'all')
-  assert.deepEqual(saved.designer.externalTools, ['design'])
-  assert.deepEqual(saved.fixer.externalTools, ['build'])
+  assert.equal(saved.designer.externalTools, 'all')
+  assert.deepEqual(saved.fixer.externalTools, ['build', 'lint'])
   assert.deepEqual(saved.observer.externalTools, ['obs'])
   assert.deepEqual(saved.librarian.externalTools, ['docs', 'archive'])
   assert.equal(host.writes.length, 1)
@@ -2541,7 +2559,11 @@ test('preset copy, fixed model, effort revalidation, fallback limit and tool sco
   assert.equal(copy, host.find('button', 'Duplicate'))
   host.click('Duplicate')
   host.render()
-  host.change('Preset name', 'Build')
+  host.click('Rename')
+  host.render()
+  host.change('New name', 'Build')
+  host.click('Save name')
+  host.render()
   host.expand(0)
   host.render()
   await setImmediate()
@@ -2656,23 +2678,84 @@ test('model directory retry and host reset reject stale responses, including pen
   assert.equal(host.page().config.schemes[0].specialists.fixer.model, 'inherit')
 })
 
-test('legacy preview clears pasted data, displays no secrets and never mutates', t => {
-  const host = fixture(t)
+test('settings backup includes the current draft and restore validates before replacing it', async t => {
+  const prompts = [], blobs = [], downloads = [], revoked = []
+  const document = {
+    querySelector: () => ({}),
+    createElement(tag) {
+      return { tag, click() { downloads.push(this) } }
+    },
+  }
+  const URL = {
+    createObjectURL(blob) { blobs.push(blob); return 'blob:settings' },
+    revokeObjectURL(url) { revoked.push(url) },
+  }
+  const host = fixture(t, defaultConfig(), {
+    window: { confirm(message) { prompts.push(message); return true } }, document, URL, Blob,
+  })
   host.render()
-  const input = host.find('label', 'Paste redacted plugin JSON only. Local summary only; no old profile access, import or write.').children[1].ref
-  input.current = { value: JSON.stringify({ apiKey: 'private', schemes: [{ name: 'private', specialists: {
-    fixer: { model: { provider: 'private', model: 'private' } },
-    librarian: { model: { provider: 'private', model: 'private' }, prompt: 'private', fallbacks: [{}] },
-    'councillor-alpha': { model: { provider: 'private', model: 'private' }, fallbacks: [{}] },
-  } }] }) }
-  host.click('Preview and clear input')
-  assert.equal(input.current.value, '')
-  const output = JSON.stringify(host.render())
-  assert.doesNotMatch(output, /private/)
-  assert.match(output, /Fixed routes"," · ","2"/)
-  assert.match(output, /Fallbacks"," · ","1"/)
+  host.change('Main model effort', 'follow')
+  assert.equal(host.page().dirty, true)
+  host.click('Back up settings')
+  assert.equal(blobs.length, 1)
+  assert.equal(downloads[0].download, 'dsh-auto-slim-settings.json')
+  const exported = JSON.parse(await blobs[0].text())
+  assert.deepEqual([exported.format, exported.version], ['dsh-auto-slim-settings', 1])
+  assert.equal(exported.config.schemes[0].mainEffort, 'follow')
+  assert.equal(exported.config.schemes[0].specialists.explorer.externalTools, 'all')
   assert.equal(host.writes.length, 0)
+
+  const restoredConfig = structuredClone(exported.config)
+  restoredConfig.schemes[0].name = 'Restored'
+  const before = host.page().config
+  const promptsBefore = prompts.length
+  for (const file of [
+    { size: 1, text: async () => '{' },
+    { size: 1, text: async () => JSON.stringify({ format: 'other', version: 1, config: restoredConfig }) },
+    { size: 1, text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 2, config: restoredConfig }) },
+    { size: 1, text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1,
+      config: { ...restoredConfig, schemes: [{ id: 'same' }, { id: 'same' }] } }) },
+    { size: 4 * 1024 * 1024 + 1, text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1, config: restoredConfig }) },
+  ]) {
+    const target = { files: [file], value: 'backup.json' }
+    await host.find('input', 'Restore from JSON').onChange({ target })
+    assert.equal(target.value, '')
+    const alerts = findAllNodes(host.render(), node => node.role === 'alert').map(textOf)
+    assert.ok(alerts.some(text => /Could not restore the backup/.test(text)))
+    assert.equal(host.page().config, before)
+    assert.equal(host.page().dirty, true)
+    assert.equal(host.writes.length, 0)
+  }
+  assert.equal(prompts.length, promptsBefore)
+
+  const validFile = { size: 1, text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1, config: restoredConfig }) }
+  await host.find('input', 'Restore from JSON').onChange({ target: { files: [validFile], value: 'backup.json' } })
+  const restored = host.render()
+  assert.equal(prompts.length, promptsBefore + 1)
+  assert.match(prompts.at(-1), /overwrite.*unsaved draft/i)
+  assert.equal(host.scheme().name, 'Restored')
+  assert.equal(host.page().dirty, true)
+  assert.equal(host.writes.length, 0)
+  assert.match(readingView(findNode(restored, node => node.tag === 'footer')), /Backup loaded into the draft.*Save changes to apply/)
+  await host.click('Save changes')
+  assert.equal(host.snapshot.value.schemes[0].name, 'Restored')
   assert.equal(host.page().dirty, false)
+  assert.equal(host.writes.length, 1)
+
+  host.push({ writable: false })
+  host.render()
+  assert.equal(host.find('button', 'Back up settings').disabled, true)
+  assert.equal(host.find('button', 'Restore from JSON').disabled, true)
+  host.push({ writable: true })
+  host.render()
+  host.change('Main model effort', 'default')
+  host.push({ revision: host.snapshot.revision + 1 })
+  host.render()
+  assert.equal(host.page().conflict, true)
+  assert.equal(host.find('button', 'Back up settings').disabled, true)
+  assert.equal(host.find('button', 'Restore from JSON').disabled, true)
+  await setImmediate()
+  assert.deepEqual(revoked, ['blob:settings'])
 })
 
 test('legacy judge strings keep their runtime meaning and are not rewritten by unrelated edits', async t => {
@@ -2877,7 +2960,7 @@ test('background main synthesis preserves unused settings without validating or 
   assert.equal(active(host.snapshot.value).council.useMain, true)
   assert.equal(active(host.snapshot.value).council.mainEffort, mainEffort)
   assert.equal(active(host.snapshot.value).council.maxWaitMinutes, 90)
-  assert.deepEqual(active(host.snapshot.value).council.synthesizer, synthesizer)
+  assert.deepEqual(active(host.snapshot.value).council.synthesizer, { ...synthesizer, externalTools: 'all' })
   host.render()
   host.useMain(false)
   assert.equal(host.find('select', 'Independent synthesizer · Model').value, 'removed')
@@ -5544,6 +5627,9 @@ test('settings CSS matches host card material and stacks fields inside the real 
   assert.ok(!rules.some(r => r.context.includes('width < 640px') && r.selector.includes('.das.settings .grid')))
   assert.equal(cssRule(rules, '.das.settings .preset-select')['max-width'], '12rem')
   assert.ok(!rules.some(r => r.selector.includes('.preset-select') && cssDeclarations(r.body)['flex-basis'] === '100%'))
+  assert.equal(cssRule(rules, '.das.settings .preset-fields').display, 'grid')
+  assert.equal(cssRule(rules, '.das.settings .preset-fields>.preset-controls').width, '100%')
+  assert.equal(cssRule(rules, '.das.settings .tool-scope select').width, '5rem')
   assert.equal(cssRule(rules, '.das.settings .tab-count', 'width < 430px').display, 'none')
   assert.equal(cssRule(rules, '.das.settings .trigger-options', 'width < 430px')['flex-direction'], 'column')
   assert.equal(cssRule(rules, '.das.settings .role-toggle').width, '100%')
@@ -5742,4 +5828,166 @@ test('usage CSS keeps tables compact and gives the rate meter solid and striped 
   const forcedStripes = cssRule(rules, '.das.usage .rate-meter[data-state=partial] .rate-fill', 'forced-colors:active')
   assert.ok(forcedStripes.background.startsWith('repeating-linear-gradient(135deg,Highlight 0 3px,Canvas 3px 7px)'),
     'forced colors keep the partial fill distinguishable')
+})
+
+test('preset controls share the row below the master switch and rename or delete only in the draft', async t => {
+  const config = defaultConfig()
+  config.activeScheme = 'A'
+  config.schemes = [
+    { id: 'default', name: '' },
+    { id: 'A', name: 'Audit' },
+    { id: 'B', name: 'Build' },
+  ]
+  const host = fixture(t, config)
+  const root = host.render('en')
+  const overview = findNode(root, node => hasClass(node, 'overview-panel'))
+  assert.equal(overview.children[0].className, 'row')
+  assert.match(textOf(overview.children[0]), /Enable delegation/)
+  assert.ok(hasClass(overview.children.at(-1), 'preset-fields'))
+  assert.equal(findAllNodes(root, node => node.tag === 'label' && node.children[0] === 'Preset name').length, 0)
+  const controls = host.group('preset-controls')
+  assert.equal(controls[0], host.find('label', 'Active preset'))
+  assert.deepEqual(controls.slice(1).map(textOf), ['New', 'Duplicate', 'Delete', 'Rename'])
+  assert.ok(!host.find('button', 'Delete').disabled)
+  assert.ok(!host.find('button', 'Rename').disabled)
+
+  host.click('Rename')
+  host.render()
+  assert.equal(host.find('label', 'New name').children[1].value, 'Audit')
+  host.change('New name', 'Pending')
+  host.click('Cancel')
+  host.render()
+  assert.equal(host.scheme().name, 'Audit')
+  assert.equal(findAllNodes(host.render(), node => node.tag === 'label' && node.children[0] === 'New name').length, 0)
+
+  host.click('Rename')
+  host.render()
+  host.change('New name', 'Renamed')
+  host.click('Save name')
+  host.render()
+  assert.equal(host.scheme().name, 'Renamed')
+  assert.equal(host.scheme().id, 'A')
+  assert.equal(host.page().dirty, true)
+  assert.equal(host.writes.length, 0)
+
+  host.click('Rename')
+  host.render()
+  host.change('New name', 'Uncommitted')
+  host.change('Active preset', 'B')
+  assert.equal(findAllNodes(host.render(), node => node.tag === 'label' && node.children[0] === 'New name').length, 0)
+  assert.equal(host.scheme().id, 'B')
+  host.change('Active preset', 'A')
+  assert.equal(host.scheme().name, 'Renamed')
+
+  host.click('Delete')
+  host.render()
+  assert.match(textOf(findNode(host.render(), node => node.role === 'alert')), /Deleting “Renamed”/)
+  assert.ok(host.find('button', 'Confirm deletion'))
+  assert.ok(host.find('button', 'Cancel'))
+  host.click('Cancel')
+  host.render()
+  assert.throws(() => host.find('button', 'Confirm deletion'))
+  assert.equal(host.scheme().id, 'A')
+  host.click('Delete')
+  host.render()
+  host.click('Confirm deletion')
+  host.render()
+  assert.equal(host.scheme().id, 'default')
+  assert.equal(host.page().config.schemes.some(scheme => scheme.id === 'A'), false)
+  assert.equal(host.find('button', 'Delete').disabled, true)
+  assert.equal(host.find('button', 'Rename').disabled, true)
+  assert.match(host.find('button', 'Rename')['aria-description'], /default.*cannot be renamed/i)
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(host.snapshot.value.schemes.map(scheme => scheme.id), ['default', 'B'])
+  assert.equal(host.snapshot.value.activeScheme, 'default')
+})
+
+test('council seats and the independent synthesizer expose inline MCP scope controls', async t => {
+  const config = defaultConfig()
+  config.schemes[0].council = {
+    seats: Object.fromEntries(['alpha', 'beta', 'gamma', 'delta', 'epsilon'].map(id => [id, {
+      enabled: true, externalTools: id === 'beta' ? ['docs'] : 'all',
+    }])),
+    synthesizer: { externalTools: 'all' },
+  }
+  const host = fixture(t, config)
+  host.render()
+  let root = host.tab('council')
+  const scopeSelects = tree => findAllNodes(tree, node => node.tag === 'select' && node['aria-label'] === 'External tools')
+  let selects = scopeSelects(root)
+  assert.equal(selects.length, 6)
+  assert.ok(selects.every(select => select.style.width === '5rem' && !select.disabled))
+  assert.deepEqual(selects.map(select => select.value), ['all', 'selected', 'all', 'all', 'all', 'all'])
+  assert.equal(findAllNodes(root, node => node.tag === 'summary' && textOf(node) === 'External tools').length, 0)
+  let idLabels = findAllNodes(root, node => hasClass(node, 'tool-scope-ids'))
+  assert.equal(idLabels.length, 1)
+  assert.equal(findNode(idLabels[0], node => node.tag === 'textarea').value, 'docs')
+
+  selects[0].onChange({ target: { value: 'selected' } })
+  root = host.render('en')
+  idLabels = findAllNodes(root, node => hasClass(node, 'tool-scope-ids'))
+  assert.equal(idLabels.length, 2)
+  findNode(idLabels[0], node => node.tag === 'textarea').onChange({ target: { value: 'docs\nalpha\n' } })
+  host.render()
+  selects = scopeSelects(host.render('en'))
+  selects.at(-1).onChange({ target: { value: 'selected' } })
+  root = host.render('en')
+  idLabels = findAllNodes(root, node => hasClass(node, 'tool-scope-ids'))
+  assert.equal(idLabels.length, 3)
+  findNode(idLabels.at(-1), node => node.tag === 'textarea').onChange({ target: { value: 'docs\nsynth\n' } })
+  host.render()
+  await host.click('Save changes')
+  const saved = active(host.snapshot.value).council
+  assert.deepEqual(saved.seats.alpha.externalTools, ['docs', 'alpha'])
+  assert.deepEqual(saved.seats.beta.externalTools, ['docs'])
+  assert.deepEqual(saved.synthesizer.externalTools, ['docs', 'synth'])
+
+  host.render('en')
+  host.useMain(true)
+  root = host.render('en')
+  assert.equal(scopeSelects(root).length, 5)
+  assert.throws(() => host.find('fieldset', 'Independent synthesizer'))
+  host.useMain(false)
+  host.click('Read-only seat · alpha')
+  root = host.render('en')
+  const alphaRow = findNode(root, node => node['data-seat'] === 'alpha')
+  assert.equal(findAllNodes(alphaRow, node => node.tag === 'select' && node['aria-label'] === 'External tools').length, 0)
+  host.click('Enable council')
+  root = host.render('en')
+  selects = scopeSelects(root)
+  assert.ok(selects.length > 0 && selects.every(select => select.disabled))
+})
+
+test('member permission defaults reflect each role preset external tool scope', async t => {
+  const config = defaultConfig()
+  const seats = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
+  config.externalToolPolicies = { docs: 'read-only' }
+  Object.assign(config.schemes[0].specialists.designer, { externalTools: ['design'] })
+  config.schemes[0].council = {
+    seats: Object.fromEntries(seats.map(id => [id, { externalTools: id === 'alpha' ? ['docs'] : ['other'] }])),
+    synthesizer: { externalTools: ['docs'] },
+  }
+  const host = fixture(t, config)
+  host.tab('memberPermissions')
+  const docsTool = { id: 'mcp__docs__read_page', kind: 'mcp', service: 'docs', required: [],
+    defaults: memberGroups, selectable: memberGroups }
+  await refreshMemberTools(host, [...memberTools, docsTool])
+  let box = host.find('input', docsTool.id)
+  assert.equal(box.checked, false)
+  assert.equal(box['aria-checked'], 'mixed')
+  assert.equal(memberGroupIndeterminate(box), true)
+
+  host.change('Member', 'designer')
+  box = host.find('input', docsTool.id)
+  assert.equal(box.checked, false)
+  assert.equal(box['aria-checked'], undefined)
+  host.tab('specialists')
+  descendants(host.render('en')).filter(node => hasClass(node, 'role-toggle'))[2].onClick()
+  host.render('en')
+  host.choose('External tools', 'all')
+  host.tab('memberPermissions')
+  box = host.find('input', docsTool.id)
+  assert.equal(box.checked, true)
+  assert.equal(host.writes.length, 0)
 })

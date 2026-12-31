@@ -3181,6 +3181,36 @@ function mockMcpLoader(offered) {
   }
 }
 
+test('Native and PTC expose only the MCP services in each member snapshot, including on-demand loaders', () => {
+  const docs = 'mcp__docs__lookup'
+  const loader = 'mcp__docs__load_tools'
+  const other = 'mcp__other__lookup'
+  const policies = { docs: 'read-only', other: 'read-only' }
+  const config = makeConfig({ policies, assignments: { oracle: { externalTools: ['docs'] }, fixer: { externalTools: [] } } })
+  config.schemes[0].council = {
+    seats: { alpha: { externalTools: ['other'] }, beta: { externalTools: [] } },
+    synthesizer: { externalTools: ['docs', 'missing'] },
+  }
+  const current = makeConfig({ policies, assignments: { oracle: { externalTools: [] } } })
+  current.schemes[0].council = { seats: { alpha: { externalTools: [] } }, synthesizer: { externalTools: [] } }
+  for (const ptc of [false, true]) {
+    for (const [role, expected] of [
+      ['oracle', [docs, loader]], ['fixer', []], ['councillor-alpha', [other]], ['councillor-beta', []],
+      ['councillor-gamma', [docs, loader, other]], ['council', [docs, loader]],
+    ]) {
+      const record = childRecord('parent', role, { permissionConfig: config, permissionKey: memberPermissionKey(config, role) })
+      const h = createHarness({ config: current, lookup: () => record })
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', docs, loader, other],
+        hostDefinitions: { [loader]: mockMcpLoader(new Map()) } })
+      const { agent, state } = child
+      h.emit('agent/created', child)
+      const entries = ptc && role === 'fixer' ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)
+      assert.deepEqual(entries.map(tool => tool.name).sort(), ['read', REPORT_TO_PARENT_TOOL_NAME, ...expected].sort(), `${role} ptc=${ptc}`)
+      h.dispose()
+    }
+  }
+})
+
 test('trusted Native and PTC readers expose only tools their own MCP loader added successfully', async () => {
   const loader = 'mcp__docs__load_tools'
   const lookup = 'mcp__docs__lookup'
@@ -4606,14 +4636,16 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
   const requireHost = createRequire(resolvePath(process.env.DSH_HOST_ROOT, 'package.json'))
   const { PtcToolRegistry } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tool-registry-ptc')))
   const { defineTool } = await import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-tools')))
-  const hostTools = ['read', 'todo_write', 'schedule_read', 'plugin_manager']
-  const hostDefinitions = Object.fromEntries([...hostTools, 'schedule_new'].map(name => [name, defineTool({
+  const lookup = 'mcp__docs__lookup'
+  const loader = 'mcp__other__load_tools'
+  const hostTools = ['read', 'write', 'pwsh', 'todo_write', 'schedule_read', 'plugin_manager', lookup, loader]
+  const hostDefinitions = Object.fromEntries([...hostTools, 'schedule_new', 'mcp__other__late'].map(name => [name, defineTool({
     name, description: `fixture:${name}`, parameters: {}, output: { schema: { type: 'json' } },
     async execute() { throw new Error('only model declarations are inspected') },
   })]))
-  for (const restricted of [false, true]) {
+  for (const [scope, restricted] of [['all', false], [['docs'], false], [[], false], ['all', true]]) {
     const program = new PtcToolRegistry({ on() {}, effect() {} }, { name: 'run_code', runtime: { language: 'typescript' } })
-    const config = makeConfig()
+    const config = makeConfig({ assignments: { fixer: { externalTools: scope } } })
     if (restricted) config.schemes[0].memberPermissions = { fixer: [] }
     const h = createHarness({ config, lookup: () => childRecord('parent', 'fixer') })
     const native = h.addAgent({ id: 'native', parentId: 'parent', hostTools, hostDefinitions })
@@ -4628,12 +4660,16 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
     h.emit('agent/created', { agent })
     const sdk = () => program.renderSdk({ agent, declarations: tools.getAll(agent) })
     const declarations = sdk()
-    const expected = ['read', REPORT_TO_PARENT_TOOL_NAME]
+    const expected = ['read', 'write', 'pwsh', REPORT_TO_PARENT_TOOL_NAME]
     if (!restricted) expected.push('plugin_manager')
+    if (!restricted && scope.length) expected.push(lookup)
+    if (!restricted && scope === 'all') expected.push(loader)
     const names = entries => entries.map(tool => tool.name).sort()
     assert.deepEqual(names(visible), expected.sort())
     assert.deepEqual(names(program.bindings(agent)), expected)
-    t.diagnostic(`${restricted ? 'fixer: []' : 'inherited'}: ${visible.length} Native tools / PTC bindings; ${Buffer.byteLength(declarations)} SDK bytes`)
+    t.diagnostic(`fixer ${restricted ? 'custom permissions' : `scope ${JSON.stringify(scope)}`}: ${visible.length} Native tools / PTC bindings; ${Buffer.byteLength(declarations)} SDK bytes`)
+    assert.equal(declarations.includes(lookup), expected.includes(lookup))
+    assert.equal(declarations.includes(loader), expected.includes(loader))
     assert.match(declarations, /fixture:read/)
     assert.match(declarations, /slim_auto_feedback/)
     if (restricted) assert.doesNotMatch(declarations, /plugin_manager/)
@@ -4645,10 +4681,11 @@ test('official PTC SDK omits denied writer descriptions across new steps', { ski
       const definition = program.bindings(agent).find(tool => tool.name === name)
       assert.equal(guard({ agent, name, definition, parent: { name: 'run_code' } }), undefined)
     }
-    state.allTools.push('schedule_new')
+    state.allTools.push('schedule_new', 'mcp__other__late')
     h.emit('tools/change')
     await settleMicrotasks()
     assert.doesNotMatch(sdk(), /schedule_new|todo_write|schedule_read/)
+    assert.equal(sdk().includes('mcp__other__late'), expected.includes(loader))
     h.dispose()
   }
 })
@@ -10580,7 +10617,7 @@ test('user-trusted custom grants allow matching read-only names without definiti
   }
 })
 
-test('custom member selections allow selected names without MCP policy or anchor checks', async () => {
+test('custom selections intersect member MCP scope without new service trust or anchor checks', async () => {
   const lookup = 'mcp__docs__lookup'
   const options = ['web_search', 'platform_search', lookup, 'mcp__private__lookup', 'write', 'read_extension',
     'plugin:vendor#read_extension', 'lookup', 'ask_user_question']
@@ -10589,6 +10626,7 @@ test('custom member selections allow selected names without MCP policy or anchor
     for (const role of ['oracle', 'explorer', 'councillor-alpha', 'council', 'librarian', 'designer', 'fixer']) {
       const assignments = { explorer: { externalTools: [] }, designer: { externalTools: [] } }
       const config = makeConfig({ policies: { docs: 'read-only', private: 'write' }, assignments })
+      config.schemes[0].council = { seats: { alpha: { externalTools: ['docs'] } }, synthesizer: { externalTools: [] } }
       config.schemes[0].memberPermissions = { readOnly: options, librarian: options, fixer: options, designer: options }
       const record = childRecord('parent', role)
       Object.defineProperty(record, 'permissionConfig', { value: config })
@@ -10598,11 +10636,13 @@ test('custom member selections allow selected names without MCP policy or anchor
       let admit
       agent.ctx.on = (_, callback) => { admit = callback }
       h.emit('agent/created', { agent })
-      const writer = role === 'fixer' || role === 'designer'
-      const visible = () => (ptc && writer ? state.ptcRoot.bindings(agent) : agent.ctx.tools.getAll(agent)).map(tool => tool.name)
+      const visible = () => agent.ctx.tools.getAll(agent).map(tool => tool.name)
       const guard = h.activeGuards(child)[0]
       const check = (name, definition = state.globalRegistrations.get(name)) => guard({ agent, name, definition })
-      const selectedHostNames = hostTools.filter(name => name !== 'ask_user_question' && name !== 'mcp__docs__other')
+      const docsAllowed = !['explorer', 'designer', 'council'].includes(role)
+      const privateAllowed = docsAllowed && role !== 'councillor-alpha'
+      const selectedHostNames = hostTools.filter(name => name !== 'ask_user_question' && name !== 'mcp__docs__other'
+        && (name !== lookup || docsAllowed) && (name !== 'mcp__private__lookup' || privateAllowed))
       if (role === 'council') {
         assert.ok(visible().includes(REPORT_TO_PARENT_TOOL_NAME), role)
         assert.ok(visible().every(name => name === REPORT_TO_PARENT_TOOL_NAME || selectedHostNames.includes(name)), role)
@@ -10610,15 +10650,14 @@ test('custom member selections allow selected names without MCP policy or anchor
         assert.deepEqual(visible().sort(), [...selectedHostNames, REPORT_TO_PARENT_TOOL_NAME].sort(), role)
       }
       for (const name of hostTools) {
-        const allowed = name !== 'ask_user_question' && name !== 'mcp__docs__other'
-        assert.equal(check(name) === undefined, allowed, `${role}: ${name}`)
+        assert.equal(check(name) === undefined, selectedHostNames.includes(name), `${role}: ${name}`)
       }
       h.setConfig(makeConfig({ policies: { docs: 'write', private: 'write' } }))
-      assert.equal(check(lookup), undefined)
-      assert.equal(check('mcp__private__lookup'), undefined)
+      assert.equal(check(lookup) === undefined, docsAllowed)
+      assert.equal(check('mcp__private__lookup') === undefined, privateAllowed)
       assert.equal(typeof check('mcp__docs__other'), 'string')
       h.setConfig(makeConfig())
-      assert.equal(check(lookup), undefined)
+      assert.equal(check(lookup) === undefined, docsAllowed)
       assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
       h.dispose()
     }
@@ -10654,8 +10693,10 @@ test('custom Native and PTC members need only a loader or specific MCP selection
   const offered = new Map([['lookup', { name: lookup }], ['other', { name: other }]])
   const hostLoader = mockMcpLoader(offered)
   for (const ptc of [false, true]) {
-    for (const role of ['oracle', 'fixer', 'council']) {
-      for (const [selected, expected] of [
+    for (const role of ['oracle', 'fixer', 'councillor-alpha', 'council']) {
+      for (const [selected, expected, externalTools = 'all'] of [
+        [[loader], null, []],
+        [[lookup], null, ['other']],
         [[loader], [lookup, other]],
         [[lookup], [lookup]],
         [[loader, lookup, 'late_plugin'], [lookup]],
@@ -10663,7 +10704,8 @@ test('custom Native and PTC members need only a loader or specific MCP selection
         [{ allow: [loader, lookup], deny: [lookup] }, []],
         [{ allow: [lookup], deny: [loader] }, null],
       ]) {
-        const config = makeConfig()
+        const config = makeConfig({ assignments: { [role]: { externalTools } } })
+        config.schemes[0].council = { seats: { alpha: { externalTools } }, synthesizer: { externalTools } }
         config.schemes[0].memberPermissions = { readOnly: selected, fixer: selected }
         const h = createHarness({ config, lookup: () => childRecord('parent', role, { permissionConfig: config }) })
         const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', loader], hostDefinitions: { [loader]: hostLoader } })

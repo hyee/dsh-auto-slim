@@ -741,6 +741,7 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(fields.auto.payload.taskCard.kind, 'boolean')
   assert.equal(fields.auto.payload.taskCard.defaultValue, false)
 
+  const councilMember = { model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }
   const expectedCouncil = {
     enabled: true,
     useMain: false,
@@ -748,13 +749,13 @@ test('host entry exports Config, required inject services and the index runtime 
     admissionWaitMs: 30000,
     maxWaitMinutes: 99999,
     seats: {
-      alpha: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
-      beta: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
-      gamma: { enabled: true, model: 'inherit', effort: 'inherit', prompt: '' },
-      delta: { enabled: false, model: 'inherit', effort: 'inherit', prompt: '' },
-      epsilon: { enabled: false, model: 'inherit', effort: 'inherit', prompt: '' },
+      alpha: { enabled: true, ...councilMember },
+      beta: { enabled: true, ...councilMember },
+      gamma: { enabled: true, ...councilMember },
+      delta: { enabled: false, ...councilMember },
+      epsilon: { enabled: false, ...councilMember },
     },
-    synthesizer: { model: 'inherit', effort: 'inherit', prompt: '' },
+    synthesizer: councilMember,
   }
   assert.equal(fields.council.kind, 'union')
   assert.deepEqual(fields.council.defaultValue, expectedCouncil)
@@ -782,10 +783,12 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.equal(assignmentShape.prompt.defaultValue, '')
   assert.equal(Object.fromEntries(assignmentShape.prompt.calls).max, 8000)
   const seatShape = independentCouncil.payload.seats.payload.alpha.payload
+  assert.equal(seatShape.externalTools.defaultValue, 'all')
   assert.equal(seatShape.prompt.kind, 'string')
   assert.equal(seatShape.prompt.defaultValue, '')
   assert.equal(Object.fromEntries(seatShape.prompt.calls).max, 8000)
   const synthesizerShape = independentCouncil.payload.synthesizer.payload
+  assert.equal(synthesizerShape.externalTools.defaultValue, 'all')
   assert.equal(synthesizerShape.prompt.kind, 'string')
   assert.equal(synthesizerShape.prompt.defaultValue, '')
   assert.equal(Object.fromEntries(synthesizerShape.prompt.calls).max, 8000)

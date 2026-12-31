@@ -159,13 +159,33 @@ test('permission keys include only selected read-only services allowed for the a
   roles.forEach((role, index) => assert.notEqual(key(role), selected[index]))
 })
 
-test('only custom write selections track authorized bare MCP services', () => {
+test('council permission keys track the seat and independent synthesizer scopes separately', () => {
+  const alpha = { externalTools: 'all' }
+  const synthesizer = { externalTools: 'all' }
+  const council = { seats: { alpha }, synthesizer }
+  const config = { activeScheme: 'a', schemes: [{ id: 'a', council }], council, externalToolPolicies: { docs: 'read-only' } }
+  const key = role => memberPermissionKey(config, role)
+  const seatKey = key('councillor-alpha')
+  const synthKey = key('council')
+  alpha.externalTools = []
+  assert.notEqual(key('councillor-alpha'), seatKey)
+  assert.equal(key('council'), synthKey)
+  alpha.externalTools = ['docs']
+  synthesizer.externalTools = []
+  assert.equal(key('councillor-alpha'), seatKey)
+  assert.notEqual(key('council'), synthKey)
+})
+
+test('write permission keys track inherited and custom MCP scopes without read-only trust', () => {
   for (const role of ['designer', 'fixer']) {
     const writer = { externalTools: 'all' }
     const scheme = { id: 'a', specialists: { [role]: writer } }
     const config = { activeScheme: 'a', schemes: [scheme], externalToolPolicies: {} }
     const key = () => memberPermissionKey(config, role)
     const inherited = key()
+    writer.externalTools = ['docs']
+    assert.notEqual(key(), inherited)
+    writer.externalTools = 'all'
     config.externalToolPolicies.docs = 'read-only'
     assert.equal(key(), inherited)
     scheme.memberPermissions = { [role]: ['mcp__docs__lookup', 'plugin:acme#mcp__other__lookup'] }
@@ -177,6 +197,8 @@ test('only custom write selections track authorized bare MCP services', () => {
     writer.externalTools = ['docs']
     assert.equal(key(), selected)
     delete config.externalToolPolicies.docs
+    assert.equal(key(), selected)
+    writer.externalTools = []
     assert.notEqual(key(), selected)
   }
 })
