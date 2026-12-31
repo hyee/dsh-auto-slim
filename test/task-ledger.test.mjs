@@ -1154,6 +1154,13 @@ test('verified interrupted continuation rechecks the anchor, deduplicates and co
   assert.equal(attempts[2].state, 'planned')
   assert.equal(await resumed.findInterrupted(task.parentId, childId), undefined)
   assert.equal((await resumed.beginAttempt(request)).ok, false)
+  assert.ok(await resumed.observe({ taskId: task.taskId, attemptId: 'a3', state: 'failed', noSend: true }))
+  assert.equal((await resumed.beginAttempt({ ...task, requestId: 'third', retry: true })).ok, false)
+  assert.equal((await resumed.beginAttempt(guarded)).reason, 'duplicate')
+  assert.equal((await resumed.beginAttempt({ ...guarded, requestId: 'fourth' })).attemptId, 'a4')
+  assert.ok(await resumed.observe({ taskId: task.taskId, attemptId: 'a4', state: 'unreconciled', reason: 'start-unconfirmed', childId }))
+  assert.equal(await resumed.findInterrupted(task.parentId, childId), undefined)
+  assert.equal((await resumed.beginAttempt({ ...guarded, requestId: 'fifth' })).ok, false)
 })
 
 test('interruption lookup and resume reject ambiguous, cancelled, unknown, council and stale attempts', async t => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
@@ -158,7 +159,7 @@ function createLlm(options = {}) {
       return typeof options.resolve === 'function' ? await options.resolve(config, signal) : { ...config }
     },
     async resolveModelInfo(provider, model, signal) {
-      calls.resolveModelInfo.push({ provider, model })
+      calls.resolveModelInfo.push({ provider, model, signal })
       if (typeof options.resolveModelInfo === 'function') return await options.resolveModelInfo(provider, model, signal)
       return { provider, id: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] } }
     },
@@ -1129,6 +1130,8 @@ test('independent checks are single-flight and reuse evidence before the final s
   }
   for (const spec of env.host.starts) {
     if (spec.label === 'council-verification' || spec.label === 'council-synthesis') {
+      assert.match(spec.prompt[0].text, /read-only: no writing or edits.*LSP tools or tests/)
+      assert.match(spec.prompt[0].text, /No other messaging or delegation/)
       const claim = env.registry.calls.claim.find(entry => entry.childId === spec.childId)
       assert.equal(claim.role, 'council')
       assert.equal(claim.temperature, 0.3)
@@ -1150,7 +1153,7 @@ test('independent checks are single-flight and reuse evidence before the final s
   assert.doesNotMatch(JSON.stringify([env.diagnostics, result]), /note A:1|note B:2/)
 })
 
-test('prechecks coalesce identical originals but never cache failed or unverified checks', async t => {
+test('prechecks coalesce identical originals and retry only after a verified failure', async t => {
   for (const failure of ['error', 'unverified', 'ledger']) {
     const slow = deferred(), repeated = deferred(), first = deferred(), second = deferred()
     const prompts = []
@@ -1184,6 +1187,16 @@ test('prechecks coalesce identical originals but never cache failed or unverifie
     assert.match(prompts[0], /"seatId":"alpha"/)
     assert.doesNotMatch(prompts[0], /"seatId":"beta"/)
     repeated.resolve()
+    if (failure !== 'error') {
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+      slow.resolve()
+      const result = await withTimeout(pending, failure)
+      assert.equal(result.code, 'COUNCIL_SYNTHESIS_UNVERIFIED')
+      assert.equal(prompts.length, 1)
+      assert.equal(env.host.starts.some(spec => spec.label === 'council-synthesis'), false)
+      continue
+    }
     await withTimeout(second.promise, failure)
     assert.match(prompts[1], /"seatId":"gamma"/)
     assert.doesNotMatch(prompts[1], /tainted note/)
@@ -1194,6 +1207,198 @@ test('prechecks coalesce identical originals but never cache failed or unverifie
     const final = env.host.starts.at(-1).prompt[0].text
     assert.match(final, /verified note/)
     assert.doesNotMatch(final, /tainted note/)
+  }
+})
+
+test('a verifier awaiting subagent/start survives local handoff but not meeting cancellation', async t => {
+  for (const cancelMeeting of [false, true]) {
+    const last = deferred(), controller = new AbortController()
+    const env = createEnvironment({
+      config: councilSnapshot({ seats: { gamma: seat({ enabled: false }) } }),
+      createLedger: true, wrapLedger: real => captureLedger(real),
+      host: { async start({ label, childId, signal }) {
+        if (label === 'council-beta') return heldActivation(childId, last, 'last original')
+        if (label !== 'council-verification') return settledActivation(childId, label)
+        const handoff = once(env.llm.calls.resolveModelInfo.at(-1).signal, 'abort')
+        last.resolve()
+        await handoff
+        if (cancelMeeting) controller.abort()
+        signal.throwIfAborted()
+        return heldActivation(childId, deferred(), 'unfinished note')
+      } },
+    })
+    t.after(async () => { await env.council.dispose(); await env.ledger.close() })
+    const pending = env.council.execute(env.parent, { question: 'handoff before publication' }, controller.signal)
+    const result = await withTimeout(pending, 'pending verifier')
+    assert.equal(result.status, cancelMeeting ? 'aborted' : 'completed', result.code)
+    const verifier = env.host.starts.find(spec => spec.label === 'council-verification')
+    assert.equal(verifier.signal.aborted, cancelMeeting)
+    const final = env.host.starts.find(spec => spec.label === 'council-synthesis')
+    assert.equal(Boolean(final), !cancelMeeting)
+    if (cancelMeeting) {
+      assert.ok(env.registry.inner.activeTaskIdOf(verifier.childId))
+    } else {
+      const writes = env.ledger.records.observes.filter(item => item.childId === verifier.childId)
+      assert.deepEqual(writes.map(item => item.state), ['dispatched', 'running', 'cancelled'])
+      assert.equal(writes.at(-1).reason, 'aborted-verified')
+      assert.doesNotMatch(final.prompt[0].text, /unfinished note/)
+    }
+  }
+})
+
+test('a precheck finishing just after the last seat contributes its note without cancellation', async t => {
+  const last = deferred(), check = deferred()
+  const env = createEnvironment({
+    host: { start({ label, childId }) {
+      if (label === 'council-gamma') return heldActivation(childId, last, 'last original')
+      if (label !== 'council-verification') return settledActivation(childId, label)
+      last.resolve()
+      setImmediate(check.resolve)
+      return heldActivation(childId, check, 'just finished')
+    } },
+  })
+  t.after(() => env.council.dispose())
+  const result = await env.council.execute(env.parent, { question: 'overlapping completion' })
+  assert.equal(result.status, 'completed')
+  assert.match(env.host.starts.at(-1).prompt[0].text, /just finished/)
+})
+
+test('settled seats stop a hanging precheck before synthesis and keep only completed notes', async t => {
+  const beta = deferred(), gamma = deferred(), stopped = deferred(), cleanup = deferred()
+  let checks = 0
+  const env = createEnvironment({
+    createLedger: true, wrapLedger: real => captureLedger(real),
+    host: { start({ label, childId }) {
+      if (label === 'council-beta') return heldActivation(childId, beta, 'second original')
+      if (label === 'council-gamma') return heldActivation(childId, gamma, 'third original')
+      if (label !== 'council-verification') return settledActivation(childId, label === 'council-alpha' ? 'first original' : 'verdict')
+      if (++checks === 1) return settledActivation(childId, 'completed note')
+      const held = heldActivation(childId, deferred(), 'unfinished note')
+      return { ...held, dispose() { stopped.resolve(); held.dispose(); return cleanup.promise } }
+    } },
+  })
+  t.after(async () => { cleanup.resolve(); await env.council.dispose(); await env.ledger.close() })
+  const pending = env.council.execute(env.parent, { question: 'handoff' })
+  await waitFor(() => checks === 1)
+  beta.resolve()
+  await waitFor(() => checks === 2)
+  gamma.resolve()
+  await withTimeout(stopped.promise, 'local verifier stop')
+  assert.equal(env.host.starts.at(-1).label, 'council-verification')
+  assert.equal(env.llm.calls.resolveModelInfo.at(-1).signal.aborted, true)
+  cleanup.resolve()
+  const result = await withTimeout(pending, 'handoff after cleanup')
+  assert.equal(result.text, 'verdict')
+  const final = env.host.starts.at(-1)
+  assert.equal(final.signal.aborted, false)
+  assert.match(final.prompt[0].text, /completed note[\s\S]*first original[\s\S]*second original[\s\S]*third original/)
+  assert.doesNotMatch(final.prompt[0].text, /unfinished note/)
+  assert.equal(env.ledger.records.observes.filter(item => item.state === 'cancelled').length, 1)
+})
+
+test('only a local verifier stop preserves a proven outcome delayed by the running write', async t => {
+  for (const [reason, cancelMeeting, terminal] of [
+    ['completed', false, 'succeeded'], ['error', false, 'failed'], ['completed', true, 'cancelled'],
+  ]) {
+    const last = deferred(), running = deferred(), controller = new AbortController(), states = []
+    let verifier
+    const env = createEnvironment({
+      ledger: {
+        beginAttempt: () => ({ ok: true, attemptId: 'a1' }),
+        observe({ childId, state }) {
+          if (!verifier || verifier.childId !== childId) return true
+          states.push(state)
+          if (state !== 'running') return true
+          running.resolve()
+          return once(env.llm.calls.resolveModelInfo.at(-1).signal, 'abort').then(() => true)
+        },
+      },
+      host: { start(spec) {
+        if (spec.label === 'council-gamma') return heldActivation(spec.childId, last, 'last')
+        if (spec.label !== 'council-verification') return settledActivation(spec.childId, spec.label)
+        verifier = spec
+        return settledActivation(spec.childId, 'delayed note', reason)
+      } },
+    })
+    t.after(() => env.council.dispose())
+    const pending = env.council.execute(env.parent, { question: terminal }, controller.signal)
+    await withTimeout(running.promise, 'verifier running write')
+    assert.equal(env.host.running, 1, 'only the last seat is still running')
+    if (cancelMeeting) controller.abort()
+    else last.resolve()
+    const result = await withTimeout(pending, terminal)
+    assert.deepEqual(states, ['dispatched', 'running', terminal])
+    assert.equal(result.status, cancelMeeting ? 'aborted' : 'completed')
+    const final = env.host.starts.find(spec => spec.label === 'council-synthesis')
+    assert.equal(Boolean(final), !cancelMeeting)
+    if (final) assert.equal(final.prompt[0].text.includes('delayed note'), reason === 'completed')
+  }
+})
+
+test('unconfirmed verifier start, stop or terminal ledger write blocks synthesis but allows late cleanup', async t => {
+  for (const phase of ['start', 'stop', 'ledger']) {
+    const last = deferred(), release = deferred()
+    let verifier, disposals = 0
+    const env = createEnvironment({
+      councilOptions: { cancelGraceMs: 20 },
+      ledger: {
+        beginAttempt: () => ({ ok: true, attemptId: 'a1' }),
+        observe: ({ state }) => phase === 'ledger' && state === 'cancelled' ? release.promise : true,
+      },
+      host: { async start({ label, childId }) {
+        if (label === 'council-gamma') return heldActivation(childId, last, 'last')
+        if (label !== 'council-verification') return settledActivation(childId, label)
+        verifier = childId
+        if (phase === 'start') await release.promise
+        const held = heldActivation(childId, deferred(), 'discard me')
+        return { ...held, async dispose() {
+          disposals++
+          if (phase === 'stop') await release.promise
+          await held.dispose()
+        } }
+      } },
+    })
+    t.after(() => { release.resolve(true); return env.council.dispose() })
+    const pending = env.council.execute(env.parent, { question: phase })
+    await waitFor(() => verifier)
+    last.resolve()
+    const result = await withTimeout(pending, phase)
+    assert.equal(result.status, 'failed', phase)
+    assert.equal(result.code, 'COUNCIL_SYNTHESIS_UNVERIFIED', phase)
+    assert.equal(result.seats.length, 3)
+    if (phase !== 'ledger') assert.ok(env.registry.inner.activeTaskIdOf(verifier))
+    release.resolve(true)
+    await waitFor(() => env.registry.inner.activeTaskIdOf(verifier) === undefined, phase)
+    assert.equal(disposals, 1)
+    assert.equal(env.host.starts.at(-1).label, 'council-verification')
+  }
+})
+
+test('a stalled verifier preflight hands off only after the ledger confirms cancellation', async t => {
+  for (const recorded of [true, false]) {
+    const last = deferred(), metadata = deferred()
+    let checks = 0
+    const env = createEnvironment({
+      councilOptions: { cancelGraceMs: 20 },
+      ledger: {
+        beginAttempt: () => ({ ok: true, attemptId: 'a1' }),
+        observe: ({ state }) => state !== 'cancelled' || recorded,
+      },
+      llm: { resolveModelInfo: () => ++checks === 1 ? metadata.promise : {} },
+      host: { start({ label, childId }) {
+        if (label === 'council-gamma') return heldActivation(childId, last, 'last')
+        return settledActivation(childId, label)
+      } },
+    })
+    t.after(() => env.council.dispose())
+    const pending = env.council.execute(env.parent, { question: 'preflight' })
+    await waitFor(() => checks === 1)
+    last.resolve()
+    const result = await withTimeout(pending, 'stalled preflight')
+    metadata.resolve({})
+    assert.equal(result.status, recorded ? 'completed' : 'failed')
+    assert.equal(env.host.starts.some(spec => spec.label === 'council-verification'), false)
+    assert.equal(env.host.starts.some(spec => spec.label === 'council-synthesis'), recorded)
   }
 })
 

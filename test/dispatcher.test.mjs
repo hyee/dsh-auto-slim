@@ -1472,6 +1472,42 @@ test('reports CANCEL_CONFIRMATION_FAILED when both disposal and the terminal res
   assert.equal(env.host.starts.length, 1)
 })
 
+const startupTable = '| 分组 | 工具 |\n|---|---|\n| 内置工具 | read、grep |'
+
+test('an empty completion fails the first pipeline stage without a fallback or a dependent stage', async t => {
+  for (const text of [startupTable, ' \n\t ', `${startupTable}\n| MCP · repo | \`lookup\` |`]) {
+    const ledger = createRecordingLedger(t)
+    const env = environment({ ledger, config: ledgerConfig({ fallback: true }),
+      host: { start: spec => settledActivation(spec.childId, text) } })
+    t.after(() => env.dispatcher.dispose())
+    const result = await env.dispatcher.execute(env.parent, { pipeline: [
+      { role: 'explorer', prompt: 'Read A.' }, { role: 'explorer', prompt: 'Use A.' },
+    ] })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'EMPTY_COMPLETION')
+    assert.equal(result.text, text)
+    assert.equal(result.stopReason, 'completed')
+    assert.match(result.message, /check existing.*only.*unfinished/i)
+    assert.equal(result.stages.length, 1)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(ledger.observes.at(-1).state, 'failed')
+    assert.equal(env.registry.activeTaskIdOf(result.childId), undefined)
+  }
+})
+
+test('a missing output, normal table or body after the startup table does not require progress feedback', async t => {
+  for (const text of [undefined, '| 分组 | 工具 |\n|---|---|\n| 文档 | search |',
+    `${startupTable}\n| 检查结果 | All tests passed |`, `${startupTable}\n\nNo issues found.`]) {
+    const env = environment({ host: { start: spec => text === undefined
+      ? { childId: spec.childId, result: Promise.resolve({ stopReason: 'completed' }), async dispose() {} }
+      : settledActivation(spec.childId, text) } })
+    t.after(() => env.dispatcher.dispose())
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.text, text ?? '')
+  }
+})
+
 test('pipeline rereads config per stage and passes only the previous stage text', async () => {
   const firstConfig = makeConfig({
     explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }),
@@ -4409,7 +4445,7 @@ test('ordinary continuation cannot borrow a fallback sibling’s successful atte
   const env = environment({
     config: ledgerConfig({ fallback: true }), agents, ledger,
     host: { start: (spec, tools) => spec.agentOptions.model === 'bad'
-      ? providerFailure(env, spec, tools) : settledActivation(spec.childId, '') },
+      ? providerFailure(env, spec, tools) : settledActivation(spec.childId, 'Fallback completed.') },
   })
   t.after(() => env.dispatcher.dispose())
   const request = { role: 'explorer', prompt: 'Complete via fallback.' }
@@ -7254,6 +7290,46 @@ test('continuation end persists the terminal state before releasing the task and
   assert.equal(env.host.starts.length, 1, 'the settled continuation never respawns')
 })
 
+test('lost terminal acknowledgement unlocks only the matching verified continuation', async t => {
+  const modes = ['failed', 'cancelled', 'unverified', 'unverified cancel', 'wrong reason', 'wrong class', 'wrong attempt', 'noSend', 'running', 'unknown-state']
+  for (const mode of modes) await t.test(mode, async t => {
+    const { facility, control, records } = createTaskLedgerStorage()
+    if (mode === 'unknown-state') control.failPut = (_, record) => record.attempts.at(-1).state === 'failed'
+      ? Object.assign(new Error(mode), { code: mode }) : undefined
+    const cancelled = mode === 'cancelled' || mode === 'unverified cancel'
+    const state = cancelled ? 'cancelled' : 'failed'
+    const ledger = createRecordingLedger(t, {
+      storageDomain: facility,
+      async observe(input, real) {
+        if (input.state !== state) return real.observe(input)
+        if (mode === 'running') return false
+        const fact = { ...input }
+        if (mode === 'unverified') fact.reason = 'child-error'
+        if (mode === 'unverified cancel') fact.reason = 'aborted'
+        if (mode === 'wrong reason') fact.reason = VERIFIED_CHILD_FAILURE
+        if (mode === 'wrong class') fact.failureClass = 'denied'
+        if (!await real.observe(fact)) return false
+        const record = records.get(taskLedgerStorageKey(input.taskId))
+        const last = record.attempts.at(-1)
+        if (mode === 'noSend') last.noSend = true
+        if (mode === 'wrong attempt') record.attempts.push({ ...last, attemptId: `a${++record.attemptSeq}` })
+        throw new Error('lost acknowledgement')
+      },
+    })
+    const env = environment({ config: writeConfig(), ledger })
+    t.after(env.dispatcher.dispose)
+    const { childId } = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'First.', scope: ['src'] })
+    const receipt = await env.dispatcher.execute(env.parent, { role: 'fixer', childId, prompt: 'Continue.' })
+    assert.equal(receipt.status, 'accepted')
+    const stopReason = cancelled ? 'aborted' : 'error'
+    settleContinuationRun(env, { childId, messageId: receipt.messageId, runId: 'lost', stopReason, turnReason: { kind: stopReason } })
+    await settle()
+    assert.equal(ledger.observes.filter(o => o.state === state).length, 3)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId) === undefined, mode === state)
+    assert.equal(env.host.sends.length, 1)
+  })
+})
+
 test('continuation terminal write retries the same attempt fact and releases only after it lands', async (t) => {
   const terminalWrites = []
   let refusals = 1
@@ -8683,6 +8759,50 @@ for (const [firstReason, stopReason] of [['max-tokens', 'max-tokens'], ['blocked
     assert.equal(attempt.resumableFailure, undefined)
   })
 }
+
+test('an empty completion after a write fails once, releases the scope and allows only explicit recovery', async t => {
+  const { env, parent, live, gate, events, notices, receipt, last, commit, ledger } = await runningForCancel(t)
+  const { taskId, attemptId, childId } = receipt
+  recoveryWrite(commit, 'write')
+  commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  live.setStatus('idle')
+  events.endEvent('completed')
+  gate.resolve({ stopReason: 'completed', output: [] })
+  await waitFor(() => notices.length === 1, 'verified empty settlement')
+  const attempt = await last()
+  assert.equal(attempt.state, 'failed')
+  assert.equal(attempt.resumableFailure, true)
+  assert.equal(ledger.real.checkDependencies([{ taskId, attemptId }], parent.id, () => true), false)
+  assert.equal(notices[0].source.stopReason, 'error')
+  assert.match(noticeText(notices[0]), /Code: EMPTY_COMPLETION/)
+  assert.match(noticeText(notices[0]), /check existing.*only.*unfinished/i)
+  assert.equal(env.dispatcher.readBackgroundResult(parent, taskId), undefined)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  expectScopeAvailable(env.registry, ['src/a.js'], 'empty completion')
+  assert.equal(env.host.starts.length, 1)
+  assert.equal(env.host.sends.length, 0)
+  const resumed = await env.dispatcher.execute(parent, { intent: 'continue', role: 'fixer', childId, prompt: 'Report the existing change.' },
+    undefined, { callId: 'after-empty', resumeFromAttemptId: attemptId })
+  assert.equal(resumed.status, 'accepted', resumed.message)
+  assert.equal(env.host.sends.length, 1)
+})
+
+test('a continuation distinguishes an explicit empty completion from unavailable output', async t => {
+  for (const output of [[], [{ type: 'text', text: '  ' }], [{ type: 'text', text: startupTable }], undefined]) {
+    const context = await runningForCancel(t)
+    const { env, agents, last, parent, receipt: { childId, taskId } } = context
+    const { run, commit } = await continueForCancel(context, true)
+    commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    agents.remove(childId)
+    emitRun(env, 'subagent/end', { ...run, stopReason: 'completed', lastAssistantMessage: output })
+    await waitFor(() => env.registry.activeTaskIdOf(childId) === undefined, 'continuation released')
+    const attempt = await last()
+    assert.equal(attempt.state, output === undefined ? 'succeeded' : 'failed')
+    if (output !== undefined) assert.equal(attempt.verifiedFailure, true)
+    assert.equal(env.dispatcher.readBackgroundResult(parent, taskId), undefined)
+    assert.equal(env.host.sends.length, 1)
+  }
+})
 
 test('background result belongs to one turn, not a queued followup in the same activation', async t => {
   for (const followup of [false, true]) {
@@ -11218,6 +11338,29 @@ test('recovery never overrides cancellation, another turn, lost ownership, shutd
   })
 })
 
+test('lost terminal acknowledgement still notifies once for verified background failure or cancellation', async t => {
+  for (const stopReason of ['error', 'aborted']) await t.test(stopReason, async t => {
+    const state = stopReason === 'error' ? 'failed' : 'cancelled'
+    const { env, live, gate, events, ledger, notices, commit } = await runningForCancel(t, { ledgerOptions: {
+      storageDomain: createTaskLedgerStorage().facility,
+      async observe(input, real) {
+        const committed = await real.observe(input)
+        if (committed && input.state === state) throw new Error('lost acknowledgement')
+        return committed
+      },
+    } })
+    commit('turn/end', { turn: 1, reason: { kind: stopReason, error: { status: 403 } } })
+    live.setStatus('idle')
+    events.endEvent(stopReason)
+    gate.resolve({ output: [], stopReason })
+    await waitFor(() => env.registry.calls.finish.length === 1, 'background settlement')
+    await env.dispatcher.dispose()
+    assert.equal(ledger.observes.filter(o => o.state === state).length, 3)
+    assert.equal(notices.length, 1)
+    if (state === 'failed') assert.match(noticeText(notices[0]), /Failure class: denied/)
+  })
+})
+
 test('classified background failure requires the committed turn and a durable terminal write', async t => {
   for (const mode of ['denied', 'delivery-unknown', 'provider-transport', 'forged', 'other-turn', 'pending read', 'write-failed', 'result-rejected']) await t.test(mode, async t => {
     const { facility, control, records } = createTaskLedgerStorage()
@@ -11576,7 +11719,7 @@ for (const fault of ['control', 'stale turn', 'corrupt', 'unknown-state']) test(
   if (fault === 'stale turn') assert.ok(!b.message.includes(receipt.childId))
   fixer.setStatus('idle')
   emitRun(env, 'subagent/end', { childId: b.childId, runId: 'run-b', stopReason: 'completed' })
-  gate.resolve({ stopReason: 'completed', output: [] })
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fixed B.' }] })
   await waitFor(() => env.registry.calls.finish.length === 1, 'B settled')
   const state = records.get(taskLedgerStorageKey(b.taskId)).attempts.at(-1).state
   const next = await env.dispatcher.execute(parent, { intent: 'continue', role: 'fixer', childId: b.childId, prompt: 'Resume B.' },
@@ -12007,7 +12150,7 @@ test('cancel after an observed end is refused even while the result is outstandi
   events.endEvent('completed')
   assert.equal((await cancel('too-late')).status, 'failed')
   assert.equal(interrupts.length, 0)
-  gate.resolve({ stopReason: 'completed', output: [] })
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Done.' }] })
   await waitFor(() => notices.length === 1, 'normal completion')
   assert.equal((await last()).state, 'succeeded')
 })
@@ -12073,7 +12216,7 @@ test('cancel preserves a racing completion or failure even without activation re
 async function sendContinuation({ env, agents, parent, events, gate, receipt }) {
   const { childId } = receipt
   events.endEvent('completed')
-  gate.resolve({ stopReason: 'completed', output: [] })
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'First fix done.' }] })
   await waitFor(() => env.registry.calls.finish.length === 1, 'first attempt settled')
   agents.remove(childId)
   const next = await env.dispatcher.execute(parent, { role: 'fixer', childId, prompt: 'Fix again.' }, undefined, EXEC_INFO.spawn('more'))
@@ -12536,7 +12679,7 @@ test('replaying a running-child steer cannot resend it or turn it into an idle c
   assert.equal((await run()).code, 'TASK_DUPLICATE')
   assert.equal(live.sent.length, 1)
   emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.shift())
-  gate.resolve({ output: [], stopReason: 'completed' })
+  gate.resolve({ output: [{ type: 'text', text: 'Inspected.' }], stopReason: 'completed' })
   await waitFor(() => env.registry.inner.activeTaskIdOf(childId) === undefined, 'steered run ended')
   live.setStatus('idle')
   const replay = await run()

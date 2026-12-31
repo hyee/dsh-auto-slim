@@ -263,6 +263,48 @@ test('only committed state changes add a snapshot to an existing parent request'
   assert.equal(run.snapshot().stage, 'running', 'ending observation never settles the task')
 })
 
+test('rapid action changes coalesce from commit without delaying retries, silence or recovery', async t => {
+  const host = progressHost(t)
+  const { parent, preStep, parentEvent, start, tick } = host
+  const step = async () => (await preStep({ agent: parent, step: 2, messages: [] }, { kind: 'enter', messages: [] })).messages[0]
+  const read = run => parentEvent('tool/call', { name: 'read' }, run.session)
+  const think = run => host.emit('agent/assistant-stream', { agent: run.child, frame: { type: 'chunk' } })
+  async function commit(pattern) {
+    const message = await step()
+    assert.match(message?.content[0].text, pattern)
+    parentEvent('user/message', message)
+  }
+  const a = await start()
+  read(a)
+  await commit(/Fixer .*读取文件/)
+  const b = await start({ id: 'second', role: 'explorer' })
+  read(b)
+  const pending = await step()
+  assert.match(pending.content[0].text, /Explorer .*读取文件/)
+  tick(2000)
+  parentEvent('user/message', pending)
+  for (const [reader, thinker] of [[b, a], [a, b]]) {
+    tick(2000)
+    read(reader)
+    think(thinker)
+    assert.equal(await step(), undefined)
+  }
+  tick(1000)
+  assert.ok(await step(), 'the outer hook can drop this proposal')
+  await commit(/Fixer .*读取文件.*\n- Explorer .*推理中/)
+  parentEvent('llm/retry', { retry: 1 }, a.session)
+  await commit(/Fixer .*第 1 次重试/)
+  think(a)
+  await commit(/Fixer .*推理中/)
+  tick(silence - 1)
+  read(b)
+  await commit(/Explorer .*读取文件/)
+  tick(1)
+  await commit(/Fixer .*长时间无新活动/)
+  think(a)
+  await commit(/Fixer .*推理中/)
+})
+
 test('summaries use only owned, safe titles and coarse actions, never raw tool or session data', async t => {
   const host = progressHost(t)
   const { parent, start, preStep, parentEvent, tick } = host

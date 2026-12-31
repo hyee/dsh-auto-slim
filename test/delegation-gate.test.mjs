@@ -9,6 +9,7 @@ import {
   userTextOf,
   userTurnTextOf,
 } from '../lib/delegation-gate.js'
+import { defaultConfig } from '../lib/normalize-config.js'
 import {
   PATH_WRITE_TOOL_NAMES,
   SHELL_TOOL_NAMES,
@@ -138,10 +139,9 @@ test('userTurnTextOf distinguishes a genuine image-only turn from synthetic inpu
 
 test('an empty real user turn resets both prior delegation unlock and council intent', () => {
   const session = { id: 'session-image-only' }
-  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
   })
   const exec = name => ({ agent: { session }, name })
@@ -160,15 +160,10 @@ test('an empty real user turn resets both prior delegation unlock and council in
 
 test('delegation gate resets per turn and only accepts completed or accepted delegations', () => {
   const session = { id: 'session-main' }
-  const config = {
-    enabled: true,
-    delegationStrategy: 'aggressive',
-    council: { enabled: true },
-  }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   const surface = { toolRegistered: true, councilRegistered: true, dead: false }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate first.',
     surfaceOf: () => surface,
   })
   const exec = (name) => ({ agent: { session }, name })
@@ -199,11 +194,10 @@ test('delegation gate resets per turn and only accepts completed or accepted del
 
 test('same-turn strategy changes use current policy and preserve only successful handoffs', () => {
   const session = { id: 'session-live-policy' }
-  let config = { enabled: true, delegationStrategy: 'balanced' }
+  let config = defaultConfig()
   let configReads = 0
   const gate = createDelegationGate({
     effectiveConfigFor: () => { configReads += 1; return config },
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true }),
   })
   const exec = name => ({ agent: { session }, name })
@@ -212,14 +206,18 @@ test('same-turn strategy changes use current policy and preserve only successful
   assert.equal(configReads, 0, 'ordinary queries need no policy lookup')
   assert.equal(gate.check(exec('bash')), undefined)
   gate.noteDelegationResult(session, { status: 'failed' })
-  config = { enabled: true, delegationStrategy: 'aggressive' }
+  config = { ...config, delegationStrategy: 'aggressive' }
   assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
   assert.match(gate.check(exec('subagent')), /aggressive delegation is active/)
   config.delegationStrategy = 'balanced'
   assert.equal(gate.check(exec('bash')), undefined)
-  config = { enabled: false, delegationStrategy: 'aggressive' }
+  config = { ...config, enabled: false, delegationStrategy: 'aggressive' }
   assert.equal(gate.check(exec('bash')), undefined)
   config.enabled = true
+  assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
+  for (const role of Object.values(config.schemes[0].specialists)) role.enabled = false
+  assert.equal(gate.check(exec('bash')), undefined)
+  config.schemes[0].specialists.fixer.enabled = true
   assert.match(gate.check(exec('bash')), /aggressive delegation is active/)
 
   for (const status of ['accepted', 'completed']) {
@@ -238,7 +236,6 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   const config = { enabled: true, delegationStrategy: 'balanced', council: { enabled: true } }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
   })
   const exec = (name) => ({ agent: { session }, name })
@@ -268,10 +265,9 @@ test('council-first lock is limited to explicit requests and lifted by the counc
 
 test('only a confirmed PTC-only root may send run_code through the gates', () => {
   const session = { id: 'session-main' }
-  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
   })
   gate.observeUserMessage(session, '修复工作区的门控缺陷')
@@ -320,9 +316,9 @@ test('only a confirmed PTC-only root may send run_code through the gates', () =>
 
 test('shared self-work names cover write/shell aliases without blocking read-only tools', () => {
   const session = { id: 'session-main' }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   const gate = createDelegationGate({
-    effectiveConfigFor: () => ({ enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }),
-    routingPrompt: () => 'Delegate.',
+    effectiveConfigFor: () => config,
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
   })
   gate.observeUserMessage(session, '实现这个改动')
@@ -341,12 +337,11 @@ test('shared self-work names cover write/shell aliases without blocking read-onl
 
 test('aggressive self-work requires verified delegation while native substitution remains denied', () => {
   const session = { id: 'session-owned' }
-  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   let proof
   const observed = []
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
     ownershipOf: (targetSession, exec) => {
       observed.push([targetSession, exec])
@@ -446,12 +441,11 @@ test('aggressive self-work requires verified delegation while native substitutio
 
 test('aggressive shell denials recommend status only with exact verified ownership and never unlock', () => {
   const session = { id: 'session-status-advice' }
-  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   let statusProof
   let statusCalls = 0
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
     ownershipOf: (_session, _exec, name) => name === 'slim_auto_delegate'
       ? { route: 'native', state: 'own', stale: false, registered: true }
@@ -524,7 +518,6 @@ test('council-first stops recommending a positively shadowed, stale or missing c
   let calls = 0
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
     councilOwnershipOf: () => {
       calls += 1
@@ -585,11 +578,10 @@ test('council-first stops recommending a positively shadowed, stale or missing c
 
 test('PTC outer transport and council-first policy stay exactly as before with ownership wired', () => {
   const session = { id: 'session-guard' }
-  const config = { enabled: true, delegationStrategy: 'aggressive', council: { enabled: true } }
+  const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   let ownershipCalls = 0
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
-    routingPrompt: () => 'Delegate.',
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
     ownershipOf: () => {
       ownershipCalls += 1

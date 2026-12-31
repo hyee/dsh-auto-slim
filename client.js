@@ -116,7 +116,7 @@ window.__ModuleLoader__.load({
       helpSaveClean: ['请先更改设置。保存后从下次相关操作生效，不改变已准备或发出的请求和已开始的会议。', 'Change a setting before saving for the next operation. Existing requests and meetings stay unchanged.'],
       helpSaveInvalid: ['请先解决标出的设置问题，再保存草稿。', 'Resolve the reported setting issue before saving the draft.'],
       helpDiscard: ['放弃所有方案及共享设置的未保存更改，恢复主机上的最新设置。', 'Discard all unsaved changes across presets and shared settings and return to the latest host settings.'],
-      dispatch: ['启用角色不会自动派发任务。主会话（Orchestrator）负责综合推理、任务规划与指令遵循，模型能力优先；编排器再按任务、策略、权限及角色能力/成本优先级选择专家。', 'Enabling a role does not start it. The main session (Orchestrator) handles integrated reasoning, task planning and instruction following; prioritize model capability. The orchestrator then chooses specialists by task, strategy, permissions and each role’s capability/cost priority.'],
+      dispatch: ['启用角色不会自动派发任务。纯查证用匹配的只读专家；只有实际测试、编码或编辑才用 Fixer/Designer。主会话（Orchestrator）负责综合推理、任务规划与指令遵循，模型能力优先；编排器按任务、策略、权限及能力/成本选择专家。', 'Enabling a role does not start it. Pure checks use a matching read-only specialist; use Fixer/Designer only for actual tests, coding or edits. The main session (Orchestrator) handles integrated reasoning, task planning and instruction following; prioritize capability. The orchestrator picks specialists by task, strategy, permissions and capability/cost.'],
       roleExplorer: ['快速阅读、代码检索与长上下文：定位代码、查找定义与调用关系；只读权限同议员席位；速度与成本优先', 'Fast reading, code search and long context: locate code, definitions and callers; same read-only permissions as a councillor seat; speed and cost first'],
       roleOracle: ['深度推理、架构分析与复杂代码理解：分析架构取舍、风险与反复失败的原因；能力优先', 'Deep reasoning, architecture analysis and complex code understanding: assess architecture, risks and repeated failures; capability first'],
       roleDesigner: ['前端开发、视觉审美与交互设计：设计界面、改进交互并验证显示效果；能力优先', 'Frontend development, visual taste and interaction design: design interfaces and verify interactions; capability first'],
@@ -125,8 +125,8 @@ window.__ModuleLoader__.load({
       roleLibrarian: ['工具调用、联网研究与资料归纳：查官方文档、核对版本并提供引用；在议员席位只读权限上增加五项检索工具；性价比优先', 'Tool use, web research and source synthesis: check official docs and versions, with citations; councillor read-only permissions plus five search tools; cost-performance first'],
       helpExplorer: ['例如“谁调用了保存函数？”只读查找相关文件、定义和调用链，不改代码。权限同议员席位：可按既有政策使用只读 MCP、加载宿主可用的任意技能（加载技能不授予额外工具或权限），可用 slim_auto_feedback 向核实父会话反馈。适合快速阅读、代码检索与长上下文任务；模型选择速度与成本优先。', 'Who calls save()? Trace code across files and report locations without editing. Same permissions as a councillor seat: read-only MCP under existing policy, any skill available to the host (skills grant no extra tools or permissions), and slim_auto_feedback to the verified parent session. Best for fast reading, code search and long context; choose models for speed and cost first.'],
       helpOracle: ['多次修复无效或方案难选时，只读分析根因与风险，给出建议，不直接改动。适合深度推理、架构分析与复杂代码理解；模型能力优先。', 'Read-only advice on risks, e.g. why a fix keeps failing or how to choose between designs. Best for deep reasoning, architecture analysis and complex code understanding; capability first.'],
-      helpDesigner: ['例如“修复手机端按钮重叠”。调整界面并验证窄屏布局、键盘操作等交互。适合前端开发、视觉审美与交互设计；模型能力优先。', 'Fix overlapping buttons, for example. Refine the design and verify layout and keyboard behavior. Best for frontend development, visual taste and interaction design; capability first.'],
-      helpFixer: ['例如“补齐空值处理和回归用例”。按明确范围实现改动、运行指派的测试。仅要求复现或验证时，报告结果，不改代码。模型选择性价比优先。', 'Implement a scoped fix, such as handling empty input, and run assigned tests. If asked only to reproduce or verify a problem, report results without changing code. Choose cost-effective models first.'],
+      helpDesigner: ['例如“修复桌面端按钮重叠”。只有修改界面、编码或实际运行键盘等交互检查时才用；纯界面审看用只读专家。模型能力优先。', 'Fix overlapping desktop buttons, for example. Use only to edit the UI, code, or run keyboard interaction checks; pure UI review uses a read-only specialist. Capability first.'],
+      helpFixer: ['例如“补齐空值和回归用例”。只在需要实际测试、编码或编辑时用；纯查证用只读专家。只做复现时报告结果，不改代码。性价比优先。', 'For example, fix empty-input handling and run assigned tests. Use only for actual tests, coding or edits; pure fact-checking uses a read-only specialist. When only reproducing, report results without changing code. Cost-performance first.'],
       helpObserver: ['例如“图表中哪段异常？”需宿主和工具能读取该材料；这是视觉解读，不是常规代码审查。适合多模态视觉理解与 OCR；模型视觉能力优先。', 'Spot a spike in a chart if the host and tools can read it. Visual analysis, not routine code review. Best for multimodal visual understanding and OCR; prioritize visual capability.'],
       helpLibrarian: ['只读检索官方资料，例如“哪个版本新增了这个 API？”给出可核对的来源。与议员席位相同的只读权限，另加五项检索工具；可按既有政策使用只读 MCP、加载宿主可用的任意技能、用 slim_auto_feedback 向核实父会话反馈。适合工具调用、联网研究与资料归纳；模型性价比优先。', 'Read-only documentation lookup: which version added this API? Cite verifiable sources. Same read-only access as a councillor seat plus five search tools; read-only MCP under existing policy, any skill available to the host, and slim_auto_feedback to the verified parent session. Best for tool use, web research and source synthesis; cost-performance first.'],
       helpRole: ['只决定当前方案能否选用这位专家。关闭保留设置，开启不保证每次调用。', 'Make this role eligible in the current preset. Disabling keeps its settings; enabling does not force a call.'],
@@ -159,8 +159,8 @@ window.__ModuleLoader__.load({
       helpCouncilEnable: ['允许主会话按请求召开下一场议会。仅勾选不会开会，关闭也不会中断已开始的会议。', 'Allow the next meeting on request. This switch neither starts a meeting nor stops one in progress.'],
       helpAdmissionWait: [`等候空闲名额，单位毫秒（1–${maxAdmissionWaitMs}，默认 ${defaultAdmissionWaitMs} 即 30 秒）。仅影响下一场；超时不停止已开始的席位。`, `Wait for capacity in ms (1–${maxAdmissionWaitMs}, default ${defaultAdmissionWaitMs} or 30 s). Next meeting only; a timeout never stops active seats.`],
       helpSeat: ['允许此只读席位独立分析同一问题。从已启用席位中选 2 至 5 席；各席优先选用不同模型/供应商以增加观点多样性（模型多样性优先），也可设置不同视角。', 'Make this read-only seat available. Choose 2 to 5 seats; prefer different models/providers across seats for independent analysis and viewpoint diversity (model diversity first), and give each a different perspective if useful.'],
-      helpUseMain: ['主模型收到报告先只读核对引用，最终交接后才可委派辅助验证，裁决仍由主模型负责。独立合成器停用，保留原设置。主模型沿用合成时的推理强度。', 'The main model checks citations read-only as reports arrive. It may delegate checks only after the final handoff, never the decision. This disables the independent synthesizer but keeps its settings. The main model uses its current effort at synthesis.'],
-      helpIndependentSynthesis: ['默认方式。独立合成器可先核对早到报告，可能增加模型调用。不调用主模型；切换到主模型合成时保留此处的设置。', 'Default. The independent synthesizer can check early reports without calling the main model. This may add model calls. Switching to main-model synthesis keeps these settings.'],
+      helpUseMain: ['主模型从首份有效报告起边等边核验；仅根（主模型）可委派：纯查证用匹配的只读专家，运行复现或测试才用 Fixer，实际界面验证才用 Designer。不向在评席位透露，不提前裁决或改代码。主模型负责裁决，独立合成器停用但保留设置；沿用合成时的推理强度。', 'The main model verifies from the first valid report while waiting; only the root (main model) may delegate: a matching read-only specialist for pure checks, Fixer only for reproductions/tests, Designer only for actual UI tests. Do not disclose to seats under review, pre-judge, or edit code. The main model decides; the independent synthesizer is off but keeps its settings; the main model uses its current effort at synthesis.'],
+      helpIndependentSynthesis: ['默认方式。独立合成器只读、不可委派，可提前核对已引用报告，可能增加模型调用。不调用主模型；切换时保留此设置。', 'Default. The independent synthesizer is read-only and cannot delegate; it may check cited reports early, adding model calls. It runs without calling the main model; switching keeps these settings.'],
       helpSynthesizer: ['独立合成器可用宿主的 read、grep、glob 和插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它可用外部工具范围筛选可加载的外部 MCP 服务；这些服务仍须列入全局“可信只读服务”并获宿主授权，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。无法核实的主张标为“未核实”。输入超出模型上下文时拒绝合成，不截断意见。综合需要长文本理解、逻辑归纳与分歧分析，模型选择兼顾综合能力与成本。', 'The independent synthesizer can use the host’s read, grep, and glob tools plus the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It uses an external-tool range to filter loadable external MCP services; those services must still be trusted under the global “Trusted read-only services” and allowed by the host; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Claims it cannot verify stay unverified. It rejects oversized input rather than truncating opinions. Synthesis needs long-context understanding, logical synthesis and disagreement analysis; balance overall capability and cost.'],
       councilWait: ['最大等待（分钟）', 'Maximum wait (min)'],
       councilWaitHelp: ['整场议会的等待上限（1–99999 分钟，默认 99999），从下一场起生效。到期只停止议会，不中止主会话。', 'Overall council wait limit (1–99999 minutes, default 99999), applied from the next review. Expiry stops only the council, not the main session.'],
@@ -251,15 +251,15 @@ window.__ModuleLoader__.load({
       councilWhen: ['仅在明确请求时召开。', 'Runs on explicit request only.'],
       meetingGate: ['须同时开启总开关与议会，不依赖普通专家。会议开始时固定本场设置。', 'Both the main switch and council must be on. Specialists are not required. Settings are fixed at the start.'],
       meeting: ['主会话按请求调用 slim_auto_council。“/council 评审方案”也是请求示例，不是保证执行的命令。', 'The main session calls slim_auto_council on request. “/council review this plan” is an example, not a guaranteed command.'],
-      meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，否则让出本轮等待通知，不阻塞或轮询。必要时用 job_output 查结果，用 job_kill 取消。两种模式都尽量从首份确认完成的报告起，边等边只读核对引用。本场按主张和证据复用核验笔记，其他席位换种说法也不重复查同一引用。只查新主张、新增或矛盾证据及未核实项。通知或资源不可用时，留到最终阶段补核。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or yield for notifications without blocking or polling. Use job_output if needed and job_kill to cancel. Both modes aim to start read-only citation checks with the first confirmed completed report while other seats work. Within this meeting, reuse notes by claim and evidence. Do not recheck the same citation when another seat rephrases a claim. Check only new claims, new or conflicting evidence and unverified items. If notifications or resources are unavailable, finish outstanding checks at synthesis.'],
+      meetingBackground: ['原生和 PTC 都在后台运行议会。任务 ID 不是结果；可继续已授权的独立工作，否则让出本轮等待通知，不阻塞或轮询。必要时用 job_output 查结果，用 job_kill 取消。主模型模式从首份有效报告起边等边核验；独立合成器只读、不可委派。本场按主张和证据复用核验笔记，其他席位换种说法也不重复查同一引用。只查新主张、新增或矛盾证据及未核实项。通知或资源不可用时，留到最终阶段补核。', 'Native and PTC both run council reviews in the background. A job ID is not a result. Continue authorized independent work or yield for notifications without blocking or polling. Use job_output if needed and job_kill to cancel. In main-model mode, verification starts with the first valid report while waiting; the independent synthesizer is read-only and cannot delegate. Within this meeting, reuse notes by claim and evidence. Do not recheck the same citation when another seat rephrases a claim. Check only new claims, new or conflicting evidence and unverified items. If notifications or resources are unavailable, finish outstanding checks at synthesis.'],
       meetingSeats: ['默认使用全部已启用席位，也可指定其中 2 至 5 席。各席对同一问题独立作答，可使用 bash、cmd、pwsh 终端只读查找文件；可用各自的外部工具范围筛选可加载的外部 MCP 服务，服务仍须列入全局“可信只读服务”并获宿主授权，可加载宿主可用的任意技能（加载技能不授予额外工具或权限）。可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复），不得横向联系其他席位。', 'All enabled seats participate by default, or specify 2 to 5. Each answers the same question independently with read-only file tools and the bash, cmd, and pwsh terminals; seats use an external-tool range to filter loadable external MCP services, which must still be trusted under the global “Trusted read-only services” and allowed by the host, and may load any skill available to the host (skills grant no extra tools or permissions). Use slim_auto_feedback for blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer); no lateral contact with other seats.'],
       meetingStop: ['等待超时、有席位未启动、结束状态无法核实或会议取消时，不合成结论。', 'If a seat times out waiting, never starts or has an unverified outcome, or the meeting is cancelled, there is no synthesis.'],
       meetingResult: ['只有一份有效意见时标明“单一意见”，不当作共识。没有有效意见则会议失败。', 'One valid opinion is a single view, not consensus. With no valid opinions, the meeting fails.'],
-      meetingMode: ['各席独立作答，保留每份报告原文和席位归属。所有选定席位均已启动、结束状态已核实且至少一份意见有效后，才做一次最终合成；此前不委派验证、不宣布共识。默认沿用同一独立合成器配置预核验早到报告，可能增加模型调用。它可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read 查找并核对已引用来源；宿主和模型支持时，也可读取图片、音频、视频，并加载宿主可用的任意技能（office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限）。它可用外部工具范围筛选可加载的外部 MCP 服务；这些服务仍须列入全局“可信只读服务”并获宿主授权，可用 slim_auto_feedback 向核实父会话提交 blocker、decision_needed 或 evidence 中途反馈（不是结果，不代替最终答复）。查找与核对仅限已引用来源，不扩大调查范围，不得横向联系其他席位。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'Seats work independently. Each original report keeps its seat attribution. A single final synthesis requires all selected seats to have started, all outcomes to be confirmed and at least one valid opinion. No delegated checks or consensus claims before then. By default, early checks use the same independent synthesizer settings and may add model calls. It can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals, and the plugin-provided read-only batching wrapper slim_auto_read to find and check already-cited sources. When the host and model support it, it can also read images, audio, and video, and load any skill available to the host (the office skill is still required before reading PDF and Office files; loading a skill grants no extra tools or permissions). It uses an external-tool range to filter loadable external MCP services; those services must still be trusted under the global “Trusted read-only services” and allowed by the host; slim_auto_feedback can send blocker, decision_needed or evidence reports to the verified parent session (not a result and never a substitute for the final answer). Lookup and checking are limited to already-cited sources, with no expanded investigation and no lateral contact with other seats. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
+      meetingMode: ['各席独立作答，保留每份报告原文和席位归属。全部选定席位已启动、结束状态已核实且至少一份意见有效后，才做一次最终合成；此前不提前裁决或改代码。独立合成器只读、不可委派。主模型模式从首份有效报告起边等边核验，仅根可委派，不向在评席位透露。默认沿用独立合成器配置预核验早到报告，可能增加模型调用。它只核对已引用来源，不扩大调查或横向联系席位；工具与权限见“独立合成模型”说明。选择“主模型合成”后改由主模型审查各席原文并裁决，独立设置保留。', 'Seats work independently and keep each original report attributed to its seat. One final synthesis runs only after every selected seat has started, all outcomes are confirmed and at least one opinion is valid; do not pre-judge or edit code before then. The independent synthesizer is read-only and cannot delegate. In main-model mode the root starts verifying from the first valid report and only the root may delegate; checks are never disclosed to seats under review. By default, early checks reuse the independent synthesizer settings and may add model calls. It checks only already-cited sources, with no expanded investigation or lateral contact with other seats; tools and permissions are described under Independent synthesizer. Choose “Synthesize with the main model” to have the main model review original replies and decide instead. Saved settings are kept.'],
       synthesizerLimits: ['查找或核对失败、所需工具不可用时，相关主张标为“未核实”。加载技能不授予额外工具或权限。合成器可用 bash、cmd、pwsh 终端只读核对引用，不可运行测试、使用写入工具、LSP、发送普通消息、调用代理工具或再委派；slim_auto_feedback 仅用于向核实父会话反馈，不得横向联系其他席位。核对引用不代表执行过命令或测试。', 'If a lookup or check fails or a required tool is unavailable, the affected claims stay unverified. Loading a skill grants no extra tools or permissions. The synthesizer can use bash, cmd, and pwsh terminals for read-only citation checks, but cannot run tests, use write tools, LSP, send ordinary messages, call agent tools or delegate; slim_auto_feedback is only for reporting to the verified parent session, never for lateral contact with other seats. A citation check does not show that a command or test ran.'],
       useMain: ['由主模型合成', 'Synthesize with the main model'], synthesizer: ['独立合成模型', 'Independent synthesizer'],
       mainUsed: ['主模型沿用合成时的推理强度，不调用独立合成器。以前保存的议会专用强度会保留，但不影响后台议会。', 'The main model uses its current effort at synthesis, without calling the independent synthesizer. A previously saved main synthesis effort is retained but has no effect on background reviews.'],
-      verify: ['后台任务尽快将已确认完成的报告送至本会话，主模型先只读核对引用。最终交接后，角色可用且权限允许时，才可委派 fixer、oracle 或 designer 辅助验证或审查；fixer 也可承担测试复现与验证。主模型仍须审查证据，结合已有核验结果裁决分歧与共识。', 'The background job sends reports to this session as soon as it can confirm completion. The main model checks citations read-only. Only after the final handoff, if available and permissions allow, may fixer, oracle or designer help verify or review the findings; fixer can also reproduce and verify with tests. The main model must review the evidence and use prior checks to decide both disputed and unanimous claims.'],
+      verify: ['后台任务将已确认完成的报告送至本会话。主模型模式从首份有效报告起边等边核验，仅根可委派（分工见“由主模型合成”说明）。独立合成器只读、不可委派，不能运行测试或改代码；不向在评席位透露，不提前裁决或改代码。主模型审查证据并裁决分歧与共识。', 'The background job sends confirmed reports to this session. In main-model mode the root verifies from the first valid report while waiting; only the root may delegate (see “Synthesize with the main model” for role routing). The independent synthesizer is read-only and cannot delegate, run tests, or edit code; checks are never disclosed to seats under review, and there is no pre-judging or code editing. The main model reviews evidence and decides disputed and unanimous claims.'],
       invalidId: ['请检查服务 ID。', 'Check the service IDs.'],
       loading: ['正在读取委派设置…', 'Loading delegation settings…'],
       unavailable: ['此主机未提供委派设置。请检查插件是否启用。', 'Settings unavailable. Check that this plugin is enabled.'],
@@ -283,10 +283,13 @@ window.__ModuleLoader__.load({
       settingsGuide: ['说明与模型选择', 'Guidance and model selection'], settingsHelp: ['使用提示', 'Help'],
       advanced: ['高级工具', 'Advanced tools'], helpAdvanced: ['管理可信只读服务，备份当前设置，或从 JSON 备份恢复草稿。', 'Manage trusted read-only services, back up current settings, or restore a draft from a JSON backup.'],
       backup: ['备份设置', 'Back up settings'], restore: ['从 JSON 恢复', 'Restore from JSON'],
-      helpBackup: ['把当前显示的完整设置（含未保存草稿）下载为 JSON，不包含会话覆盖、用量或密钥。', 'Download the complete settings shown here (including unsaved changes) as JSON. Session overrides, usage and secrets are excluded.'],
-      helpRestore: ['选择一个设置备份 JSON 来替换草稿。合法文件仍需点击“保存更改”才会生效；非法文件不会改动当前草稿或设置。', 'Choose a settings backup JSON to replace the draft. A valid file still needs Save changes; invalid files leave the draft and settings untouched.'],
+      helpBackup: ['把当前显示的完整设置（含未保存草稿）下载为 JSON，不包含会话覆盖、用量或密钥。草稿须可恢复且备份不超过 4 MiB。', 'Download the complete settings shown here (including unsaved changes) as JSON. Session overrides, usage and secrets are excluded. The draft must be restorable and the backup cannot exceed 4 MiB.'],
+      helpRestore: ['选择一个不超过 4 MiB 的设置备份 JSON 来替换草稿。合法文件仍需点击“保存更改”才会生效；非法文件不会改动当前草稿或设置。', 'Choose a settings backup JSON of at most 4 MiB to replace the draft. A valid file still needs Save changes; invalid files leave the draft and settings untouched.'],
       restoreConfirm: ['恢复备份会覆盖当前未保存的草稿，是否继续？', 'Restoring will overwrite the current unsaved draft. Continue?'],
-      restoreInvalid: ['无法恢复备份。请选择有效的设置备份 JSON，且不超过 4 MiB。', 'Could not restore the backup. Choose a valid settings backup JSON no larger than 4 MiB.'],
+      restoreInvalid: ['无法恢复备份。请选择有效的设置备份 JSON。', 'Could not restore the backup. Choose a valid settings backup JSON.'],
+      restoreTooLarge: ['设置备份超过 4 MiB，未恢复。请精简设置后重试。', 'The settings backup exceeds 4 MiB and was not restored. Reduce the settings and try again.'],
+      backupTooLarge: ['设置备份超过 4 MiB，未下载。请精简设置后重试。', 'The settings backup exceeds 4 MiB and was not downloaded. Reduce the settings and try again.'],
+      backupInvalid: ['当前草稿无法作为备份恢复，未下载。请修正无效字段后重试。', 'The draft cannot be restored as a backup; nothing was downloaded. Fix invalid fields and try again.'],
       restored: ['备份已载入草稿，点击“保存更改”后生效。', 'Backup loaded into the draft. Click Save changes to apply.'],
       roleFallbacks: ['备选与重试', 'Fallbacks and retries'], helpRoleFallbacks: ['配置失败后可尝试的备选模型、顺序与重试规则。', 'Fallback routes, order and retry rules when a call cannot continue.'],
       independentSynthesis: ['独立合成器', 'Independent synthesizer'],
@@ -1338,7 +1341,7 @@ window.__ModuleLoader__.load({
       let catalog = idle(), epoch = 0, request = 0, mounted = 0, wanted = false
       let snapshot, base, draft, revision, saving = false, notice, waiting = false, disposed = false
       let dirtyFields = new Set(), projectedHost, projection, projectionError, nextId = 1
-      const created = new Map()
+      const budgetBaselines = new Map()
       let modelCheck, pendingCheck
       let memberTools = { status: 'idle', tools: undefined }
       let memberToolsRequest = 0, memberToolsController
@@ -1442,7 +1445,7 @@ window.__ModuleLoader__.load({
       function clear() {
         draft = base = revision = notice = undefined
         dirtyFields.clear()
-        created.clear()
+        budgetBaselines.clear()
       }
       function addScheme(view, clone, label) {
         edit(view, current => {
@@ -1451,7 +1454,7 @@ window.__ModuleLoader__.load({
           const initial = completeScheme({ ...(clone && schemeOf(current)), id, name })
           const budgets = { ...initial }
           for (const [field] of invalidSlimReadBudgets(initial)) budgets[field] = completeScheme({})[field]
-          created.set(id, budgets)
+          budgetBaselines.set(id, budgets)
           return [[['schemes'], [...current.schemes, initial]], [['activeScheme'], id]]
         })
       }
@@ -1467,7 +1470,7 @@ window.__ModuleLoader__.load({
           for (const [index, scheme] of next.value.schemes.entries()) {
             if (!masterOff && scheme.id !== current.activeScheme) continue
             for (const [field, min, max] of invalidSlimReadBudgets(scheme)) {
-              const before = original.schemes.find(s => s.id === scheme.id) ?? created.get(scheme.id)
+              const before = budgetBaselines.get(scheme.id) ?? original.schemes.find(s => s.id === scheme.id)
               const value = before?.[field]
               if (Number.isInteger(value) && value >= min && value <= max) restore.push([['schemes', index, field], value])
             }
@@ -1509,7 +1512,8 @@ window.__ModuleLoader__.load({
         const original = base ?? projection
         const fields = Object.keys(original).filter(field => Object.hasOwn(restored, field))
         clearModelCheck()
-        created.clear()
+        budgetBaselines.clear()
+        for (const scheme of restored.schemes) budgetBaselines.set(scheme.id, { ...scheme })
         if (fields.length) {
           base = original
           revision ??= view.revision
@@ -2001,8 +2005,9 @@ window.__ModuleLoader__.load({
               h('td', { className: 'model-check-latency', 'data-label': t('modelCheckLatency') }, latency(item.modelCheck))))))),
       )
     }
-    function downloadSettings(value) {
-      const url = URL.createObjectURL(new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: 'application/json' }))
+    const settingsBackupLimit = 4 * 1024 * 1024
+    function downloadSettings(blob) {
+      const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
       link.download = 'dsh-auto-slim-settings.json'
@@ -2013,24 +2018,34 @@ window.__ModuleLoader__.load({
       const { config, writable, saving, conflict } = page
       const locked = !writable || saving || conflict
       const trusted = config.externalToolPolicies.length
-      const [restoreError, setRestoreError] = React.useState('')
+      const [backupError, setBackupError] = React.useState('')
       const fileRef = React.useRef(null)
       async function restoreFile(event) {
         const input = event.target
         const file = input.files?.[0]
         if (!file) return
         try {
-          if (file.size > 4 * 1024 * 1024) throw new Error('backup too large')
+          if (file.size > settingsBackupLimit) { setBackupError(t('restoreTooLarge')); return }
           actions.restore(page, JSON.parse(await file.text()), t('restoreConfirm'))
-          setRestoreError('')
+          setBackupError('')
         } catch {
-          setRestoreError(t('restoreInvalid'))
+          setBackupError(t('restoreInvalid'))
+        } finally {
+          if ('value' in input) input.value = ''
         }
-        if ('value' in input) input.value = ''
       }
       function saveBackup() {
-        const value = actions.backup(page)
-        if (value) downloadSettings(value)
+        try {
+          const value = actions.backup(page)
+          if (!value) throw new Error()
+          restore(value)
+          const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: 'application/json' })
+          if (blob.size > settingsBackupLimit) { setBackupError(t('backupTooLarge')); return }
+          downloadSettings(blob)
+          setBackupError('')
+        } catch {
+          setBackupError(t('backupInvalid'))
+        }
       }
       return h('details', { id: 'auto-slim-advanced-tools', className: 'panel advanced-settings' },
         h('summary', describe(t('helpAdvanced')), t('advanced'),
@@ -2047,7 +2062,7 @@ window.__ModuleLoader__.load({
               ref: fileRef, type: 'file', accept: 'application/json,.json', hidden: true, tabIndex: -1,
               'aria-label': t('restore'), ...describe(t('helpRestore')), onChange: restoreFile,
             })),
-          restoreError && h('p', { className: 'error', role: 'alert' }, restoreError)))
+          backupError && h('p', { className: 'error', role: 'alert' }, backupError)))
     }
     function SlimRead({ t, enabled, config, edit, locked }) {
       const slimReadDisabled = locked || !enabled || !config.slimAutoRead

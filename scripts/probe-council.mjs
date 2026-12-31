@@ -1032,8 +1032,10 @@ export async function probeCouncil(ctx, hostRequire) {
         const toolCalls = parentEvents.filter(event => event.type === 'tool/call')
         const turns = parentEvents.filter(event => event.type === 'turn/end')
         const settled = parentEvents.find(event => event.type === 'job/settled' && event.data?.jobId === jobId)
+        const detail = settlement.job.status === 'failed' || settlement.job.status === 'killed'
+          ? jobs.read(jobId, owner).result : undefined
         expect(settlement.awaited === false && settlement.cause === 'producer' && settlement.job.status === 'completed',
-          `inline notice: expected an unawaited completed settlement, got ${JSON.stringify(settlement)}`)
+          `inline notice: expected an unawaited completed settlement, got ${JSON.stringify(settlement)}${detail ? `: ${detail}` : ''}`)
         expect(notices.length === 1 && notices[0]?.data?.source?.form === 'notice' && prompts.length === 1
           && noticeText.includes(SYNTH_TEXT) && noticeText.includes('Additional result data:')
           && noticeText.endsWith('Present only the synthesized result above; do not re-synthesize or supplement it with raw seat material.'),

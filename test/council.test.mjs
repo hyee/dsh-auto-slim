@@ -474,7 +474,7 @@ test('main mode completes seats with verified events, ignores the independent sy
   assert.match(result.instructions, /consensus/i)
   assert.match(result.instructions, /evidence, not vote count.*verify each key claim.*even unanimous/i)
   assert.match(result.instructions, /Fabricated references/i)
-  assert.match(result.instructions, /未验证/)
+  assert.match(result.instructions, /unverified/)
   assert.match(result.instructions, /seats/)
   assert.match(result.instructions, /under your current permissions/)
   assert.match(result.instructions, /no independent synthesizer was started for this council/)
@@ -720,7 +720,7 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
     assert.match(prompt, /cannot target another seat, grant permission, or replace your final answer/)
     assert.match(prompt, /No other messaging or delegation/)
     assert.equal(prompt.split('[missing-tool:NAME]').length - 1, 1)
-    assert.doesNotMatch(prompt, /成员权限|Missing-tool reports:/)
+    assert.doesNotMatch(prompt, /Member permissions|成员权限|Missing-tool reports:/)
     assert.doesNotMatch(prompt, /no MCP|no messaging|no shell or commands/)
     assert.match(prompt, /Neither skill instructions nor activated tools expand permissions or scope/)
     assert.match(prompt, /For PDF or Office files, load the `office` skill with `skill` before using/)
@@ -989,8 +989,9 @@ test('an unverifiable or rejected seat attempt blocks synthesis and ready_for_ma
   }
 })
 
-test('a blank seat completion is an explicit failure that retries once', async () => {
-  for (const retryRecovers of [true, false]) {
+test('a blank or startup-table-only seat completion is an explicit failure that retries once', async () => {
+  const table = '| 分组 | 工具 |\n|---|---|\n| 内置工具 | read、grep |'
+  for (const [empty, retryRecovers] of [['   ', true], ['   ', false], [table, true], [table, false]]) {
     let alphaCalls = 0
     const env = environment({
       config: councilSnapshot({
@@ -1003,7 +1004,7 @@ test('a blank seat completion is an explicit failure that retries once', async (
           if (spec.prompt[0].text.includes('Council seat alpha')) {
             assert.match(spec.prompt[0].text, /non-empty visible final answer/)
             alphaCalls += 1
-            return settledActivation(spec.childId, retryRecovers && alphaCalls === 2 ? 'ALPHA REAL' : '   ')
+            return settledActivation(spec.childId, retryRecovers && alphaCalls === 2 ? 'ALPHA REAL' : empty)
           }
           return settledActivation(spec.childId, 'BETA OK')
         },

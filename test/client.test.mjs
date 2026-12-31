@@ -249,6 +249,22 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   return host
 }
 
+function backupFixture(t, value) {
+  const blobs = [], downloads = [], revoked = []
+  const document = {
+    querySelector: () => ({}),
+    createElement(tag) {
+      return { tag, click() { downloads.push(this) } }
+    },
+  }
+  const URL = {
+    createObjectURL(blob) { blobs.push(blob); return 'blob:settings' },
+    revokeObjectURL(url) { revoked.push(url) },
+  }
+  const host = fixture(t, value, { document, URL, Blob })
+  return { host, blobs, downloads, revoked }
+}
+
 test('classic module loads without DOM, only saves changed fields with revision zero', async t => {
   const host = fixture(t)
   host.render()
@@ -1677,6 +1693,47 @@ test('switching slim_auto_read or the master off restores invalid budget drafts 
   }
 })
 
+test('imported presets keep valid budgets as fallback when slim_auto_read or the master switch turns off', async t => {
+  for (const [sameId, field, label] of [
+    [false, 'slimAutoRead', 'Enable slim_auto_read'],
+    [false, 'enabled', 'Enable delegation'],
+    [true, 'slimAutoRead', 'Enable slim_auto_read'],
+    [true, 'enabled', 'Enable delegation'],
+  ]) {
+    const host = fixture(t, configWithSlimRead({ slimAutoReadMaxRequests: 6 }))
+    host.render('en')
+    const imported = structuredClone(host.page().config)
+    const target = imported.schemes[0]
+    if (!sameId) {
+      target.id = 'imported'
+      target.name = 'Imported'
+    }
+    target.slimAutoReadMaxRequests = 5
+    imported.activeScheme = target.id
+    imported.schemes = [target]
+    const file = {
+      size: 1,
+      text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1, config: imported }),
+    }
+    await host.find('input', 'Restore from JSON').onChange({ target: { files: [file], value: 'backup.json' } })
+    host.render('en')
+    assert.equal(host.scheme().slimAutoReadMaxRequests, 5)
+    host.change('Max requests per call', '9')
+    host.change('Max lines per read request', '120')
+    assert.equal(host.find('button', 'Save changes').disabled, true)
+    host.click(label)
+    host.render('en')
+    assert.equal(host.find('input', 'Max requests per call').value, 5)
+    assert.equal(host.find('input', 'Max lines per read request').value, 120)
+    await host.click('Save changes')
+    assert.equal(host.writes.length, 1)
+    const saved = host.writes[0].ops.find(op => op.path[0] === 'schemes').value.find(scheme => scheme.id === target.id)
+    assert.equal(saved.slimAutoReadMaxRequests, 5)
+    assert.equal(saved.slimAutoReadMaxReadLines, 120)
+    assert.equal(saved.slimAutoRead, field !== 'slimAutoRead')
+  }
+})
+
 test('200 prompt edits share untouched branches and do no whole-draft JSON work', async t => {
   const seed = defaultConfig()
   delete seed.schemes[0].specialists.explorer.prompt
@@ -2062,9 +2119,9 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
   const host = fixture(t)
   for (const [lang, lead, guideTitle, purposes, details] of [
     ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /截图.*图表.*PDF/, /官方.*版本.*引用/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/],
-      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, /验证.*布局/, /实现.*指派.*测试.*仅要求复现或验证.*不改代码/]],
+      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, /桌面端.*实际运行键盘等交互检查.*纯界面审看用只读专家/, /实际测试、编码或编辑.*纯查证用只读专家.*只做复现.*不改代码/]],
     ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i],
-      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, /verify.*layout/i, /implement.*assigned.*tests.*only to reproduce or verify.*without changing code/i]],
+      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, /desktop.*use only to edit the UI, code, or run keyboard interaction checks.*pure UI review uses a read-only specialist/i, /actual tests, coding or edits.*pure fact-checking uses a read-only specialist.*only reproducing.*without changing code/i]],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
@@ -2078,6 +2135,7 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
     for (const [i, row] of rows.entries()) {
       assert.match(row['aria-description'], purposes[i])
       assert.match(row['aria-description'], details[i])
+      if (i === 4) assert.doesNotMatch(row['aria-description'], lang === 'zh' ? /手机端|窄屏/ : /mobile|narrow/i)
       assert.doesNotMatch(readingView(roles[i]), purposes[i])
       const target = { closest: () => target, getAttribute: key => row[key] }
       section.onPointerOver({ target })
@@ -2290,7 +2348,17 @@ test('settings explain role model priorities and Fixer test ownership in both la
     const opened = host.render(lang)
     const expanded = textOf(opened)
     assert.match(expanded, fixerDetail)
+    assert.match(expanded, lang === 'zh'
+      ? /只在需要实际测试、编码或编辑时用.*纯查证用只读专家.*只做复现.*不改代码/
+      : /actual tests, coding or edits.*pure fact-checking uses a read-only specialist.*only reproducing.*without changing code/i)
     descendants(opened).find(item => item['aria-expanded'] === true).onClick()
+    host.render(lang)
+    host.expand(4)
+    const designed = textOf(host.render(lang))
+    assert.match(designed, lang === 'zh'
+      ? /桌面端.*实际运行键盘等交互检查.*纯界面审看用只读专家/
+      : /desktop.*edit the UI, code, or run keyboard interaction checks.*pure UI review uses a read-only specialist/i)
+    descendants(host.render(lang)).find(item => item['aria-expanded'] === true).onClick()
     host.render(lang)
   }
   assert.equal(host.writes.length, 0)
@@ -2326,11 +2394,9 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', '启用议会')['aria-description'], /总开关.*议会.*不依赖.*专家/)
   assert.match(host.find('button', '只读席位 · alpha')['aria-description'], /默认.*全部已启用.*bash、cmd、pwsh.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*可加载宿主可用的任意技能.*slim_auto_feedback.*核实父会话.*不代替最终答复.*不得横向联系其他席位/)
   assert.match(host.find('input', '席位等待上限（毫秒）')['aria-description'], /未启动.*无法核实.*不合成/)
-  assert.match(zh, /两种模式.*首份确认完成的报告.*边等边只读核对引用/)
+  assert.match(zh, /各席独立作答.*保留每份报告原文和席位归属.*全部选定席位已启动.*结束状态已核实.*至少一份意见有效.*最终合成.*不提前裁决或改代码.*独立合成器只读、不可委派.*主模型模式从首份有效报告起边等边核验.*仅根可委派.*不向在评席位透露/)
   assert.match(zh, /本场按主张和证据复用.*其他席位换种说法.*不重复查同一引用.*只查新主张、新增或矛盾证据及未核实项.*通知或资源不可用.*补核/)
-  assert.match(zh, /保留每份报告原文和席位归属.*所有选定席位均已启动.*结束状态已核实.*至少一份意见有效.*一次最终合成.*不委派验证、不宣布共识/)
-  assert.match(zh, /同一独立合成器配置预核验早到报告.*可能增加模型调用.*可用宿主的 read、grep、glob 工具，bash、cmd、pwsh 终端，以及插件提供的只读批量包装器 slim_auto_read.*查找并核对已引用来源/)
-  assert.match(zh, /宿主和模型支持时.*也可读取图片、音频、视频.*并加载宿主可用的任意技能.*office 技能仍是读取 PDF、Office 文件的前提；加载技能不授予额外工具或权限.*可用.*外部工具范围筛选可加载的外部 MCP 服务.*全局“可信只读服务”并获宿主授权.*slim_auto_feedback.*核实父会话.*查找与核对仅限已引用来源，不扩大调查范围.*不得横向联系其他席位/)
+  assert.match(zh, /默认沿用独立合成器配置预核验早到报告.*可能增加模型调用.*只核对已引用来源.*不扩大调查或横向联系席位.*工具与权限见“独立合成模型”说明/)
   assert.doesNotMatch(zh, /只能用宿主的 read/)
   assert.doesNotMatch(zh, /不使用 MCP|仅最终答复|不能使用 MCP/)
   const en = report('en')
@@ -2338,11 +2404,10 @@ test('council clarifies independent permissions, startup failures and which sett
   assert.match(host.find('button', 'Enable council')['aria-description'], /both.*switch.*council.*specialist/i)
   assert.match(host.find('button', 'Read-only seat · alpha')['aria-description'], /enabled.*2 to 5.*read-only file tools and the bash, cmd, and pwsh terminals.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*any skill available to the host.*slim_auto_feedback.*verified parent session.*no lateral contact with other seats/i)
   assert.match(host.find('input', 'Seat wait limit (ms)')['aria-description'], /never starts.*unverified.*no synthesis/i)
-  assert.match(en, /both modes.*read-only citation checks.*first confirmed completed report.*while other seats work/i)
+  assert.match(en, /independent synthesizer is read-only and cannot delegate.*main-model mode.*first valid report.*only the root may delegate.*never disclosed to seats under review/i)
   assert.match(en, /within this meeting.*reuse notes by claim and evidence.*do not recheck the same citation.*another seat rephrases.*only new claims, new or conflicting evidence and unverified items.*notifications or resources are unavailable.*outstanding checks/i)
-  assert.match(en, /each original report.*seat attribution.*single final synthesis.*all selected seats.*started.*all outcomes.*confirmed.*at least one valid opinion.*no delegated checks or consensus claims/i)
-  assert.match(en, /early checks.*same independent synthesizer settings.*may add model calls.*can use the host’s read, grep, and glob tools, bash, cmd, and pwsh terminals.*plugin-provided read-only batching wrapper slim_auto_read.*find and check already-cited sources/i)
-  assert.match(en, /host and model support.*can also read images, audio, and video.*load any skill available to the host.*the office skill is still required before reading PDF and Office files.*uses? an external-tool range to filter loadable external MCP services.*must still be trusted under the global “Trusted read-only services” and allowed by the host.*slim_auto_feedback.*verified parent session.*limited to already-cited sources.*no expanded investigation and no lateral contact with other seats/i)
+  assert.match(en, /each original report.*attributed to its seat.*one final synthesis.*every selected seat.*started.*all outcomes.*confirmed.*at least one opinion is valid.*do not pre-judge or edit code/i)
+  assert.match(en, /early checks reuse the independent synthesizer settings.*may add model calls.*checks only already-cited sources.*no expanded investigation or lateral contact.*Independent synthesizer/i)
   assert.match(en, /loading a skill grants no extra tools or permissions/i)
   assert.doesNotMatch(en, /no MCP|final-only/i)
   assert.doesNotMatch(en, /only the host’s read/i)
@@ -2481,20 +2546,20 @@ test('settings describe read-only council seats and explain why independent cont
   assert.match(mainMode['aria-description'], /delegat.*check/i)
   mainMode.onChange({ target: { checked: true } })
   const english = textOf(host.render())
-  assert.match(english, /background job sends reports to this session.*confirm completion.*read-only.*only after the final handoff.*available.*permission.*fixer.*oracle.*designer/i)
+  assert.match(english, /background job sends confirmed reports to this session.*main-model mode.*first valid report.*only the root may delegate.*independent synthesizer is read-only and cannot delegate, run tests, or edit code.*never disclosed to seats under review.*pre-judging or code editing/i)
   assert.match(english, /main model.*review.*evidence.*decid/i)
   assert.match(english, /Native and PTC.*background.*job ID is not a result.*yield for notifications without blocking or polling.*job_output.*job_kill/i)
   assert.match(english, /Overall council wait limit.*default 99999.*stops only the council/)
   assert.match(english, /uses its current effort at synthesis.*previously saved.*retained but has no effect/i)
   assert.doesNotMatch(english, /restored after synthesis/i)
   const chinese = textOf(host.render('zh'))
-  assert.match(chinese, /后台任务尽快.*确认完成的报告送至本会话.*只读核对引用.*最终交接后.*角色可用.*权限允许.*fixer.*oracle.*designer/)
+  assert.match(chinese, /后台任务将已确认完成的报告送至本会话.*首份有效报告.*边等边核验.*仅根可委派.*分工见“由主模型合成”.*独立合成器只读、不可委派.*不能运行测试或改代码.*不向在评席位透露.*不提前裁决或改代码/)
   assert.match(chinese, /主模型.*审查证据.*裁决/)
   assert.match(chinese, /原生和 PTC.*后台.*任务 ID 不是结果.*让出本轮等待通知.*不阻塞或轮询.*job_output.*job_kill/)
   assert.match(chinese, /整场议会.*默认 99999.*只停止议会/)
   assert.match(chinese, /沿用合成时的推理强度.*以前保存.*保留.*不影响后台议会/)
   assert.doesNotMatch(chinese, /合成后.*恢复/)
-  assert.match(host.find('input', '由主模型合成')['aria-description'], /委派.*验证.*独立合成器.*保留.*沿用合成时的推理强度/)
+  assert.match(host.find('input', '由主模型合成')['aria-description'], /首份有效报告.*边等边核验.*仅根（主模型）可委派.*纯查证.*只读专家.*运行复现或测试才用 Fixer.*实际界面验证才用 Designer.*不向在评席位透露.*不提前裁决或改代码.*独立合成器.*保留.*沿用合成时的推理强度/)
   assert.throws(() => host.find('label', '主模型合成强度'), /missing label/)
   assert.throws(() => host.find('select', '独立合成模型 · 模型来源'), /missing select/)
   assert.throws(() => host.find('textarea', '独立合成模型 · 附加提示词'), /missing textarea/)
@@ -2764,7 +2829,7 @@ test('settings backup includes the current draft and restore validates before re
     await host.find('input', 'Restore from JSON').onChange({ target })
     assert.equal(target.value, '')
     const alerts = findAllNodes(host.render(), node => node.role === 'alert').map(textOf)
-    assert.ok(alerts.some(text => /Could not restore the backup/.test(text)))
+    assert.ok(alerts.some(text => /Could not restore the backup|settings backup exceeds 4 MiB/.test(text)))
     assert.equal(host.page().config, before)
     assert.equal(host.page().dirty, true)
     assert.equal(host.writes.length, 0)
@@ -2799,6 +2864,116 @@ test('settings backup includes the current draft and restore validates before re
   assert.equal(host.find('button', 'Restore from JSON').disabled, true)
   await setImmediate()
   assert.deepEqual(revoked, ['blob:settings'])
+})
+
+test('backup refuses invalid drafts with bilingual alerts while valid unsaved drafts export', async t => {
+  const { host, blobs, downloads } = backupFixture(t, configWithSlimRead())
+  host.render('en')
+  host.change('Max requests per call', '9')
+  assert.equal(host.find('button', 'Save changes').disabled, true)
+  host.click('Back up settings')
+  assert.equal(blobs.length, 0)
+  assert.equal(downloads.length, 0)
+  assert.ok(findAllNodes(host.render('en'), node => node.role === 'alert').map(textOf)
+    .some(text => /cannot be restored as a backup.*nothing was downloaded/i.test(text)))
+  host.render('zh')
+  host.click('备份设置')
+  assert.equal(blobs.length, 0)
+  assert.ok(findAllNodes(host.render('zh'), node => node.role === 'alert').map(textOf)
+    .some(text => /无法作为备份恢复.*未下载/.test(text)))
+  host.render('en')
+  host.change('Max requests per call', '5')
+  host.click('Back up settings')
+  assert.equal(blobs.length, 1)
+  assert.equal(downloads.length, 1)
+  const exported = JSON.parse(await blobs[0].text())
+  assert.equal(exported.config.schemes[0].slimAutoReadMaxRequests, 5)
+  assert.equal(host.writes.length, 0)
+})
+
+test('backup accepts restorable drafts while the catalog loads or a configured model is missing', async t => {
+  for (const loading of [true, false]) {
+    const config = defaultConfig()
+    config.schemes[0].specialists.fixer.model = { provider: 'p', model: 'gone' }
+    const { host, blobs, downloads } = backupFixture(t, config)
+    if (loading) host.catalog = () => new Promise(() => {})
+    host.render('en')
+    if (!loading) await setImmediate()
+    host.render('en')
+    assert.ok(host.page().issues.some(issue => issue.reason === (loading ? 'catalogLoading' : 'missing')),
+      JSON.stringify(host.page().issues))
+    host.click('Back up settings')
+    assert.equal(blobs.length, 1)
+    assert.equal(downloads.length, 1)
+    const text = await blobs[0].text()
+    const exported = JSON.parse(text)
+    assert.deepEqual(exported.config.schemes[0].specialists.fixer.model, { provider: 'p', model: 'gone' })
+    await host.find('input', 'Restore from JSON').onChange({
+      target: { files: [{ size: blobs[0].size, text: async () => text }], value: 'backup.json' },
+    })
+    host.render('en')
+    assert.equal(host.page().dirty, true)
+    assert.equal(host.page().notice, 'restored')
+    assert.equal(host.page().config.schemes[0].specialists.fixer.model.provider, 'p')
+    assert.equal(host.page().config.schemes[0].specialists.fixer.model.model, 'gone')
+    assert.equal(findAllNodes(host.render('en'), node => node.role === 'alert').map(textOf)
+      .some(value => /Could not restore/.test(value)), false)
+  }
+})
+
+test('backup enforces the 4 MiB byte limit, allows exactly 4 MiB, and reports oversize bilingually', async t => {
+  const limit = 4 * 1024 * 1024
+  const serialized = value => `${JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1, config: value }, null, 2)}\n`
+  const sizeOf = value => new Blob([serialized(value)]).size
+  const config = defaultConfig()
+  config.schemes[0].name = '中文方案'
+  const exact = backupFixture(t, config)
+  exact.host.render('en')
+  const shown = structuredClone(exact.host.page().config)
+  const padding = (shown.schemes[0].future = { pad: 'a'.repeat(limit) })
+  padding.pad = padding.pad.slice(0, padding.pad.length - (sizeOf(shown) - limit))
+  assert.equal(sizeOf(shown), limit)
+  exact.host.push({ value: shown })
+  exact.host.render('en')
+  assert.equal(exact.host.page().issues.length, 0)
+  assert.equal(sizeOf(exact.host.page().config), limit)
+  exact.host.click('Back up settings')
+  assert.equal(exact.blobs.length, 1)
+  assert.equal(exact.downloads.length, 1)
+  assert.equal(exact.blobs[0].size, limit)
+  const exactText = await exact.blobs[0].text()
+  await exact.host.find('input', 'Restore from JSON').onChange({
+    target: { files: [{ size: limit, text: async () => exactText }], value: 'backup.json' },
+  })
+  exact.host.render('en')
+  assert.equal(exact.host.page().dirty, true)
+  assert.equal(findAllNodes(exact.host.render('en'), node => node.role === 'alert').length, 0)
+  await setImmediate()
+  assert.deepEqual(exact.revoked, ['blob:settings'])
+
+  const oversized = structuredClone(shown)
+  oversized.schemes[0].future.pad += 'a'
+  assert.equal(sizeOf(oversized), limit + 1)
+  const big = backupFixture(t, oversized)
+  big.host.render('en')
+  assert.equal(big.host.page().issues.length, 0)
+  assert.equal(sizeOf(big.host.page().config), limit + 1)
+  big.host.click('Back up settings')
+  assert.equal(big.blobs.length, 0)
+  assert.equal(big.downloads.length, 0)
+  assert.ok(findAllNodes(big.host.render('en'), node => node.role === 'alert').map(textOf)
+    .some(text => /exceeds 4 MiB.*not downloaded/i.test(text)))
+  big.host.render('zh')
+  big.host.click('备份设置')
+  assert.equal(big.blobs.length, 0)
+  assert.equal(big.downloads.length, 0)
+  assert.ok(findAllNodes(big.host.render('zh'), node => node.role === 'alert').map(textOf)
+    .some(text => /超过 4 MiB.*未下载/.test(text)))
+  await big.host.find('input', '从 JSON 恢复').onChange({
+    target: { files: [{ size: limit + 1, text: async () => { throw new Error('oversized file should not be read') } }], value: 'backup.json' },
+  })
+  assert.ok(findAllNodes(big.host.render('zh'), node => node.role === 'alert').map(textOf)
+    .some(text => /超过 4 MiB.*未恢复/.test(text)))
 })
 
 test('legacy judge strings keep their runtime meaning and are not rewritten by unrelated edits', async t => {
