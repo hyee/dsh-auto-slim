@@ -14,11 +14,11 @@ import { checkB05Decisions, probeSpawn } from '../scripts/probe-spawn.mjs'
 
 const CLI = '@deepseek-ai/dsh'
 const LLM = '@deepseek-ai/dsh-llm'
-const versions = ['0.3.0-rc.4', '0.4.0-rc.1']
+const versions = ['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2']
 
 test('host version allowlist requires exact strings', () => {
   for (const version of versions) assert.equal(isSupportedHostVersion(version), true)
-  for (const version of ['0.3.0-rc.3', '0.4.0-rc.2', '0.4.0', '0.4.0-rc.1 ', ['0.4.0-rc.1'], null, undefined]) {
+  for (const version of ['0.3.0-rc.3', '0.4.1-alpha.1', '0.4.0', '0.4.0-rc.1 ', ['0.4.0-rc.1'], null, undefined]) {
     assert.equal(isSupportedHostVersion(version), false)
   }
 })
@@ -178,7 +178,7 @@ for (const probe of [probeConfig, probeSpawn, probeAuto, probeCouncil, probePtc,
       assert.match(await preflight(probe, { name: CLI, version }), /reached runtime$/)
     }
     assert.match(await preflight(probe, { name: LLM, version: versions[1] }), /expected @deepseek-ai\/dsh@/)
-    assert.match(await preflight(probe, { name: CLI, version: '0.4.0-rc.2' }), /expected @deepseek-ai\/dsh@/)
+    assert.match(await preflight(probe, { name: CLI, version: '0.4.1-alpha.1' }), /expected @deepseek-ai\/dsh@/)
   })
 }
 

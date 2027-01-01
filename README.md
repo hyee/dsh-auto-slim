@@ -75,7 +75,7 @@ dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
 - 其余工具面向主会话（根会话），不提供给插件子会话。
 - **调用方式**：原生调用使用裸工具名，PTC 在 `run_code` 内以 `tools.<name>` 调用；工具可用性可能取决于宿主支持与插件设置。
 
-- **在 `run_code` 中批量读取（DSH 0.4.0-rc.1）。**
+- **在 `run_code` 中批量读取（DSH 0.4.0-rc.2）。**
   - 根会话和保留 PTC 的 `designer`、`fixer` 可在一个程序中顺序调用本步授权的 `tools.read`、`tools.grep`。
   - 以下是本仓库根目录可用的 `code`，另填非空 `description`。
   - 缺少绑定就不开始，调用被拒就停止，不重试或绕行。
@@ -174,7 +174,7 @@ inspect({ completedCalls: files.length + 1 })
 - **Auto-Level**：`auto.mode` 决定谁判断（默认 `local`），`auto.trigger` 决定主会话何时判断（默认 `adaptive`）。
   - `turn` 沿用入口档位；`step` 每步为下一步评估，使用判断模型会增加等待时间和费用；`adaptive` 每步看本地信号，有变化才重判。
   - 首步沿用入口档位，同一步重试不重判，新档位下一步生效。
-  - 隔离探针在 AgentLoop `0.4.0-rc.1` 主会话验证：宿主在 `agent/pre-step` 前锁定本步档位，`agent.model.select` 只影响下一步及其重试。
+  - 隔离探针在 AgentLoop `0.4.0-rc.2` 主会话验证：宿主在 `agent/pre-step` 前锁定本步档位，`agent.model.select` 只影响下一步及其重试。
   - 其他执行者未核实；更换宿主需重验。
 
 **普通直派什么时候启用备选？** 只有两种情况会尝试下一项：模型或强度预检失败；或者供应商或模型拒绝启动，且已确认子代理未启动、占用已释放。**确认启动后就不换模型**，即使在默认等待的 10 秒内收到 429，也只考虑在原会话续派。

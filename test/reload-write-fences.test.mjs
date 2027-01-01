@@ -279,10 +279,10 @@ test('same physical profile shares a stable namespace, other profiles do not', a
 })
 
 const hostRoot = process.env.DSH_HOST_ROOT?.trim()
-test('installed rc.1 single JSON backend retains locks on reopen and rejects malformed or missing rows',
+test('installed rc.2 single JSON backend retains locks on reopen and rejects malformed or missing rows',
   { skip: !hostRoot && 'set DSH_HOST_ROOT to enable the installed-host probe' }, async t => {
     const requireHost = createRequire(join(resolve(hostRoot), 'node_modules/@deepseek-ai/dsh/package.json'))
-    assert.equal(requireHost('@deepseek-ai/dsh/package.json').version, '0.4.0-rc.1')
+    assert.equal(requireHost('@deepseek-ai/dsh/package.json').version, '0.4.0-rc.2')
     const [{ JsonStorageBackend }, { DomainFacility }] = await Promise.all([
       import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-storage-json')).href),
       import(pathToFileURL(requireHost.resolve('@deepseek-ai/dsh-storage-domain')).href),

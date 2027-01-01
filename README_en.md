@@ -75,7 +75,7 @@ Fixed models can set **temperature (0–2)** individually; leave it blank for th
 - The remaining tools target the main session (the root session) and are not exposed to plugin child sessions.
 - **Invocation**: native calls use the bare tool name; PTC calls them as `tools.<name>` inside `run_code`. Tool availability may depend on host support and plugin settings.
 
-- **Batch reads in `run_code` (DSH 0.4.0-rc.1).**
+- **Batch reads in `run_code` (DSH 0.4.0-rc.2).**
   - The root session and `designer`/`fixer` children that retain PTC can sequentially call the step's authorized `tools.read` and `tools.grep` in one program.
   - The following `code` works from this repository's root; also pass a non-empty `description`.
   - Do not start without a binding; stop when a call is denied; do not retry or work around it.
@@ -190,7 +190,7 @@ Shared rules:
 - **Auto-Level**: `auto.mode` decides who judges (default `local`), and `auto.trigger` decides when the main session judges (default `adaptive`).
   - `turn` keeps the entry tier; `step` evaluates the next step at every step, and using a judge model adds latency and cost; `adaptive` inspects local signals each step and re-decides only when something changes.
   - The first step keeps the entry tier; retries of the same step are not re-decided; a new tier takes effect on the next step.
-  - An isolated probe was verified on an AgentLoop `0.4.0-rc.1` main session: the host locks the current step's tier before `agent/pre-step`, and `agent.model.select` affects only the next step and its retries.
+  - An isolated probe was verified on an AgentLoop `0.4.0-rc.2` main session: the host locks the current step's tier before `agent/pre-step`, and `agent.model.select` affects only the next step and its retries.
   - Other executors are unverified; revalidate when changing hosts.
 
 **When does a direct dispatch use a fallback?** It tries the next candidate only if model or effort preflight fails, or if a provider or model rejects startup and the plugin confirms the child never started and its reservation was released. **Once startup is confirmed, the model stays the same.** Even a 429 during the default 10-second wait can only lead to a continuation in the same session.
