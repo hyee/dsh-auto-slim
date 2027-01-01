@@ -2633,6 +2633,7 @@ test('B02: a continuation keeps the original physical scope after a link is reta
   const originalScopeKeys = [...original.scopeKeys]
   assert.equal(original.finish('completed'), true)
 
+  assert.deepEqual(registry.inheritedScope('child-1', makeCwd(root)), [join(alias, 'src')])
   unlinkSync(alias)
   if (!linkDirectory(other, alias)) {
     t.skip('directory link could not be recreated')
@@ -2662,6 +2663,7 @@ test('B02: a continuation keeps the original physical scope after a link is reta
     selection: SELECTION,
   })
   assert.deepEqual(resumed.scopeKeys, originalScopeKeys)
+  assert.deepEqual(registry.inheritedScope('child-1', makeCwd(root)), [])
   const parent = file => execFor('write', { file_path: file }, 'parent-1', root)
   const child = file => execFor('write', { file_path: file }, 'child-1', root, { parentSession: 'parent-1' })
   assert.equal(registry.guard(parent(join(realSrc, 'a.js'))), undefined)

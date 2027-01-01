@@ -9354,6 +9354,7 @@ test('narrow delegation tools expose exact schemas and native/PTC guidance', () 
     assert.match(status.parameters.attemptId.description, /exact aN attemptId.*without fallback/)
     assert.match(status.description, /A registered child id takes precedence/)
     assert.match(status.description, /unknown, pending, unreconciled or settled.*No polling.*historical result cannot verify the current lock or authorize resume/)
+    assert.match(status.description, /interrupted.*settled.*verified.*interruption, not task success.*availability.*nextAction/)
     assert.doesNotMatch(status.description, /slim_auto_resume/)
     assert.match(status.description, /does not count as a delegation handoff/)
     assert.match(status.description, /council-first/)
@@ -10057,13 +10058,14 @@ test('task status rechecks the root, claim, attempt, lock and route after host v
   }
 })
 
-test('cold recovery reconciles the exact interrupted turn, never a later user turn or pending input', async t => {
-  const cases = [[false, null], [true, 0], [false, 0.35], [true, undefined, 0.9], [false, undefined, null]]
-  for (const [full, recoveryTemperature, expected = recoveryTemperature] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${recoveryTemperature}`, async t => {
+test('cold recovery reconciles only the exact interruption or verified first provider failure', async t => {
+  const cases = [[false, null], [true, 0], [false, 0.35], [true, undefined, 0.9], [false, undefined, null],
+    [false, null, null, 'provider-transport'], [true, 0, 0, 'transient-provider']]
+  for (const [full, recoveryTemperature, expected = recoveryTemperature, failureClass] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${failureClass ?? recoveryTemperature}`, async t => {
     const h = createHarness()
     const { ctx, store } = h
     const parentId = 'root-1', childId = 'cold-child', taskId = 'cold-task'
-    const role = full ? 'fixer' : 'explorer'
+    const role = full || failureClass ? 'fixer' : 'explorer'
     const cwd = process.cwd()
     const root = createRoot(h, parentId, { header: { cwd } })
     const { agent } = root
@@ -10078,16 +10080,23 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
     const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
       (_id, role, config = store.current()) => memberPermissionKey(config, role))
     Object.assign(h.registry, registry)
-    const scope = full ? ['lib'] : []
+    const scope = role === 'fixer' ? ['lib'] : []
     const original = registry.reserve({ parentId, role, cwd, scope, prompt: 'Old work' })
     const old = createTaskLedger(ctx)
-    const { attemptId } = await old.beginAttempt({ taskId, parentId, role, scopeKeys: original.scopeKeys, stage: 'spawn', requestId: 'first', revision: 1 })
+    const first = { taskId, parentId, role, scopeKeys: original.scopeKeys, stage: 'spawn', requestId: 'first', revision: 1 }
+    const fallback = failureClass === 'provider-transport'
+    if (fallback) {
+      const preflight = await old.beginAttempt(first)
+      assert.ok(await old.observe({ taskId, attemptId: preflight.attemptId, state: 'failed', reason: 'invalid-selection' }))
+    }
+    const { attemptId } = await old.beginAttempt({ ...first, retry: fallback })
     original.finish('failed')
     const recoveryKey = stableTaskId(key, selection.provider, selection.model, 'consumed')
     assert.ok(await old.observe({ taskId, attemptId, state: 'admitted' }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'dispatched', childId, recoveryKey, recoveryTemperature }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'running', childId }))
-    if (full) assert.ok(await old.observe({ taskId, attemptId, state: 'unreconciled', childId, reason: 'stop-unconfirmed' }))
+    if (failureClass) assert.ok(await old.observe({ taskId, attemptId, state: 'failed', childId, reason: VERIFIED_CHILD_FAILURE, failureClass }))
+    else if (full) assert.ok(await old.observe({ taskId, attemptId, state: 'unreconciled', childId, reason: 'stop-unconfirmed' }))
     await old.close()
     t.after(h.dispose)
     t.after(registry.dispose)
@@ -10107,6 +10116,7 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
     const history = [{ type: 'tool/ptc-dispatch', data: { name, arguments: { role, scope } } }]
     agent.session.readEvents = async from => from === 4 ? history : []
     const header = { id: childId, cwd, origin: 'subagent', parentSession: parentId }
+    const ptc = { rootCallId: 'old', parentCallId: 'old', subCallId: 'sub', name: 'read' }
     const events = [
       { type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
       { type: 'model/selection', data: selection },
@@ -10114,52 +10124,131 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
       { type: 'user/message', data: { source: { kind: 'runtime-context', form: 'snapshot' } } },
       { type: 'user/message', data: { source: { kind: 'time-context', form: 'snapshot' } } },
       { type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'catalog' } } },
-      { type: 'user/message', data: { id: 'consumed', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } },
-      { type: 'tool/call', data: { callId: 'old' } },
-      { type: 'tool/result', data: { message: { toolCallId: 'old' } } },
+      { type: 'user/message', data: { id: 'consumed', role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } },
+      { type: 'user/message', data: { role: 'user', source: { kind: 'agent-instructions', form: 'instructions' } } },
+      { type: 'user/message', data: { source: { kind: 'todo-reminder', form: 'snapshot' } } },
+      { type: 'user/message', data: { source: { kind: 'model-selection', form: 'notice' } } },
+      { type: 'user/message', data: { source: { kind: 'plan-mode', form: 'notice' } } },
+      { type: 'tool/call', data: { callId: 'old', name: 'run_code', turn: 2, step: 1 } },
+      { type: 'tool/ptc-dispatch-start', data: ptc },
+      { type: 'tool/ptc-dispatch', data: { ...ptc, isError: false } },
+      { type: 'tool/result', data: { turn: 2, step: 1, message: { role: 'tool', toolCallId: 'old', isError: false } } },
       { type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'catalog', update: true } } },
     ]
-    if (full) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } })
+    if (failureClass) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'error',
+      error: { code: full ? 'SERVER' : 'TRANSPORT' } } } })
+    else if (full) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } })
     ctx.sessionPersistence = {
       async stat() { return { header, revision: 'r1' } },
-      async open() { return { header, inheritedEventCount: 0, async read() { return { events } }, async close() {} } },
+      async open() { return { header, inheritedEventCount: 0, async read() { return { events: events.map((e, seq) => ({ seq, ...e })) } }, async close() {} } },
     }
     const sent = []
+    const interrupts = []
+    const child = { id: childId, status: 'running', session: { id: childId, header } }
     let calls = 0
     ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
     ctx.subagents = {
       capacityOf: () => ({ running: 0, limit: 2 }),
+      interrupt: id => interrupts.push(id),
       async sendMessage(parent, id, content) {
         if (++calls <= 2) throw Object.assign(new Error('full'), { name: 'SubagentError', code: 'ACTIVATION_LIMIT_REACHED' })
         sent.push({ id, content })
+        ctx.agents.get = id => id === parentId ? agent : id === childId ? child : undefined
         h.emit('subagent/start', { id, parentSessionId: parentId, local: true, provider: 'spawn', runId: 'fresh' })
         return 'next-message'
       },
     }
-    const status = (id, attemptId) => taskStatusTool(h, root).execute({ id, ...(attemptId && { attemptId }) }, exec)
+    const tool = taskStatusTool(h, root)
+    const status = (id, attemptId) => tool.execute({ id, ...(attemptId && { attemptId }) }, exec)
     const increment = { childId, prompt: 'Inspect progress first.' }
-    const run = callId => full
-      ? orchestratorTool(h, root).execute({ ...increment, role, expectedAttemptId: attemptId, intent: 'continue' }, { ...exec, callId })
-      : slimResumeTool(h, root).execute(increment, { ...exec, callId })
+    const run = (callId, toolStep) => full
+      ? orchestratorTool(h, root).execute({ ...increment, role, expectedAttemptId: attemptId, intent: 'continue' }, { ...exec, callId, toolStep })
+      : slimResumeTool(h, root).execute(increment, { ...exec, callId, toolStep })
     const before = structuredClone(records)
     assert.notEqual((await status(childId, 'a9')).availability, 'available')
-    for (const id of [childId, taskId]) {
-      const view = await status(id, attemptId)
-      assert.equal(view.availability, 'available', JSON.stringify(view))
-      assert.equal(view.interrupted, true)
-      assert.equal(view.status, 'settled')
-      assert.equal(view.ledger, full ? 'unreconciled' : 'pending')
+    const withoutResume = { ...exec, toolStep: { agent, declarations: [tool] } }
+    for (const [availability, context] of [['available', exec], ['blocked', withoutResume]]) {
+      for (const id of [childId, taskId]) {
+        const view = await tool.execute({ id }, context)
+        assert.deepEqual(JSON.parse(tool.output.render({ id }, view)[0].text), {
+          status: 'settled', verified: true, lock: 'free',
+          ...(failureClass ? { ledger: 'failed', failureClass } : { interrupted: true, ledger: full ? 'unreconciled' : 'pending' }),
+          taskId, childId, role, availability, nextAction: view.nextAction,
+        })
+        assert.deepEqual(await tool.execute({ id, attemptId }, context), { ...view, attemptId })
+        if (failureClass) {
+          assert.doesNotMatch(view.nextAction, /Only the interruption/)
+          continue
+        }
+        assert.match(view.nextAction, /interruption is verified, not task success.*Do not replay the original task/)
+        assert.match(view.nextAction, availability === 'available'
+          ? /Check prior tool effects.*call slim_auto_resume.*only the remaining increment/
+          : /Do not resume/)
+      }
     }
     assert.equal(registry.lookup(childId), undefined)
     assert.deepEqual(structuredClone(records), before)
+    if (failureClass) {
+      const end = events.pop()
+      for (const reason of [undefined, { kind: 'interrupted' }, { kind: 'aborted', reason: { kind: 'disposed' } },
+        ...['AUTH', 'TIMEOUT', 'CANCELLED', 'UNKNOWN', full ? 'TRANSPORT' : 'SERVER'].map(code => ({ kind: 'error', error: { code } }))]) {
+        if (reason) events.push({ type: 'turn/end', data: { turn: 2, reason } })
+        assert.notEqual((await status(taskId)).availability, 'available')
+        assert.equal((await run(`mismatch-${reason?.error?.code ?? reason?.kind}`)).status, 'failed')
+        if (reason) events.pop()
+      }
+      for (const event of [{ type: 'tool/call', data: { callId: 'pending', turn: 2, step: 2 } }, { type: 'turn/end', data: end.data },
+        { type: 'tool/ptc-dispatch-start', data: { subCallId: 'pending' } }, { type: 'turn/start', data: { turn: 2 } }]) {
+        events.push(event, end)
+        assert.equal((await run(`bad-history-${event.type}`)).status, 'failed')
+        events.splice(-2)
+      }
+      events.push(end)
+      end.data.turn = 3
+      assert.equal((await run('wrong-turn')).status, 'failed')
+      end.data.turn = 2
+      end.seq = 500
+      assert.equal((await run('missing-history')).status, 'failed')
+      delete end.seq
+      header.parentSession = 'other'
+      assert.equal((await run('wrong-parent')).status, 'failed')
+      header.parentSession = parentId
+      const original = events.find(e => e.data.id === 'consumed')
+      original.data.id = 'different'
+      assert.equal((await run('wrong-receipt')).status, 'failed')
+      original.data.id = 'consumed'
+      ctx.agents.get = id => id === parentId ? agent : child
+      assert.equal((await run('busy')).status, 'failed')
+      ctx.agents.get = id => id === parentId ? agent : undefined
+    }
     const result = events.find(e => e.type === 'tool/result').data
     result.message.isError = true
     result.error = { code: 'TOOL_OUTCOME_UNKNOWN' }
     assert.notEqual((await status(childId)).availability, 'available')
     assert.equal((await run('unknown-tool-outcome')).status, 'failed')
     result.error.code = full ? 'TOOL_NOT_STARTED' : 'TOOL_EXECUTION_FAILED'
+    if (failureClass) {
+      delete result.error
+      assert.equal((await status(childId)).availability, 'available', 'a completed tool error need not include an error code')
+      const end = events.pop()
+      const context = events.find(e => e.data.source?.kind === 'agent-instructions').data
+      const splice = (inserted, removedCount = 0) => ({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted, removedCount } })
+      events.push(splice([context]), splice([], 1), end)
+      assert.equal((await status(childId)).availability, 'available', 'consumed instructions are not a new task')
+      events.push({ type: 'session/title', data: { title: 'Fixer' } }, { type: 'model/selection', data: { ...selection, reasoningEffort: 'high' } })
+      assert.equal((await status(childId)).availability, 'available', 'metadata after turn/end is not another turn')
+      for (const extra of [
+        [splice([{ id: 'manual', source: { kind: 'user' } }]), splice([], 1)],
+        [{ type: 'tool/call', data: { callId: 'post', turn: 2, step: 3 } },
+          { type: 'tool/result', data: { turn: 2, step: 3, message: { role: 'tool', toolCallId: 'post' } } }],
+      ]) {
+        events.push(...extra)
+        assert.notEqual((await status(childId)).availability, 'available')
+        events.splice(-extra.length)
+      }
+    }
     assert.equal((await status(childId)).availability, 'available')
-    if (full) {
+    if (scope.length) {
       history.splice(0, 1,
         { type: 'tool/call', data: { name, arguments: JSON.stringify({ role: 'designer', scope }) } },
         { type: 'tool/ptc-dispatch-start', data: { name, arguments: { role, scope: ['test'] } } },
@@ -10176,6 +10265,9 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
       { type: 'user/message', data: { source: { kind: 'unknown', form: 'snapshot' } } },
       { type: 'user/message', data: { source: { kind: 'runtime-context', form: 'catalog' } } },
       { type: 'user/message', data: { source: { kind: 'skill-catalog', form: 'snapshot' } } },
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', form: 'snapshot' } } },
+      { type: 'user/message', data: { source: { kind: 'model-selection', form: 'relay' } } },
+      { type: 'user/message', data: { source: { kind: 'unknown', form: 'notice' } } },
       { type: 'user/message', data: { id: 'second', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } },
       { type: 'turn/start', data: { turn: 3 } },
     ]) {
@@ -10195,7 +10287,7 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
       model: { ...selection, temperature: 0.9 },
       fallbacks: expected === 0.9 ? [] : [{ ...selection, temperature: recoveryTemperature ?? undefined }],
     } } }))
-    if (full) {
+    if (scope.length) {
       const conflict = registry.reserve({ parentId, role, cwd, scope, prompt: 'Another task' })
       assert.equal((await run('conflict')).code, 'SCOPE_CONFLICT')
       conflict.finish('completed')
@@ -10228,11 +10320,20 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
     assert.equal((await run('no-observer')).status, 'failed')
     assert.equal(calls, 2)
     assert.equal(sent.length, 0)
-    const receipt = await run('resume-now')
-    assert.equal(receipt.attemptId, 'a5', JSON.stringify(receipt))
-    assert.deepEqual(records.get(taskId).attempts.slice(1, 3).map(a => [a.state, a.noSend]), [['failed', true], ['failed', true]])
+    let seq = 10
+    agent.ctx.agents = { turnBoundaryOf: () => ({ lastStepBoundary: { kind: 'start', seq } }) }
+    const cancel = (callId, toolStep) => orchestratorTool(h, root).execute({ intent: 'cancel', role, childId }, { ...exec, callId, toolStep })
+    const older = { agent }
+    assert.equal((await cancel('older', older)).status, 'failed')
+    seq++
+    const receipt = await run('resume-now', { agent, declarations: h.activeTools(root).map(e => e.tool) })
+    const originalAttempts = before.get(taskId).attempts
+    assert.equal(receipt.attemptId, `a${originalAttempts.length + 4}`, JSON.stringify(receipt))
+    assert.deepEqual(records.get(taskId).attempts.slice(-4, -1).map(a => [a.state, a.noSend]), Array(3).fill(['failed', true]))
     assert.deepEqual(sent.map(s => s.id), [childId])
     assert.match(sent[0].content[0].text, /Inspect progress first/)
+    assert.doesNotMatch(sent[0].content[0].text, /Old work/)
+    if (failureClass) assert.deepEqual(records.get(taskId).attempts.slice(0, originalAttempts.length), originalAttempts)
     assert.equal(registry.identityOf(childId).taskId, taskId)
     assert.equal(registry.lookup(childId).temperature, expected ?? undefined)
     const next = records.get(taskId).attempts.at(-1)
@@ -10240,6 +10341,20 @@ test('cold recovery reconciles the exact interrupted turn, never a later user tu
     assert.equal(next.recoveryTemperature, expected)
     await run('duplicate')
     assert.equal(sent.length, 1)
+    assert.equal((await cancel('before-commit')).status, 'failed')
+    ctx.agents.turnBoundaryOf = () => ({ openTurnStartSeq: 20 })
+    const committed = [{ type: 'turn/start', seq: 20, data: { turn: 3 } },
+      { type: 'user/message', seq: 21, data: { id: 'next-message', role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } }]
+    child.session.readEvents = async (from, to) => committed.slice(from - 20, to - 20)
+    for (const event of committed) h.emit('session/event', child.session, event)
+    assert.equal((await cancel('older', older)).status, 'failed')
+    assert.equal((await cancel('before-commit')).status, 'failed')
+    assert.deepEqual(interrupts, [])
+    const stopped = await cancel('fresh-cancel')
+    assert.equal(stopped.status, 'pending', JSON.stringify(stopped))
+    assert.equal(stopped.attemptId, receipt.attemptId)
+    assert.equal((await cancel('fresh-cancel')).status, 'failed')
+    assert.deepEqual(interrupts, [childId])
   })
 })
 

@@ -1167,10 +1167,15 @@ test('interruption lookup and resume reject ambiguous, cancelled, unknown, counc
   const storage = createStorage()
   const base = { parentId: 'parent', role: 'fixer', stage: 'spawn', requestId: 'first', revision: 1,
     attemptId: 'a1', scopeDigest: stableTaskId(), state: 'running' }
+  const failure = { state: 'failed', reason: VERIFIED_CHILD_FAILURE, failureClass: 'provider-transport', recoveryKey: stableTaskId('relay') }
   for (const [taskId, extra] of Object.entries({
     cancelled: { state: 'cancelled' }, uncertain: { state: 'unreconciled', reason: 'cancel-unconfirmed' },
     missing: { role: undefined }, council: { councilRunId: 'council' }, other: { stage: 'review' },
     one: { childId: 'shared' }, two: { childId: 'shared' }, stale: {},
+    provider: failure, unbound: { ...failure, recoveryKey: undefined }, unclassified: { ...failure, failureClass: undefined },
+    denied: { ...failure, failureClass: 'denied' }, ambiguous: { ...failure, failureClass: 'delivery-unknown' },
+    unknown: { ...failure, failureClass: 'unknown' }, continuation: { ...failure, stage: 'continue' },
+    wrongReason: { ...failure, reason: VERIFIED_CONTINUATION_FAILURE },
   })) seed(storage.medium, taskId, { schema: 1, taskId, attemptSeq: 1, attempts: [{ ...base, childId: `child-${taskId}`, ...extra }] })
   const ledger = createTaskLedger(ctxFor(storage))
   t.after(() => ledger.close())
@@ -1179,10 +1184,41 @@ test('interruption lookup and resume reject ambiguous, cancelled, unknown, counc
       assert.equal((await ledger.findInterrupted(base.parentId, childId)).taskId, taskId)
       assert.equal(await ledger.observe({ taskId, childId, attemptId: 'a1', state: 'succeeded' }), true)
     }
-    assert.equal(await ledger.findInterrupted(base.parentId, childId), undefined)
-    assert.equal(await ledger.findInterrupted(base.parentId, taskId), undefined)
+    const expected = taskId === 'provider' ? { taskId, childId, ...base, ...failure } : undefined
+    assert.deepEqual(await ledger.findInterrupted(base.parentId, childId), expected)
+    assert.deepEqual(await ledger.findInterrupted(base.parentId, taskId), expected)
+    assert.equal(await ledger.findInterrupted('other', childId), undefined)
     assert.equal((await ledger.beginAttempt({ taskId, parentId: base.parentId, role: base.role, requestId: 'next',
       stage: 'continue', continuation: true, resumeFromAttemptId: 'a1', resumeChildId: childId, resumeInterrupted: true })).ok, false)
+  }
+})
+
+test('cold lookup accepts a first delivery after same-request preflight failures, even after an unsent continuation', async t => {
+  const storage = createStorage()
+  const base = { parentId: 'parent', role: 'fixer', stage: 'spawn', requestId: 'first', revision: 1,
+    scopeDigest: stableTaskId(), state: 'failed' }
+  const continuation = { stage: 'continue', requestId: 'next' }
+  for (const [taskId, before, after] of [
+    ['retry', {}], ['rejected', {}, { ...continuation, noSend: true }],
+    ['priorChild', { childId: 'earlier' }], ['cancelled', { state: 'cancelled' }],
+    ['wrongRequest', { requestId: 'other' }], ['missingOwner', { parentId: undefined }],
+    ['laterDelivery', {}, { ...continuation, childId: 'later' }], ['unconfirmed', {}, continuation],
+    ['laterSpawn', {}, { noSend: true }],
+  ]) {
+    const attempts = [
+      { ...base, attemptId: 'a1', reason: 'invalid-selection', ...before },
+      { ...base, attemptId: 'a2', childId: `child-${taskId}`, reason: VERIFIED_CHILD_FAILURE,
+        failureClass: 'transient-provider', recoveryKey: stableTaskId(taskId) },
+    ]
+    if (after) attempts.push({ ...base, attemptId: 'a3', ...after })
+    seed(storage.medium, taskId, { schema: 1, taskId, attemptSeq: attempts.length, attempts })
+  }
+  const ledger = createTaskLedger(ctxFor(storage))
+  t.after(() => ledger.close())
+  for (const { taskId, attempts } of storage.medium.tables.get(TABLE).values()) {
+    const expected = taskId === 'retry' || taskId === 'rejected' ? { taskId, ...attempts[1] } : undefined
+    assert.deepEqual(await ledger.findInterrupted(base.parentId, taskId), expected, taskId)
+    assert.deepEqual(await ledger.findInterrupted(base.parentId, attempts[1].childId), expected, taskId)
   }
 })
 

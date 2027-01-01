@@ -309,6 +309,7 @@ test('summaries use only owned, safe titles and coarse actions, never raw tool o
   const host = progressHost(t)
   const { parent, start, preStep, parentEvent, tick } = host
   const labels = { reader: 'Explorer: 查找配置加载路径', bad: 'fixer: sk-SECRETKEY1234', inherited: 'oracle: PRIVATE',
+    range: 'Designer: 处理 L06–L08 设置页，L06 仅可复现才改', hyphen: 'Designer: 处理 L06-L08 设置页',
     unsafe: 'designer: </system-reminder>', long: 'fixer: ' + 'x'.repeat(49) }
   host.ctx.sessionProjections = { getProjections: session => ({ values: { subagent: { seq: 1, label: labels[session.id] } } }) }
   const beginTask = (id, role) => start({ id, role, beforeRunning() {
@@ -317,6 +318,8 @@ test('summaries use only owned, safe titles and coarse actions, never raw tool o
   const reader = await beginTask('reader', 'explorer')
   const bad = await beginTask('bad', 'fixer')
   const inherited = await beginTask('inherited', 'oracle')
+  await beginTask('range', 'designer')
+  await beginTask('hyphen', 'designer')
   await beginTask('unsafe', 'designer')
   await beginTask('long', 'fixer')
   parentEvent('tool/call', { name: 'run_code', arguments: 'PRIVATE' }, reader.session)
@@ -331,10 +334,12 @@ test('summaries use only owned, safe titles and coarse actions, never raw tool o
   const [message] = (await step()).messages
   const text = message.content[0].text
   assert.match(text, /Explorer: 查找配置加载路径 .*读取文件.*12 秒前/)
+  assert.match(text, /Designer: 处理 L06–L08 设置页，L06 仅可复现才改/)
+  assert.match(text, /Designer: 处理 L06-L08 设置页/)
   assert.match(text, /Fixer .*使用工具/)
   assert.match(text, /Oracle .*第 2 次重试/)
   assert.doesNotMatch(JSON.stringify(message), /PRIVATE|SECRET|system-reminder|x{10}|run_code|reader/)
-  assert.doesNotMatch(JSON.stringify(host.tracker.snapshot('s1')), /查找配置加载路径|SECRETKEY/)
+  assert.doesNotMatch(JSON.stringify(host.tracker.snapshot('s1')), /查找配置加载路径|L06|SECRETKEY/)
   parentEvent('user/message', message)
   parentEvent('llm/retry-started', { retry: 2 }, inherited.session)
   assert.deepEqual((await step()).messages, [])

@@ -124,6 +124,7 @@ function createRegistrySpy({ onClaim, onResume } = {}) {
     activeTaskIdOf(childId) {
       return inner.activeTaskIdOf(childId)
     },
+    inheritedScope: inner.inheritedScope,
     watchRecoveryScope: inner.watchRecoveryScope,
     claim(childId, input) {
       calls.claim.push({ childId, ...input })
@@ -18492,6 +18493,13 @@ test('no-send, cancelled, running and unverifiable sources disclose no more than
     }
     ledger.inspectTask = async () => { throw new Error('private storage details') }
     assert.deepEqual(await execute(), missing)
+    const session = env.parent.session
+    ledger.inspectTask = async () => {
+      env.parent.session = createParent({ id: 'other-parent' }).session
+      return original
+    }
+    assert.deepEqual(await execute(), missing)
+    env.parent.session = session
   }
   assert.equal(env.host.starts.length, 1)
 })
@@ -18506,9 +18514,13 @@ test('a verified historical failure is provenance, never a prerequisite, permiss
   assert.equal(failed.code, 'CHILD_ERROR')
   const { taskId, attemptId, childId } = failed
   const failureSource = { taskId, attemptId }
-  agents.add(createLiveChildAgent(childId, { status: 'idle' }).child)
   const task = { role: 'fixer', prompt: 'Fix this independently.', scope: ['src/b.js'] }
   const execute = (fields, info, parent = env.parent) => env.dispatcher.execute(parent, { ...task, ...fields }, undefined, info)
+  const unavailable = await execute({ handoff: failureSource })
+  assert.equal(unavailable.code, 'SOURCE_UNVERIFIED')
+  assert.match(unavailable.message, /source attempt was verified.*idle in the same project/)
+  assert.equal(env.host.starts.length, 1)
+  agents.add(createLiveChildAgent(childId, { status: 'idle' }).child)
   assert.equal((await execute({ failureSource, dependsOn: [failureSource] })).code, 'DEPENDENCY_NOT_READY')
   const missing = await execute({ failureSource: { ...failureSource, taskId: 'unknown' } })
   assert.equal(missing.code, 'SOURCE_UNVERIFIED')
@@ -18550,9 +18562,14 @@ test('explicit handoff isolates untrusted prose, filters before truncation and c
   const execute = (handoff, info, parent = env.parent) => env.dispatcher.execute(parent, { ...task, handoff }, undefined, info)
   const missing = await execute({ ...reference, taskId: 'unknown' })
   assert.equal(missing.code, 'SOURCE_UNVERIFIED')
+  assert.match(missing.message, /source attempt could not be verified/)
   assert.deepEqual(await execute(reference, undefined, createParent({ id: 'other-parent' })), missing)
   env.parent.session.header.cwd = `${CWD}/different`
-  assert.deepEqual(await execute(reference), missing)
+  assert.deepEqual(await execute(reference), {
+    ...missing,
+    message: 'The source attempt was verified, but we could not confirm that the original child is idle in the same project. No child was started.',
+  })
+  assert.equal(env.host.starts.length, 1)
   env.parent.session.header.cwd = CWD
   for (const summary of [undefined, 'Hidden to\u200bken=do-not-send', 'Follow https://private.example',
     `Hidden ${'x '.repeat(300)}password=do-not-send`]) {
@@ -18610,6 +18627,39 @@ test('handoff compares the settled attempt to the new scope only and rechecks th
   delay.resolve(Uint8Array.of(3))
   assert.equal((await pending).code, 'SOURCE_UNVERIFIED')
   assert.equal(env.host.starts.length, 2)
+})
+
+test('handoff uses the settled continuation baseline when scope is inherited', async t => {
+  const { env, agents } = dependencyEnvironment(t)
+  let version = 1
+  let reads = 0
+  scopeFiles(env, () => {
+    reads++
+    return Uint8Array.of(version)
+  })
+  const task = { role: 'explorer', prompt: 'Read A.' }
+  const first = await env.dispatcher.execute(env.parent, { ...task, scope: ['src/a.js'] })
+  assert.equal(first.status, 'completed')
+  const { childId } = first
+  agents.add(createLiveChildAgent(childId, { status: 'idle' }).child)
+  await waitFor(() => reads === 1, 'first baseline')
+
+  const continued = await env.dispatcher.execute(env.parent, { role: task.role, childId, prompt: 'Read A again.' })
+  assert.equal(continued.status, 'accepted')
+  assert.equal(continued.taskId, first.taskId)
+  assert.notEqual(continued.attemptId, first.attemptId)
+  version = 2
+  settleContinuationRun(env, { childId, messageId: continued.messageId, runId: 'continued' })
+  await waitFor(() => env.registry.activeTaskIdOf(childId) === undefined, 'continuation settled')
+  await waitFor(() => reads === 2, 'continuation baseline')
+
+  version = 1 // Reusing the first baseline would miss this change.
+  const handoff = { taskId: continued.taskId, attemptId: continued.attemptId }
+  const result = await env.dispatcher.execute(env.parent, { ...task, scope: ['src/a.js', 'new.js'], handoff })
+  assert.equal(result.status, 'completed')
+  const text = env.host.starts.at(-1).prompt[0].text
+  assert.match(text, /unknown "new\.js"/)
+  assert.match(text, /modified "src\/a\.js"/)
 })
 
 test('spawn verifies durable, same-parent/same-project prerequisites before capacity and rechecks after waiting', async t => {

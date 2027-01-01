@@ -229,7 +229,7 @@ inspect({ completedCalls: files.length + 1 })
   - 同一字符串若同时是已登记子会话和逻辑任务 ID，按已登记子会话解释（不查询另一身份）；已登记归属为其他父会话、缺失、异常或无法核实，以及台账只有非本父会话证据时，统一返回未核实的 `unknown`，不泄露其他父会话信息。
   - PTC 只走已核实的 `tools` 绑定。
   - 查询只读，不启动任务或代理、不轮询、不解除积极策略或议会先行约束。`settled` 仅指历史执行已结算；`available` 只表示查询时通过身份、路由等预检，不授权执行。核对时不激活子会话。
-  - **异常重启后**，若能核实原任务确已中断，查询会显示 `interrupted: true`。只有 `availability: available` 时，才可在检查已完成的工作后用 `slim_auto_resume` 续接原子会话，只发剩余要求。插件不会自动重发原任务。
+  - **异常重启后**，`interrupted: true` 表示上轮中断，不代表成功。首次运行因连接或服务故障失败的成员也可以续派，原记录仍显示失败。看到 `availability: available` 后，先核对已完成的工作，再用 `slim_auto_resume` 只把剩余要求发给原成员。插件不会自动重发原任务。
   - 无法确认中断时，若最新未决尝试已持久化、非本实例创建且无本地锁时，显示 `status: unreconciled`、`ledger: pending`。不能据此认定任务已停，不自动恢复或重复派发。
   - 当前尝试核实为已结算失败且有故障证据时，可返回 `failureClass`（`transient-provider`、`provider-transport`、`delivery-unknown`、`denied` 或 `unknown`）。`provider-transport` 表示模型连接中断，不触发自动换路，满足下列条件后可续派原任务；`delivery-unknown` 表示送达情况不明，不要重放。分类本身不授权恢复。
   - 手动续跑或重试前，须在原授权下核实锁已释放、核对文件和其他副作用并排除重复执行。

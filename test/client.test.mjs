@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
-import { defaultConfig as runtimeDefaults } from '../lib/normalize-config.js'
+import { AGENT_IDS, defaultConfig as runtimeDefaults } from '../lib/normalize-config.js'
 
 // Legacy settings forms carried the work fields only at the top level.
 function defaultConfig() {
@@ -249,7 +249,7 @@ function fixture(t, value = defaultConfig(), { window = {}, modelsKey = 'remote.
   return host
 }
 
-function backupFixture(t, value) {
+function backupFixture(t, value, options = {}) {
   const blobs = [], downloads = [], revoked = []
   const document = {
     querySelector: () => ({}),
@@ -261,7 +261,7 @@ function backupFixture(t, value) {
     createObjectURL(blob) { blobs.push(blob); return 'blob:settings' },
     revokeObjectURL(url) { revoked.push(url) },
   }
-  const host = fixture(t, value, { document, URL, Blob })
+  const host = fixture(t, value, { document, URL, Blob, ...options })
   return { host, blobs, downloads, revoked }
 }
 
@@ -2787,19 +2787,10 @@ test('model directory retry and host reset reject stale responses, including pen
 })
 
 test('settings backup includes the current draft and restore validates before replacing it', async t => {
-  const prompts = [], blobs = [], downloads = [], revoked = []
-  const document = {
-    querySelector: () => ({}),
-    createElement(tag) {
-      return { tag, click() { downloads.push(this) } }
-    },
-  }
-  const URL = {
-    createObjectURL(blob) { blobs.push(blob); return 'blob:settings' },
-    revokeObjectURL(url) { revoked.push(url) },
-  }
-  const host = fixture(t, defaultConfig(), {
-    window: { confirm(message) { prompts.push(message); return true } }, document, URL, Blob,
+  const prompts = []
+  let accept = false
+  const { host, blobs, downloads, revoked } = backupFixture(t, defaultConfig(), {
+    window: { confirm(message) { prompts.push(message); return accept } },
   })
   host.render()
   host.change('Main model effort', 'follow')
@@ -2817,6 +2808,7 @@ test('settings backup includes the current draft and restore validates before re
   restoredConfig.schemes[0].name = 'Restored'
   const before = host.page().config
   const promptsBefore = prompts.length
+  const errors = () => findAllNodes(host.render(), node => node.role === 'alert').map(textOf)
   for (const file of [
     { size: 1, text: async () => '{' },
     { size: 1, text: async () => JSON.stringify({ format: 'other', version: 1, config: restoredConfig }) },
@@ -2828,8 +2820,7 @@ test('settings backup includes the current draft and restore validates before re
     const target = { files: [file], value: 'backup.json' }
     await host.find('input', 'Restore from JSON').onChange({ target })
     assert.equal(target.value, '')
-    const alerts = findAllNodes(host.render(), node => node.role === 'alert').map(textOf)
-    assert.ok(alerts.some(text => /Could not restore the backup|settings backup exceeds 4 MiB/.test(text)))
+    assert.ok(errors().some(text => /Could not restore the backup|settings backup exceeds 4 MiB/.test(text)))
     assert.equal(host.page().config, before)
     assert.equal(host.page().dirty, true)
     assert.equal(host.writes.length, 0)
@@ -2837,9 +2828,20 @@ test('settings backup includes the current draft and restore validates before re
   assert.equal(prompts.length, promptsBefore)
 
   const validFile = { size: 1, text: async () => JSON.stringify({ format: 'dsh-auto-slim-settings', version: 1, config: restoredConfig }) }
-  await host.find('input', 'Restore from JSON').onChange({ target: { files: [validFile], value: 'backup.json' } })
-  const restored = host.render()
+  const restore = () => host.find('input', 'Restore from JSON').onChange({ target: { files: [validFile], value: 'backup.json' } })
+  const previous = errors()
+  await restore()
   assert.equal(prompts.length, promptsBefore + 1)
+  assert.deepEqual(errors(), previous)
+  assert.equal(host.page().config, before)
+  assert.equal(host.page().dirty, true)
+  assert.equal(host.writes.length, 0)
+
+  accept = true
+  await restore()
+  const restored = host.render()
+  assert.deepEqual(errors(), [])
+  assert.equal(prompts.length, promptsBefore + 2)
   assert.match(prompts.at(-1), /overwrite.*unsaved draft/i)
   assert.equal(host.scheme().name, 'Restored')
   assert.equal(host.page().dirty, true)
@@ -6127,6 +6129,19 @@ test('preset controls share the row below the master switch and rename or delete
   await host.click('Save changes')
   assert.deepEqual(host.snapshot.value.schemes.map(scheme => scheme.id), ['default', 'B'])
   assert.equal(host.snapshot.value.activeScheme, 'default')
+})
+
+test('specialist count and rendered role tables contain the same unique roles', () => {
+  const literal = name => {
+    const match = script.match(new RegExp(`^    const ${name} = (\\[[\\s\\S]*?\\])`, 'm'))
+    assert.ok(match, `missing client ${name} list`)
+    return runInNewContext(match[1])
+  }
+  const roles = literal('roles'), roleOrder = literal('roleOrder')
+  assert.equal(new Set(roles).size, roles.length, 'roles has duplicates')
+  assert.equal(new Set(roleOrder).size, roleOrder.length, 'roleOrder has duplicates')
+  assert.deepEqual([...roles].sort(), [...roleOrder].sort())
+  assert.deepEqual([...roles].sort(), [...AGENT_IDS].sort())
 })
 
 test('council seats and the independent synthesizer expose inline MCP scope controls', async t => {

@@ -2026,8 +2026,7 @@ window.__ModuleLoader__.load({
         if (!file) return
         try {
           if (file.size > settingsBackupLimit) { setBackupError(t('restoreTooLarge')); return }
-          actions.restore(page, JSON.parse(await file.text()), t('restoreConfirm'))
-          setBackupError('')
+          if (actions.restore(page, JSON.parse(await file.text()), t('restoreConfirm'))) setBackupError('')
         } catch {
           setBackupError(t('restoreInvalid'))
         } finally {
