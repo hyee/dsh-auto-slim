@@ -233,6 +233,10 @@ function settledActivation(childId, text, stopReason = 'completed', diagnostic) 
   }
 }
 
+function completedWithoutOutput(childId) {
+  return { childId, result: Promise.resolve({ stopReason: 'completed' }), async dispose() {} }
+}
+
 function createSubagents(events, parentId, options = {}) {
   const limit = options.limit ?? 8
   const initialRunning = options.initialRunning ?? 0
@@ -989,11 +993,20 @@ test('an unverifiable or rejected seat attempt blocks synthesis and ready_for_ma
   }
 })
 
-test('a blank or startup-table-only seat completion is an explicit failure that retries once', async () => {
-  const table = '| 分组 | 工具 |\n|---|---|\n| 内置工具 | read、grep |'
-  for (const [empty, retryRecovers] of [['   ', true], ['   ', false], [table, true], [table, false]]) {
+test('a seat completing with blank text, only a startup table or no output retries once', async t => {
+  const blank = childId => settledActivation(childId, '   ')
+  const table = childId => settledActivation(childId, '| 分组 | 工具 |\n|---|---|\n| 内置工具 | read、grep |')
+  const realLedger = createTaskLedger({})
+  t.after(() => realLedger.close())
+  for (const [noReport, retryRecovers, ledger] of [
+    [blank, true], [blank, false],
+    [table, true], [table, false],
+    [completedWithoutOutput, true], [completedWithoutOutput, false],
+    [blank, true, realLedger],
+  ]) {
     let alphaCalls = 0
     const env = environment({
+      ledger,
       config: councilSnapshot({
         useMain: true,
         synthesizer: null,
@@ -1004,18 +1017,29 @@ test('a blank or startup-table-only seat completion is an explicit failure that 
           if (spec.prompt[0].text.includes('Council seat alpha')) {
             assert.match(spec.prompt[0].text, /non-empty visible final answer/)
             alphaCalls += 1
-            return settledActivation(spec.childId, retryRecovers && alphaCalls === 2 ? 'ALPHA REAL' : empty)
+            if (retryRecovers && alphaCalls === 2) return settledActivation(spec.childId, 'ALPHA REAL')
+            return noReport(spec.childId)
           }
           return settledActivation(spec.childId, 'BETA OK')
         },
       },
     })
-    const result = await env.council.execute(env.parent, { question: `blank ${retryRecovers}` })
+    const result = await env.council.execute(env.parent, { question: `${noReport.name} ${retryRecovers}` })
     const alpha = result.seats.find(entry => entry.id === 'alpha')
     assert.equal(result.status, 'ready_for_main', String(retryRecovers))
+    assert.equal(alphaCalls, 2, noReport.name)
     assert.equal(alpha.attempts, 2, String(retryRecovers))
     assert.equal(env.host.starts.length, 3, String(retryRecovers))
     assert.equal(env.events.total(), 0, String(retryRecovers))
+    const [first, second] = alpha.attemptHistory
+    assert.equal(first.code, 'EMPTY_COMPLETION')
+    if (ledger) {
+      const { task } = await ledger.inspectTask(alpha.taskId)
+      assert.deepEqual(task.attempts.map(({ attemptId, state, childId }) => [attemptId, state, childId]), [
+        [first.attemptId, 'failed', first.childId],
+        [second.attemptId, 'succeeded', second.childId],
+      ])
+    }
     if (retryRecovers) {
       assert.equal(alpha.status, 'completed')
       assert.equal(alpha.verifiedTerminal, true)
@@ -1030,6 +1054,49 @@ test('a blank or startup-table-only seat completion is an explicit failure that 
       assert.equal(result.singleOpinion, true)
     }
   }
+})
+
+test('a multi-turn seat retry discards the later answer and does not inherit the first stop reason', async () => {
+  const alphaStarts = []
+  const env = environment({
+    config: councilSnapshot({ useMain: true, synthesizer: null, seats: { gamma: seat({ enabled: false }) } }),
+    host: {
+      start({ childId, label }, tools) {
+        if (label === 'council-beta') return settledActivation(childId, 'BETA OK')
+        alphaStarts.push(childId)
+        if (alphaStarts.length === 1) return completedWithoutOutput(childId)
+
+        tools.manual()
+        tools.startEvent()
+        const session = { id: childId }
+        for (const turn of [1, 2]) {
+          env.events.emit('session/event', session, { type: 'turn/start', data: { turn } })
+          env.events.emit('session/event', session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+        }
+        tools.endEvent('completed')
+        return settledActivation(childId, 'FOREIGN TURN ANSWER')
+      },
+    },
+  })
+
+  const result = await env.council.execute(env.parent, { question: 'empty seat then queued turn' })
+  const alpha = result.seats.find(entry => entry.id === 'alpha')
+  assert.equal(result.status, 'ready_for_main')
+  assert.equal(result.validSeats, 1)
+  assert.equal(result.singleOpinion, true)
+  assert.equal(result.seats.find(entry => entry.id === 'beta').text, 'BETA OK')
+  assert.doesNotMatch(JSON.stringify(result), /FOREIGN TURN ANSWER/)
+  assert.equal(alphaStarts.length, 2)
+  assert.notEqual(alphaStarts[0], alphaStarts[1])
+  assert.deepEqual(alpha.attemptHistory.map(({ childId, code, stopReason }) => [childId, code, stopReason]), [
+    [alphaStarts[0], 'EMPTY_COMPLETION', 'completed'],
+    [alphaStarts[1], 'COMPLETION_UNVERIFIED', undefined],
+  ])
+  assert.equal(alpha.status, 'failed')
+  assert.equal(alpha.verifiedTerminal, true)
+  assert.equal(alpha.code, 'COMPLETION_UNVERIFIED')
+  assert.equal(alpha.childId, alphaStarts[1])
+  assert.equal(alpha.stopReason, undefined)
 })
 
 test('invalid council receipts refuse synthesis and retain uncertain reservations until teardown', async () => {
@@ -1240,35 +1307,41 @@ test('an independent synthesizer failure is reported explicitly and never retrie
   assert.equal(env.events.total(), 0)
 })
 
-test('a blank synthesizer response cannot be reported as completed', async () => {
-  const env = environment({
-    config: councilSnapshot({
-      useMain: false,
-      seats: { gamma: seat({ enabled: false }) },
-    }),
-    host: {
-      start(spec) {
-        if (spec.prompt[0].text.includes('independent Council synthesizer')) {
-          return settledActivation(spec.childId, '   \n\t ')
-        }
-        return settledActivation(spec.childId, 'seat ok')
+for (const [label, noReport] of [
+  ['blank', childId => settledActivation(childId, '   \n\t ')],
+  ['missing', completedWithoutOutput],
+]) {
+  test(`a ${label} synthesizer response cannot be reported as completed`, async () => {
+    const env = environment({
+      config: councilSnapshot({
+        useMain: false,
+        seats: { gamma: seat({ enabled: false }) },
+      }),
+      host: {
+        start(spec) {
+          if (spec.prompt[0].text.includes('independent Council synthesizer')) {
+            return noReport(spec.childId)
+          }
+          return settledActivation(spec.childId, 'seat ok')
+        },
       },
-    },
+    })
+
+    const result = await env.council.execute(env.parent, { question: `${label} synthesis` })
+
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'COUNCIL_SYNTHESIS_EMPTY')
+    assert.equal(result.mode, 'independent')
+    assert.equal(result.text, undefined)
+    assert.equal(result.synthesizer.status, 'failed')
+    assert.equal(result.synthesizer.code, 'EMPTY_COMPLETION')
+    assert.equal(result.synthesizer.started, true)
+    assert.equal(result.synthesizer.stopReason, 'completed')
+    assert.equal(env.host.starts.length, 3)
+    assert.equal(env.registry.calls.claim.filter(entry => entry.role === 'council').length, 1)
+    assert.equal(env.events.total(), 0)
   })
-
-  const result = await env.council.execute(env.parent, { question: 'blank synthesis' })
-
-  assert.equal(result.status, 'failed')
-  assert.equal(result.code, 'COUNCIL_SYNTHESIS_EMPTY')
-  assert.equal(result.mode, 'independent')
-  assert.equal(result.text, undefined)
-  assert.equal(result.synthesizer.status, 'failed')
-  assert.equal(result.synthesizer.code, 'EMPTY_COMPLETION')
-  assert.equal(result.synthesizer.started, true)
-  assert.equal(env.host.starts.length, 3)
-  assert.equal(env.registry.calls.claim.filter(entry => entry.role === 'council').length, 1)
-  assert.equal(env.events.total(), 0)
-})
+}
 
 test('the configured council deadline cancels the active review, not a previous step', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })

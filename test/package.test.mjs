@@ -596,7 +596,7 @@ function runHostGate({ args = [], hostRoot } = {}) {
 
 test('publishes only runtime files and keeps private, host engine, MIT license and NOTICE', () => {
   assert.equal(manifest.private, true)
-  assert.equal(manifest.version, '0.1.0')
+  assert.match(manifest.version, /^\d+\.\d+\.\d+(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?$/i)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.engines?.dsh, '>=0.3.0-0 <0.7.0-0')
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
@@ -612,6 +612,17 @@ test('publishes only runtime files and keeps private, host engine, MIT license a
   }
   assert.equal(existsSync(join(ROOT, 'LICENSE')), true)
   assert.equal(existsSync(join(ROOT, 'NOTICE')), true)
+})
+
+test('README offline install commands use the package name and explain the version placeholder', () => {
+  const label = `\`${manifest.name}\``
+  const install = `dsh plugin --profile <profile> add ./${manifest.name}-<version>.tgz`
+  for (const file of ['README.md', 'README_en.md']) {
+    const doc = readFileSync(join(ROOT, file), 'utf8')
+    assert.ok(doc.split(/\r?\n/).includes(install), `${file} must show ${install}`)
+    assert.match(doc, /^npm pack --offline --ignore-scripts\r?\n# .*<version>/m, file)
+    assert.ok(doc.includes(label), `${file} must identify ${label}`)
+  }
 })
 
 test('package root and client export resolve to their files and host peers stay peer-only', () => {

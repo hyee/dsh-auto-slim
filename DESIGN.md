@@ -1,6 +1,6 @@
 # dsh-auto-slim Design
 
-> Design reference for `dsh-auto-slim` `0.1.0`, declaring compatibility with DeepSeek Harness (DSH) `>=0.3.0-0 <0.7.0-0` (`0.3.0` prerelease through `<0.7.0`, excluding 0.7 prereleases). It describes the implemented architecture and behavioral contracts, not a roadmap or a claim that any particular running Web instance has loaded this build.
+> Design reference for `dsh-auto-slim`, declaring compatibility with DeepSeek Harness (DSH) `>=0.3.0-0 <0.7.0-0` (`0.3.0` prerelease through `<0.7.0`, excluding 0.7 prereleases). It describes the implemented architecture and behavioral contracts, not a roadmap or a claim that any particular running Web instance has loaded this build.
 
 Related documents: [Chinese User Guide](README.md) · [English User Guide](README_en.md)
 
@@ -140,6 +140,8 @@ flowchart LR
   PG --> DIAG[Read-only progress API]
   SS --> WEB
 ```
+
+**State ownership.** Each fact has one owner. DSH owns sessions and committed events. The registry owns live child claims, execution locks and write scopes; the ledger owns durable task and attempt records. The dispatcher and council manage capacity and decide terminal outcomes for their respective runs. Communication handlers track feedback receipts, acknowledgements and steer delivery. Delivery classification is a pure function of the supplied output. The result cache and projections of progress and usage never decide success.
 
 The base observation layer wraps configuration snapshots and forwards redacted subagent/request observations on the `auto-slim/evidence` event channel. It never registers an `agent/request` interceptor and never rewrites model streams. Model-selection notifications cancel non-committing in-flight route validations *before* evidence listeners run, so a slow or throwing observer cannot prevent manual selection from winning.
 
@@ -341,7 +343,19 @@ DSH's global `subagent:identity` context tells models to use native messaging in
 - **Missing tools:** the first reply lists available tools locally. Report a missing tool only if it blocks a step or forces an authorized workaround. Both child reports and parent notices are once per child session and exact tool name across steps, retries and continuations. A different child may report the same tool. Include only definitely unsent reports in the child's final answer; uncertain delivery is not a reason to repeat them.
 - **Final answers:** feedback is neither a result nor proof of completion. Each child must still return its final answer normally, without sending a duplicate.
 
-**Missing feedback is not failure.** Progress reports are optional. A normal host stop confirms that execution ended, not that a useful answer arrived. If the final output is explicitly empty or contains only the startup tool list, report the missing answer instead of silently passing it to another stage. Inspect prior effects before requesting any remaining work; do not replay writes or assume a particular provider failed.
+**Execution, final delivery, and feedback are independent.** A normal stop confirms that execution ended, not that an answer arrived. Feedback is optional and cannot replace the final answer, even when acknowledged. Classify delivery only after verifying normal completion. Cancellation races follow the lifecycle rules in §6.
+
+For a single turn, use `result.output` on first dispatch and `lastAssistantMessage` from the matching local `subagent/end` on continuation. In a multi-turn run, both paths use only the original turn's verified answer. Never borrow a later answer or wait indefinitely for optional output evidence. Join the target turn's final `text` blocks with newlines.
+
+- `present`: the answer contains non-whitespace text beyond any startup tool table. Preserve the original text.
+- `empty`: the supplied output array has no text (including `[]`), only whitespace, or only the startup tool table.
+- `unknown`: the host omitted the output or its attribution to the target turn could not be verified in time.
+
+This is a structural check, not a semantic review. A startup tool table followed by “现在开始” (“Starting now”) can count as `present`. The parent reviews quality; the classifier does not infer it from elapsed time, word count or the number of tool calls.
+
+An `empty` answer fails the attempt even when it is the verified original answer in a multi-turn run. First dispatch returns `EMPTY_COMPLETION` and cannot satisfy a dependency. A continuation keeps the ledger reason `VERIFIED_CONTINUATION_FAILURE`; the plugin does not duplicate the host's parent notification. Check prior effects before requesting unfinished work; do not replay writes or infer a provider failure.
+
+`unknown` alone does not invalidate an ordinary task's verified success. `dependsOn` checks the exact successful attempt, not its text.
 
 The plugin registers `slim_auto_feedback` for all verified specialist children, `councillor-*` seats, and the independent `council` synthesizer, never roots or unknown roles. Its plugin-owned definition binds the child, role, and parent; there is no target argument. Each call rechecks the caller, live task ownership, durable `parentSession`, and live root parent. Only that task's verified parent can receive a report. Borrowed calls and stale or mismatched ownership are denied.
 
@@ -455,8 +469,8 @@ stateDiagram-v2
   Judging --> Admitted: validated selection
   Admitted --> Dispatched: child claim and start requested
   Dispatched --> Running: verified start plus ledger running
-  Running --> Succeeded: verified start end and completed result
-  Running --> Failed: verified non-completed failure
+  Running --> Succeeded: verified completion without delivery failure
+  Running --> Failed: verified execution or delivery failure
   Running --> Cancelled: confirmed abort
   Dispatched --> Unreconciled: stop or terminal evidence uncertain
   Running --> Unreconciled: stop or ledger write uncertain
@@ -520,7 +534,7 @@ The model-facing wait policy applies only to direct ordinary first spawns. Inter
   - **Delivery limits:** Notice delivery is best effort and is not guaranteed; an unverified terminal outcome never sends one. Ambiguous-delivery failures additionally include `Cause: AMBIGUOUS_DELIVERY` and the fixed non-replay `Next action`, never the provider's raw error message. A notice alone does not verify workspace side effects or settle a task.
   - **Caller follow-up:** Both accepted first-dispatch and ordinary-continuation render text tell the caller to use the exact `taskId` from the receipt for one read-only `slim_auto_task_status` check if no notice arrives and it is ready to stop waiting (not polling; `unreconciled` does not authorize re-dispatch or resume). Continuations do not promise a plugin settlement notice; running-child steer wording and delivery/replacement behavior are unchanged.
 - **Cached result text:** `slim_auto_orchestrator({ intent: "result", taskId, offset? })` reads up to **8,192 UTF-16 code units** per page. PTC callers should display the original, unmodified object with `inspect(await tools.slim_auto_orchestrator({ intent: "result", taskId }))`: the rendered content carries the answer text, not the JSON exposed to the program.
-  - The bounded, non-persistent cache can hold a captured successful background answer or the latest verified single-turn continuation answer. A read requires the same plugin mount, the original parent, and a still-verifiable original registry claim.
+  - The bounded, non-persistent cache can hold a captured successful background answer or the latest verified continuation answer from its target turn. A read requires the same plugin mount, the original parent, and a still-verifiable original registry claim.
   - If the cache is unavailable or the text was never captured, check the original child session rather than blindly re-dispatching.
 - **Abort and disposal:** after `accepted` is returned, later abort of the original tool-call signal does not cancel the background child. Plugin disposal or HMR teardown does not prove that a child stopped or that a task settled, does not transfer old ownership to a new instance, and does not make an unsettled old task safe to re-dispatch. After reload, inspect exact task/child state before any further dispatch.
 
@@ -556,6 +570,8 @@ Steer delivery transitions feed only the read-only progress snapshot. They do no
 
 An ordinary continuation reuses the established child session and its long-term ownership. The registry verifies identical parent and role and no active continuation lock. It inherits original authorized working directory and scope; an explicit non-empty scope on a previously scoped child must be a subset of the original authorization. Previously unscoped continuations retain empty scope unless a scope is supplied, which still goes through normal conflict checks; running steers never accept non-empty scope.
 
+For a write-capable continuation with an explicit non-empty `scope`, pass only those paths as JSON data in the current increment. They bound that increment, grant no permission and cannot override a narrower brief or host restrictions.
+
 **Explicit `fixer` handoff only.** If tool permissions have verifiably changed, the same parent can explicitly request an increment in the same project after the original `fixer` succeeded and released its lock. With a non-empty original write scope and usable current permissions, the plugin starts a new `fixer` under those permissions for the increment within that scope. It does not reactivate the old child or copy its private context. Track the new `childId` in the receipt. Failure, pending verification or unverifiable permissions never authorize this handoff; automatic recovery cannot trigger it.
 
 For `intent: 'continue'`, an active registry lock always refuses before any lookup or cold read. When there is no active lock and `agents.get(childId)` returns exactly `undefined`, the dispatcher may verify the cold established child through `sessionPersistence.stat`: the stored header must be readable, non-migrating, and match the exact child id, direct parent, and `origin: 'subagent'`. Missing snapshots, migration-required or unknown formats, read failures, mismatch, lookup errors, and non-`undefined` abnormal lookup results fail closed rather than treating the child as cold. A present live Agent must still be the verified direct-parent child and `idle`. This does not bypass the durable ledger, active/pending checks, atomic registry resume, ownership checks, or route checks, and it does not invent a `resumeFromAttemptId` anchor. The live registry is checked again immediately before send (without a second cold `stat`) so an external materialization during asynchronous preflight is respected.
@@ -588,7 +604,9 @@ A current verified settled failure can expose `failureClass` from matching host 
 
 `pipeline` runs non-empty `{ role, prompt }` stages serially. Each stage re-reads current effective configuration, validates that its role is enabled, builds its own route chain, resolves effort and judge budgets, and acquires its own execution lock (the top-level `scope` applies to each stage's reservation). A stage receives its own prompt plus the previous stage's text output bounded to 65,536 UTF-16 code units and explicitly labeled as prior input; it does not receive the parent's conversation transcript.
 
-Execution stops at the first stage whose status is not `completed` (or immediately on caller abort), returning the partial `stages` array and that stage's failure/abort status. On success, top-level text and selection are the last stage's, with full per-stage results in `stages`.
+Only a `completed` stage with `present` text from its target turn can feed the next stage. `empty` fails the stage with `EMPTY_COMPLETION`; `unknown` fails the handoff with `RESULT_UNVERIFIED`, even for a single turn. The last stage has no additional handoff check.
+
+At the first non-`completed` stage, failed handoff, or caller abort, execution stops and returns the failure or abort status and partial `stages` array. No later stage starts. On success, top-level text and selection are the last stage's, with full per-stage results in `stages`.
 
 ### Strategies and the aggressive delegation gate
 
@@ -714,6 +732,8 @@ Public diagnostics use the existing `auto-slim/evidence` channel through one san
 
 Key event families include `config.committed`, `dispatch.requested`, metadata-only `dispatch.phase` (`preflight`, `start-confirmed`, `returned` with real call ids where supplied), `dispatch.gated`, attempt lifecycle/terminal events, judge budget events (`auto.judge.used` / `auto.judge.skipped`, owned by the ledger once a ledger claim path is entered), task-card events (`auto.card.updated` / `auto.card.skipped`), council snapshot pinning, entry evidence, and session persistence issue codes.
 
+Each continuation attempt that fails because delivery is `empty` emits one `dispatch.phase` event (`stage=continue`, `state=delivery-failed`, `reason=EMPTY_COMPLETION`); `unknown` emits none. This diagnostic contains no answer text and does not confirm a successful ledger write.
+
 ## 9. Council review (`slim_auto_council`)
 
 **In short.** An explicit request starts 2–5 independent `councillor-<seat>` children that never see one another's answers. The independent `council` role (default) or the main model can check citations as reports arrive. Only one final synthesis is allowed, after the strict seat gate passes. Partial or unverified seat outcomes never yield a verdict, and disagreement is reported rather than voted away.
@@ -765,7 +785,9 @@ Council capacity admission is different from ordinary dispatch's fail-fast prefl
 
 Reaching the admission deadline ends only *waiting*; it never interrupts a seat that is already running. However, any seat not admitted before the deadline (or blocked by unknown capacity) is a start failure and **blocks all synthesis and `ready_for_main`**, even if other seats succeeded. The first selected seat's ledger attempt is pre-opened as the meeting's ledger fence; if it never reaches admission, it is explicitly closed as failed or cancelled without a child.
 
-Each logical seat task receives at most two attempts (one retry), all sharing one `taskId` with distinct `attemptId`s. Retry is allowed only when the prior outcome is retryable: route/effort preflight failure before start, clean startup rejection proven never started with claim released, or a verified terminal failed outcome other than cancellation (including empty completion). Retry reuses the seat's already resolved model/effort selection. Admission failure, cancellation, unverified terminal evidence, lifecycle mismatch, and ledger refusal never retry.
+Seats and the independent synthesizer use only a single turn's final `text` blocks. A multi-turn activation fails attribution (`COMPLETION_UNVERIFIED`) without retry. On verified normal completion, missing output counts as no usable report, just like `empty` output.
+
+Each logical seat task receives at most two attempts (one retry), all sharing one `taskId` with distinct `attemptId`s. Retry is allowed only when the prior outcome is retryable: route/effort preflight failure before start, clean startup rejection proven never started with claim released, or a verified terminal failed outcome other than cancellation (including `EMPTY_COMPLETION` for no usable report). Retry reuses the seat's already resolved model/effort selection. Admission failure, cancellation, unverified terminal evidence, lifecycle mismatch, and ledger refusal never retry.
 
 Every attempt's status, error/result facts, and original output history are retained in `attemptHistory` and passed to synthesis inputs rather than silently overwritten or truncated.
 
@@ -774,7 +796,7 @@ Before final synthesis or `ready_for_main`, the coordinator applies a strict gat
 1. Council cancellation or expiry of its own overall deadline returns `status: 'aborted'` rather than synthesizing.
 2. Any seat with `unverified` state, ledger refusal, or `started: true` without verified terminal evidence fails the whole meeting (`COUNCIL_SEAT_UNVERIFIED`).
 3. Any admission timeout, capacity-unavailable failure, non-started seat, or failure to reach verified terminal on every selected seat fails the whole meeting (`COUNCIL_ADMISSION_TIMEOUT`, `COUNCIL_CAPACITY_BLOCKED`, `COUNCIL_LEDGER_REFUSED`, or `COUNCIL_SEATS_NOT_STARTED`). Partial synthesis from a subset of seats is intentionally refused.
-4. A valid seat opinion has `status: 'completed'`, `started: true`, `verifiedTerminal: true`, and non-whitespace text.
+4. A valid seat opinion has `status: 'completed'`, `started: true`, `verifiedTerminal: true`, and `present` text.
    - Seats that actually started and reached verified terminal `failed` or `aborted` states are disclosed with their failure records and do not individually block synthesis if every selected seat was admitted and verified terminal.
    - Zero valid opinions fails (`COUNCIL_NO_VALID_OPINIONS`); exactly one valid opinion is allowed but flagged `singleOpinion: true` and never described as consensus.
 
@@ -790,7 +812,7 @@ When `council.useMain` is `false`, only the final synthesis waits for all select
 - Its final assistant message must be the complete, visible report text, not a reasoning-only, tool-call-only, or empty turn. The default report uses `## Council Response`, `## Per-Councillor Details` (by seat name/id, including failures), and `## Council Summary` (`Consensus Level: unanimous | majority | split`; consensus points, disagreements and resolution, unresolved items, next steps). With fewer than two valid seat results it must explicitly state this is not a consensus (single opinion). If `read`/`grep`/`glob`/`slim_auto_read` are unavailable, it still returns the report with affected claims marked unverified.
 - It may use `slim_auto_feedback` only to report to the verified parent, never to the seats. Tests, project code execution, edits, LSP, general messaging, and delegation remain prohibited. If a cited source is missing, unreadable, denied, or lacks a needed tool, or if synthesis input is insufficient to verify a claim, that claim must remain marked unverified. Checking a citation is not evidence that a cited command or test ran or passed.
 - On success the tool returns `status: 'completed'` and `text`. The model-facing renderer deliberately shows the synthesized text (plus non-seat metadata and the instruction to present only that synthesis) and **does not replay raw seat originals**. Root prompt guidance instructs the main model to present that synthesis as-is and not re-synthesize or supplement it with raw seat material.
-- Empty, failed, aborted, or unverified synthesis returns `failed`/`aborted` with diagnostics and seat information; no conclusion is fabricated from partial text.
+- Missing or empty synthesis fails with `COUNCIL_SYNTHESIS_EMPTY`. Any failed, aborted, or unverified synthesis returns `failed`/`aborted` with diagnostics and seat information; no conclusion is fabricated from partial text.
 
 ### Main-model synthesis mode
 

@@ -157,6 +157,7 @@ test('a continuation does not consume or acknowledge the previous claim’s repo
   assert.equal(receipts.acknowledge(parent, next.record.messageId), false)
   receipts.observe(parent.session, oldEvent)
   assert.equal(receipts.acknowledge(parent, first.record.messageId), false)
+  assert.equal(receipts.acknowledge(parent, next.record.messageId), false)
   assert.deepEqual(states.at(-1), [first.record.messageId, 'delivered'])
   assert.equal(attempts.at(-1), 1)
   receipts.observe(parent.session, eventFor(next))

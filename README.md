@@ -2,7 +2,7 @@
 
 [English](README_en.md) · **设计文档：[DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0` 是面向 **DeepSeek Harness（DSH）`0.3.0` 预发布版本至 `<0.7.0`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
+`dsh-auto-slim` 是面向 **DeepSeek Harness（DSH）`0.3.0` 预发布版本至 `<0.7.0`** 的专家委派（Slim）、议会评审、Auto Level（自动推理强度）与 Token 用量插件。当前为本地研究构建（`private: true`，不在公网 npm 发布），MIT 许可。
 
 > **文档分工**：本 README 面向使用者与集成者，覆盖安装、界面入口、配置、工具用法与验收/回滚；实现架构、状态机与不变量见 [DESIGN.md](DESIGN.md)。
 
@@ -43,7 +43,8 @@ dsh plugin --profile <profile> add /绝对路径/dsh-auto-slim
 
 # 或离线打包安装（安装的是包副本）
 npm pack --offline --ignore-scripts
-dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
+# 将下方的 <version> 替换为 npm pack 输出的文件名中的实际版本号
+dsh plugin --profile <profile> add ./dsh-auto-slim-<version>.tgz
 ```
 
 安装器会识别 `dsh.bundle` 并加入组合包列表。安装/更新后优先走 HMR；若提示需重启或未生效，重启目标实例并**刷新浏览器**。仅改源码或打包不会自动更新正在运行的 profile——尤其当它的依赖链接到另一个快照目录时。无启动令牌访问宿主时，HTTP 401 是正常保护。

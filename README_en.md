@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **Design document: [DESIGN.md](DESIGN.md)**
 
-`dsh-auto-slim 0.1.0` is a **DeepSeek Harness (DSH) `0.3.0` prerelease through `<0.7.0`** plugin for specialist delegation (**Slim**), council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under the MIT license.
+`dsh-auto-slim` is a **DeepSeek Harness (DSH) `0.3.0` prerelease through `<0.7.0`** plugin for specialist delegation (**Slim**), council review, **Auto Level** (adaptive reasoning effort), and **Token usage**. It is a private local research build (`private: true`, not published on public npm) under the MIT license.
 
 > **Documentation scope**: This README is for users and integrators and covers installation, UI entry points, configuration, tool usage, and acceptance/rollback; implementation architecture, state machines, and invariants are in [DESIGN.md](DESIGN.md).
 
@@ -43,7 +43,8 @@ dsh plugin --profile <profile> add /absolute/path/to/dsh-auto-slim
 
 # Or install from an offline tarball (installs a copy of the package)
 npm pack --offline --ignore-scripts
-dsh plugin --profile <profile> add ./dsh-auto-slim-0.1.0.tgz
+# Replace <version> below with the version number in the filename printed by npm pack.
+dsh plugin --profile <profile> add ./dsh-auto-slim-<version>.tgz
 ```
 
 The installer recognizes `dsh.bundle` and adds it to the bundle list. After install/update, prefer HMR; if prompted that a restart is needed or it did not take effect, restart the target instance and **refresh the browser**. Editing source or packing alone does not update a running profile—especially when its dependency links to another snapshot directory. HTTP 401 is normal protection when accessing the host without a launch token.
