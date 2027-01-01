@@ -1837,8 +1837,8 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(select['aria-label'], undefined)
     assertIncludesAll(select['aria-description'], summary, `${lang} strategy summary`)
     const readOnlyKeys = lang === 'zh'
-      ? ['按完整问题判断', '仅简单、快速且无需拆分时自办', '其余交匹配的只读专家', '无匹配不以写角色替代', '范围扩大只交接剩余工作', '复用已有证据']
-      : ['assess the whole question', 'simple, quick and needing no split', 'matching read-only specialist', 'never a writer', 'hand off only the remainder', 'reuse existing evidence']
+      ? ['按完整问题判断', '仅单点查证（少于 4 次独立工具调用、不跨文件追查、无需综合判断）可自办', '其余交匹配的只读专家', '无匹配不以写角色替代', '范围扩大只交接剩余工作', '复用已有证据']
+      : ['assess the whole question', 'single-point lookups (under 4 individual tool calls, no cross-file tracing, no synthesis or judgment)', 'matching read-only specialist', 'never a writer', 'hand off only the remainder', 'reuse existing evidence']
     const gateKeys = lang === 'zh'
       ? ['委派可用时', '本轮须先有委派被接受或完成', '主代理才能写文件、运行命令或代码、使用原生委派', '专用只读工具不受限']
       : ['When delegation is available', 'accepted or completed delegation is required this turn', 'before the main agent may edit files, run commands or code, or use native delegation', 'dedicated read-only tools are exempt']

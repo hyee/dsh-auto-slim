@@ -22,8 +22,8 @@ window.__ModuleLoader__.load({
       librarian: ['librarian'], designer: ['designer'], fixer: ['fixer'],
     }
     const strategyHelp = (zh, en) => [
-      `执行分工按策略，不看耗时。${zh}只读任务（三档相同）：按完整问题判断。仅简单、快速且无需拆分时自办；其余交匹配的只读专家，无匹配不以写角色替代。范围扩大只交接剩余工作，复用已有证据。`,
-      `Execution is divided by strategy, not duration. ${en} Read-only work (all modes): assess the whole question. Self-handle only if simple, quick and needing no split; otherwise use a matching read-only specialist, never a writer. If scope grows, hand off only the remainder and reuse existing evidence.`,
+      `执行分工按策略，不看耗时。${zh}只读任务（三档相同）：按完整问题判断。仅单点查证（少于 4 次独立工具调用、不跨文件追查、无需综合判断）可自办；其余交匹配的只读专家，无匹配不以写角色替代。范围扩大只交接剩余工作，复用已有证据。`,
+      `Execution is divided by strategy, not duration. ${en} Read-only work (all modes): assess the whole question. Self-handle only single-point lookups (under 4 individual tool calls, no cross-file tracing, no synthesis or judgment); otherwise use a matching read-only specialist, never a writer. If scope grows, hand off only the remainder and reuse existing evidence.`,
     ]
     const labels = {
       nav: ['Slim委派', 'Slim Delegation'], enabled: ['启用专家委派', 'Enable delegation'],

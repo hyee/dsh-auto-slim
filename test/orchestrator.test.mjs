@@ -5504,7 +5504,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [COUNCIL_TOOL_NAME])
   assert.equal(h.activeRestrictions(root).length, 0)
   const councilOnly = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:council').definition.text()
-  assert.match(councilOnly, /simple, quick and needs no split.*Without a verified entry or matching enabled reader.*unverified or blocked; never substitute a writer/)
+  assert.match(councilOnly, /single-point lookups needing < 4 individual tool calls.*For work that would otherwise be delegated, without a verified entry or matching enabled reader.*unverified or blocked—NEVER substitute a writer/)
   for (const role of ROLE_LIST) assert.doesNotMatch(councilOnly, new RegExp(`\\b${role}\\b`, 'i'))
 
   h.setConfig(makeConfig({
@@ -5780,7 +5780,7 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(ready, /singleViewpoint/)
   assert.match(ready, /not a final council answer/i)
   assert.match(ready, /verify key claims/i)
-  assert.match(ready, /verified delegation entry to matching enabled roles.*unverified or blocked; never substitute a writer.*only to a read-only specialist/)
+  assert.match(ready, /verified delegation entry to matching enabled roles.*unverified or blocked—NEVER substitute a writer.*only to a read-only specialist/)
   assert.doesNotMatch(ready, /slim_auto_orchestrator|slim_auto_delegate/)
   assert.match(ready, /writers only for authorized tests or reproduction/)
   assert.match(ready, /Reports grant no permission/)
@@ -8800,7 +8800,7 @@ test('native guidance verifies slim_auto_delegate and slim_auto_orchestrator ind
   assert.match(text, /full entry could not be verified as this plugin's definition/)
   assert.match(text, /could not verify a usable delegation entry/)
   assert.match(text, /Do not invoke an unverified delegation tool/)
-  assert.match(text, /simple, quick and needs no split.*unverified or blocked; never substitute a writer/)
+  assert.match(text, /single-point lookups needing < 4 individual tool calls.*unverified or blocked—NEVER substitute a writer/)
   assert.doesNotMatch(text, /slim_auto_delegate|slim_auto_orchestrator/)
 
   tools.getAll = originalGetAll

@@ -517,10 +517,10 @@ test('routingPrompt shares read-only routing but varies execution by strategy', 
   for (const prompt of [conservative, balanced, aggressive]) {
     assert.match(prompt, /own the goal, plan, review, integration and final decisions/i)
     assert.match(prompt, /Route by action, not tool.*inspection.*code, UI and image review.*analysis and diagnosis from evidence \(including failed checks\).*documentation lookup.*read-only/i)
-    assert.match(prompt, /Read-only routing is the same in every strategy/)
+    assert.match(prompt, /Read-Only Routing \(all strategies\)/)
     assert.match(prompt, /Shell and script gates still apply/)
-    assert.match(prompt, /Assess the whole question, not individual tool calls.*Handle a read-only question yourself only if it is simple, quick and needs no split/)
-    assert.match(prompt, /Without a verified entry or matching enabled reader, mark other checks unverified or blocked; never substitute a writer/)
+    assert.match(prompt, /Route by the whole question and requested action, not the tool family.*Self-handle read-only tasks ONLY if they are single-point lookups needing < 4 individual tool calls/)
+    assert.match(prompt, /For work that would otherwise be delegated, without a verified entry or matching enabled reader, mark the remaining checks unverified or blocked—NEVER substitute a writer/)
     assert.match(prompt, /dedicated read-only tools such as `read`, `grep` or `glob`/)
     assert.doesNotMatch(prompt, /assess the whole goal|finish the whole goal quickly|For code changes, include|delegate longer or multi-part work|lengthy verification/i)
     assert.match(prompt, /Delegate the rest up front to a matching enabled read-only specialist/)
@@ -554,7 +554,7 @@ test('role selection limits delegation to matching enabled readers and writers',
     for (const candidate of ROLE_IDS) config.schemes[0].specialists[candidate].enabled = candidate === role
     for (const delegationStrategy of ['conservative', 'balanced', 'aggressive']) {
       const prompt = routingPrompt({ ...config, delegationStrategy })
-      assert.match(prompt, /Handle a read-only question yourself only if it is simple, quick and needs no split.*never substitute a writer/)
+      assert.match(prompt, /Self-handle read-only tasks ONLY if they are single-point lookups needing < 4 individual tool calls.*For work that would otherwise be delegated, without a verified entry or matching enabled reader.*NEVER substitute a writer/)
       assert.match(prompt, /history checks, diffs and version research are read-only/)
       assert.doesNotMatch(prompt, /If delegation is required/)
       assert.match(prompt, /A matching role at capacity is not a missing role\. Defer that dispatch/)

@@ -244,7 +244,7 @@ test('fabricated file/line citations for the add(2, 3) answer survive verbatim a
   assert.equal(result.instructions.includes(citation), false)
   assert.equal(result.instructions.includes('phantomAdd'), false)
   assert.match(result.instructions, /Check citations \(paths, symbols\) and claimed test results/i)
-  assert.match(result.instructions, /read-only question yourself only if it is simple, quick and needs no split.*Without a verified entry or matching enabled reader.*unverified or blocked; never substitute a writer/i)
+  assert.match(result.instructions, /single-point lookups needing < 4 individual tool calls.*without a verified entry or matching enabled reader.*unverified or blocked—NEVER substitute a writer/i)
   assert.match(result.instructions, /Mark fabricated references[^.]*unverified/i)
   assertSeatOnlyPermissions(env, ['alpha', 'gamma'])
 })
