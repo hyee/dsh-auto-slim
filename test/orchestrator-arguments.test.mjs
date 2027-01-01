@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  elideDelegationPlaceholders, invalidDelegationPlaceholders, invalidResultArguments,
+  elideDelegationPlaceholders, invalidDelegationPlaceholders, invalidOrchestratorWriteScope, invalidResultArguments,
   normalizeSlimDelegateArguments, normalizeSlimResumeArguments, workspaceStatusArgumentFailure,
 } from '../lib/orchestrator-arguments.js'
 
@@ -17,6 +17,15 @@ test('delegate normalizes only role and literal scope, never derives permission 
     assert.equal(failure.field, 'scope')
     assert.equal(failure.code, 'INVALID_ARGUMENT')
     assert.match(failure.nextAction, /not a sandbox or permission grant/)
+  }
+})
+
+test('write scope does not mask malformed direct tasks or pipeline stages', () => {
+  const writer = { role: 'designer', prompt: 'Test the layout.' }
+  assert.equal(invalidOrchestratorWriteScope({ ...writer, prompt: '' }, true), undefined)
+  assert.equal(invalidOrchestratorWriteScope({ ...writer, description: 1 }, true), undefined)
+  for (const stage of [null, { role: 'oracle' }, { ...writer, role: 'unknown' }, { ...writer, handoff: {} }]) {
+    assert.equal(invalidOrchestratorWriteScope({ pipeline: [writer, stage] }, false), undefined)
   }
 })
 

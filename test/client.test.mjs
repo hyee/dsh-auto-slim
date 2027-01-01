@@ -1807,15 +1807,24 @@ test('reverting one field preserves other pending edits and fully reverting clea
 })
 
 const delegationGuide = (section, lang) => textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === (lang === 'zh' ? '说明与模型选择' : 'Guidance and model selection')))
+function assertIncludesAll(text, phrases, label) {
+  const haystack = text.toLowerCase()
+  for (const phrase of phrases) assert.ok(haystack.includes(phrase.toLowerCase()), `${label}: missing ${phrase}`)
+}
 
 test('settings describe delegation choices in both languages without changing control or option names', t => {
   const host = fixture(t)
-  for (const [lang, heading, enabled, prefer, strategy, names, explanation, variants] of [
-    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'], /保守只委派.*难度低.*均衡（默认）先委派.*独立交付.*积极先委派.*低、中难度/,
-      [/只委派难度低.*单独说清.*不依赖主会话上下文.*其余由主代理/, /默认先委派.*独立交付.*改动与对应验证一并委派.*独立任务并行/, /明确的低、中难度任务都先委派.*独立任务并行.*规划.*关键权衡.*整合/]],
+  for (const [lang, heading, enabled, prefer, strategy, names, summary, variants] of [
+    ['zh', 'Slim委派', '启用专家委派', '专家优先', '委派策略', ['保守', '均衡', '积极'],
+      ['保守只委派', '低难度', '无需主会话上下文', '均衡（默认）先委派', '可独立交付', '积极先委派', '规格清楚、可独立交付的高难度执行任务'],
+      [['只委派低难度', '可独立说清', '无需主会话上下文', '其余自办'],
+        ['默认先委派可独立交付的任务', '改动与对应检查一并委派', '独立任务并行'],
+        ['明确的低、中难度', '规格清楚、可独立交付的高难度执行任务', '独立任务并行', '不硬造任务', '主代理负责规划、权衡与验收']]],
     ['en', 'Slim Delegation', 'Enable delegation', 'Prefer specialists', 'Strategy', ['Conservative', 'Balanced', 'Aggressive'],
-      /Conservative delegates only easy.*Balanced \(default\).*self-contained tasks first.*Aggressive.*low- and medium-difficulty/,
-      [/only easy tasks.*fully described without context.*main session.*main agent handles the rest/i, /by default.*self-contained tasks first.*group each change with its checks.*independent tasks in parallel/i, /all well-defined low- and medium-difficulty tasks first.*independent tasks in parallel.*planning.*trade-offs.*integration/i]],
+      ['Conservative delegates only easy', 'self-contained tasks needing no parent context', 'Balanced (default) delegates self-contained tasks first', 'Aggressive delegates clear low/medium', 'well-specified, independently deliverable high-difficulty execution tasks first'],
+      [['Delegate only low-difficulty', 'self-contained tasks that need no parent context', 'handle the rest yourself'],
+        ['delegate self-contained tasks up front', 'bundle edits with their checks', 'run independent tasks in parallel'],
+        ['First delegate clear', 'low- and medium-difficulty', 'well-specified, independently deliverable high-difficulty execution tasks', 'in parallel when independent', 'never invent tasks', 'planning, trade-offs and acceptance']]],
   ]) {
     const section = host.render(lang)
     assert.equal(section['aria-label'], heading)
@@ -1826,31 +1835,37 @@ test('settings describe delegation choices in both languages without changing co
     assert.equal(label.children.length, 2)
     assert.equal(select.tag, 'select')
     assert.equal(select['aria-label'], undefined)
-    assert.match(select['aria-description'], explanation)
-    const direct = lang === 'zh'
-      ? /查阅、分析和诊断.*完整问题.*单次工具调用.*只有简单.*快速.*无需拆分.*只读问题.*主代理直接处理/
-      : /research, analysis and diagnosis.*whole question.*not each tool call.*only simple, quick read-only questions.*no splitting/i
-    const assistance = lang === 'zh'
-      ? /跨文件.*反复搜索.*长日志.*多来源.*一开始.*已启用且匹配的只读专家/
-      : /delegate the rest up front.*matching enabled read-only specialist.*cross-file.*repeated searches.*long logs.*source comparisons/i
-    const roles = lang === 'zh'
-      ? [/Fixer.*非 UI 代码.*复现.*测试/, /Designer.*UI 实现与测试.*文档.*逐项明确授权的版本管理/, /文档.*写入权限/, /查历史.*看差异.*研究版本.*只读/]
-      : [/Fixer.*non-UI code.*reproduction.*tests/i, /Designer.*UI implementation and tests.*documentation.*authorized.*each action/i, /documentation.*requires write access/i, /history.*diffs.*versions.*read-only/i]
-    const reserve = lang === 'zh' ? /主代理负责规划、复核和最终决策/ : /main agent plans.*reviews results.*final decisions/i
+    assertIncludesAll(select['aria-description'], summary, `${lang} strategy summary`)
+    const readOnlyKeys = lang === 'zh'
+      ? ['按完整问题判断', '仅简单、快速且无需拆分时自办', '其余交匹配的只读专家', '无匹配不以写角色替代', '范围扩大只交接剩余工作', '复用已有证据']
+      : ['assess the whole question', 'simple, quick and needing no split', 'matching read-only specialist', 'never a writer', 'hand off only the remainder', 'reuse existing evidence']
+    const gateKeys = lang === 'zh'
+      ? ['委派可用时', '本轮须先有委派被接受或完成', '主代理才能写文件、运行命令或代码、使用原生委派', '专用只读工具不受限']
+      : ['When delegation is available', 'accepted or completed delegation is required this turn', 'before the main agent may edit files, run commands or code, or use native delegation', 'dedicated read-only tools are exempt']
+    const gatePattern = lang === 'zh'
+      ? /委派可用时|本轮须先有委派被接受或完成|专用只读工具不受限/
+      : /When delegation is available|accepted or completed delegation is required this turn|dedicated read-only tools are exempt/i
+    assert.doesNotMatch(select['aria-description'], gatePattern)
     for (const text of [select['aria-description'], ...select.children.map(option => option.title)]) {
       const [execution, readOnly] = text.split(lang === 'zh' ? '只读任务（三档相同）' : 'Read-only work (all modes)')
-      assert.match(execution, lang === 'zh' ? /不以耗时为准/ : /not duration/)
+      assert.match(execution, lang === 'zh' ? /执行分工按策略，不看耗时/ : /Execution is divided by strategy, not duration/)
       assert.doesNotMatch(execution, /快速|无需拆分|耗时任务|quick|no splitting|time-consuming/i)
-      for (const pattern of roles) assert.match(execution, pattern)
-      assert.match(readOnly, direct)
-      assert.match(readOnly, assistance)
-      assert.match(readOnly, lang === 'zh' ? /已有证据.*只交接剩余工作/ : /evidence.*hand off only the remaining work/i)
-      assert.match(readOnly, lang === 'zh' ? /难题.*已启用的 Oracle.*建议/ : /when enabled, Oracle advises.*difficult/i)
-      assert.match(readOnly, reserve)
+      assert.doesNotMatch(execution, /Fixer|同一组件|混合交付|same component|mixed delivery/i)
+      assert.doesNotMatch(execution, /没有匹配执行者|保留原有明确 UI 兜底|no matching executor|existing explicit UI fallback/i)
+      assert.doesNotMatch(execution, /文件或目录范围|file or directory scope/i)
+      assertIncludesAll(readOnly, readOnlyKeys, `${lang} shared read-only rules`)
     }
+    const marker = lang === 'zh' ? '只读任务（三档相同）' : 'Read-only work (all modes)'
+    const readOnlyRules = [select['aria-description'], ...select.children.map(option => option.title)]
+      .map(text => text.split(marker)[1])
+    assert.ok(readOnlyRules.every(Boolean))
+    assert.equal(new Set(readOnlyRules).size, 1, `${lang}: read-only rules must be identical for every strategy`)
+    assert.ok(readOnlyRules.every(rule => rule.length <= (lang === 'zh' ? 100 : 300)), `${lang}: read-only suffix stays concise`)
     assert.deepEqual(select.children.map(option => option.children[0]), names)
     select.children.forEach((option, i) => {
-      assert.match(option.title, variants[i])
+      assertIncludesAll(option.title, variants[i], `${lang} ${option.value}`)
+      if (option.value === 'aggressive') assertIncludesAll(option.title, gateKeys, `${lang} aggressive gate`)
+      else assert.doesNotMatch(option.title, gatePattern)
       host.change(strategy, option.value)
       assert.ok(delegationGuide(host.render(lang), lang).includes(option.title), `${lang}: ${option.value}`)
     })
@@ -1867,14 +1882,14 @@ test('delegation guide follows the chosen strategy and explains which entry poin
   assert.doesNotMatch(visible('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /专家委派.*议会.*Auto.*模型菜单/)
   assert.match(guide('zh'), /主会话.*隐藏.*原生.*专家优先.*开关本身不强制/)
-  assert.match(guide('zh'), /默认先委派.*独立交付.*改动与对应验证一并委派/)
+  assert.match(guide('zh'), /默认先委派可独立交付的任务.*改动与对应检查一并委派/)
   assert.match(host.find('button', '专家优先')['aria-description'], /slim_auto_orchestrator.*subagent.*workflow/)
   assert.match(guide('en'), /main session.*hide.*native.*prefer specialists.*switch itself does not force/i)
   host.change('Strategy', 'conservative')
-  assert.match(guide('en'), /only easy tasks.*without context from the main session/i)
+  assert.match(guide('en'), /Delegate only low-difficulty, self-contained tasks that need no parent context/i)
   host.change('Strategy', 'aggressive')
-  assert.match(guide('zh'), /专家委派可用时.*每轮.*接受或完成.*才能写文件.*运行命令.*执行代码.*原生委派/)
-  assert.match(guide('en'), /when specialist delegation is available.*each turn.*accepted or completed.*before.*edit files.*run commands or code.*native delegation/i)
+  assert.match(guide('zh'), /先委派明确的低、中难度.*规格清楚、可独立交付的高难度执行任务.*主代理负责规划、权衡与验收/)
+  assert.match(guide('en'), /First delegate clear low- and medium-difficulty.*well-specified, independently deliverable high-difficulty execution tasks.*planning, trade-offs and acceptance/i)
   host.click('Prefer specialists')
   assert.match(guide('en'), /native.*alongside.*slim_auto_orchestrator/i)
   assert.match(guide('zh'), /原生.*与.*slim_auto_orchestrator.*并存/)
@@ -2118,10 +2133,10 @@ function readingView(node) {
 test('collapsed settings keep role rows compact while purpose and deeper guidance stay available', t => {
   const host = fixture(t)
   for (const [lang, lead, guideTitle, purposes, details] of [
-    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /截图.*图表.*PDF/, /官方.*版本.*引用/, /架构.*反复失败/, /前端开发.*交互设计.*UI 与交互.*UI 测试.*文档.*逐项授权.*版本/, /UI 之外的明确代码改动.*测试编写与执行/],
-      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, [/实现或修改 UI.*UI 测试与交互检查/, /按用户逐项明确授权.*版本操作/, /提交仅含指定改动/, /不代表获准推送、打标签、改版本号或发布/, /查历史.*看差异.*研究版本.*只读专家/], [/修改 UI 之外的代码.*对应测试.*实际复现/, /文档撰写或编辑.*版本管理.*Designer/, /纯查证用只读专家/, /只做复现.*不改代码/, /Designer 禁用时.*既有 UI 回退.*不转交 Fixer/]]],
-    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i, /architecture.*repeated failures/i, /frontend development.*visual taste.*interaction design.*UI and interactions.*UI tests.*documentation.*manage versions.*per-action authorization/i, /defined non-UI code changes.*test writing and execution/i],
-      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, [/implement or change the UI.*UI tests and interaction checks/i, /version operations the user explicitly authorizes for each action/i, /commit includes only the specified changes/i, /does not authorize push, tagging, version bumps or release/i, /read-only specialist.*history.*diffs.*versions/i], [/changes outside the UI.*tests.*actual reproduction/i, /documentation writing or editing.*version management.*Designer/i, /pure fact-checking uses a read-only specialist/i, /only reproducing.*without changing code/i, /Designer disabled.*existing UI fallback.*not reassigned to Fixer/i]]],
+    ['zh', /启用角色不会自动派发/, '说明与模型选择', [/快速阅读.*定位代码.*本地资料.*日志.*前端状态逻辑.*Oracle.*只读权限同议员席位.*速度与成本优先/, /多模态视觉理解.*截图.*图表.*PDF.*视觉呈现.*不审代码或状态逻辑.*视觉能力优先/, /工具调用.*外部官方文档.*API.*版本.*引用.*本地项目资料.*主代理或 Explorer.*五项检索工具.*性价比优先/, /深度推理.*已有证据.*复杂并发.*前端状态逻辑.*架构取舍.*能力优先/, /前端开发.*交互设计.*UI 与组件交互.*UI 测试.*独立文档.*逐项明确授权.*项目自身发布版本号.*工作区版本控制.*能力优先/, /UI 之外的明确代码改动.*业务逻辑.*复现.*非 UI 测试.*第三方依赖升级.*锁文件.*注释或类型说明.*性价比优先/],
+      [[/只读查找.*相关文件.*定义.*跨文件调用链.*本地资料.*日志证据.*前端代码状态逻辑.*Oracle/, /查历史.*看差异.*只读/], [/宿主和工具.*视觉解读.*不是.*代码或状态逻辑审查.*Explorer.*Oracle/], [/只读检索外部官方资料.*哪个版本.*API.*来源/], [/已有充分证据.*只读分析根因与风险.*不直接改动.*不重复查证/], [/实现或修改 UI.*组件交互.*UI 测试和交互检查/, /按用户逐项明确授权.*项目自身发布版本号.*工作区版本控制/, /提交仅含指定改动/, /其他操作.*另行授权/], [/修改 UI 之外的代码与业务逻辑.*对应非 UI 测试.*实际复现/, /升级第三方依赖.*锁文件.*注释或类型说明.*Fixer/, /混合.*Fixer 负责非 UI 代码与执行验证.*独立文档由 Designer 负责/, /项目自身发布版本号与工作区版本控制归 Designer.*逐项明确授权/, /默认 UI 测试优先 Designer.*Designer 未启用时，Fixer 可接明确指派的 UI 实现或测试.*不转派/]]],
+    ['en', /Enabling a role never starts delegation/i, 'Guidance and model selection', [/fast reading.*locate code.*local materials.*logs.*frontend state logic.*Oracle.*read-only permissions.*speed and cost first/i, /multimodal visual understanding.*screenshots.*charts.*PDFs.*visual presentation.*not code or state logic.*visual capability first/i, /tool use.*external official documentation.*APIs.*versions.*citations.*main agent or Explorer.*local project materials.*five search tools.*cost-performance first/i, /deep reasoning.*complex concurrency.*frontend state logic.*gathered evidence.*architecture trade-offs.*capability first/i, /frontend development.*interaction design.*UI and component interactions.*UI tests.*independent documentation.*per-action authorization.*project’s own release version numbers.*workspace version control.*capability first/i, /defined non-UI code changes.*business logic.*reproduction.*non-UI tests.*third-party dependency upgrades.*lockfiles.*comments or type notes.*cost-performance first/i],
+      [[/read files.*definitions.*cross-file call chains.*local materials.*log evidence.*frontend code state logic.*Oracle/i, /history and diffs.*read-only/i], [/host and tools.*visual analysis.*not code or state-logic review.*Explorer.*Oracle/i], [/read-only documentation lookup of external official sources.*version.*API.*sources/i], [/read-only advice.*root causes and risks.*sufficient evidence already available.*without editing.*repeating checks/i], [/implement or change UI.*component interactions.*UI tests and interaction checks/i, /release version numbers.*workspace version control.*explicitly authorized.*each action/i, /commit includes only the specified changes/i, /other operations require separate authorization/i], [/changes outside the UI.*business logic.*corresponding non-UI tests.*actual reproduction/i, /Fixer also upgrades third-party dependencies.*updates lockfiles.*comments or type notes/i, /mixed delivery.*Fixer owns non-UI code and execution verification.*Designer owns independent documentation/i, /Designer owns the project’s own release version numbers and workspace version control.*explicit user authorization/i, /UI tests prioritize Designer by default.*when Designer is disabled, Fixer may take explicitly assigned UI implementation or tests.*not reassigned/i]]],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
@@ -2129,9 +2144,9 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
     const dispatch = lang === 'zh'
-      ? [/不会自动派发任务或操作版本/, /UI 实现与测试.*文档/, /经逐项明确授权的版本管理用 Designer/, /非 UI 代码、复现和测试用 Fixer/, /只读查证用只读专家/]
-      : [/does not start tasks or perform version operations/i, /Designer for UI implementation and tests.*documentation/i, /version management explicitly authorized by the user for each action/i, /Fixer for non-UI code, reproduction and tests/i, /read-only specialist for read-only checks/i]
-    for (const pattern of dispatch) assert.match(guide, pattern)
+      ? ['不会自动派发', '满员只推迟受阻任务', '不得凑任务解锁', '可自办', '具体文件或目录', '不代替授权', '仅跑测试、复现或执行验证时不改文件', '失败也报告并停止', '按依赖推进', '同一文件不并写', '仅 Designer 可按授权提交']
+      : ['never starts delegation', 'defer only blocked tasks', 'unlock self-work', 'self-handled', 'file or directory scope', 'does not replace authorization', 'do not edit files', 'report and stop even on failure', 'by dependency', 'same file concurrently', 'only Designer may commit as authorized']
+    assertIncludesAll(guide, dispatch, `${lang} dispatch`)
     const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     const roles = descendants(section).filter(item => hasClass(item, 'role'))
     assert.equal(rows.length, 6)
@@ -2139,6 +2154,7 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
     for (const [i, row] of rows.entries()) {
       assert.match(row['aria-description'], purposes[i])
       for (const pattern of [].concat(details[i])) assert.match(row['aria-description'], pattern)
+      if (i === 3) assert.doesNotMatch(row['aria-description'], /Explorer/i)
       if (i === 4) assert.doesNotMatch(row['aria-description'], lang === 'zh' ? /手机端|窄屏/ : /mobile|narrow/i)
       assert.doesNotMatch(readingView(roles[i]), purposes[i])
       const target = { closest: () => target, getAttribute: key => row[key] }
@@ -2146,6 +2162,16 @@ test('collapsed settings keep role rows compact while purpose and deeper guidanc
       host.render(lang)
       assert.equal(textOf(host.find('aside')), row['aria-description'])
     }
+    const designer = rows[4]['aria-description']
+    const fixer = rows[5]['aria-description']
+    assertIncludesAll(designer, lang === 'zh'
+      ? ['实现或修改 UI、组件交互与 UI 测试和交互检查', '独立文档', '按用户逐项明确授权负责项目自身发布版本号与工作区版本控制', '只处理职责范围内的授权任务', '不接手非 UI 复现', '提交仅含指定改动，其他操作需另行授权']
+      : ['implement or change UI, component interactions, UI tests and interaction checks', 'write or edit independent documentation', 'explicitly authorized by the user for each action', 'Handle only authorized tasks in this role', 'do not take over non-UI reproduction', 'commit includes only the specified changes', 'other operations require separate authorization'], `${lang} Designer role`)
+    assert.doesNotMatch(designer, lang === 'zh' ? /仅运行测试|共用只读分工/ : /when only running tests|shared read-only division/i)
+    assertIncludesAll(fixer, lang === 'zh'
+      ? ['用于修改 UI 之外的代码与业务逻辑', '对应非 UI 测试', '实际复现', '升级第三方依赖与更新锁文件', '注释或类型说明', '混合交付中，Fixer 负责非 UI 代码与执行验证，独立文档由 Designer 负责', '纯分析、诊断按只读路由', '仅处理获授权的职责范围内任务', '项目自身发布版本号与工作区版本控制归 Designer', '须经用户逐项明确授权', '默认 UI 测试优先 Designer', 'Designer 未启用时，Fixer 可接明确指派的 UI 实现或测试', '不转派']
+      : ['changes outside the UI, including business logic', 'corresponding non-UI tests', 'actual reproduction', 'upgrades third-party dependencies', 'updates lockfiles', 'comments or type notes', 'mixed delivery, Fixer owns non-UI code and execution verification while Designer owns independent documentation', 'pure analysis and diagnosis follow read-only routing', 'handle only authorized tasks within this role', 'Designer owns the project’s own release version numbers and workspace version control', 'explicit user authorization for each action', 'UI tests prioritize Designer by default', 'when Designer is disabled, Fixer may take explicitly assigned UI implementation or tests', 'not reassigned'], `${lang} Fixer role`)
+    assert.doesNotMatch(fixer, lang === 'zh' ? /仅运行测试|共用只读分工/ : /when only running tests|shared read-only division/i)
   }
   assert.equal(host.calls, 0)
   assert.equal(host.writes.length, 0)
@@ -2321,23 +2347,23 @@ test('settings explain role model priorities, Designer documentation and version
       /Oracle.*深度推理.*架构分析.*复杂代码理解.*能力优先/,
       /Explorer.*快速阅读.*代码检索.*长上下文.*速度与成本优先/,
       /Librarian.*工具调用.*联网研究.*资料归纳.*性价比优先/,
-      /Designer.*前端开发.*视觉审美.*交互设计.*文档撰写与编辑.*能力优先/,
-      /Fixer.*代码生成.*准确执行.*工具调用.*性价比优先.*失败再升级.*测试/,
+      /Designer.*前端开发.*视觉审美.*交互设计.*能力优先/,
+      /Fixer.*代码生成.*准确执行.*工具调用.*性价比优先/,
       /Observer.*多模态视觉理解.*OCR.*视觉能力优先/,
       /Councillor.*独立分析.*不同模型.*模型多样性优先/,
       /Council.*长文本理解.*逻辑归纳.*分歧分析.*综合能力与成本平衡/,
-    ], /Fixer 同时承担测试工作.*编写或补充回归测试.*运行相关测试.*精确命令.*结果.*跳过项/],
+    ], ['测试分工', '非 UI 测试由 Fixer 负责', '默认 UI 测试优先 Designer', 'Designer 未启用时，Fixer 可接明确指派的 UI 实现或测试', '编写或补充回归测试', '运行相关测试', '精确命令、结果与跳过项', '获准修复时才在范围内处理失败', '无法解决再升级']],
     ['en', /Model priorities/, [
       /Orchestrator.*comprehensive reasoning.*task planning.*instruction following.*capability first/i,
       /Oracle.*deep reasoning.*architecture analysis.*complex code understanding.*capability first/i,
       /Explorer.*fast reading.*code search.*long context.*speed and cost first/i,
       /Librarian.*tool use.*web research.*source synthesis.*cost-performance first/i,
-      /Designer.*frontend development.*visual taste.*interaction design.*documentation writing and editing.*capability first/i,
-      /Fixer.*code generation.*accurate execution.*tool use.*cost-performance first.*escalate after failure.*test writing and execution/i,
+      /Designer.*frontend development.*visual taste.*interaction design.*capability first/i,
+      /Fixer.*code generation.*accurate execution.*tool use.*cost-performance first/i,
       /Observer.*multimodal visual understanding.*OCR.*visual capability first/i,
       /Councillor.*independent analysis.*different-model perspectives.*model diversity first/i,
       /Council.*long-context understanding.*logical synthesis.*disagreement analysis.*balance overall capability and cost/i,
-    ], /Fixer also owns testing.*write or extend regression tests.*run the relevant tests.*exact commands.*results.*skips/i],
+    ], ['Testing split', 'Fixer owns non-UI tests', 'UI tests prioritize Designer by default', 'when Designer is disabled, Fixer may take explicitly assigned UI implementation or tests', 'writing or extending regression tests', 'running the relevant checks', 'reporting exact commands, results and skips', 'Address failures within scope only when authorized to fix', 'escalate unresolved issues']],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
@@ -2345,26 +2371,49 @@ test('settings explain role model priorities, Designer documentation and version
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
     for (const pattern of roles) assert.match(guide, pattern)
+    const priorities = guide.slice(guide.indexOf(lang === 'zh' ? '模型选择优先级：' : 'Model priorities:'))
+    assert.ok(priorities.length > 0, `${lang}: model priorities rendered`)
+    assertIncludesAll(priorities, lang === 'zh'
+      ? ['Designer 前端开发', 'UI 与组件交互实现及验证', '负责 UI 测试与独立文档', '仅在用户逐项明确授权时负责项目自身发布版本号与工作区版本控制', '能力优先', 'Fixer 代码生成', '负责非 UI 测试的编写与执行', '默认 UI 测试优先 Designer', 'Designer 未启用时，Fixer 可接明确指派的 UI 实现或测试']
+      : ['Designer — frontend development', 'UI and component interaction implementation and verification', 'owns UI tests and independent documentation', 'owns the project’s own release version numbers and workspace version control only with the user’s explicit per-action authorization', 'capability first', 'Fixer — code generation', 'owns writing and running non-UI tests', 'UI tests prioritize Designer by default', 'when Designer is disabled, Fixer may take explicitly assigned UI implementation or tests'], `${lang} model priorities`)
     const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     assert.match(rows[0]['aria-description'], lang === 'zh' ? /快速阅读.*速度与成本优先/ : /fast reading.*speed and cost first/i)
     assert.match(rows[1]['aria-description'], lang === 'zh' ? /多模态视觉理解.*视觉能力优先/ : /multimodal visual understanding.*visual capability first/i)
     host.expand(5)
     const opened = host.render(lang)
     const expanded = textOf(opened)
-    assert.match(expanded, fixerDetail)
+    assertIncludesAll(expanded, fixerDetail, `${lang} Fixer test detail`)
     const fixerGuides = lang === 'zh'
-      ? [/用于修改 UI 之外的代码.*对应测试.*实际复现/, /文档撰写或编辑.*版本管理.*Designer/, /纯查证用只读专家/, /只做复现.*不改代码/, /Designer 禁用时.*既有 UI 回退.*不转交 Fixer/]
-      : [/changes outside the UI.*tests.*actual reproduction/i, /documentation writing or editing.*version management.*Designer/i, /pure fact-checking uses a read-only specialist/i, /only reproducing.*without changing code/i, /Designer disabled.*existing UI fallback.*not reassigned to Fixer/i]
-    for (const pattern of fixerGuides) assert.match(expanded, pattern)
+      ? ['用于修改 UI 之外的代码与业务逻辑', '对应非 UI 测试', '实际复现', '升级第三方依赖与更新锁文件', '注释或类型说明', '混合交付中，Fixer 负责非 UI 代码与执行验证，独立文档由 Designer 负责', '纯分析、诊断按只读路由', '仅处理获授权的职责范围内任务', '项目自身发布版本号与工作区版本控制归 Designer', '须经用户逐项明确授权', '默认 UI 测试优先 Designer', 'Designer 未启用时，Fixer 可接明确指派的 UI 实现或测试', '不转派']
+      : ['changes outside the UI, including business logic', 'corresponding non-UI tests', 'actual reproduction', 'upgrades third-party dependencies', 'updates lockfiles', 'comments or type notes', 'mixed delivery, Fixer owns non-UI code and execution verification while Designer owns independent documentation', 'pure analysis and diagnosis follow read-only routing', 'handle only authorized tasks within this role', 'Designer owns the project’s own release version numbers and workspace version control', 'explicit user authorization for each action', 'UI tests prioritize Designer by default', 'when Designer is disabled, Fixer may take explicitly assigned UI implementation or tests', 'not reassigned']
+    assertIncludesAll(expanded, fixerGuides, `${lang} Fixer guidance`)
     descendants(opened).find(item => item['aria-expanded'] === true).onClick()
     host.render(lang)
     host.expand(4)
     const designed = textOf(host.render(lang))
     const designerGuides = lang === 'zh'
-      ? [/用于实现或修改 UI.*UI 测试与交互检查/, /按用户逐项明确授权.*版本操作/, /提交仅含指定改动/, /不代表获准推送、打标签、改版本号或发布/, /查历史.*看差异.*研究版本.*只读专家/]
-      : [/implement or change the UI.*UI tests and interaction checks/i, /version operations the user explicitly authorizes for each action/i, /commit includes only the specified changes/i, /does not authorize push, tagging, version bumps or release/i, /read-only specialist.*history.*diffs.*versions/i]
-    for (const pattern of designerGuides) assert.match(designed, pattern)
+      ? ['用于实现或修改 UI、组件交互与 UI 测试和交互检查', '独立文档', '按用户逐项明确授权负责项目自身发布版本号与工作区版本控制', '只处理职责范围内的授权任务', '不接手非 UI 复现', '提交仅含指定改动', '其他操作需另行授权']
+      : ['implement or change UI, component interactions, UI tests and interaction checks', 'write or edit independent documentation', 'explicitly authorized by the user for each action', 'Handle only authorized tasks in this role', 'do not take over non-UI reproduction', 'commit includes only the specified changes', 'other operations require separate authorization']
+    assertIncludesAll(designed, designerGuides, `${lang} Designer guidance`)
     descendants(host.render(lang)).find(item => item['aria-expanded'] === true).onClick()
+    host.render(lang)
+  }
+  assert.equal(host.writes.length, 0)
+})
+
+test('librarian guidance distinguishes external research from local materials and dependency work in both languages', t => {
+  const host = fixture(t)
+  for (const [lang, pattern] of [
+    ['zh', /查阅外部官方文档.*本地项目资料.*主代理或 Explorer.*依赖升级与锁文件改动归 Fixer/],
+    ['en', /Check external official documentation.*main agent or Explorer.*local project materials.*dependency upgrades.*lockfile changes.*Fixer/i],
+  ]) {
+    host.render(lang)
+    host.expand(2)
+    const opened = host.render(lang)
+    assert.match(textOf(opened), pattern)
+    const expanded = descendants(opened).find(item => item['aria-expanded'] === true)
+    assert.ok(expanded)
+    expanded.onClick()
     host.render(lang)
   }
   assert.equal(host.writes.length, 0)
@@ -2553,6 +2602,7 @@ test('settings describe read-only council seats and explain why independent cont
   mainMode.onChange({ target: { checked: true } })
   const english = textOf(host.render())
   assert.match(english, /background job sends confirmed reports to this session.*main-model mode.*first valid report.*only the root may delegate.*independent synthesizer is read-only and cannot delegate, run tests, or edit code.*never disclosed to seats under review.*pre-judging or code editing/i)
+  assertIncludesAll(mainMode['aria-description'], ['first valid report', 'only the root (main model) may delegate', 'matching read-only specialist for pure checks (including UI visual review), analysis and diagnosis', 'Fixer for authorized reproduction and non-UI tests', 'prioritize Designer for UI tests', 'independent synthesizer is off but keeps its settings', 'uses its current effort at synthesis'], 'main-model synthesis English')
   assert.match(english, /main model.*review.*evidence.*decid/i)
   assert.match(english, /Native and PTC.*background.*job ID is not a result.*yield for notifications without blocking or polling.*job_output.*job_kill/i)
   assert.match(english, /Overall council wait limit.*default 99999.*stops only the council/)
@@ -2565,7 +2615,7 @@ test('settings describe read-only council seats and explain why independent cont
   assert.match(chinese, /整场议会.*默认 99999.*只停止议会/)
   assert.match(chinese, /沿用合成时的推理强度.*以前保存.*保留.*不影响后台议会/)
   assert.doesNotMatch(chinese, /合成后.*恢复/)
-  assert.match(host.find('input', '由主模型合成')['aria-description'], /首份有效报告.*边等边核验.*仅根（主模型）可委派.*纯查证.*只读专家.*运行复现或测试才用 Fixer.*实际界面验证才用 Designer.*不向在评席位透露.*不提前裁决或改代码.*独立合成器.*保留.*沿用合成时的推理强度/)
+  assert.match(host.find('input', '由主模型合成')['aria-description'], /首份有效报告.*边等边核验.*仅根（主模型）可委派.*纯查证（含界面视觉审查）、分析和诊断用匹配的只读专家.*获准的复现和非 UI 测试用 Fixer.*UI 测试优先用 Designer.*不向在评席位透露.*不提前裁决或改代码.*独立合成器.*保留.*沿用合成时的推理强度/)
   assert.throws(() => host.find('label', '主模型合成强度'), /missing label/)
   assert.throws(() => host.find('select', '独立合成模型 · 模型来源'), /missing select/)
   assert.throws(() => host.find('textarea', '独立合成模型 · 附加提示词'), /missing textarea/)

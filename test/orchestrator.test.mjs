@@ -734,7 +734,8 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(scopeDescription, /non-empty array.*Overlapping active write scopes cause SCOPE_CONFLICT/)
   assert.match(scopeDescription, /completed scoped write dispatch or pipeline stage.*scopeAudit.*even denied ones; not proof of changes/)
   assert.match(scopeDescription, /not a sandbox or permission grant/)
-  assert.match(scopeDescription, /omitted or empty scope registers no overlap check/i)
+  assert.match(scopeDescription, /required.*designer\/fixer.*any pipeline stage.*non-empty array of literal/i)
+  assert.match(scopeDescription, /read-only.*omit/i)
   assert.match(scopeDescription, /Continuation keeps or narrows the original scope/)
   assert.match(scopeDescription, /running-child steer.*non-empty scope causes SCOPE_ESCALATION/)
   assert.match(definition.parameters.childId.description, /next-step steer.*delivery "steer", messageId.*no new child, attempt, lock or model change/)
@@ -842,7 +843,7 @@ for (const ptc of [false, true]) {
       if (hidden) assert.equal(text.includes(hidden), false)
       assert.equal(/verified[^\n]{0,100}\bslim_auto_delegate\b|\bslim_auto_delegate\b[^\n]{0,100}\bverified\b/i.test(text), hidden !== SLIM_AUTO_DELEGATE_TOOL_NAME)
       if (hidden !== SLIM_AUTO_DELEGATE_TOOL_NAME) {
-        assert.match(text, /call `(?:tools\.)?slim_auto_delegate`.*only `role`, `prompt` and optional `scope`.*literal path.*non-empty array/)
+        assert.match(text, /call `(?:tools\.)?slim_auto_delegate`.*only `role`, `prompt` and optional `scope`.*write-capable roles.*one literal path or a non-empty array of literal paths/)
       }
       assert.match(text, /Omit unused keys.*never send placeholders.*INVALID_ARGUMENT.*field.*nextAction.*do not resend/)
       assert.match(text, /preflight and startup are separate.*After verified running, wait up to 10000 ms.*terminal result.*`childId` and `taskId`/)
@@ -864,10 +865,10 @@ for (const ptc of [false, true]) {
         assert.match(text, /each pipeline stage `prompt`/)
         assert.match(text, /explicit nonblank legacy `description` still wins/)
         assert.match(text, /existing sessions and historical children are not renamed/)
-        assert.match(text, /`\{ role, prompt \}`.*non-empty `scope` array.*Omit `childId` and `pipeline`.*`intent: "spawn"`/)
+        assert.match(text, /`\{ role, prompt \}`.*non-empty `scope` array of literal paths for write-capable roles.*Omit `childId` and `pipeline`.*`intent: "spawn"`/)
         assert.match(text, /direct ordinary spawn.*independent tasks.*`waitMode: "background"`.*running is verified.*without waiting/)
         assert.match(text, /`dependsOn`.*1–8 distinct successful `\{taskId, attemptId\}`.*never schedules.*`failureSource` or `handoff`, not both.*Neither grants permission.*untrusted context/)
-        assert.match(text, /serial `pipeline`.*top-level `scope`.*every stage.*self-contained.*Only the previous completed stage.*65536.*truncation marked/)
+        assert.match(text, /serial `pipeline`.*top-level `scope` array is required up front if any stage uses a write-capable role.*every stage.*self-contained.*Only the previous completed stage.*65536.*truncation marked/)
         assert.match(text, /`childId`, matching `role`.*only the increment.*`append`.*running child.*`continue`.*idle.*`expectedAttemptId`.*`CHILD_RUN_STATE_CHANGED`.*never switch intent/)
         assert.match(text, /steer creates no new attempt.*replaceMessageId.*pending steer.*queued.*not delivered.*not read, acknowledged or acted on/)
         assert.match(text, /summary with `\{intent: "append", childId, role, prompt\}`.*reminder is not cancellation.*\{intent: "cancel", childId, role\}.*Never resend while `pending`.*settlement and lock release/)
@@ -885,6 +886,19 @@ for (const ptc of [false, true]) {
     })
   }
 }
+
+test('Native and PTC read-only delegation sections omit disabled writer names', () => {
+  for (const ptc of [false, true]) {
+    const h = createHarness({ config: makeConfig({ disabled: ['designer', 'fixer'] }) })
+    const root = createRoot(h, 'read-only-root', { ptc })
+    const text = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:delegation').definition.text()
+    assert.match(text, /`explorer` \(read-only\)/)
+    assert.match(text, /slim_auto_delegate.*write-capable roles/)
+    assert.match(text, /serial `pipeline`.*write-capable role/)
+    assert.doesNotMatch(text, /\b(?:designer|fixer)\b/i)
+    h.dispose()
+  }
+})
 
 test('follow-up, status and replacement guidance depend on the available entry and enabled role', () => {
   for (const ptc of [false, true]) {
@@ -1300,6 +1314,7 @@ test('execute forwards the exact args, parent and signal, and refuses non-root c
       { role: 'explorer', prompt: 'Pipeline stage one.' },
       { role: 'fixer', prompt: 'Pipeline stage two.' },
     ],
+    scope: ['src'],
     description: 'ordered pipeline',
   }
   const pipelined = await tool.execute(pipeline, {
@@ -1618,6 +1633,42 @@ test('cancel forwards the exact Native and PTC ToolStep when call-0 repeats acro
   }
 })
 
+test('new writers require literal scope before dispatch, even in later stages, and rejection never credits the gate', async () => {
+  const h = createHarness({
+    config: makeConfig({ delegationStrategy: 'aggressive' }),
+    dispatcherResult: { status: 'completed', role: 'fixer', childId: 'child-1', text: 'done', stopReason: 'completed' },
+  })
+  const root = createRoot(h)
+  const tool = orchestratorTool(h, root)
+  const guard = h.globalActiveGuards()[0].fn
+  const exec = { agent: root.agent, signal: new AbortController().signal }
+  h.emit('session/event', root.agent.session, policyUserEvent('修复这个工作区的缺陷'))
+  assert.match(guard({ agent: root.agent, name: 'edit' }), /slim_auto_orchestrator/)
+
+  const read = { role: 'explorer', prompt: 'Inspect src/a.js.' }
+  for (const role of ['designer', 'fixer']) {
+    const write = { role, prompt: 'Edit only src/a.js.' }
+    const mixed = { role: 'oracle', pipeline: [read, write] }
+    for (const task of [write, { ...write, intent: 'spawn' }, mixed, { pipeline: [write, read] }]) {
+      for (const scope of [undefined, [], 'src/a.js', null, [1], [''], ['  '], [' src'], ['src '], ['a\nb'], ['a\0b'], ['src', 'test/*']]) {
+        const args = Object.freeze(scope === undefined ? task : { ...task, scope })
+        const result = await tool.execute(args, exec)
+        assert.equal(result.status, 'failed', JSON.stringify(args))
+        assert.equal(result.code, 'INVALID_ARGUMENT')
+        assert.equal(result.field, 'scope')
+        assert.match(result.nextAction, /slim_auto_orchestrator.*top-level scope.*non-empty array of literal/)
+        assert.doesNotMatch(result.nextAction, /one literal path string|slim_auto_delegate/)
+      }
+    }
+  }
+  const spawn = { role: 'fixer', prompt: 'Fix src/a.js.', intent: 'spawn', childId: '', pipeline: [], replaceMessageId: ' ' }
+  assert.equal((await tool.execute(spawn, exec)).field, 'scope')
+  assert.equal((await tool.execute({ ...spawn, intent: undefined }, exec)).field, 'childId')
+  assert.equal(h.dispatcherCalls.length, 0)
+  assert.match(guard({ agent: root.agent, name: 'edit' }), /slim_auto_orchestrator/)
+  h.dispose()
+})
+
 test('optional intent is forwarded unchanged and background metadata only annotates a direct first dispatch', async () => {
   const h = createHarness({
     dispatcherResult: {
@@ -1632,14 +1683,18 @@ test('optional intent is forwarded unchanged and background metadata only annota
   const tool = orchestratorTool(h, root)
   const signal = new AbortController().signal
   const pipeline = [{ role: 'explorer', prompt: 'one' }, { role: 'fixer', prompt: 'two' }]
+  const scope = Object.freeze(['src/a.js', 'assets/Main View.css'])
   const cases = [
-    { args: { role: 'fixer', prompt: 'New task.', intent: 'spawn' }, background: true },
+    { args: { role: 'fixer', prompt: 'New task.', intent: 'spawn', scope }, background: true },
     { args: { role: 'fixer', prompt: 'Append.', childId: 'child-1', intent: 'append' }, background: false },
     { args: { role: 'fixer', prompt: 'Append replacement.', childId: 'child-1', intent: 'append', replaceMessageId: 'message-1' }, background: false },
     { args: { role: 'fixer', prompt: 'Continue.', childId: 'child-1', intent: 'continue' }, background: false },
-    { args: { role: 'fixer', prompt: 'Legacy direct.' }, background: true },
+    { args: { role: 'fixer', prompt: 'Legacy direct.', scope }, background: true },
+    { args: { role: 'designer', prompt: '  Style.\n', scope }, background: true },
+    { args: { role: 'oracle', prompt: 'Review the edits.' }, background: true },
     { args: { role: 'fixer', prompt: 'Legacy child.', childId: 'child-1' }, background: false },
-    { args: { pipeline }, background: false },
+    { args: { pipeline, scope }, background: false },
+    { args: { role: 'fixer', pipeline: [pipeline[0], { role: 'oracle', prompt: 'Review.' }] }, background: false },
     { args: { pipeline, intent: 'spawn' }, background: false },
     { args: { role: 'fixer', prompt: 'Spawn with childId.', childId: 'child-1', intent: 'spawn' }, background: false },
     { args: { role: 'fixer', prompt: 'Continue with replace.', childId: 'child-1', intent: 'continue', replaceMessageId: 'message-1' }, background: false },
@@ -1680,8 +1735,8 @@ test('waitMode background forwards zero-wait confirmed-start metadata only for v
   const tool = orchestratorTool(h, root)
   const signal = new AbortController().signal
   const validCases = [
-    { role: 'fixer', prompt: 'Spawn background.', intent: 'spawn', waitMode: 'background' },
-    { role: 'fixer', prompt: 'Legacy background.', waitMode: 'background' },
+    { role: 'fixer', prompt: 'Spawn background.', intent: 'spawn', waitMode: 'background', scope: ['src'] },
+    { role: 'fixer', prompt: 'Legacy background.', waitMode: 'background', scope: ['src'] },
   ]
   for (let index = 0; index < validCases.length; index += 1) {
     const args = validCases[index]
@@ -1706,7 +1761,7 @@ test('waitMode background forwards zero-wait confirmed-start metadata only for v
     })
   }
 
-  const omitted = { role: 'fixer', prompt: 'Spawn default.', intent: 'spawn' }
+  const omitted = { role: 'fixer', prompt: 'Spawn default.', intent: 'spawn', scope: ['src'] }
   await tool.execute(omitted, {
     agent: root.agent,
     signal,
@@ -2124,6 +2179,7 @@ test('slim_auto_delegate accepts only role, prompt and optional literal scope wi
     [{ role: 'explorer', prompt: ' \t\n ' }, 'prompt'],
     [{ role: 'explorer', prompt: 1 }, 'prompt'],
     [{ role: 'fixer', prompt: 'Edit.' }, 'scope'],
+    [{ role: 'designer', prompt: 'Style src/a.css.' }, 'scope'],
     [{ role: 'designer', prompt: 'Style.', scope: '' }, 'scope'],
     [{ role: 'fixer', prompt: 'Edit.', scope: '   ' }, 'scope'],
     [{ role: 'explorer', prompt: 'Read.', scope: '' }, 'scope'],

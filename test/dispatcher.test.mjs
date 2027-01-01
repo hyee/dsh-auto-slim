@@ -2777,7 +2777,7 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
   assert.ok(verifyPrompt.includes(verify))
   assert.ok(verifyPrompt.includes(`done:${env.host.starts[1].childId}`))
   assert.ok(verifyPrompt.includes('["test/parser.test.js"]'))
-  assert.match(verifyPrompt, /reproduction-only or verification-only.*do not edit code or tests/i)
+  assert.match(verifyPrompt, /only to run tests, reproduce a failure or run verification checks.*do not change any files \(including code and tests\).*report results and stop, even on failure/i)
 
   const continued = await env.dispatcher.execute(env.parent, {
     role: 'explorer',
@@ -10949,12 +10949,14 @@ async function runningForCancel(t, {
   } })
   env.ctx.subagents.interrupt = (...args) => interrupts.push(args)
   t.after(() => env.dispatcher.dispose())
-  const task = role === 'fixer' ? { role, prompt: 'Fix A.', scope: ['src/a.js'] } : { role, prompt: 'Read A.' }
+  const task = role === 'fixer' || role === 'designer'
+    ? { role, prompt: 'Fix A.', scope: ['src/a.js'] }
+    : { role, prompt: 'Read A.' }
   const receipt = await env.dispatcher.execute(parent, task,
     undefined, noStart ? backgroundExec('first', 0) : confirmedBackgroundExec('first'))
   assert.equal(receipt.status, 'accepted')
   const last = async () => (await ledger.real.inspectTask(receipt.taskId)).task.attempts.at(-1)
-  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit, first }
+  return { env, parent, agents, live, gate, events, ledger, last, receipt, cancel, interrupts, notices, commit, first, scope: task.scope }
 }
 
 async function advanceRecovery(t, ms = 0) {
@@ -12222,10 +12224,13 @@ for (const mode of ['control', 'stale turn']) test(`handoff reminder isolates B 
     { state: 'succeeded', senders: [b.childId], resume: 'accepted', interrupts: [] })
 })
 
-for (const outcome of ['completed', 'independent question', 'error', 'other parent']) {
-  test(`P2: quick fixer handoff: ${outcome}`, async t => {
-    const { env, parent, agents, receipt, interrupts, notices, last, cancel, commit, events, gate } =
-      await runningForCancel(t, { role: 'explorer' })
+for (const [role, outcome] of [
+  ...ROLE_IDS.map(role => [role, 'completed']),
+  ['explorer', 'independent question'], ['explorer', 'error'], ['explorer', 'other parent'],
+]) {
+  test(`P2: quick fixer handoff: ${outcome} (${role})`, async t => {
+    const { env, parent, agents, receipt, interrupts, notices, last, cancel, commit, events, gate, scope } =
+      await runningForCancel(t, { role })
     const owner = outcome === 'other parent' ? agents.add({ ...createParent({ id: 'other' }), id: 'other' }) : parent
     const failed = outcome === 'error'
     const answer = 'I read A and found the missing check.'
@@ -12243,8 +12248,9 @@ for (const outcome of ['completed', 'independent question', 'error', 'other pare
       assert.equal(env.dispatcher.runningTaskReview(owner), '')
       return
     }
-    const target = /(?<role>explorer) \(childId: (?<childId>[^)]+)\)/.exec(b.message)?.groups
-    assert.equal(target?.childId, receipt.childId, b.message ?? 'missing explorer review')
+    const target = /(?<role>\w+) \(childId: (?<childId>[^)]+)\)/.exec(b.message)?.groups
+    assert.equal(target?.role, role, b.message ?? `missing ${role} review`)
+    assert.equal(target.childId, receipt.childId)
     const snapshot = env.dispatcher.runningTaskReview(parent)
     assert.ok(snapshot.includes(`${target.role} (childId: ${target.childId})`))
     assert.match(b.message, /handoff.*before waiting.*final delivery/i)
@@ -12276,20 +12282,27 @@ for (const outcome of ['completed', 'independent question', 'error', 'other pare
       assert.equal(env.dispatcher.runningTaskReview(parent), '')
       return
     }
-    assert.equal((await cancel('answered-by-fixer', parent, target)).status, 'pending')
+    const pending = await cancel('answered-by-fixer', parent, target)
+    assert.deepEqual([pending.status, pending.role, pending.childId], ['pending', role, receipt.childId])
+    assert.match(pending.message, /not confirmed.*verified settlement/i)
     assert.equal(env.dispatcher.runningTaskReview(parent), '')
     assert.equal((await cancel('already-pending', parent, target)).status, 'failed')
     assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
     assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), lock)
+    if (scope) {
+      assert.doesNotMatch(pending.message, /\b(?:lock|scope) (?:is |has been )?(?:released|free|available)\b/i)
+      expectScopeConflict(env.registry, scope, `${role} cancellation pending`)
+    }
     assert.equal((await last()).state, 'running')
     assert.deepEqual(notices, [])
     commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
     events.endEvent('aborted')
     gate.resolve({ stopReason: 'aborted' })
-    await waitFor(() => notices.length === 1, 'explorer cancellation confirmed')
+    await waitFor(() => notices.length === 1, `${role} cancellation confirmed`)
     assert.deepEqual(notices.map(m => m.source.senderSessionId), [receipt.childId])
     assert.equal((await last()).state, 'cancelled')
     assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
+    if (scope) expectScopeAvailable(env.registry, scope, `${role} cancellation confirmed`)
     assert.equal(env.dispatcher.runningTaskReview(parent), '')
     assert.equal(interrupts.length, 1)
   })
