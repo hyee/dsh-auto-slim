@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { isMessageAttemptId } from '../lib/progress.js'
+import { isAttemptId as isLedgerAttemptId } from '../lib/task-ledger.js'
 import {
   RUNTIME_REASONS,
   SAFE_REASON_CODES,
@@ -9,12 +11,15 @@ import {
   errorMessage,
   failedResult,
   isAborted,
+  isAttemptId,
   isNonArrayObject,
   isNonBlankString,
   isNonEmptyString,
   isObjectLike,
   isPlainObject,
+  isSafeAttemptId,
   isShortReason,
+  isTaskId,
   linkSignal,
   safeReasonCode,
   shortReason,
@@ -31,6 +36,33 @@ test('runtime string guards distinguish non-empty, non-blank and primitive strin
   }
   assert.equal(isNonEmptyString('  text  '), true)
   assert.equal(isNonBlankString('  text  '), true)
+})
+
+test('task ids are non-empty primitive strings of at most 512 UTF-16 code units', () => {
+  for (const value of [undefined, null, 1, new String('t'), '', 'x'.repeat(513)]) {
+    assert.equal(isTaskId(value), false)
+  }
+  assert.equal(isTaskId(' '), true)
+  assert.equal(isTaskId('😀'.repeat(256)), true)
+  assert.equal(isTaskId('😀'.repeat(256) + 'x'), false)
+})
+
+test('ledger attempt labels can exceed the safe integer range of message attempts', () => {
+  assert.equal(isLedgerAttemptId, isAttemptId)
+  assert.equal(isMessageAttemptId, isSafeAttemptId)
+  for (const value of ['a1', 'a9007199254740991']) {
+    assert.equal(isLedgerAttemptId(value), true)
+    assert.equal(isMessageAttemptId(value), true)
+  }
+  for (const value of ['a9007199254740992', 'a' + '9'.repeat(511)]) {
+    assert.equal(isLedgerAttemptId(value), true)
+    assert.equal(isMessageAttemptId(value), false)
+  }
+  for (const value of [undefined, null, 1, new String('a1'), '', 'a', 'a0', 'a01', 'a-1', 'a1.5',
+    'a1e2', 'A1', 'a１', ' a1', 'a1 ', 'a1\n', 'a' + '9'.repeat(512)]) {
+    assert.equal(isLedgerAttemptId(value), false)
+    assert.equal(isMessageAttemptId(value), false)
+  }
 })
 
 test('object guards distinguish dictionaries, non-array instances, and WeakMap keys', () => {

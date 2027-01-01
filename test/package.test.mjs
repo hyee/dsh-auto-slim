@@ -190,10 +190,14 @@ const ORCHESTRATOR_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
 export function mountOrchestrator(ctx, store, deps) {
   state.events.push('mountOrchestrator')
-  state.calls.mountOrchestrator = { ctx, store, deps }
+  const mount = { ctx, store, deps }
+  state.calls.mountOrchestrator = mount
   if (state.failOn === 'mountOrchestrator') throw new Error('mountOrchestrator failed')
   return function unmountOrchestrator() {
     state.events.push('unmount')
+    const once = mount.onUnmount
+    mount.onUnmount = undefined
+    once?.()
     if (state.failOn === 'unmount') throw new Error('unmount failed')
   }
 }
@@ -1041,6 +1045,18 @@ test('settings schema adds role prompts without losing stored routing or validat
   assert.equal(held.synthesizer.prompt.length, 8001)
 })
 
+const HOST_TEARDOWN_EVENTS = [
+  'unmount',
+  'council.dispose',
+  'dispatcher.dispose',
+  'registry.dispose',
+  'disposeMainEffort',
+  'ledger.close',
+  'progress.dispose',
+  'tracker.dispose',
+  'sessions.disposeSessions',
+]
+
 test('host apply mounts runtime wiring, keeps settings optional, and unmounts in reverse order', async () => {
   resetStubState()
   const hostEntry = await loadHostEntry()
@@ -1175,15 +1191,7 @@ test('host apply mounts runtime wiring, keeps settings optional, and unmounts in
     'createDispatcher',
     'createCouncil',
     'mountOrchestrator',
-    'unmount',
-    'council.dispose',
-    'dispatcher.dispose',
-    'registry.dispose',
-    'disposeMainEffort',
-    'ledger.close',
-    'progress.dispose',
-    'tracker.dispose',
-    'sessions.disposeSessions',
+    ...HOST_TEARDOWN_EVENTS,
   ])
   assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
   assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
@@ -1992,15 +2000,7 @@ test('host apply continues reverse-order teardown when a disposer throws', async
       'createDispatcher',
       'createCouncil',
       'mountOrchestrator',
-      'unmount',
-      'council.dispose',
-      'dispatcher.dispose',
-      'registry.dispose',
-      'disposeMainEffort',
-      'ledger.close',
-      'progress.dispose',
-      'tracker.dispose',
-      'sessions.disposeSessions',
+      ...HOST_TEARDOWN_EVENTS,
     ])
     assert.equal([...host.listeners.values()].every(set => set.size === 0), true, failOn)
     assert.equal(hostEntry.getConfigStore(host.ctx), undefined, failOn)
@@ -2010,6 +2010,98 @@ test('host apply continues reverse-order teardown when a disposer throws', async
     await assert.rejects(dispose(), failure)
     assert.equal(stubState.events.length, 18)
   }
+})
+
+test('host apply shares one disposal promise across synchronous unmount reentry', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  // Count calls to the handles, not just successful deletions from the host's Sets.
+  const removals = []
+  const track = register => (...args) => {
+    const remove = t.mock.fn(register(...args))
+    removals.push([args[0].name ?? args[0], remove])
+    return remove
+  }
+  host.ctx.on = track(host.ctx.on)
+  host.tools.register = track(host.tools.register)
+  const dispose = await hostEntry.apply(host.ctx, {})
+  const start = stubState.events.length
+  stubState.registry.freeze = () => { stubState.events.push('registry.freeze') }
+  const disposeAuto = t.mock.method(stubState.calls.mountMainEffort.options.autoUsage, 'dispose')
+  let reentrant
+  stubState.calls.mountOrchestrator.onUnmount = () => {
+    // Capture only: awaiting or returning the in-flight disposal would make it wait on itself.
+    reentrant = dispose()
+  }
+
+  const first = dispose()
+  const firstStep = stubState.events[start]
+  const second = dispose()
+  await Promise.all([first, second, reentrant])
+  assert.ok(first instanceof Promise)
+  assert.equal(firstStep, 'registry.freeze', 'admission freezes before dispose returns')
+  assert.equal(second, first)
+  assert.deepEqual({
+    samePromise: reentrant === first,
+    steps: stubState.events.slice(start),
+    entryEvidence: stubState.calls.entryEvidenceDisposed,
+    autoUsage: disposeAuto.mock.callCount(),
+  }, {
+    samePromise: true,
+    steps: ['registry.freeze', ...HOST_TEARDOWN_EVENTS],
+    entryEvidence: 1,
+    autoUsage: 1,
+  })
+  for (const [name, remove] of removals) assert.equal(remove.mock.callCount(), 1, name)
+  assert.equal(host.toolRegistrations.length, 1)
+  assert.deepEqual(host.toolDisposals, host.toolRegistrations)
+  assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
+  assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
+})
+
+test('host apply preserves the first teardown error and isolates a reload from stale listeners', async t => {
+  resetStubState()
+  const hostEntry = await loadHostEntry()
+  const host = createEntryContext()
+  const dispose = await hostEntry.apply(host.ctx, {})
+  const oldUpdates = [...host.listeners.get('loader/volatile-update')]
+  const oldStore = hostEntry.getConfigStore(host.ctx)
+  const [oldTool] = host.activeTools()
+  const start = stubState.events.length
+  const failure = new Error('first unmount failure')
+  stubState.calls.mountOrchestrator.onUnmount = () => { throw failure }
+  stubState.failOn = 'dispatcher.dispose' // also rejects asynchronously
+  const closing = dispose()
+  await assert.rejects(closing, error => error === failure)
+  assert.deepEqual(stubState.events.slice(start), HOST_TEARDOWN_EVENTS)
+  assert.equal(stubState.calls.entryEvidenceDisposed, 1)
+  assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
+  assert.deepEqual(host.toolDisposals, [oldTool])
+  assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
+
+  stubState.failOn = undefined
+  let enabled = false
+  const disposeNew = await hostEntry.apply(host.ctx, { enabled: { get: () => enabled } })
+  t.after(disposeNew)
+  const store = hostEntry.getConfigStore(host.ctx)
+  assert.notEqual(store, oldStore)
+  const before = host.evidence.length
+  enabled = true
+  for (const update of oldUpdates) update([['enabled']])
+  assert.equal(dispose(), closing)
+  assert.equal(host.evidence.length, before)
+  assert.equal(oldStore.revision(), 1)
+  assert.equal(store.revision(), 1)
+  assert.deepEqual(host.activeTools(), [])
+
+  host.fire('loader/volatile-update', [['enabled']])
+  assert.equal(hostEntry.getConfigStore(host.ctx), store)
+  assert.equal(store.revision(), 2)
+  assert.deepEqual(host.evidence.slice(before).map(({ record }) => record.type), ['config.committed'])
+  assert.equal(host.activeTools().length, 1)
+  assert.notEqual(host.activeTools()[0], oldTool)
+  assert.equal(host.activeTools()[0], stubState.calls.mountOrchestrator.deps.getSlimAutoReadTool())
 })
 
 test('delegation docs distinguish transport failures and give the current pipeline handoff limit', () => {

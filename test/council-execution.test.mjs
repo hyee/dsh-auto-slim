@@ -2025,6 +2025,56 @@ test('a refusing ledger observation conservatively blocks synthesis', async () =
   }
 })
 
+test('a committed seat terminal with a lost receipt permits neither readback, retry nor synthesis', async t => {
+  for (const terminal of ['succeeded', 'failed']) {
+    const real = createTaskLedger({})
+    t.after(() => real.close())
+    const captured = captureLedger(real)
+    const inspections = []
+    let alphaId
+    const env = createEnvironment({
+      config: councilSnapshot({ useMain: true, synthesizer: null, seats: { gamma: seat({ enabled: false }) } }),
+      ledger: {
+        ...captured,
+        async observe(input) {
+          const recorded = await captured.observe(input)
+          if (input.childId === alphaId && input.state === terminal) throw new Error('receipt lost after commit')
+          return recorded
+        },
+        inspectTask(taskId) {
+          inspections.push(taskId)
+          return real.inspectTask(taskId)
+        },
+      },
+      host: {
+        start({ childId, label }) {
+          if (label === 'council-beta') return settledActivation(childId, 'BETA OK')
+          alphaId = childId
+          return settledActivation(childId, terminal === 'succeeded' ? 'ALPHA OK' : '')
+        },
+      },
+    })
+
+    const result = await env.council.execute(env.parent, { question: `lost ${terminal} receipt` })
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    const { task } = await real.inspectTask(alpha.taskId)
+    assert.deepEqual(task.attempts.map(a => [a.attemptId, a.childId, a.state]), [['a1', alphaId, terminal]])
+    assert.deepEqual(inspections, [])
+    assert.deepEqual(captured.records.observes.filter(a => a.taskId === alpha.taskId).map(a => a.state),
+      ['admitted', 'dispatched', 'running', terminal])
+    assert.equal(alpha.verifiedTerminal, true)
+    assert.equal(alpha.ledgerRefused, true)
+    assert.equal(alpha.status, 'unverified')
+    assert.equal(alpha.code, 'LEDGER_REFUSED')
+    assert.equal(result.status, 'failed')
+    assert.equal(result.code, 'COUNCIL_SEAT_UNVERIFIED')
+    assert.equal(result.validSeats, 1)
+    assert.equal(env.host.starts.length, 2)
+    assert.equal(env.registry.inner.activeTaskIdOf(alphaId), undefined)
+    assert.equal(env.events.total(), 0)
+  }
+})
+
 test('main synthesis reuses the main task id and its ledger judge budget across councils', async () => {
   const judgeCalls = []
   const mainTasks = new WeakMap()
@@ -2840,6 +2890,65 @@ test('a terminal end and late settlement race only once for an unconfirmed counc
     assert.equal(env.events.total(), 0, winner)
     await env.council.dispose()
     await env.ledger.close()
+  }
+})
+
+test('a retained seat waits past the meeting deadline for its own terminal receipt before unlocking', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  for (const acknowledged of [true, false]) {
+    const { env, control } = createPendingCancellationEnvironment()
+    const committed = deferred()
+    const receipt = deferred()
+    const observe = env.ledger.observe
+    env.ledger.observe = async input => {
+      const recorded = await observe(input)
+      if (input.state !== 'cancelled' || input.childId !== control.childId) return recorded
+      committed.resolve(recorded)
+      return receipt.promise
+    }
+    const controller = new AbortController()
+    try {
+      const execution = env.council.execute(env.parent, { question: 'retain until confirmation' }, controller.signal)
+      await control.started.promise
+      await flush()
+      controller.abort()
+      await flush()
+      t.mock.timers.tick(20)
+      const result = await execution
+      const alpha = result.seats.find(entry => entry.id === 'alpha')
+      assert.equal(result.status, 'aborted')
+      assert.equal(alpha.code, 'CANCEL_CONFIRMATION_FAILED')
+      const lock = env.registry.inner.activeTaskIdOf(control.childId)
+      const finishes = () => env.registry.calls.finish.filter(call => call.id === lock).map(call => call.status)
+      assert.equal(typeof lock, 'string')
+
+      control.captured.endEvent('aborted')
+      assert.equal(await committed.promise, true)
+      await flush()
+      assert.deepEqual(finishes(), [])
+      assert.equal(env.registry.inner.activeTaskIdOf(control.childId), lock)
+      if (acknowledged) receipt.resolve(true)
+      else receipt.reject(new Error('terminal receipt lost'))
+      await flush()
+      assert.equal(env.registry.inner.activeTaskIdOf(control.childId), acknowledged ? undefined : lock)
+      assert.deepEqual(finishes(), acknowledged ? ['aborted'] : [])
+      assert.equal(env.registry.calls.forget.includes(control.childId), false)
+      await env.council.dispose()
+      assert.deepEqual(finishes(), ['aborted'])
+      assert.equal(env.registry.inner.activeTaskIdOf(control.childId), undefined)
+      assert.deepEqual(control.records.observes.filter(a => a.taskId === alpha.taskId).map(a => a.state),
+        ['admitted', 'dispatched', 'running', 'unreconciled', 'cancelled'])
+      assert.equal(control.disposeCalls, 1)
+      assert.equal(env.host.starts.length, 2)
+      assert.equal(env.events.total(), 0)
+    } finally {
+      receipt.resolve(false)
+      control.terminal.resolve({ stopReason: 'aborted' })
+      control.teardown.resolve()
+      await env.council.dispose()
+      await env.ledger.close()
+    }
   }
 })
 
@@ -3730,11 +3839,12 @@ test('ledger write deadline: pending real puts cannot delay cancellation or rest
       },
     }
     const ledger = createTaskLedger({ storageDomain: { async open() { return { table: () => table, async close() {} } } } })
+    const captured = captureLedger(ledger)
     let alpha
     const config = councilSnapshot({ useMain: false, seats: { gamma: seat({ enabled: false }) } })
     config.council.maxWaitMinutes = 1
     const env = createEnvironment({
-      config, ledger, councilOptions: { cancelGraceMs: 20 },
+      config, ledger: captured, councilOptions: { cancelGraceMs: 20 },
       host: {
         start(spec, tools) {
           const text = spec.prompt[0].text
@@ -3791,6 +3901,11 @@ test('ledger write deadline: pending real puts cannot delay cancellation or rest
       assert.equal(env.host.starts.length, startsBeforeRelease)
       assert.equal(env.host.starts.filter(spec => spec.prompt[0].text.includes(oldQuestion)
         && spec.prompt[0].text.includes('Council seat alpha')).length, pendingState === 'planned' ? 0 : 1)
+      if (pendingState === 'planned') {
+        assert.deepEqual(captured.records.observes.filter(entry => entry.taskId === oldTaskId), [{
+          taskId: oldTaskId, attemptId: 'a1', state: 'cancelled', reason: 'COUNCIL_WAIT_TIMEOUT', councilRunId: result.councilRunId,
+        }])
+      }
       if (pendingState !== 'planned') {
         assert.equal(env.registry.inner.activeTaskIdOf(alpha.childId), activeTaskId)
         assert.deepEqual(env.registry.calls.finish.filter(entry => entry.id === activeTaskId), [])

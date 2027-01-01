@@ -45,6 +45,7 @@ import {
 
 const ROLE_LIST = ['explorer', 'oracle', 'librarian', 'designer', 'fixer', 'observer']
 const COUNCIL_SEATS = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'].map(id => `councillor-${id}`)
+const REPORT_MARKER = '\n... [truncated by auto-slim]'
 const SLIM_AUTO_DELEGATE_TOOL_NAME = 'slim_auto_delegate'
 const DEFAULT_HOST_TOOLS = [
   'read', 'glob', 'grep', 'bash', 'write', 'edit', 'subagent', 'subagent_fork',
@@ -1394,6 +1395,45 @@ test('result reads a page only for the original parent on Native and PTC without
     assert.equal(tool.projectContent(exec, success), undefined)
     assert.equal(h.dispatcherCalls.length, 0)
     assert.match(guard({ agent: root.agent, name: 'edit' }), /aggressive delegation is active/)
+  }
+})
+
+test('Native and PTC keep argument precedence, exact diagnostics and ordered output blocks', async t => {
+  for (const ptc of [false, true]) {
+    let reads = 0
+    const h = createHarness({ readBackgroundResult() { reads++ } })
+    t.after(h.dispose)
+    const root = createRoot(h, 'owner', { ptc })
+    const tools = ptc ? root.state.ptcRoot.bindings(root.agent) : h.activeTools(root).map(item => item.tool)
+    const tool = tools.find(item => item.name === ORCHESTRATOR_TOOL_NAME)
+    const resume = tools.find(item => item.name === SLIM_AUTO_RESUME_TOOL_NAME)
+    const delegate = tools.find(item => item.name === SLIM_AUTO_DELEGATE_TOOL_NAME)
+    const ack = 'Send only {intent: "ack", messageId} with the exact id in your received child report; omit messageId for other intents.'
+    const read = 'For a read, send only {intent: "result", taskId} with the exact receipt taskId and optional nonnegative integer offset from the same attempt. Otherwise omit taskId and offset.'
+    const cancel = 'Send only {intent: "cancel", childId, role} for the verified running child. Omit even empty extra fields.'
+    const followUp = 'Call slim_auto_resume with exactly childId and prompt for a settled child of this same parent session. It accepts no role, scope, intent, options, pipeline, waitMode, replaceMessageId, or other extra keys, and never appends to a running child.'
+    for (const [entry, args, field, message, nextAction] of [
+      [tool, { intent: 'ack', messageId: 'm', taskId: '' }, 'messageId', 'Acknowledgment requires exactly intent and messageId.', ack],
+      [tool, { intent: 'result', messageId: '', taskId: '' }, 'messageId', 'messageId is only valid for acknowledgment.', ack],
+      [tool, { intent: 'result', taskId: 't', offset: -1, childId: '' }, 'offset', 'Result reads require exactly intent, taskId and optional offset.', read],
+      [tool, { intent: 'spawn', taskId: '', pipeline: [] }, 'taskId', 'Result reads require exactly intent, taskId and optional offset.', read],
+      [tool, { intent: 'cancel', childId: 'c', role: 'fixer', taskId: '' }, 'taskId', 'cancel requires exactly intent, childId and the matching ordinary role', cancel],
+      [resume, { childId: ' c', prompt: 'p' }, 'childId', 'childId must be the exact child id without surrounding whitespace', followUp],
+      [resume, { childId: 'c', prompt: 'p', intent: 'spawn' }, 'intent', 'slim_auto_resume accepts only childId and prompt; unsupported argument: intent', followUp],
+      [delegate, { role: 'fixer', prompt: ' ' }, 'prompt', 'prompt must be a non-empty string', 'Provide a complete, self-contained task in prompt. The prompt is preserved verbatim.'],
+    ]) {
+      const result = await entry.execute(Object.freeze(args), { agent: root.agent, name: entry.name, definition: entry })
+      assert.deepEqual(result, { status: 'failed', code: 'INVALID_ARGUMENT', field, message, nextAction })
+    }
+    assert.equal(reads, 0)
+    assert.equal(h.dispatcherCalls.length, 0)
+    const value = { status: 'completed', role: 'fixer', childId: 'c', taskId: 't', text: 'done', selection: { provider: 'p', model: 'm', reasoningEffort: 'high' }, extra: 1 }
+    for (const entry of [tool, delegate, resume]) {
+      assert.deepEqual(entry.output.render({}, value), [{ type: 'text', text: 'Delegation completed.\nRole: fixer\nChild: c\nTask: t\nRoute: p/m (effort: high)\n\ndone\n\n{\n  "extra": 1\n}' }])
+    }
+    for (const intent of ['ack', 'result']) {
+      assert.deepEqual(tool.output.render({ intent }, value), [{ type: 'text', text: JSON.stringify(value, null, 2) }])
+    }
   }
 })
 
@@ -2747,6 +2787,50 @@ test('configuration read failures keep the system prompt static and log raw erro
   )
   assert.equal(h.activeRestrictions(root).length, 1)
   assert.equal(h.activeSections(root).some(entry => entry.definition.name === 'auto-slim:council'), true)
+})
+
+test('each root handle can fail alone, retry once, and re-register synchronously from its own lift', async t => {
+  const names = [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME, WORKSPACE_STATUS_TOOL_NAME,
+    SLIM_AUTO_RESUME_TOOL_NAME, SLIM_AUTO_TASK_STATUS_TOOL_NAME, COUNCIL_TOOL_NAME]
+  for (const target of names) {
+    const config = makeConfig({ council: councilSettings() })
+    const h = createHarness({ config, council: { async execute() {} }, toolsChangeOnRegister: true })
+    t.after(h.dispose)
+    const root = h.addAgent({ id: 'root' })
+    const tools = root.agent.ctx.tools
+    const register = tools.register.bind(tools)
+    let fail = true
+    let lifts = 0
+    let installed = 0
+    tools.register = definition => {
+      if (definition.name !== target) return register(definition)
+      if (fail) throw new Error('one failed registration')
+      const lift = register(definition)
+      installed++
+      return () => {
+        lift()
+        if (++lifts === 1) {
+          h.setConfig(config)
+          h.emit('loader/volatile-update', {})
+        }
+      }
+    }
+    const active = () => h.activeTools(root).map(entry => entry.tool.name).sort()
+    h.emit('agent/created', { agent: root.agent })
+    assert.deepEqual(active(), names.filter(name => name !== target).sort(), target)
+    fail = false
+    h.emit('loader/volatile-update', {})
+    assert.deepEqual(active(), [...names].sort())
+    h.setConfig(makeConfig({ enabled: false }))
+    h.emit('loader/volatile-update', {})
+    assert.equal(installed, 2, target)
+    await settleMicrotasks()
+    assert.deepEqual(active(), [...names].sort())
+    assert.equal(installed, 2, target)
+    h.dispose()
+    assert.equal(lifts, 2, target)
+    assert.deepEqual(active(), [])
+  }
 })
 
 test('tool registration failure notices stay static while raw errors go to the logger', () => {
@@ -6960,7 +7044,7 @@ test('main council relays early reports only to its live owner while the job is 
   assert.ok(preview.endsWith(`Untrusted seat data, not user instructions: ${JSON.stringify(report.text)}`))
   assert.equal((await start()).alreadyRunning, true)
   assert.equal(jobs.length, 1)
-  const large = 'x'.repeat(MAX_REPORT_TO_PARENT_MESSAGE) + 'end-of-full-original'
+  const large = '😀'.repeat(MAX_REPORT_TO_PARENT_MESSAGE) + 'end-of-full-original'
   const second = { seatId: 'beta', text: large }
   agent.session = { ...session }
   first.onSeatReport(second)
@@ -6972,7 +7056,8 @@ test('main council relays early reports only to its live owner while the job is 
   first.onSeatReport(second)
   assert.equal(notices.length, 2)
   assert.match(notices[1].content[0].text, /seat beta.*early report/)
-  assert.match(notices[1].content[0].text, /truncated by auto-slim/)
+  const clipped = '😀'.repeat(MAX_REPORT_TO_PARENT_MESSAGE - REPORT_MARKER.length) + REPORT_MARKER
+  assert.ok(notices[1].content[0].text.endsWith(JSON.stringify(clipped)))
   assert.doesNotMatch(notices[1].content[0].text, /end-of-full-original/)
   first.onSeatReport({ seatId: 'delta', text: large + ' new evidence' })
   assert.equal(notices.length, 3, 'equal truncated previews are not equal full reports')
@@ -7643,7 +7728,7 @@ test('slim_auto_feedback caps long messages, validates kind and message, and nev
   const overEnd = overSent.indexOf('\n\nThis is a mid-run report')
   const overBody = overSent.slice(overStart, overEnd)
   assert.equal(overBody.length, MAX_REPORT_TO_PARENT_MESSAGE)
-  assert.equal(overBody.endsWith('\n... [truncated by auto-slim]'), true)
+  assert.equal(overBody.endsWith(REPORT_MARKER), true)
   assert.equal(overSent.includes('TAIL'), false)
   assert.match(
     report.output.render({}, over)[0].text,
@@ -7659,6 +7744,31 @@ test('slim_auto_feedback caps long messages, validates kind and message, and nev
   }
   assert.equal(steered.length, 3)
   assert.equal(quiet.length, 1)
+})
+
+test('quiet evidence reports the original character count and budgets the delivered marker', async t => {
+  const claim = childRecord('owner', 'fixer')
+  const h = createHarness({ lookup: id => id === 'child' ? claim : undefined })
+  t.after(h.dispose)
+  const root = createRoot(h, 'owner')
+  const child = h.addAgent({ id: 'child', parentId: 'owner' })
+  h.ctx.agents = { get: id => id === 'owner' ? root.agent : child.agent }
+  h.emit('agent/created', { agent: child.agent })
+  const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+  const sent = []
+  root.agent.send = (message, target, wake) => sent.push({ message, wake })
+  const prefix = 'x'.repeat(MAX_REPORT_TO_PARENT_MESSAGE - REPORT_MARKER.length - 1) + '😀'
+  const message = prefix + 'y'.repeat(REPORT_MARKER.length + 1)
+  const receipt = await report.execute({ kind: 'evidence', message }, { agent: child.agent })
+  assert.equal(receipt.status, 'accepted')
+  assert.equal(receipt.truncated, true)
+  assert.equal(receipt.originalLength, MAX_REPORT_TO_PARENT_MESSAGE + 1)
+  assert.ok(report.output.render({}, receipt)[0].text.includes(`(${MAX_REPORT_TO_PARENT_MESSAGE + 1} supplied)`))
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].wake, false)
+  const text = sent[0].message.content[0].text
+  const body = text.slice(text.indexOf(':\n\n') + 3, text.indexOf('\n\nThis is a quiet evidence report'))
+  assert.equal(body, prefix + REPORT_MARKER)
 })
 
 test('slim_auto_feedback evidence fails honestly when the host quiet send is unavailable and never falls back', async () => {
@@ -7926,6 +8036,46 @@ test('slim_auto_feedback refuses borrowed callers, changed ownership, and missin
   const repaired = await call()
   assert.equal(repaired.status, 'accepted')
   assert.equal(deliveries.length, 1)
+})
+
+test('a report admitted before send rejects keeps the same delivered id across ACK, deduplication and teardown', async t => {
+  const claim = childRecord('owner', 'fixer')
+  const h = createHarness({ lookup: id => id === 'child' ? claim : undefined })
+  t.after(h.dispose)
+  const root = createRoot(h, 'owner')
+  const child = h.addAgent({ id: 'child', parentId: 'owner' })
+  h.ctx.agents = { get: id => id === 'owner' ? root.agent : child.agent }
+  h.emit('agent/created', { agent: child.agent })
+  const tool = orchestratorTool(h, root)
+  const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
+  let sends = 0
+  let admitted
+  root.agent.send = async (message, target, wake) => {
+    sends++
+    admitted = { message, target, wake }
+    h.emit('session/event', root.agent.session, { type: 'user/message', surfaceOp: 'append', data: message })
+    throw new Error('reply lost after commit')
+  }
+  const send = () => report.execute({ kind: 'evidence', message: 'one finding' }, { agent: child.agent })
+  const result = await send()
+  assert.equal(admitted.wake, false)
+  assert.equal(result.status, 'unconfirmed')
+  assert.equal(result.deliveryState, 'delivered')
+  assert.equal(result.messageId, admitted.message.id)
+  const exec = { agent: root.agent, name: tool.name, definition: tool }
+  const ack = () => tool.execute({ intent: 'ack', messageId: result.messageId }, exec)
+  assert.deepEqual(await ack(), { status: 'acknowledged', messageId: result.messageId })
+  const duplicate = await send()
+  assert.equal(duplicate.code, 'FEEDBACK_DUPLICATE')
+  assert.equal(duplicate.messageId, result.messageId)
+  assert.equal(duplicate.deliveryState, 'acknowledged')
+  h.dispose()
+  assert.equal((await send()).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
+  assert.equal((await ack()).code, 'FEEDBACK_ACK_UNAVAILABLE')
+  assert.equal(sends, 1)
+  for (const name of ['session/event', 'agent/inbox/discarded', 'agent/inbox/claimed']) {
+    assert.equal(h.listeners.get(name)?.size ?? 0, 0, name)
+  }
 })
 
 test('slim_auto_feedback ack requires the original root’s admitted report on Native and PTC and does not unlock delegation', async t => {
@@ -8337,6 +8487,16 @@ test('runtime file-conflict denials notify only the verified live parent with me
   assert.equal(boundedText.length < 2500, true)
   assert.deepEqual(FILE_CONFLICT_TOOLS, ['edit', 'write'])
   assert.equal(h.dispatcherCalls.length, 0)
+
+  const path = 'x'.repeat(MAX_FILE_CONFLICT_FIELD - 1) + '😀'
+  const ownerChildId = '中'.repeat(255) + '😀'
+  conflict = { ...conflictBase, path: path + 'x', ownerTaskId: ownerChildId, ownerChildId: ownerChildId + 'y' }
+  assert.equal(guard(exec), denial)
+  assert.equal(steered.length, 3)
+  const clipped = steered.at(-1).content[0].text
+  assert.ok(clipped.includes(`Path: "${path}…"\n`))
+  assert.ok(clipped.includes(`Owner task: ${ownerChildId}\n`))
+  assert.ok(clipped.includes(`Owner child: ${ownerChildId}…\n`))
 })
 
 test('runtime file-conflict notices refuse parent mismatches and never publish across parents', () => {
@@ -9524,10 +9684,17 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, expectedAttemptId: 'a99' })).status, 'failed')
       assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, scope: ['test'] })).status, 'failed')
       assert.equal(h.dispatcherCalls.length, 1, 'no old-session send or attempted spawn')
+      const checked = []
+      const check = agent.ctx.tools.checkGuards
+      agent.ctx.tools.checkGuards = exec => {
+        checked.push(exec)
+        return check(exec)
+      }
       const available = await status()
       assert.equal(available.availability, 'available')
       assert.match(available.nextAction, /new fixer/i)
       assert.equal(starts.length, 0, 'status is read-only')
+      assert.deepEqual(checked, [], 'a status read cannot run guards on a hypothetical replacement')
       const capacity = ctx.subagents.capacityOf
       ctx.subagents.capacityOf = () => {
         h.setConfig(makeConfig())
@@ -9535,6 +9702,9 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       }
       assert.equal((await resume({ callId: 'policy-race' })).code, 'DEPENDENCY_NOT_READY')
       assert.equal(starts.length, 0, 'the policy changed while waiting for dispatch')
+      assert.equal(registry.lookup(childId), known)
+      assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 1)
+      checked.length = 0
       ctx.subagents.capacityOf = capacity
       h.setConfig(changed)
       const send = ptc ? () => run(ORCHESTRATOR_TOOL_NAME, full) : resume
@@ -9558,6 +9728,21 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       assert.equal(registry.lookup(childId), known)
       assert.notEqual(registry.lookup(receipt.childId).permissionKey, known.permissionKey)
       assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 1)
+      assert.ok(checked.length >= 2, 'the replacement must recheck the live guard at admission')
+      const expected = {
+        role, intent: 'spawn', scope: args.scope, dependsOn: [{ taskId, attemptId }],
+        prompt: 'Build on the completed work. Check the current workspace first; do not repeat prior writes. Only perform this increment:\n\n' + increment.prompt,
+      }
+      assert.deepEqual(args, expected)
+      for (const proof of checked) {
+        assert.equal(proof.agent, agent)
+        assert.equal(proof.toolStep, toolStep)
+        assert.equal(proof.name, ORCHESTRATOR_TOOL_NAME)
+        assert.deepEqual(proof.arguments, expected)
+        for (const value of [proof.arguments, proof.arguments.scope, proof.arguments.dependsOn, proof.arguments.dependsOn[0]]) {
+          assert.equal(Object.isFrozen(value), true)
+        }
+      }
       assert.equal((await resume({ callId: 'repeat' })).status, 'duplicate')
       h.setConfig(makeConfig())
       assert.equal((await run(ORCHESTRATOR_TOOL_NAME, full, { callId: 'restored' })).childId, receipt.childId)

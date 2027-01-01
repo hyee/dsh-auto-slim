@@ -1834,14 +1834,14 @@ test('settings describe delegation choices in both languages without changing co
       ? /跨文件.*反复搜索.*长日志.*多来源.*一开始.*已启用且匹配的只读专家/
       : /delegate the rest up front.*matching enabled read-only specialist.*cross-file.*repeated searches.*long logs.*source comparisons/i
     const roles = lang === 'zh'
-      ? /委派执行任务时.*已启用且匹配的可写专家.*Fixer.*复现.*代码.*编写和运行测试.*验证.*Designer.*设计并实现界面与交互/
-      : /for delegated execution.*matching enabled specialist with write access.*Fixer.*reproduction.*code.*writing and running tests.*verification.*Designer.*UI.*interaction.*implementation/i
+      ? [/Fixer.*非 UI 代码.*复现.*测试/, /Designer.*UI 实现与测试.*文档.*逐项明确授权的版本管理/, /文档.*写入权限/, /查历史.*看差异.*研究版本.*只读/]
+      : [/Fixer.*non-UI code.*reproduction.*tests/i, /Designer.*UI implementation and tests.*documentation.*authorized.*each action/i, /documentation.*requires write access/i, /history.*diffs.*versions.*read-only/i]
     const reserve = lang === 'zh' ? /主代理负责规划、复核和最终决策/ : /main agent plans.*reviews results.*final decisions/i
     for (const text of [select['aria-description'], ...select.children.map(option => option.title)]) {
       const [execution, readOnly] = text.split(lang === 'zh' ? '只读任务（三档相同）' : 'Read-only work (all modes)')
       assert.match(execution, lang === 'zh' ? /不以耗时为准/ : /not duration/)
       assert.doesNotMatch(execution, /快速|无需拆分|耗时任务|quick|no splitting|time-consuming/i)
-      assert.match(execution, roles)
+      for (const pattern of roles) assert.match(execution, pattern)
       assert.match(readOnly, direct)
       assert.match(readOnly, assistance)
       assert.match(readOnly, lang === 'zh' ? /已有证据.*只交接剩余工作/ : /evidence.*hand off only the remaining work/i)
@@ -2118,23 +2118,27 @@ function readingView(node) {
 test('collapsed settings keep role rows compact while purpose and deeper guidance stay available', t => {
   const host = fixture(t)
   for (const [lang, lead, guideTitle, purposes, details] of [
-    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /截图.*图表.*PDF/, /官方.*版本.*引用/, /架构.*反复失败/, /界面.*交互/, /明确.*测试/],
-      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, /桌面端.*实际运行键盘等交互检查.*纯界面审看用只读专家/, /实际测试、编码或编辑.*纯查证用只读专家.*只做复现.*不改代码/]],
-    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i, /architecture.*repeated failures/i, /interface.*interaction/i, /defined.*tests/i],
-      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, /desktop.*use only to edit the UI, code, or run keyboard interaction checks.*pure UI review uses a read-only specialist/i, /actual tests, coding or edits.*pure fact-checking uses a read-only specialist.*only reproducing.*without changing code/i]],
+    ['zh', /启用.*不会自动.*主会话.*编排/, '说明与模型选择', [/定位.*代码/, /截图.*图表.*PDF/, /官方.*版本.*引用/, /架构.*反复失败/, /前端开发.*交互设计.*UI 与交互.*UI 测试.*文档.*逐项授权.*版本/, /UI 之外的明确代码改动.*测试编写与执行/],
+      [/调用.*文件/, /宿主.*工具.*不是.*代码审查/, /只读.*API.*来源/, /只读.*风险/, [/实现或修改 UI.*UI 测试与交互检查/, /按用户逐项明确授权.*版本操作/, /提交仅含指定改动/, /不代表获准推送、打标签、改版本号或发布/, /查历史.*看差异.*研究版本.*只读专家/], [/修改 UI 之外的代码.*对应测试.*实际复现/, /文档撰写或编辑.*版本管理.*Designer/, /纯查证用只读专家/, /只做复现.*不改代码/, /Designer 禁用时.*既有 UI 回退.*不转交 Fixer/]]],
+    ['en', /Enabling.*does not.*main session.*orchestrator/i, 'Guidance and model selection', [/locate.*code/i, /screenshots.*charts.*PDF/i, /official.*versions.*citations/i, /architecture.*repeated failures/i, /frontend development.*visual taste.*interaction design.*UI and interactions.*UI tests.*documentation.*manage versions.*per-action authorization/i, /defined non-UI code changes.*test writing and execution/i],
+      [/calls.*files/i, /host.*tools.*not.*code review/i, /read-only.*API.*sources/i, /read-only.*risk/i, [/implement or change the UI.*UI tests and interaction checks/i, /version operations the user explicitly authorizes for each action/i, /commit includes only the specified changes/i, /does not authorize push, tagging, version bumps or release/i, /read-only specialist.*history.*diffs.*versions/i], [/changes outside the UI.*tests.*actual reproduction/i, /documentation writing or editing.*version management.*Designer/i, /pure fact-checking uses a read-only specialist/i, /only reproducing.*without changing code/i, /Designer disabled.*existing UI fallback.*not reassigned to Fixer/i]]],
   ]) {
     const section = host.render(lang)
     const visible = readingView(section)
     const guide = textOf(findNode(section, node => node.tag === 'details' && textOf(node.children[0]) === guideTitle))
     assert.doesNotMatch(visible, lead)
     assert.match(guide, lead)
+    const dispatch = lang === 'zh'
+      ? [/不会自动派发任务或操作版本/, /UI 实现与测试.*文档/, /经逐项明确授权的版本管理用 Designer/, /非 UI 代码、复现和测试用 Fixer/, /只读查证用只读专家/]
+      : [/does not start tasks or perform version operations/i, /Designer for UI implementation and tests.*documentation/i, /version management explicitly authorized by the user for each action/i, /Fixer for non-UI code, reproduction and tests/i, /read-only specialist for read-only checks/i]
+    for (const pattern of dispatch) assert.match(guide, pattern)
     const rows = descendants(section).filter(item => item['aria-expanded'] === false && hasClass(item, 'role-toggle'))
     const roles = descendants(section).filter(item => hasClass(item, 'role'))
     assert.equal(rows.length, 6)
     if (lang === 'zh') assert.deepEqual(rows.map(row => textOf(row.children[0])), ['探索', '观察', '文献检索', '顾问', '设计', '实现'])
     for (const [i, row] of rows.entries()) {
       assert.match(row['aria-description'], purposes[i])
-      assert.match(row['aria-description'], details[i])
+      for (const pattern of [].concat(details[i])) assert.match(row['aria-description'], pattern)
       if (i === 4) assert.doesNotMatch(row['aria-description'], lang === 'zh' ? /手机端|窄屏/ : /mobile|narrow/i)
       assert.doesNotMatch(readingView(roles[i]), purposes[i])
       const target = { closest: () => target, getAttribute: key => row[key] }
@@ -2309,7 +2313,7 @@ test('expanded settings keep disclosure titles out of field labels while preserv
   assert.equal(host.writes.length, 0)
 })
 
-test('settings explain role model priorities and Fixer test ownership in both languages', t => {
+test('settings explain role model priorities, Designer documentation and version ownership, and Fixer test ownership in both languages', t => {
   const host = fixture(t)
   for (const [lang, lead, roles, fixerDetail] of [
     ['zh', /模型选择优先级/, [
@@ -2317,7 +2321,7 @@ test('settings explain role model priorities and Fixer test ownership in both la
       /Oracle.*深度推理.*架构分析.*复杂代码理解.*能力优先/,
       /Explorer.*快速阅读.*代码检索.*长上下文.*速度与成本优先/,
       /Librarian.*工具调用.*联网研究.*资料归纳.*性价比优先/,
-      /Designer.*前端开发.*视觉审美.*交互设计.*能力优先/,
+      /Designer.*前端开发.*视觉审美.*交互设计.*文档撰写与编辑.*能力优先/,
       /Fixer.*代码生成.*准确执行.*工具调用.*性价比优先.*失败再升级.*测试/,
       /Observer.*多模态视觉理解.*OCR.*视觉能力优先/,
       /Councillor.*独立分析.*不同模型.*模型多样性优先/,
@@ -2328,7 +2332,7 @@ test('settings explain role model priorities and Fixer test ownership in both la
       /Oracle.*deep reasoning.*architecture analysis.*complex code understanding.*capability first/i,
       /Explorer.*fast reading.*code search.*long context.*speed and cost first/i,
       /Librarian.*tool use.*web research.*source synthesis.*cost-performance first/i,
-      /Designer.*frontend development.*visual taste.*interaction design.*capability first/i,
+      /Designer.*frontend development.*visual taste.*interaction design.*documentation writing and editing.*capability first/i,
       /Fixer.*code generation.*accurate execution.*tool use.*cost-performance first.*escalate after failure.*test writing and execution/i,
       /Observer.*multimodal visual understanding.*OCR.*visual capability first/i,
       /Councillor.*independent analysis.*different-model perspectives.*model diversity first/i,
@@ -2348,16 +2352,18 @@ test('settings explain role model priorities and Fixer test ownership in both la
     const opened = host.render(lang)
     const expanded = textOf(opened)
     assert.match(expanded, fixerDetail)
-    assert.match(expanded, lang === 'zh'
-      ? /只在需要实际测试、编码或编辑时用.*纯查证用只读专家.*只做复现.*不改代码/
-      : /actual tests, coding or edits.*pure fact-checking uses a read-only specialist.*only reproducing.*without changing code/i)
+    const fixerGuides = lang === 'zh'
+      ? [/用于修改 UI 之外的代码.*对应测试.*实际复现/, /文档撰写或编辑.*版本管理.*Designer/, /纯查证用只读专家/, /只做复现.*不改代码/, /Designer 禁用时.*既有 UI 回退.*不转交 Fixer/]
+      : [/changes outside the UI.*tests.*actual reproduction/i, /documentation writing or editing.*version management.*Designer/i, /pure fact-checking uses a read-only specialist/i, /only reproducing.*without changing code/i, /Designer disabled.*existing UI fallback.*not reassigned to Fixer/i]
+    for (const pattern of fixerGuides) assert.match(expanded, pattern)
     descendants(opened).find(item => item['aria-expanded'] === true).onClick()
     host.render(lang)
     host.expand(4)
     const designed = textOf(host.render(lang))
-    assert.match(designed, lang === 'zh'
-      ? /桌面端.*实际运行键盘等交互检查.*纯界面审看用只读专家/
-      : /desktop.*edit the UI, code, or run keyboard interaction checks.*pure UI review uses a read-only specialist/i)
+    const designerGuides = lang === 'zh'
+      ? [/用于实现或修改 UI.*UI 测试与交互检查/, /按用户逐项明确授权.*版本操作/, /提交仅含指定改动/, /不代表获准推送、打标签、改版本号或发布/, /查历史.*看差异.*研究版本.*只读专家/]
+      : [/implement or change the UI.*UI tests and interaction checks/i, /version operations the user explicitly authorizes for each action/i, /commit includes only the specified changes/i, /does not authorize push, tagging, version bumps or release/i, /read-only specialist.*history.*diffs.*versions/i]
+    for (const pattern of designerGuides) assert.match(designed, pattern)
     descendants(host.render(lang)).find(item => item['aria-expanded'] === true).onClick()
     host.render(lang)
   }

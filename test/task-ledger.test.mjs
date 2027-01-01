@@ -1425,6 +1425,52 @@ test('inspection exposes verifiedCancellation only for the verified cancellation
   }
 })
 
+test('persistent inspection matches raw terminal evidence only on the last physical attempt, never a no-send tail', async t => {
+  const storage = createStorage()
+  const scopeDigest = stableTaskId()
+  const original = { reason: VERIFIED_CHILD_FAILURE, failureClass: 'provider-transport' }
+  const failure = { ...original, reason: VERIFIED_CONTINUATION_FAILURE }
+  const cancellation = { reason: RUNTIME_REASONS.VERIFIED_CANCELLATION }
+  const legacy = { reason: 'aborted' }
+  const rejected = { reason: 'CHILD_RUN_STATE_CHANGED' }
+  const first = { attemptId: 'a1', scopeDigest, stage: 'spawn', childId: 'child', state: 'failed', ...original }
+  for (const [taskId, tail] of Object.entries({
+    failed: { childId: 'child', state: 'failed', ...failure },
+    unverified: { childId: 'child', state: 'failed', reason: 'child-error' },
+    cancelled: { childId: 'child', state: 'cancelled', ...cancellation },
+    legacy: { childId: 'child', state: 'cancelled', ...legacy },
+    unsent: { state: 'failed', noSend: true, ...rejected },
+  })) {
+    const last = { attemptId: 'a2', scopeDigest, stage: 'continue', ...tail }
+    seed(storage.medium, taskId, { schema: 1, taskId, attemptSeq: 2, attempts: [first, last] })
+  }
+  const ledger = createTaskLedger(ctxFor(storage))
+  t.after(() => ledger.close())
+
+  for (const [taskId, evidence, matches] of [
+    ['failed', failure, true],
+    ['failed', original, false],
+    ['failed', { failureClass: failure.failureClass }, false],
+    ['failed', { reason: failure.reason }, false],
+    ['failed', { ...failure, failureClass: 'transient-provider' }, false],
+    ['unverified', { reason: 'child-error' }, true],
+    ['cancelled', cancellation, true],
+    ['cancelled', legacy, false],
+    ['legacy', legacy, true],
+    ['unsent', rejected, false],
+    ['unsent', original, false],
+  ]) {
+    const plain = await ledger.inspectTask(taskId)
+    const tail = plain.task.attempts.at(-1)
+    assert.equal('evidenceMatches' in plain, false, taskId)
+    assert.equal('reason' in tail, false, taskId)
+    assert.equal(tail.verifiedFailure, taskId === 'failed' ? true : undefined, taskId)
+    assert.equal(tail.verifiedCancellation, taskId === 'cancelled' ? true : undefined, taskId)
+    assert.deepEqual(await ledger.inspectTask(taskId, evidence), { ...plain, evidenceMatches: matches },
+      `${taskId}: ${JSON.stringify(evidence)}`)
+  }
+})
+
 test('retry is authorized only for same-process failed attempts and never after restart or cancellation', async () => {
   const medium = createMedium()
   const storage = createStorage(medium)

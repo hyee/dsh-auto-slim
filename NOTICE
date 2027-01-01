@@ -71,3 +71,7 @@ delegation.js of dsh-opencode-slim 1.1.5. Both files remain under the MIT
 License reproduced above and ship as runtime modules; the upstream/ directory
 is retained in this repository as a development reference only and is not
 included in the published package.
+
+The same attribution and MIT License apply to portions derived from
+delegation.js that were extracted from lib/orchestrator.js into other
+runtime modules.

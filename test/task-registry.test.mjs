@@ -4144,6 +4144,26 @@ test('occupancy query resolves paths physically, rejects link escapes, and never
   }
 })
 
+test('occupancy clips only displayed child IDs and reserves room for the ellipsis without splitting pairs', () => {
+  const prefix = 'c'.repeat(MAX_OCCUPANCY_TEXT_LENGTH - 2)
+  for (const [childId, display, truncated] of [
+    [prefix + '😀', prefix + '😀', false],
+    [prefix + 'abc', prefix + 'a…', true],
+    [prefix + '😀x', prefix + '😀x', false],
+    [prefix + '😀xy', prefix + '😀…', true],
+  ]) {
+    const registry = createTaskRegistry()
+    const ownership = claimFor(registry, reserveFor(registry), childId)
+    const result = registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths: ['src/a.js'] })
+    assert.equal(result.truncated, truncated)
+    assert.equal(result.complete, !truncated)
+    assert.equal(result.reservations[0].childId, display)
+    assert.equal(result.paths[0].matches[0].childId, display)
+    assert.equal(registry.lookup(childId), ownership)
+    registry.dispose()
+  }
+})
+
 test('occupancy query enforces path bounds and reports truncated reservations and text', () => {
   const registry = createTaskRegistry()
   const base = { parentId: 'parent-1', cwd: '/repo' }

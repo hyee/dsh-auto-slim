@@ -251,7 +251,7 @@ test('background result body follows post-execute content in real PTC and Native
       const { results } = await ctx.tools.execute({ agent: root, toolStep: capture(root), signal: AbortSignal.timeout(15_000),
         calls: [{ type: 'tool-call', id: `${name}-result-${filtered}`, name, arguments: JSON.stringify(input) }] })
       const { result } = results[0]
-      assert.equal(result.isError, false, result.error?.message)
+      assert.equal(result.isError, false, `[name=${name}, filtered=${filtered}] ${result.error?.message ?? 'expected isError === false'}`)
       if (ptc) {
         const [json, body, ...inspectLines] = result.value.logs.join('').split('\n')
         assert.deepEqual(JSON.parse(json), expected)

@@ -6,6 +6,18 @@ const terminal = { owned: true, taskId: 'task-1', childId: 'child-1', role: 'fix
   lock: 'free', ledger: 'succeeded', resumable: true }
 const failed = { ...terminal, ledger: 'failed', failureVerified: true, attemptId: 'a2', historical: false }
 
+test('task status keeps its fallback, exact 40000-character cap and complete truncation notice', () => {
+  const block = text => [{ type: 'text', text }]
+  const notice = '\n\n[Task status output was truncated. Incomplete output is not evidence that a task is settled or owned.]'
+  const body = 'x'.repeat(40000 - 2) // JSON adds the two quotes.
+  assert.deepEqual(renderTaskStatus(body), block(`"${body}"`))
+  assert.deepEqual(renderTaskStatus(body + 'y'), block(`"${body}y${notice}`))
+  for (const value of [1n, undefined]) {
+    assert.deepEqual(renderTaskStatus(value), block('Task status could not be rendered.'))
+  }
+  assert.deepEqual(renderTaskStatus(body + '😀'), block(`"${body}😀${notice}`))
+})
+
 test('accepts the legacy id shape and an exact positive attempt id without extending other keys', () => {
   const id = 'x'.repeat(512)
   assert.deepEqual(normalizeTaskStatusArgs({ id }), { id })

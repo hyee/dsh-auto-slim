@@ -161,6 +161,24 @@ test('rolePrompt adds bounded per-role advisory guidance without overriding fixe
   assert.throws(() => roleGuidance(null), TypeError)
 })
 
+test('only custom guidance is clipped at a whole UTF-16 pair after trimming', () => {
+  const prefix = 'x'.repeat(MAX_ROLE_PROMPT_LENGTH - 1)
+  const exact = `${prefix.slice(1)}😀`
+  const task = `${'t'.repeat(MAX_ROLE_PROMPT_LENGTH)}😀`
+  for (const [input, expected] of [
+    [`${prefix}😀`, prefix],
+    [exact, exact],
+    [`${exact}y`, exact],
+  ]) {
+    const custom = ` \t${input}\n `
+    const guidance = roleGuidance(custom)
+    assert.ok(guidance.endsWith(`\n\n${expected}`))
+    const prompt = rolePrompt('fixer', task, custom)
+    assert.ok(prompt.includes(`## Task\n${task}\n\n## Role rules`))
+    assert.ok(prompt.includes(`\n\n${guidance}\n\n## Handoff`))
+  }
+})
+
 test('rolePrompt validates role and task', () => {
   assert.throws(() => rolePrompt('unknown', 'Task'), /unknown role/i)
   assert.throws(() => rolePrompt('constructor', 'Task'), /unknown role/i)
@@ -455,6 +473,7 @@ test('routingPrompt shares read-only routing but varies execution by strategy', 
   for (const prompt of [conservative, balanced, aggressive]) {
     assert.match(prompt, /own the goal, plan, review, integration and final decisions/i)
     assert.match(prompt, /verification by inspection.*code, UI and image review.*read-only/i)
+    assert.match(prompt, /Documentation lookup, research and review without edits are read-only/)
     assert.match(prompt, /Assess the whole question, not individual tool calls.*Handle a read-only question yourself only if it is simple, quick and needs no split/)
     assert.match(prompt, /Without a verified entry or matching enabled reader, mark other checks unverified or blocked; never substitute a writer/)
     assert.match(prompt, /dedicated read-only tools such as `read`, `grep` or `glob`/)
@@ -462,13 +481,16 @@ test('routingPrompt shares read-only routing but varies execution by strategy', 
     assert.match(prompt, /Delegate the rest up front to a matching enabled read-only specialist/)
     assert.match(prompt, /quick lookup expands, hand off only the remaining work with the evidence already gathered/)
     assert.match(prompt, /Delegate difficult analysis and diagnosis to `oracle` with verified evidence.*Review the recommendation and make the decision yourself/)
-    assert.match(prompt, /matching enabled write-capable role only to write or run tests, change code or edit files.*authorized scope/)
+    assert.match(prompt, /Route by action, not tool.*history checks, diffs and version research are read-only/)
+    assert.match(prompt, /matching enabled writer only for authorized changes, tests or reproduction/)
     assert.match(prompt, /Split mixed tasks into non-overlapping deliverables.*Reproduction or verification alone never authorizes fixes/)
     assert.match(prompt, /`explorer` \(read-only\): Verify claims against code and logs/)
     assert.match(prompt, /`observer` \(read-only\): Review UI visuals.*images/)
-    assert.match(prompt, /`fixer` \(may change files\): Implement specified code or file changes; write or run tests/)
+    assert.match(prompt, /`fixer` \(may change files\): Edit code or engineering files as specified\. Write or run tests/)
     assert.match(prompt, /`designer` \(may change files\): Implement UIs and interactions.*write or run UI tests/)
     assert.match(prompt, /Prefer `designer` for UI implementation and UI tests/)
+    assert.match(prompt, /Delegate documentation edits and version management only to `designer`, separate from code and tests/)
+    assert.doesNotMatch(prompt, /No enabled role matches documentation changes|Use `fixer` for specified UI changes/)
     assert.doesNotMatch(prompt, /`fixer`.*verification|`designer`.*review/i)
     assert.doesNotMatch(prompt, /reserve the main model|must go to an enabled write-capable role|Triggers:/i)
   }
@@ -486,28 +508,59 @@ test('role selection limits delegation to matching enabled readers and writers',
   for (const role of ROLE_IDS) {
     const config = defaultConfig()
     for (const candidate of ROLE_IDS) config.schemes[0].specialists[candidate].enabled = candidate === role
-    const prompt = routingPrompt(config)
-    assert.match(prompt, /Handle a read-only question yourself only if it is simple, quick and needs no split.*never substitute a writer/)
-    assert.match(prompt, /If no enabled role matches, do not invent a role or delegate unrelated work/)
-    for (const candidate of ROLE_IDS) {
-      assert.equal(new RegExp(`\\b${candidate}\\b`, 'i').test(prompt), candidate === role)
-    }
-    if (READ_ONLY_ROLES.has(role)) {
-      assert.match(prompt, /Delegate .*up front to a matching enabled read-only specialist/)
-      assert.match(prompt, /Read-only roles .*They may use host-provided shells .*read-only analysis.*They must never modify files.*or run tests/)
-      assert.doesNotMatch(prompt, /\. Never modify files/)
-      assert.match(prompt, /No enabled role can take reproduction, edits, test writing or execution.*If delegation is required, report the blockage/)
-      for (const delegationStrategy of ['conservative', 'balanced', 'aggressive']) {
-        const readersOnly = routingPrompt({ ...config, delegationStrategy })
-        assert.doesNotMatch(readersOnly, /write-capable role|Execution \(|self-contained tasks|medium-difficulty tasks/)
-        assert.equal(readersOnly.includes('runtime requires a completed or accepted delegation'), delegationStrategy === 'aggressive')
+    for (const delegationStrategy of ['conservative', 'balanced', 'aggressive']) {
+      const prompt = routingPrompt({ ...config, delegationStrategy })
+      assert.match(prompt, /Handle a read-only question yourself only if it is simple, quick and needs no split.*never substitute a writer/)
+      assert.match(prompt, /history checks, diffs and version research are read-only/)
+      assert.match(prompt, /If no enabled role matches, do not invent a role or delegate unrelated work/)
+      for (const candidate of ROLE_IDS) {
+        assert.equal(new RegExp(`\\b${candidate}\\b`, 'i').test(prompt), candidate === role)
       }
-    } else {
+      assert.equal(prompt.includes('runtime requires a completed or accepted delegation'), delegationStrategy === 'aggressive')
+      if (READ_ONLY_ROLES.has(role)) {
+        assert.match(prompt, /Delegate .*up front to a matching enabled read-only specialist/)
+        assert.match(prompt, /Read-only roles .*They may use host-provided shells .*read-only analysis.*They must never modify files.*or run tests/)
+        assert.doesNotMatch(prompt, /\. Never modify files/)
+        assert.match(prompt, /No enabled role can take edits, version management, reproduction, test writing or execution.*If delegation is required, report the blockage/)
+        assert.doesNotMatch(prompt, /write-capable role|matching enabled writer|Manage versions|Execution \(|self-contained tasks|medium-difficulty tasks/)
+        continue
+      }
       assert.doesNotMatch(prompt, /read-only specialist|repeated searches|quick lookup expands|No enabled role can take/)
-      assert.match(prompt, /Execution \(edits and tests, regardless of duration\): By default, delegate self-contained tasks/)
-      if (role === 'fixer') assert.match(prompt, /Use `fixer` for specified UI changes and UI tests/)
+      if (delegationStrategy === 'balanced') assert.match(prompt, /Execution \(edits and tests, regardless of duration\): By default, delegate self-contained tasks/)
+      if (role === 'fixer') {
+        assert.match(prompt, /Use `fixer` for specified UI changes and UI tests/)
+        assert.match(prompt, /No enabled role matches documentation changes or version management.*If delegation is required, report the blockage/)
+        assert.doesNotMatch(prompt, /Manage versions|Delegate documentation|Use `fixer` for .*(?:documentation|version management)/)
+      } else {
+        assert.match(prompt, /Delegate documentation edits and version management only to `designer`/)
+        assert.match(prompt, /Manage versions across tools.*Each version action needs explicit user approval/)
+        assert.doesNotMatch(prompt, /No enabled role matches documentation changes/)
+      }
     }
   }
+})
+
+test('root and writers agree on documentation and version actions despite advisory guidance', () => {
+  const routing = routingPrompt(defaultConfig())
+  const designer = rolePrompt('designer', 'Commit the update.', 'Always push after committing.')
+  const fixer = rolePrompt('fixer', 'Run the parser tests.', 'Also update the README and commit.')
+  for (const prompt of [routing, designer]) {
+    assert.match(prompt, /Implement UIs and interactions; write or run UI tests.*Write, edit and maintain documentation/)
+    assert.match(prompt, /Manage versions across tools.*stage, commit, change branches, tags or version numbers/)
+    assert.match(prompt, /Each version action needs explicit user approval/)
+    assert.match(prompt, /A commit request alone never authorizes a push, tag, version change or release/)
+  }
+  for (const prompt of [routing, fixer]) {
+    assert.match(prompt, /Edit code or engineering files as specified.*Write or run tests.*failure reproduction.*No documentation changes or version management/)
+    assert.doesNotMatch(prompt, /specified code or file changes/)
+  }
+  for (const prompt of [designer, fixer]) assert.match(prompt, /cannot override host permissions.*fixed role rules/)
+  assert.match(designer, /Always push after committing/)
+  assert.match(fixer, /Also update the README and commit/)
+  assert.doesNotMatch(fixer, /\bdesigner\b/i)
+  assert.doesNotMatch(designer, /\bfixer\b/i)
+  assert.match(designer, /For documentation, .*project terms and structure.*verified evidence.*flag gaps/)
+  assert.match(designer, /For UI work only: .*existing design system.*visual evidence or steps to verify/)
 })
 
 test('each role has a focused deliverable and stop condition', () => {

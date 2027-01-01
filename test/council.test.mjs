@@ -1056,6 +1056,59 @@ test('a seat completing with blank text, only a startup table or no output retri
   }
 })
 
+test('a retry rejected before publication keeps only the last actual child and its stop reason', async t => {
+  for (const firstStarted of [true, false]) {
+    const ledger = createTaskLedger({})
+    t.after(() => ledger.close())
+    const env = environment({
+      ledger,
+      config: councilSnapshot({ useMain: true, synthesizer: null, seats: { gamma: seat({ enabled: false }) } }),
+      host: {
+        limit: 1,
+        start({ childId, label }) {
+          if (label === 'council-beta') return settledActivation(childId, 'BETA OK')
+          if (firstStarted && label === 'council-alpha') return completedWithoutOutput(childId)
+          throw Object.assign(new Error('not published'), { name: 'SubagentError', code: 'MODEL_UNAVAILABLE' })
+        },
+      },
+    })
+    const published = []
+    const unsubscribe = env.events.on('subagent/start', event => published.push(event.id))
+    const result = await env.council.execute(env.parent, { question: 'retry without a new child' })
+    unsubscribe()
+
+    assert.deepEqual(env.host.starts.map(spec => spec.label), ['council-alpha', 'council-beta', 'council-alpha (retry)'])
+    const [first, beta, retry] = env.host.starts
+    const childId = firstStarted ? first.childId : undefined
+    const stopReason = firstStarted ? 'completed' : undefined
+    assert.deepEqual(published, firstStarted ? [childId, beta.childId] : [beta.childId])
+    assert.deepEqual(env.registry.calls.forget, firstStarted ? [retry.childId] : [first.childId, retry.childId])
+    assert.equal(env.host.running, 0)
+    assert.equal(env.events.total(), 0)
+
+    const alpha = result.seats.find(entry => entry.id === 'alpha')
+    assert.equal(alpha.attempts, 2)
+    assert.deepEqual(alpha.attemptHistory.map(a => [a.attemptId, a.started, a.childId, a.stopReason, a.code]), [
+      ['a1', firstStarted, childId, stopReason, firstStarted ? 'EMPTY_COMPLETION' : 'MODEL_UNAVAILABLE'],
+      ['a2', false, undefined, undefined, 'MODEL_UNAVAILABLE'],
+    ])
+    const { task } = await ledger.inspectTask(alpha.taskId)
+    assert.deepEqual(task.attempts.map(a => [a.attemptId, a.childId, a.state]), [
+      ['a1', childId, 'failed'], ['a2', undefined, 'failed'],
+    ])
+    assert.equal(alpha.childId, childId)
+    assert.equal(alpha.stopReason, stopReason)
+    assert.equal(alpha.started, firstStarted)
+    assert.equal(alpha.verifiedTerminal, firstStarted)
+    assert.equal(alpha.status, 'failed')
+    assert.equal(alpha.code, 'MODEL_UNAVAILABLE')
+    assert.equal(alpha.text, undefined)
+    assert.equal(result.validSeats, 1)
+    assert.equal(result.status, firstStarted ? 'ready_for_main' : 'failed')
+    if (!firstStarted) assert.equal(result.code, 'COUNCIL_SEATS_NOT_STARTED')
+  }
+})
+
 test('a multi-turn seat retry discards the later answer and does not inherit the first stop reason', async () => {
   const alphaStarts = []
   const env = environment({

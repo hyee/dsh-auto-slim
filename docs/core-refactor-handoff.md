@@ -1,4 +1,38 @@
-# DSH Auto Slim 核心重构交接：P0/P1 之后
+# DSH Auto Slim 核心重构交接
+
+**当前基线：`master @ 8b9ed0e` + 工作树（含未跟踪的新模块及测试）。** 本轮接续 P0/P1，范围为 P2–P7，不限单批。下方原 §1–§7 保留作历史对照，**原 §7 不是当前下一步**。保留原有四份文档的删除及本地未跟踪计划，不据仓库结果推断已发布或已热更。
+
+## 本轮进度
+
+- **P2–P5 已接线**：复用协议、参数、渲染与 UTF-16 边界；后台结果独立保存，只隔离观察者故障；六个根工具各管注册句柄，子通信与主代理纠错分开；首派和续派分别采证，普通容量队列统一管理等待票和许可，议会独立准入。见[设计 §2](../DESIGN.md#architectural-overview) 和 [§6](../DESIGN.md#identity-model-and-lifecycle-verification)。
+- **P6a–e 普通侧已落地**：[失败事实](../lib/observation-evidence.js)与[换路、同子续派资格](../lib/recovery-eligibility.js)分开；[恢复计划](../lib/dispatch-recovery.js)从原 `turn/end` 绑定，接纳时重绑同一计划的 claim，回收计时器和监听；[冷恢复](../lib/interrupted-recovery.js)核对历史与绑定。实际发送和释放仍归 Dispatcher，增量 Fixer 规划仍归 Orchestrator。
+- **持久化与装配**：[普通任务](../lib/dispatch-ledger.js)有限重写同一事实、精确回读物理末次终态，续派只修补同一 attempt 的启动记录；[议会](../lib/council-ledger.js)只认明确写入回执。保留入口、工具名、配置及账本 schema；账本 `aN` 是标签，消息进度和任务状态另验安全整数。P7 已修卸载重入。角色分工增量之前的 P2–P7 快照已在 0.4.0-rc.2 物理临时宿主通过 `npm run check:release`（退出码 0）：主测 2305/2305，失败、跳过、取消均为 0；smoke 为 ACTIVE，Native、PTC、重启均通过，独立探针另计 2/2；`npm pack --dry-run --ignore-scripts --json` 退出码 0，新增 18 个运行模块全部入包，test/docs 均 0 项。包含文档角色分工与共用字符计数增量的快照已通过最终验证：193/193 文件复制逐字节一致，18 个新增模块、18 个新增测试文件；临时隔离 DSH 0.4.0-rc.2 上 `npm run check:release` 退出 0，主测 2320/2320，失败、跳过、取消均为 0，smoke 为 ACTIVE，Native 与 PTC 委派、重启通过，独立宿主探针另计 2/2；`npm pack --dry-run --ignore-scripts --json` 退出 0，78 文件，新增模块 18/18 入包，test 和 docs 均未入包。不是运行 profile 的热更新，未提交发布。
+
+- **消息字符口径（本轮）**：[dispatch-protocol.js](../lib/dispatch-protocol.js) 的 `boundAgentReport` 统一约束反馈、议会早报和普通后台通知正文，按 Unicode 码点计（不按字节或 UTF-16 码元），上限 65,536。反馈与早报的截断标记计入额度，普通通知的省略标记和取回提示额外附上。流水线保留独立 65,536 字符上限；直接返回与父发任务正文不受该上限。缓存每页 8,192 字符，`offset`/`nextOffset`/`totalLength` 仍是 UTF-16 索引坐标，调用方原样使用 `nextOffset`。身份/配置限制、`slim_auto_read` 独立字节预算及模型 token 限制不变。角色附加指导超过 8,000 个 UTF-16 码元时只截附加指导，不截任务正文。
+
+| 任务 | 状态与核查点 |
+|---|---|
+| B-DIAG / B-UTF16 | 已修。[流水线](../test/dispatcher.test.mjs)交接拒绝仅在诊断中沿用末个完成阶段的标识；传给下游的 65,536 个字符前缀不改原文。诊断 30/32 → 32/32，截断 3/5 → 5/5。 |
+| T-RETRY | 已补[议会反例](../test/council.test.mjs)：重试未发布子会话时保留本次失败码，`childId` 与 `stopReason` 同取最近实际子会话；从未启动则均不造。 |
+| P7 同步重入重复释放 | 已修。[宿主入口](../lib/host-entry.js)在冻结、撤挂前保存同一卸载 Promise；重入只释放一次。5/6 → 6/6。 |
+| 恢复校验原地写 proof | 旧实现写入冻结证据的 `nested` 会抛错；改为每次校验独立记账，[复判测试](../test/recovery-eligibility.test.mjs)已通过。 |
+| 超长反馈、状态、占用、冲突截断 | 已复用 [UTF-16 边界](../lib/text-boundary.js)，保留各自预算和标记；任务与工作区共用[状态渲染](../lib/status-render.js)。任务状态 6/7 → 7/7，Registry 与共享状态 80/80。 |
+| R-STEER | 已用[延迟 `readEvents` 测试桩](../test/dispatcher.test.mjs)复现并修复，非实机复现。入站时核对身份、轮次和来源；精确对象迟到只补仍有效的原 pending 记录一次。ACK 仍需原运行有效，不改新轮、锁、账本、通知或发送次数。迟到证明、同步替换与 ACK 23/26 → 26/26。 |
+| 宿主投影 `isError` 偶发失败 | rc.1 原联跑失败，单跑、联跑复验通过；rc.1 / rc.2 对照各 17/17。[宿主探针](../test/host-ptc-registration.test.mjs)只增强断言诊断，未放宽断言，根因未确认。 |
+| 角色分工（用户反馈） | 原因：原角色职责不清，文档撰写被交给 `fixer`。现明确 UI、UI 测试、文档及版本管理归 `designer`；版本操作须按动作逐项获用户授权，提交不包含推送、打标签、改版本号或发布。只读查历史、看差异、研究版本仍属只读。`fixer` 负责代码与非文档工程文件、复现和测试，不承接文档或版本管理。混合任务拆分互不重叠的交付物；未启用 `designer` 时只保留既有 UI 回退（仅启用 `fixer` 时），文档或版本管理不转交 `fixer`，按原策略处理。三档规则、工具与权限、prompt 覆盖与首轮工具表均不变，不新增配置或拦截。 |
+
+**分批验证，不合计。** 上表红例退出 1；各项最后通过时退出 0、无跳过。以下为已核实的定向结果，不代替完整门禁：
+
+- 队列与观察器拆分前、各步后分别为 792/792、155/155；P5 观察器单测 5/5、容量单测 4/4。P3 直接注入与入口组合 953/953，补充 21/21。
+- P6e 前后均 46/46；含新模块的普通账本等 167/167；议会最终 123/123。rc.1 四套核心联跑 1023/1023；匹配 rc.2 的五套标识相关测试 130/130。
+- P2/4 校验：无宿主根的协议等 269 过、3 跳过；注册/通信等 253 过、8 跳过；feedback/gate/dispatcher 753/753；三项 Unicode 0/3 → 3/3。最终以 rc.2 集成结果为准。
+- 本次文档校对仅改 [README.md](../README.md)、[README_en.md](../README_en.md)、[DESIGN.md](../DESIGN.md) 与 [本交接](core-refactor-handoff.md)；已核对文字、角色表、示例与相对链接（未发现断链），`git diff --check` 退出码 0。验证边界：不做 UI/视觉检查，不运行代码测试，不代替完整门禁；代码与测试由对应写者验证。
+
+**待产品决定：** D-ADMIT：`admissionWaitMs` 目前限制排队等待，空队有空位可在截止后立即获准；是否连快速路径也禁止？这不是席位执行超时。D-BLOCKER：是否在 `empty` 时按原 claim 已送达的 blocker 给出只读提示？现保留通用提示，不改变结算、依赖或恢复资格。
+
+---
+
+## 历史记录：P0/P1 之后（原 §1–§7）
 
 **接手点：P0 契约测试、P1 交付判定和议会复查后的修正。** Dispatcher、Council 只改了局部；Orchestrator 尚未拆分，P2–P7 没有实施。下一会话先核实末次验证与工作树，再选一批做。优先补齐两个低风险缺口的特征测试，或按授权直接做 P2 等价提取；两者不要混在一个变更里。
 

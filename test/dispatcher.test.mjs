@@ -1502,17 +1502,67 @@ test('an empty completion fails the first pipeline stage without a fallback or a
 })
 
 test('a single-turn pipeline stage without output cannot start the next stage', async t => {
-  const env = environment({ host: { start: completedWithoutOutput } })
+  const recorded = []
+  const env = environment({ host: { start: completedWithoutOutput }, recordEvent: event => recorded.push(event) })
   t.after(() => env.dispatcher.dispose())
+  const exec = EXEC_INFO.spawn('handoff-call')
   const result = await env.dispatcher.execute(env.parent, { pipeline: [
     { role: 'explorer', prompt: 'Read A.' }, { role: 'explorer', prompt: 'Use A.' },
-  ] })
+  ] }, undefined, exec)
   assert.deepEqual({
     starts: env.host.starts.length, status: result.status, code: result.code,
     stages: result.stages.map(stage => stage.status),
   }, { starts: 1, status: 'failed', code: 'RESULT_UNVERIFIED', stages: ['completed'] })
+  assert.deepEqual(Object.keys(result).sort(), ['code', 'message', 'stages', 'status'])
   assert.equal(result.stages[0].childId, env.host.starts[0].childId)
   assert.doesNotMatch(result.message, /multi(?:ple)?[ -]?turn/i)
+  const phases = dispatchPhaseEvents(recorded)
+  assert.deepEqual(phases.map(event => [event.stage, event.state]), [
+    ['0', 'preflight'], ['0', 'start-confirmed'], ['pipeline', 'returned'],
+  ])
+  const returned = phases.at(-1)
+  assertDispatchPhaseMetadata(returned)
+  assert.equal(returned.reason, 'RESULT_UNVERIFIED')
+  assert.equal(returned.taskId, result.stages[0].taskId)
+  assert.equal(returned.attemptId, result.stages[0].attemptId)
+  assert.equal(returned.childId, result.stages[0].childId)
+  assert.equal(returned.callId, exec.callId)
+  assert.equal(returned.rootCallId, exec.rootCallId)
+  assert.equal(returned.sessionId, env.parent.session.id)
+})
+
+test('pipeline handoff diagnostics identify the last real attempt without failing the completed prefix', async t => {
+  const recorded = []
+  const ledger = createRecordingLedger(t)
+  const env = environment({ ledger, config: ledgerConfig(), recordEvent: event => recorded.push(event),
+    host: { start: spec => env.host.starts.length === 1
+      ? settledActivation(spec.childId, 'A') : completedWithoutOutput(spec) } })
+  t.after(() => env.dispatcher.dispose())
+  const result = await env.dispatcher.execute(env.parent, { pipeline: [
+    { role: 'explorer', prompt: 'Read A.' }, { role: 'explorer', prompt: 'Use A.' }, { role: 'explorer', prompt: 'Use B.' },
+  ] })
+  assert.equal(result.code, 'RESULT_UNVERIFIED')
+  assert.equal(env.host.starts.length, 2)
+  assert.deepEqual(result.stages.map(stage => stage.status), ['completed', 'completed'])
+  const { taskId, attemptId, childId } = result.stages[1]
+  assert.equal(attemptId, 'a1')
+  assert.equal(childId, env.host.starts[1].childId)
+  assert.deepEqual(ledger.observes.filter(item => item.state === 'succeeded').map(item => item.taskId),
+    result.stages.map(stage => stage.taskId))
+  assert.equal(ledger.observes.some(item => item.state === 'failed'), false)
+  assert.deepEqual(dispatchPhaseEvents(recorded).filter(event => event.state === 'returned').map(event =>
+    [event.stage, event.reason, event.taskId, event.attemptId, event.childId]),
+  [['pipeline', 'RESULT_UNVERIFIED', taskId, attemptId, childId]])
+})
+
+test('pipeline rejection before a real task has no returned phase', async t => {
+  const recorded = []
+  const env = environment({ recordEvent: event => recorded.push(event) })
+  t.after(() => env.dispatcher.dispose())
+  const result = await env.dispatcher.execute(env.parent, { pipeline: [] }, undefined, EXEC_INFO.spawn('invalid-pipe'))
+  assert.equal(result.code, 'INVALID_ARGUMENT')
+  assert.equal(env.host.starts.length, 0)
+  assert.deepEqual(dispatchPhaseEvents(recorded), [])
 })
 
 test('the final pipeline stage can complete without output', async t => {
@@ -1585,6 +1635,40 @@ test('pipeline rereads config per stage and passes only the previous stage text'
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'completed'])
   assert.notEqual(env.registry.calls.claim[0].taskId, env.registry.calls.claim[1].taskId)
   assert.equal(env.host.starts[0].delivery, 'caller')
+})
+
+test('pipeline handoff keeps 65536 code points before the marker and preserves the original', async t => {
+  const prefix = 'Previous stage result (use it as input only; do not repeat that work):\n'
+  const marker = '\n\n[previous stage result truncated]'
+  const ascii = 'a'.repeat(65536)
+  const chinese = '中'.repeat(65536)
+  const mixed = 'a'.repeat(65535) + '😀'
+  const emoji = '😀'.repeat(65536)
+  for (const [name, original, expected] of [
+    ['exact ASCII', ascii, ascii],
+    ['excess ASCII', ascii + 'b', ascii + marker],
+    ['exact Chinese', chinese, chinese],
+    ['excess Chinese', chinese + '文', chinese + marker],
+    ['exact pair at boundary', mixed, mixed],
+    ['excess after pair', mixed + 'x', mixed + marker],
+    ['exact emoji', emoji, emoji],
+    ['excess emoji', emoji + '😀', emoji + marker],
+  ]) {
+    await t.test(name, async t => {
+      const env = environment({ host: { start: spec => settledActivation(spec.childId,
+        env.host.starts.length === 1 ? original : 'done') } })
+      t.after(() => env.dispatcher.dispose())
+      const result = await env.dispatcher.execute(env.parent, { pipeline: [
+        { role: 'explorer', prompt: 'First task.' }, { role: 'explorer', prompt: 'Next task.' },
+      ] })
+      assert.equal(result.status, 'completed')
+      assert.equal(env.host.starts.length, 2)
+      assert.deepEqual(result.stages.map(stage => stage.text), [original, 'done'])
+      const prompt = env.host.starts[1].prompt[0].text
+      assert.equal(prompt.isWellFormed(), true)
+      assert.equal(prompt, withChildPermissionTableGuidance(rolePrompt('explorer', `${prefix}${expected}\n\nNext task.`)))
+    })
+  }
 })
 
 test('session effective config gates first dispatch and continuation by parent.session.id', async () => {
@@ -1717,7 +1801,9 @@ test('a session switch during an in-flight dispatch does not release its task lo
 
 test('pipeline stops at the first failed stage and reports the completed prefix', async () => {
   let startsSoFar = 0
+  const recorded = []
   const env = environment({
+    recordEvent: event => recorded.push(event),
     config: makeConfig({
       explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'default' }),
     }),
@@ -1753,6 +1839,9 @@ test('pipeline stops at the first failed stage and reports the completed prefix'
   assert.equal(env.host.starts.length, 2)
   assert.equal(env.store.reads, 4)
   assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['completed', 'failed'])
+  assert.deepEqual(dispatchPhaseEvents(recorded).filter(event => event.state === 'returned').map(event =>
+    [event.stage, event.reason, event.taskId, event.childId]),
+  [['pipeline', 'CHILD_ERROR', result.stages[1].taskId, result.stages[1].childId]])
 })
 
 test('a foreground pipeline keeps its verified error when abort lands while the failed observe is pending', async (t) => {
@@ -5859,6 +5948,37 @@ test('ledger: an async diagnostic failure on dispatch.requested cannot change th
   assert.deepEqual(ledger.observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'succeeded'])
 })
 
+test('throwing progress and rejecting phase observers never turn a refused terminal write into success', async t => {
+  const ledger = createRecordingLedger(t, {
+    observe: (input, real) => input.state === 'succeeded' ? false : real.observe(input),
+  })
+  const progress = []
+  const phases = []
+  let capacityChecks = 0
+  const env = environment({
+    config: ledgerConfig(), ledger,
+    host: { capacity: () => ({ running: capacityChecks++ === 0 ? 1 : 0, limit: 1 }) },
+    onProgress(event) {
+      progress.push(event.stage)
+      throw new Error('progress unavailable')
+    },
+    recordEvent(event) {
+      if (event.type !== 'dispatch.phase') return
+      phases.push([event.state, event.reason])
+      return Promise.reject(new Error('phase unavailable'))
+    },
+  })
+  t.after(() => env.dispatcher.dispose())
+  const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Report once.' },
+    undefined, EXEC_INFO.spawn('observer-isolation'))
+  assert.equal(result.status, 'failed')
+  assert.equal(result.code, 'TASK_LEDGER_PERSISTENCE')
+  assert.equal(env.host.starts.length, 1)
+  assert.deepEqual(env.registry.calls.finish.map(entry => entry.status), ['failed'])
+  assert.deepEqual(progress, ['waiting'])
+  assert.deepEqual(phases, [['preflight', undefined], ['start-confirmed', undefined], ['returned', 'TASK_LEDGER_PERSISTENCE']])
+})
+
 test('ledger: invalid construction options and missing required ledger methods are rejected', () => {
   const env = environment({ config: ledgerConfig() })
   assert.throws(
@@ -7371,6 +7491,41 @@ test('lost terminal acknowledgement unlocks only the matching verified continuat
   })
 })
 
+test('lost successful continuation acknowledgement releases only the same child after exact readback', async t => {
+  for (const mode of ['matching', 'different child', 'later noSend']) await t.test(mode, async t => {
+    const { facility, records } = createTaskLedgerStorage()
+    const ledger = createRecordingLedger(t, {
+      storageDomain: facility,
+      async observe(input, real) {
+        const ok = await real.observe(input)
+        if (!ok || input.attemptId !== 'a2' || input.state !== 'succeeded') return ok
+        const record = records.get(taskLedgerStorageKey(input.taskId))
+        const last = record.attempts.at(-1)
+        if (mode === 'different child') last.childId = 'replacement'
+        if (mode === 'later noSend') record.attempts.push({ ...last, attemptId: `a${++record.attemptSeq}`, state: 'failed', noSend: true })
+        throw new Error('confirmation lost after commit')
+      },
+    })
+    const env = environment({ config: writeConfig(), ledger })
+    t.after(env.dispatcher.dispose)
+    const first = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'First.', scope: ['src'] })
+    const { childId } = first
+    const next = await env.dispatcher.execute(env.parent, { role: 'fixer', childId, prompt: 'Only the increment.' })
+    assert.equal(next.status, 'accepted')
+    const runId = 'lost-success'
+    settleContinuationRun(env, { childId, messageId: next.messageId, runId })
+    emitRun(env, 'subagent/end', { childId, runId, stopReason: 'aborted' })
+    await settle()
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.sends.length, 1)
+    assert.equal(ledger.begins.length, 2)
+    assert.equal(ledger.observes.filter(item => item.state === 'succeeded' && item.attemptId === 'a2').length, 3)
+    assert.equal(env.registry.inner.activeTaskIdOf(childId) === undefined, mode === 'matching')
+    if (mode === 'matching') expectScopeAvailable(env.registry, ['src/file'], mode)
+    else expectScopeConflict(env.registry, ['src/file'], mode)
+  })
+})
+
 test('continuation terminal write retries the same attempt fact and releases only after it lands', async (t) => {
   const terminalWrites = []
   let refusals = 1
@@ -8537,19 +8692,22 @@ test('background completion notices keep small final text verbatim and bound ove
   assert.equal(small.notice.source.stopReason, 'completed')
   assert.equal(small.notice.source.senderSessionId, small.accepted.childId)
 
-  const exactText = '中'.repeat(65536)
-  const exact = await settle(exactText, 'call-bg-exact-limit')
-  assert.ok(exact.text.endsWith(`\n\nFinal text:\n${exactText}`))
-  assert.doesNotMatch(exact.text, /truncated|omitted/i)
+  for (const [name, symbol] of [['ascii', 'a'], ['chinese', '中'], ['emoji', '😀']]) {
+    const exactText = symbol.repeat(65536)
+    const exact = await settle(exactText, `call-bg-exact-${name}`)
+    assert.ok(exact.text.endsWith(`\n\nFinal text:\n${exactText}`))
+    assert.doesNotMatch(exact.text, /truncated|omitted/i)
+    const over = await settle(exactText + symbol, `call-bg-excess-${name}`)
+    assert.ok(over.text.includes(`\n\nFinal text:\n${exactText}\n\n[Background completion notice: final text truncated; omitted 1 of 65537 Unicode code points.`))
+  }
 
-  const preview = `LONG-HEAD-${'文'.repeat(65525)}`
-  assert.equal(preview.length, 65535)
-  const longText = `${preview}😀${'x'.repeat(2000)}-LONG-TAIL`
+  const preview = `LONG-HEAD-${'文'.repeat(65525)}😀`
+  const longText = `${preview}${'😀'.repeat(1990)}-LONG-TAIL`
   const long = await settle(longText, 'call-bg-long-text')
-  const omitted = longText.length - preview.length
   assert.ok(long.text.includes(`\n\nFinal text:\n${preview}\n\n[Background completion notice:`))
+  assert.ok(long.text.isWellFormed())
   assert.equal(long.text.includes('LONG-TAIL'), false)
-  assert.ok(long.text.includes(`omitted ${omitted} of ${longText.length} UTF-16 code units`))
+  assert.ok(long.text.includes('omitted 2000 of 67536 Unicode code points.'))
   assert.match(long.text, /This is not the complete result\./)
   const args = `{intent:"result",taskId:"${long.accepted.taskId}"}`
   assert.ok(long.text.includes(`call slim_auto_orchestrator with ${args}. Only in PTC, inspect the unmodified return: inspect(await tools.slim_auto_orchestrator(${args})).`))
@@ -8585,24 +8743,29 @@ test('background result pages reassemble the verified original only for its pare
   assert.equal(accepted.status, 'accepted')
   const { taskId, childId, attemptId } = accepted
   assert.equal(read(parent, taskId), undefined)
-  const head = '前'.repeat(8191)
+  const head = '前'.repeat(8191) + '😀'
   const tail = '长'.repeat(65536) + '原文末尾  '
-  const original = `${head}😀\n${tail}`
+  const original = `${head}\n${tail}`
   gate.resolve({ stopReason: 'completed', output: [
-    { type: 'text', text: head + '😀' }, { type: 'thinking', text: 'not output' }, { type: 'text', text: tail },
+    { type: 'text', text: head }, { type: 'thinking', text: 'not output' }, { type: 'text', text: tail },
   ] })
   await waitFor(() => ledger.observes.at(-1)?.state === 'succeeded', 'pending terminal write')
   assert.equal(read(parent, taskId), undefined)
   assert.deepEqual(notices, [])
   persist.resolve()
   await waitFor(() => notices.length === 1, 'stored before notice')
-  assert.deepEqual(notices[0], { taskId, childId, attemptId, offset: 0, totalLength: original.length, nextOffset: 8191, text: head })
+  assert.deepEqual(notices[0], { taskId, childId, attemptId, offset: 0, totalLength: original.length, nextOffset: 8193, text: head })
   const effects = () => [env.host.starts.length, env.host.sends.length, env.store.reads, env.llm.catalogCalls.length,
     env.llm.configCalls.length, ledger.begins.length, ledger.observes.length, ledger.events.length, events.length, notices.length]
   const before = effects()
   assert.equal(read(createParent({ id: 'foreign' }), taskId), undefined)
   assert.equal(read(createParent({ id: parent.session.id }), taskId), undefined)
+  const originalId = parent.session.id
+  parent.session.id = 'replaced-session'
+  assert.equal(read(parent, taskId), undefined)
+  parent.session.id = originalId
   assert.equal(read(parent, childId), undefined)
+  assert.equal(read(parent, taskId, 8191).text, '😀\n' + '长'.repeat(8190))
   for (const offset of [-1, 0.5, NaN, Infinity, '0', null, 8192, original.length, original.length + 1]) {
     assert.equal(read(parent, taskId, offset), undefined, `invalid offset ${offset}`)
   }
@@ -8614,7 +8777,8 @@ test('background result pages reassemble the verified original only for its pare
     assert.equal(page.attemptId, attemptId)
     assert.equal(page.offset, joined.length)
     assert.equal(page.totalLength, original.length)
-    assert.ok(page.text.length > 0 && page.text.length <= 8192 && page.text.isWellFormed())
+    assert.equal(page.text, joined.length === 0 ? head : original.slice(joined.length, joined.length + 8192))
+    assert.ok(page.text.isWellFormed())
     joined += page.text
     if (joined.length < original.length) assert.equal(page.nextOffset, joined.length)
     else assert.equal(Object.hasOwn(page, 'nextOffset'), false)
@@ -9074,10 +9238,10 @@ test('a truncated background notice without a verifiable claim offers only the o
   assert.equal(receipt.status, 'accepted')
   const claim = env.registry.lookup(receipt.childId)
   env.registry.lookup = () => ({ ...claim })
-  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '文'.repeat(65537) }] })
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '文'.repeat(65536) + '😀' }] })
   await waitFor(() => notices.length === 1, 'claim changed')
   const text = noticeText(notices[0])
-  assert.ok(text.includes('omitted 1 of 65537 UTF-16 code units'))
+  assert.ok(text.includes('omitted 1 of 65537 Unicode code points.'))
   assert.ok(!text.includes('slim_auto_orchestrator'))
   assert.ok(text.includes('open the child conversation'))
   env.registry.lookup = env.registry.inner.lookup
@@ -11648,6 +11812,74 @@ test('only the current exact live child can acknowledge a committed steer receip
   assert.equal(acknowledgeSteer(live.child, messageId), false)
 })
 
+test('late steer proof updates only its original retained history, never a later attempt or ACK', async t => {
+  for (const mode of ['ended', 'new claim', 'withdrawn', 'expired', 'expired before timer', 'disposed', 'read failed', 'copied', 'wrong sender', 'wrong turn']) {
+    await t.test(mode, async t => {
+      const progress = []
+      const context = await runningForCancel(t, { onMessageProgress: event => progress.push(event) })
+      const { env, parent, live, events, gate, receipt, notices, commit, ledger } = context
+      const { taskId, childId, attemptId } = receipt
+      const sent = await env.dispatcher.execute(parent, {
+        intent: 'append', role: 'fixer', childId, prompt: 'Only this update.', expectedAttemptId: attemptId,
+      }, undefined, EXEC_INFO.spawn('late-steer'))
+      assert.equal(sent.status, 'accepted')
+      const { messageId } = sent
+      const { child, inbox } = live
+      const message = mode === 'withdrawn' ? inbox.nextStep[0] : inbox.nextStep.shift()
+      const { seq, readEvents } = child.session
+      const gateRead = deferred()
+      let reads = 0
+      child.session.readEvents = async (from, to) => {
+        if (from !== seq || to !== seq + 1) return readEvents(from, to)
+        reads++
+        await gateRead.promise
+        if (mode === 'read failed') throw new Error('unavailable')
+        const saved = await readEvents(from, to)
+        return mode === 'copied' ? [{ ...saved[0] }] : saved
+      }
+      const event = commit('user/message', mode === 'wrong sender'
+        ? { ...message, source: { ...message.source, senderSessionId: 'foreign' } }
+        : { ...message, turn: mode === 'wrong turn' ? 2 : 1 })
+      if (mode === 'new claim') env.events.emit('session/event', child.session, event)
+      assert.equal(reads, mode.startsWith('wrong') ? 0 : mode === 'new claim' ? 2 : 1)
+      assert.deepEqual(progress.map(item => item.state), ['queued'])
+      const claim = env.registry.lookup(childId)
+      commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      let next
+      if (mode === 'new claim') {
+        next = await continueForCancel(context, true)
+        assert.notEqual(env.registry.lookup(childId), claim)
+      } else {
+        events.endEvent('completed')
+        gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Done.' }] })
+        await waitFor(() => notices.length === 1, 'old execution settles without waiting for steer proof')
+      }
+      if (mode.startsWith('expired')) t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+      live.setStatus('idle')
+      env.events.emit('agent/status', { agent: child, status: 'idle' })
+      const states = ['queued', mode === 'withdrawn' ? 'not_delivered' : 'unconfirmed']
+      assert.deepEqual(progress.map(item => item.state), states)
+      if (mode === 'expired') t.mock.timers.tick(300_000)
+      if (mode === 'expired before timer') t.mock.timers.setTime(Date.now() + 300_000)
+      if (mode === 'disposed') await env.dispatcher.dispose()
+      const before = [ledger.observes.length, env.registry.inner.activeTaskIdOf(childId), env.registry.calls.finish.length]
+      gateRead.resolve()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(env.dispatcher.acknowledgeSteer(child, messageId), false)
+      if (next) assert.equal(env.dispatcher.acknowledgeSteer(next.child, messageId), false)
+      if (mode === 'ended' || mode === 'new claim') states.push('delivered')
+      assert.deepEqual(progress.map(({ at, ...event }) => event), states.map(state => ({
+        parentId: parent.session.id, taskId, childId, attemptId, direction: 'to-child', messageId, state,
+      })))
+      assert.deepEqual([ledger.observes.length, env.registry.inner.activeTaskIdOf(childId), env.registry.calls.finish.length], before)
+      assert.equal(env.host.starts.length, 1)
+      assert.equal(env.host.sends.length, next ? 1 : 0)
+      assert.equal(live.sent.length, 1)
+      assert.equal(notices.length, 1)
+    })
+  }
+})
+
 for (const [method, admissions] of [['send', 'new only'], ['replace', 'both'], ['replace', 'old only'], ['remove', 'old only']]) {
   test(`synchronous replacement via ${method} retains steers during verification: ${admissions}`, async t => {
     const progress = []
@@ -12659,17 +12891,21 @@ test('background result cursors cannot cross attempts or split a surrogate pair'
   commit('user/message', message)
   commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
   agents.remove(childId)
-  const second = 'B'.repeat(8191) + '😀' + 'B'.repeat(807)
+  const head = 'B'.repeat(8191) + '😀'
+  const second = head + 'B'.repeat(807)
   emitRun(env, 'subagent/end', { ...run, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: second }] })
   await waitFor(() => env.registry.calls.finish.length === 2, 'second answer stored')
   const page = read(0)
-  assert.equal(page.text, 'B'.repeat(8191))
+  const base = 2 ** 32
+  assert.equal(page.text, head)
   assert.ok(Number.isSafeInteger(page.nextOffset))
+  assert.equal(page.nextOffset, base + 8193)
+  assert.equal(read(base + 8191).text, second.slice(8191))
   const tail = read(page.nextOffset)
-  assert.deepEqual(tail, { childId, taskId, attemptId: 'a2', offset: page.nextOffset, totalLength: 9000, text: second.slice(8191) })
+  assert.deepEqual(tail, { childId, taskId, attemptId: 'a2', offset: page.nextOffset, totalLength: 9000, text: second.slice(8193) })
   assert.equal(page.attemptId, tail.attemptId)
   assert.equal(page.text + tail.text, second)
-  for (const offset of [old.nextOffset, page.nextOffset + 1, 2 ** 32, 2 ** 32 + 9000, 2 ** 33 + 1, 2 ** 53]) {
+  for (const offset of [old.nextOffset, base + 8192, base, base + 9000, 2 ** 33 + 1, 2 ** 53]) {
     assert.equal(read(offset), undefined, `unavailable cursor ${offset}`)
   }
 })
