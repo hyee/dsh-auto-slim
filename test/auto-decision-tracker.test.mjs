@@ -665,6 +665,93 @@ test("eviction waits for the durable overflow marker and deletes before writing 
   assert.equal(await second.tracker.dispose(), true)
 })
 
+async function advance(t, ms) {
+  t.mock.timers.tick(ms)
+  await new Promise(resolve => setImmediate(resolve))
+}
+
+test("automatic batches share one merge window up to the round limit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const backend = persistentDomain()
+  const { writes } = backend.state
+  const limits = { ownersPerFlush: 2, flushRounds: 3 }
+  const { tracker } = hostFixture(t, [], { storageDomain: backend, limits })
+  await tracker.readReport("unused")
+  const ids = ["a", "b", "c", "d", "e", "f", "g"]
+  for (const id of ids) tracker.noteDecision(withStats(info(id), sample("local", "low", 1, 100)))
+
+  await advance(t, 999)
+  assert.equal(writes.length, 0)
+  await advance(t, 1)
+  assert.equal(writes.length, 6)
+  await advance(t, 999)
+  assert.equal(writes.length, 6)
+  await advance(t, 1)
+  assert.deepEqual(writes.map(write => write.key), ids.map(storageKeyOf))
+  await advance(t, 1000)
+  assert.equal(await tracker.dispose(), true)
+  assert.equal(writes.length, 7)
+})
+
+test("automatic batches skip new owners and updates even inside a selected batch", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const backend = persistentDomain()
+  const { faults, writes, records } = backend.state
+  const { tracker } = hostFixture(t, [], { storageDomain: backend, limits: { ownersPerFlush: 3 } })
+  await tracker.readReport("unused")
+  const gate = Promise.withResolvers()
+  let started = 0
+  faults.put = () => { if (++started === 1) return gate.promise }
+  for (const id of ["inflight", "stable", "selected", "queued", "tail"]) {
+    tracker.noteDecision(withStats(info(id), sample("local", "low", 1, 100)))
+  }
+  await advance(t, 1000)
+  const beforeRelease = started
+  for (const id of ["inflight", "selected", "queued", "new"]) {
+    tracker.noteDecision(withStats(info(id), sample("local", "low", 1, 200)))
+  }
+  gate.resolve()
+  await advance(t, 0)
+  assert.equal(beforeRelease, 1)
+  assert.deepEqual(writes.map(write => write.key), ["inflight", "stable", "tail"].map(storageKeyOf))
+  assert.equal(records.get(storageKeyOf("inflight")).buckets[0].count, 1)
+  await advance(t, 999)
+  assert.equal(writes.length, 3)
+  await advance(t, 1)
+  assert.equal(writes.length, 7)
+  for (const id of ["inflight", "selected", "queued", "new"]) {
+    assert.equal(records.get(storageKeyOf(id)).buckets[0].count, id === "new" ? 1 : 2)
+  }
+})
+
+test("marker and stale put success do not accelerate a failed batch or its retry", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const backend = persistentDomain()
+  const { faults, writes } = backend.state
+  const limits = { aggregates: 3, ownersPerFlush: 2, writeAttempts: 1 }
+  const { tracker } = hostFixture(t, [], { storageDomain: backend, limits })
+  await tracker.readReport("unused")
+  for (const id of ["evicted", "changed", "failed", "pending"]) {
+    tracker.noteDecision(withStats(info(id), sample("local", "low", 1, 100)))
+  }
+  faults.put = ({ key }) => {
+    if (key === storageKeyOf("failed")) throw new Error("EIO")
+    if (key === storageKeyOf("changed")) tracker.noteDecision(withStats(info("changed"), sample("local", "low", 1, 200)))
+  }
+  await advance(t, 1000)
+  faults.put = undefined
+  assert.equal(backend.state.global.overflow, true)
+  assert.deepEqual(writes.map(write => write.key), [storageKeyOf("changed")])
+  await advance(t, 1000)
+  assert.deepEqual(writes.map(write => write.key), ["changed", "changed", "pending"].map(storageKeyOf))
+  await advance(t, 28_999)
+  assert.equal(writes.length, 3)
+  await advance(t, 1)
+  assert.equal(writes[3].key, storageKeyOf("failed"))
+  assert.equal(await tracker.dispose(), true)
+  assert.equal(backend.state.global.dirty, false)
+})
+
 test("a full failed batch does not strand the next pending aggregate", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const backend = persistentDomain()

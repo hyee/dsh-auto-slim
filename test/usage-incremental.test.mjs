@@ -815,6 +815,66 @@ test('only cold sessions use the 15s TTL; revision reuse, refresh bypass and liv
   assert.equal(host.readCounts.get('child-a'), 4)
 })
 
+function makeColdWalker() {
+  const parent = { origin: 'subagent', parentSession: 'root' }
+  const a = coldRecord(header('a', parent), [assistantMessage(0, { inputTokens: 2, outputTokens: 1 })])
+  const b = coldRecord(header('b', parent), [assistantMessage(0, { inputTokens: 6, outputTokens: 1 })])
+  const host = makeHost({
+    cold: [coldRecord(header('root'), []), a, b],
+    walkerEntries: ['a', 'b'].map(id => ({ kind: 'child', id, parentId: 'root', mode: 'continuable' })),
+  })
+  const clock = makeClock()
+  const tracker = createUsageTracker(host.ctx, { now: clock.now })
+  return { a, b, host, clock, report: () => tracker.report('root') }
+}
+
+test('a walker revision change rereads only the changed cold child inside the TTL', async () => {
+  const { a, host, clock, report } = makeColdWalker()
+  assert.equal((await report()).totals.totalTokens, 10)
+  assert.equal(host.calls.stat, 3)
+
+  a.events.push(assistantMessage(1, { inputTokens: 4, outputTokens: 1 }))
+  a.revision = 'r2'
+  clock.advance(1)
+  const updated = await report()
+  assert.equal(updated.totals.totalTokens, 15)
+  assert.equal(updated.totals.calls, 3)
+  assert.deepEqual(Object.fromEntries(host.readCounts), { root: 1, a: 2, b: 1 })
+  assert.equal(host.calls.stat, 5)
+})
+
+test('a walker identity change overrides the cold TTL even with the same revision', async () => {
+  const { a, host, clock, report } = makeColdWalker()
+  assert.equal((await report()).totals.totalTokens, 10)
+
+  a.header.createdAt += 1
+  a.events = [assistantMessage(0, { inputTokens: 1, outputTokens: 1 })]
+  clock.advance(1)
+  assert.equal((await report()).totals.totalTokens, 9)
+  assert.deepEqual(Object.fromEntries(host.readCounts), { root: 1, a: 2, b: 1 })
+  assert.equal(host.calls.stat, 5)
+})
+
+test('missing previous or current walker revisions neither bypass nor extend the cold TTL', async () => {
+  const { a, b, host, clock, report } = makeColdWalker()
+  b.revision = null
+  assert.equal((await report()).totals.totalTokens, 10)
+
+  a.revision = null
+  b.revision = 'r2'
+  a.events = []
+  b.events = []
+  clock.advance(USAGE_REPORT_TTL_MS - 1)
+  assert.equal((await report()).totals.totalTokens, 10)
+  assert.deepEqual(Object.fromEntries(host.readCounts), { root: 1, a: 1, b: 1 })
+  assert.equal(host.calls.stat, 5)
+
+  clock.advance(1)
+  assert.equal((await report()).totals.totalTokens, 0)
+  assert.deepEqual(Object.fromEntries(host.readCounts), { root: 1, a: 2, b: 2 })
+  assert.equal(host.calls.stat, 8)
+})
+
 test('cold revision reuse requires a matching identity and valid stat revision', async () => {
   const fixture = () => {
     const root = coldRecord(header('root-revidence'), [
