@@ -1,6 +1,6 @@
 {
   "name": "dsh-auto-slim",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness plugin for specialist delegation, council review, adaptive reasoning effort, and session Token accounting (MIT).",
