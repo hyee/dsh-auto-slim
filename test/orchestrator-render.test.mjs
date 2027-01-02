@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { BACKGROUND_ACCEPTED_MESSAGE } from '../lib/dispatch-protocol.js'
 import {
-  COUNCIL_EARLY_GUIDANCE, COUNCIL_HANDOFF_GUIDANCE, renderCouncilResult, renderReportReceipt, renderResult,
+  COUNCIL_EARLY_GUIDANCE, COUNCIL_HANDOFF_GUIDANCE, renderCouncilEarlyReport, renderCouncilResult, renderReportReceipt, renderResult,
   renderWorkspaceStatus, sanitizeCouncilToolResult,
 } from '../lib/orchestrator-render.js'
 import { COUNCIL_CHECK_ROUTING } from '../lib/roles.js'
@@ -25,6 +25,87 @@ test('delegation orders route, error, advisory, stage, failure notice and extra 
   assert.deepEqual(renderResult({ status: 'pending', intent: 'cancel' }), block('Cancellation requested; termination is not confirmed.\n\n{\n  "intent": "cancel"\n}'))
 })
 
+test('only the matching last pipeline stage shares the top-level original', () => {
+  const stage = { status: 'completed', role: 'oracle', taskId: 't2', childId: 'c2', attemptId: 'a2',
+    stopReason: 'completed', text: 'same original', selection: { provider: 'p', model: 'm' }, extra: 'stage detail' }
+  const earlier = { ...stage, taskId: 't1', childId: 'c1' }
+  const project = last => {
+    const result = { ...stage, extra: 'top detail', stages: [earlier, last] }
+    const before = structuredClone(result)
+    const text = renderResult(result)[0].text
+    assert.deepEqual(result, before)
+    assert.ok(text.includes('\n\nsame original\n\nStages:'))
+    assert.match(text, /top detail/)
+    const stages = JSON.parse(text.split('Stages:\n')[1].split('\n\n')[0])
+    assert.deepEqual(stages[0], earlier)
+    return stages[1]
+  }
+  const { text, ...metadata } = stage
+  assert.deepEqual(project(stage), metadata)
+  for (const delta of [
+    { status: 'failed' }, { childId: 'other' }, { taskId: 'other' }, { attemptId: 'a1' }, { role: 'explorer' },
+    { selection: { provider: 'p', model: 'other' } }, { text: text + ' ' }, { stopReason: 'error' },
+    { childId: undefined }, { taskId: undefined }, { attemptId: undefined }, { text: undefined },
+  ]) {
+    const changed = { ...stage, ...delta }
+    assert.deepEqual(project(changed), JSON.parse(JSON.stringify(changed)))
+  }
+})
+
+test('failure projection preserves earlier attempts, distinct diagnostics and unknown data', () => {
+  const owner = { role: 'oracle', taskId: 't', attemptId: 'a2', childId: 'c', stopReason: 'error' }
+  const failure = { code: 'CHILD_ERROR', message: 'full error: ' + '细节'.repeat(5000) + ' END' }
+  const selection = { provider: 'p', model: 'm', reasoningEffort: 'high' }
+  const attempt = { ...selection, ...failure, childId: 'c', stopReason: 'error', diagnostic: { trace: 'unmodified' } }
+  const earlier = { ...attempt, childId: 'first', model: 'previous' }
+  const result = { ...owner, status: 'failed', ...failure, selection, attempts: [earlier, attempt], nextAction: 'Do not retry.' }
+  const render = value => {
+    const before = structuredClone(value)
+    const text = renderResult(value)[0].text
+    assert.deepEqual(value, before)
+    assert.ok(text.includes(failure.message))
+    assert.match(text, /Next action: Do not retry\./)
+    return text
+  }
+  const text = render({ ...result, stages: [result] })
+  assert.equal(text.split(failure.message).length - 1, 2, 'the first attempt is independent even with the same error')
+  assert.equal(text.split(failure.code).length - 1, 2)
+  const extras = JSON.parse(text.split('\n\n').at(-1))
+  const { message, code, ...metadata } = attempt
+  assert.deepEqual(extras, { attemptId: 'a2', attempts: [earlier, metadata] })
+  for (const delta of [
+    { taskId: 'another' }, { childId: 'another' }, { role: 'explorer' }, { attemptId: 'a1' }, { status: 'completed' },
+    { code: 'OTHER' }, { causeCode: 'AMBIGUOUS_DELIVERY' }, { message: message + ' ' }, { model: 'other' }, { provider: 'other' },
+    { reasoningEffort: 'low' }, { stopReason: 'refusal' }, { childId: undefined }, { message: undefined },
+  ]) {
+    const changed = { ...attempt, ...delta }
+    const view = render({ ...result, attempts: [earlier, changed] })
+    assert.deepEqual(JSON.parse(view.split('\n\n').at(-1)).attempts, JSON.parse(JSON.stringify([earlier, changed])))
+  }
+  const distinct = { ...result, attempts: [earlier, { ...attempt, diagnostic: 'stage only' }] }
+  const rendered = render({ ...result, stages: [distinct] })
+  assert.deepEqual(JSON.parse(rendered.split('Stages:\n')[1].split('\n\n')[0])[0].attempts, distinct.attempts)
+  assert.match(rendered, /stage only/)
+  for (const delta of [{ childId: 'other' }, { attemptId: 'a3' }, { code: 'OTHER' }, { causeCode: 'OTHER' }, { message: 'stage error' }]) {
+    const different = { ...result, ...delta }
+    const view = render({ ...result, stages: [different] })
+    assert.deepEqual(JSON.parse(view.split('Stages:\n')[1].split('\n\n')[0]), [different])
+  }
+})
+
+test('rewritten acceptance and steer messages cannot stand in for a stage or attempt', () => {
+  for (const fields of [
+    { background: true, message: BACKGROUND_ACCEPTED_MESSAGE },
+    { delivery: 'steer', deliveryState: 'queued', message: 'queued as a next-step steer update for the currently running child.' },
+  ]) {
+    const receipt = { status: 'accepted', role: 'oracle', childId: 'c', taskId: 't', code: 'QUEUED', ...fields }
+    const attempt = { provider: 'p', model: 'm', childId: 'c', code: receipt.code, message: receipt.message }
+    const text = renderResult({ ...receipt, attempts: [attempt], stages: [receipt] })[0].text
+    assert.deepEqual(JSON.parse(text.split('Stages:\n')[1].split('\n\n')[0]), [receipt])
+    assert.deepEqual(JSON.parse(text.split('\n\n').at(-1)).attempts, [attempt])
+  }
+})
+
 test('background receipt replaces only the stock message; steer and recovery take precedence', () => {
   const receipt = { status: 'accepted', background: true, message: `Visible. ${BACKGROUND_ACCEPTED_MESSAGE}` }
   const text = renderResult(receipt)[0].text
@@ -34,6 +115,24 @@ test('background receipt replaces only the stock message; steer and recovery tak
   const steer = renderResult({ ...receipt, recoveryPending: true, delivery: 'steer', deliveryState: 'unconfirmed' })[0].text
   assert.match(steer, /^Steer receipt; delivery state: unconfirmed\./)
   assert.match(steer, /do not assume the child received it or that it was withdrawn/)
+})
+
+test('ordinary background receipt stays compact and actionable without route guidance', t => {
+  const receipt = Object.freeze({
+    status: 'accepted', background: true, role: 'fixer', childId: 'slim-bg', taskId: 'task-bg', attemptId: 'a1',
+    selection: { provider: 'provider-a', model: 'model-a', reasoningEffort: 'high' }, message: BACKGROUND_ACCEPTED_MESSAGE,
+  })
+  const text = renderResult(receipt)[0].text
+  const [header, hint, extra] = text.split('\n\n')
+  assert.match(header, /Role: fixer\nChild: slim-bg\nTask: task-bg\nRoute: provider-a\/model-a \(effort: high\)/)
+  assert.deepEqual(JSON.parse(extra), { background: true, attemptId: 'a1' })
+  assert.match(hint, /not a result.*notice is best effort.*If missing when ready to stop waiting/)
+  assert.match(hint, /verified read-only status entry once \(id=exact taskId\).*Do not poll.*Unknown\/unreconciled: no re-dispatch or resume/)
+  assert.doesNotMatch(text, /slim_auto_task_status|subagent-settled/)
+  const bytes = Buffer.byteLength(hint)
+  t.diagnostic(`UTF-8 bytes: background hint ${bytes}, full receipt ${Buffer.byteLength(text)}`)
+  assert.ok(bytes <= 220, 'previous fixed explanation was 460 bytes')
+  assert.equal(renderResult({ ...receipt, message: undefined })[0].text, text)
 })
 
 test('report does not echo accepted evidence; a failed send keeps its diagnostic', () => {
@@ -73,6 +172,17 @@ function retriedSeat(id) {
   }
 }
 
+test('early previews count Unicode code points, preserve raw citations and only flag omitted text', () => {
+  const prefix = '证据 "dir\\file.js:42"\n'
+  const exact = prefix + 'a'.repeat(4095 - prefix.length) + '😀'
+  for (const tail of ['', '🌍']) {
+    const [{ text }] = renderCouncilEarlyReport('job-1', 'beta', exact + tail)
+    assert.equal(text.includes('remainder omitted'), tail !== '')
+    assert.ok(text.endsWith('\n' + exact))
+    assert.equal(text.includes('🌍'), false)
+  }
+})
+
 test('main handoff shows each seat original once, retaining retry history and a single routing instruction', () => {
   const value = {
     status: 'ready_for_main', mode: 'main', instructions: `Verify claims.\n- ${COUNCIL_CHECK_ROUTING}\n- Decide by evidence.`,
@@ -83,8 +193,10 @@ test('main handoff shows each seat original once, retaining retry history and a 
   assert.ok(text.includes(value.instructions))
   assert.equal(text.split(COUNCIL_CHECK_ROUTING).length - 1, 1)
   assert.ok(text.includes(COUNCIL_HANDOFF_GUIDANCE))
-  assert.doesNotMatch(text, /From the first confirmed report|No edits or verdicts before/)
-  assert.ok(COUNCIL_EARLY_GUIDANCE.includes(COUNCIL_CHECK_ROUTING))
+  assert.doesNotMatch(text, /From the first confirmed report|Verify cited evidence immediately|No edits, synthesis or verdicts before/)
+  assert.ok(!COUNCIL_EARLY_GUIDANCE.includes(COUNCIL_CHECK_ROUTING))
+  assert.ok(Buffer.byteLength(COUNCIL_EARLY_GUIDANCE) < 800)
+  assert.match(COUNCIL_EARLY_GUIDANCE, /Only root.*verified entries.*read-only specialists only.*writers only for authorized tests or reproduction/)
   assert.equal(text.match(/Same final original/g).length, 2)
   for (const seat of value.seats) {
     assert.ok(text.includes(`Seat ${seat.id} [completed] (childId ${seat.childId})\n${seat.text}`))
