@@ -12,16 +12,22 @@ test('delegate normalizes only role and literal scope, never derives permission 
   assert.deepEqual(result, { args: { role: 'fixer', prompt, scope: ['a.js'], intent: 'spawn' } })
   assert.notEqual(result.args.scope, scope)
   assert.deepEqual(normalizeSlimDelegateArguments({ role: 'oracle', prompt }), { args: { role: 'oracle', prompt, intent: 'spawn' } })
+  assert.deepEqual(normalizeSlimDelegateArguments({ role: 'oracle', prompt, scope }).args.scope, scope)
   for (const invalid of [undefined, [], 'path/*', ['x', ' y'], ['x\ny']]) {
     const { failure } = normalizeSlimDelegateArguments({ role: 'fixer', prompt, scope: invalid })
     assert.equal(failure.field, 'scope')
     assert.equal(failure.code, 'INVALID_ARGUMENT')
     assert.match(failure.nextAction, /not a sandbox or permission grant/)
+    assert.match(failure.nextAction, /Only writers lock paths; files may change during review/)
+    assert.match(failure.nextAction, /native edit\/write.*other writers, not compliance with the caller’s own scope/)
   }
 })
 
 test('write scope does not mask malformed direct tasks or pipeline stages', () => {
   const writer = { role: 'designer', prompt: 'Test the layout.' }
+  const pipeline = [{ role: 'oracle', prompt: 'Review the layout.' }, writer]
+  assert.equal(invalidOrchestratorWriteScope({ pipeline }, false).field, 'scope')
+  assert.equal(invalidOrchestratorWriteScope({ pipeline, scope: ['app'] }, false), undefined)
   assert.equal(invalidOrchestratorWriteScope({ ...writer, prompt: '' }, true), undefined)
   assert.equal(invalidOrchestratorWriteScope({ ...writer, description: 1 }, true), undefined)
   for (const stage of [null, { role: 'oracle' }, { ...writer, role: 'unknown' }, { ...writer, handoff: {} }]) {

@@ -118,9 +118,9 @@ export const defineTool = state.defineTool
 
 const TASK_REGISTRY_STUB = `
 const state = globalThis[${JSON.stringify(STUB_STATE_KEY)}]
-export function createTaskRegistry(ctx, getPermissionKey) {
+export function createTaskRegistry(ctx) {
   state.events.push('createTaskRegistry')
-  state.calls.createTaskRegistry = { ctx, getPermissionKey }
+  state.calls.createTaskRegistry = { ctx }
   if (state.failOn === 'createTaskRegistry') throw new Error('createTaskRegistry failed')
   const registry = {
     releaseDetachedWriters() { registry.released = true },
@@ -1336,14 +1336,13 @@ test('scoped slim_auto_read uses each session or parent scheme even when the glo
   assert.equal(source.get('slim_auto_read', b), undefined)
 })
 
-test('registered child read budgets and permission keys use the snapshot, subject to live parent disable', async t => {
+test('registered child read budgets use the snapshot, subject to live parent disable', async t => {
   resetStubState()
   const hostEntry = await loadHostEntry()
   const host = createEntryContext()
   t.after(await hostEntry.apply(host.ctx, { slimAutoReadMaxRequests: 6 }))
   const { sessions, registry, calls } = stubState
   const { getOptions, isEnabled } = calls.createSlimAutoReadTool
-  const { getPermissionKey } = calls.createTaskRegistry
   const live = sessions.store.current()
   const pinned = { ...live, slimAutoReadMaxRequests: 1 }
   const child = { session: { id: 'child', header: { parentSession: 'a' } } }
@@ -1353,7 +1352,6 @@ test('registered child read budgets and permission keys use the snapshot, subjec
   assert.equal(getOptions({ session: { id: 'child', header: { parentSession: 'b' } } }).maxRequests, 6)
   record.permissionConfig = { ...pinned, slimAutoRead: false }
   assert.equal(isEnabled(child), false)
-  assert.notEqual(getPermissionKey('a', 'council', record.permissionConfig), getPermissionKey('a', 'council'))
   record.permissionConfig = pinned
   assert.equal(isEnabled(child), true)
   sessions.effectiveConfig = () => ({ ...live, enabled: false })

@@ -80,6 +80,42 @@ test('production slim_auto_read registration follows real PTC and Native roots w
   const root = await create('root')
   const writers = [await create('designer', root.id), await create('fixer', root.id)]
   const explorer = await create('explorer', root.id)
+  const sessions = entry.getSessionSettings(plugin.ctx)
+
+  const checkToggle = mode => t.test(`${mode} session switch hides and restores root tools on the next step`, async () => {
+    const expected = ['slim_auto_council', 'slim_auto_delegate', 'slim_auto_orchestrator',
+      ...(mode === 'Native' ? [name] : []), 'slim_auto_resume', 'slim_auto_task_status', 'slim_auto_workspace_status']
+    async function check(agent, enabled) {
+      const { tools, sections, contexts } = await ctx.systemPrompt.assemble({
+        scope: agent, session: agent.session, toolStep: capture(agent),
+      })
+      let names = tools.map(tool => tool.name)
+      if (mode === 'PTC') {
+        assert.deepEqual(names, ['run_code'])
+        const sdk = sections.find(section => section.name === 'tools:sdk').text
+        names = Array.from(sdk.matchAll(/^tools\.(\w+):/gm), match => match[1])
+      }
+      assert.deepEqual(names.filter(id => id.startsWith('slim_auto')).sort(), enabled ? expected : [], agent.id)
+      for (const id of ['read', 'grep', 'glob']) assert.ok(names.includes(id), `${agent.id}: ${id}`)
+      if (enabled) {
+        for (const id of ['auto-slim:delegation', 'auto-slim:council']) {
+          assert.ok(sections.some(section => section.name === id && section.text), id)
+        }
+      } else {
+        for (const { name, text } of [...sections, ...contexts]) {
+          if (name.startsWith('auto-slim:')) assert.equal(text, '', name)
+          assert.doesNotMatch(text, /slim_auto|dsh-auto-slim/, name)
+        }
+      }
+    }
+    await check(root, true)
+    for (const enabled of [false, true]) {
+      sessions.setSession(root.session.id, { enabled })
+      await check(root, enabled)
+      await check(existing, true)
+    }
+  })
+
   function checkPtc(agent) {
     const step = capture(agent)
     assert.ok(program.declaredBy(step))
@@ -100,6 +136,7 @@ test('production slim_auto_read registration follows real PTC and Native roots w
   assert.ok(!program.bindings(existing, pinned).includes(foreign))
   lift()
   checkPtc(existing)
+  await checkToggle('PTC')
 
   async function checkNative(agent) {
     const toolStep = capture(agent)
@@ -114,6 +151,7 @@ test('production slim_auto_read registration follows real PTC and Native roots w
   removePtc()
   const removeNative = ctx.tools.setRoot(new NativeToolRegistry())
   await checkNative(root)
+  await checkToggle('Native')
   for (const writer of writers) assert.ok(capture(writer).declares(owned))
   removeNative()
   program.mountRoot()

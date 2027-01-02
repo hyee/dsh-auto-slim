@@ -426,11 +426,17 @@ export async function probeAuto(ctx, hostRequire) {
         && snapshot.auto?.judgeModel?.model === judgeModel, 'store auto config mismatch')
       configChanged = true
     }
-    const runTurn = async (label, actor, sessionId, expectedEffort, judgeModel, options = {}) => {
+    const runTurn = async (label, actor, sessionId, taskEffort, judgeModel, options = {}) => {
       const noJudge = judgeModel === null
       const manualTakeover = options.manualTakeover === true
       const actorName = options.actor ?? (actor === parent ? 'A' : 'B')
       const sessionMode = options.sessionMode ?? (noJudge ? 'manual' : 'dynamic')
+      // A missing entry effort stays implicit on the Agent, but the adapter resolves it in the request.
+      const entryRoute = projectRoute({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: noJudge ? taskEffort : options.entryEffort })
+      const expectedEffort = entryRoute.reasoningEffort ?? MODELS[EXEC_MODEL].defaultEffort
+      const expectedRoute = { ...entryRoute, reasoningEffort: expectedEffort }
+      const taskRoute = { ...entryRoute, reasoningEffort: taskEffort }
+      expectRoute(projectRoute(actor.model.current()), entryRoute, `auto ${label}: entry selection`)
       const beforeCalls = calls.length
       const beforeEvents = actor.session.seq
       const beforeEvidence = evidence.length
@@ -452,9 +458,9 @@ export async function probeAuto(ctx, hostRequire) {
       const judgeCalls = newCalls.filter(call => call.judge === true)
       const mainCalls = newCalls.filter(call => call.sessionId === sessionId)
       const mainCall = mainCalls[0]
-      const expectedRoute = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: expectedEffort }
       expect(mainCalls.length === 1, `auto ${label}: main calls ${mainCalls.length}, expected 1`)
       expectRoute(projectRoute(mainCall), expectedRoute, `auto ${label}: adapter`)
+      expectRoute(projectRoute(actor.model.current()), taskRoute, `auto ${label}: next-step selection`)
       expect(mainCall?.purpose === undefined, `auto ${label}: main call purpose ${JSON.stringify(mainCall?.purpose)}`)
       if (noJudge) {
         expect(judgeCalls.length === 0, `auto ${label}: no-judge turn made ${judgeCalls.length} judge call(s)`)
@@ -472,16 +478,22 @@ export async function probeAuto(ctx, hostRequire) {
       const turnEvidence = evidence.slice(beforeEvidence).filter(record => record.sessionId === sessionId)
       const headerEvidence = turnEvidence.find(record => record.event === 'request/header')
       const streamEvidence = turnEvidence.find(record => record.event === 'llm/stream')
+      const selections = events.filter(event => event.type === 'model/selection').map(event => projectRoute(event.data))
+      const selectionEvidence = turnEvidence.filter(record => record.event === 'model/selection').map(projectRoute)
+      const expectedSelections = sameRoute(taskRoute, entryRoute) ? [] : [taskRoute, entryRoute]
+      expect(isDeepStrictEqual(selections, expectedSelections),
+        `auto ${label}: selections ${JSON.stringify(selections)}, expected ${JSON.stringify(expectedSelections)}`)
+      expect(isDeepStrictEqual(selectionEvidence, expectedSelections), `auto ${label}: selection evidence ${JSON.stringify(selectionEvidence)}`)
       const current = projectRoute(actor.model.current())
       if (options.expectHeaderReuse) {
-        expect(headerEvent === undefined, `auto ${label}: expected the preceding identical request header to be reused`)
+        expect(headerEvent === undefined && headerEvidence === undefined, `auto ${label}: expected the preceding identical request header to be reused`)
         expectRoute(projectRoute(actor.session.requestHeader()?.config), expectedRoute, `auto ${label}: reused header`)
       } else {
         expectRoute(headerRoute, expectedRoute, `auto ${label}: header`)
         expectRoute(projectRoute(headerEvidence), expectedRoute, `auto ${label}: header evidence`)
       }
       expectRoute(projectRoute(streamEvidence), expectedRoute, `auto ${label}: stream evidence`)
-      expect(current?.model === EXEC_MODEL, `auto ${label}: current model ${JSON.stringify(current?.model)}, expected ${EXEC_MODEL}`)
+      expectRoute(current, entryRoute, `auto ${label}: selection after a single step`)
       const afterCalls = calls.slice(beforeCalls)
       expect(afterCalls.filter(call => call.judge === true).length === (noJudge ? 0 : 1),
         `auto ${label}: extra judge call after the main request`)
@@ -489,7 +501,7 @@ export async function probeAuto(ctx, hostRequire) {
         `auto ${label}: extra main call after idle`)
       turns.push({
         label, actor: actorName, sessionId, sessionMode, manualTakeover,
-        expectedEffort: expectedEffort ?? null, judgeModel: noJudge ? null : judgeModel,
+        expectedEffort, taskEffort, selections, judgeModel: noJudge ? null : judgeModel,
         judgeCalls: judgeCalls.map(call => ({ provider: call.provider, model: call.model, sessionId: call.sessionId ?? null, purpose: call.purpose ?? null })),
         mainCalls: mainCalls.map(call => ({ provider: call.provider, model: call.model, reasoningEffort: call.reasoningEffort ?? null })),
         header: headerRoute ?? null, stream: projectRoute(streamEvidence) ?? null, current: current ?? null,
@@ -499,7 +511,7 @@ export async function probeAuto(ctx, hostRequire) {
     await setAuto(JUDGE_A)
     await runTurn('auto-a', parent, parentSessionId, 'low', JUDGE_A)
     await setAuto(JUDGE_B)
-    await runTurn('auto-b', parent, parentSessionId, 'high', JUDGE_B)
+    await runTurn('auto-b', parent, parentSessionId, 'high', JUDGE_B, { expectHeaderReuse: true })
     await runTurn('auto-b-same-route', parent, parentSessionId, 'high', JUDGE_B, { expectHeaderReuse: true })
     const report = await tracker?.report(parentSessionId)
     const stats = report?.auto
@@ -600,8 +612,7 @@ export async function probeAuto(ctx, hostRequire) {
       toolVisibility.aOff = await checkTools('A plugin tools disabled (B enabled)', parent, false)
       toolVisibility.bOn = await checkTools('B plugin tools enabled', peer, true)
 
-      const aOffCurrent = projectRoute(parent.model.current())
-      await runTurn('a-disabled', parent, parentSessionId, aOffCurrent?.reasoningEffort, null, { actor: 'A', sessionMode: 'disabled' })
+      await runTurn('a-disabled', parent, parentSessionId, 'max', null, { actor: 'A', sessionMode: 'disabled' })
       await runTurn('b-dynamic', peer, peerSessionId, 'high', JUDGE_B, { actor: 'B', sessionMode: 'dynamic' })
 
       await setSession('A enable', parentSessionId, { enabled: true })
@@ -609,19 +620,19 @@ export async function probeAuto(ctx, hostRequire) {
       expect(sessionReport.aEnabled?.enabled === true && sessionReport.aEnabled?.mainEffort === 'dynamic',
         `A session after enable: ${JSON.stringify(sessionReport.aEnabled)}, expected enabled dynamic`)
       toolVisibility.aOn = await checkTools('A plugin tools re-enabled', parent, true)
-      await runTurn('a-default-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic' })
+      await runTurn('a-default-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic', entryEffort: 'max' })
 
       await setSession('A manual max', parentSessionId, { mainEffort: 'max' })
       sessionReport.aManual = await readSession('A manual', parentSessionId)
       expect(sessionReport.aManual?.enabled === true && sessionReport.aManual?.mainEffort === 'max',
         `A session after manual: ${JSON.stringify(sessionReport.aManual)}, expected enabled max`)
-      await runTurn('a-session-manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual' })
+      await runTurn('a-session-manual', parent, parentSessionId, 'max', null, { actor: 'A', manualTakeover: true, sessionMode: 'manual', expectHeaderReuse: true })
 
       await setSession('A back to dynamic', parentSessionId, { mainEffort: 'dynamic' })
       sessionReport.aAuto = await readSession('A back to dynamic', parentSessionId)
       expect(sessionReport.aAuto?.enabled === true && sessionReport.aAuto?.mainEffort === 'dynamic',
         `A session after dynamic: ${JSON.stringify(sessionReport.aAuto)}, expected enabled dynamic`)
-      await runTurn('a-session-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic' })
+      await runTurn('a-session-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic', entryEffort: 'max', expectHeaderReuse: true })
 
       sessionReport.bAfter = await readSession('B after A toggles', peerSessionId)
       expect(sessionReport.bAfter?.enabled === true && sessionReport.bAfter?.mainEffort === 'dynamic',
@@ -643,6 +654,12 @@ export async function probeAuto(ctx, hostRequire) {
 
       await setAuto(JUDGE_A)
       const b03BeforeFailures = failures.length
+      // Distinguish the frozen entry, the stale low judge and the new max menu preference.
+      const b03Entry = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'medium' }
+      const b03Expected = { ...b03Entry, reasoningEffort: 'max' }
+      parent.model.select(b03Entry)
+      await setSession('B03 enable dynamic after setting entry', parentSessionId, { mainEffort: 'dynamic' })
+      expectRoute(projectRoute(parent.model.current()), b03Entry, 'B03 entry selection')
       const b03BeforeCalls = calls.length
       const b03BeforeEvents = parent.session.seq
       const b03BeforeEvidence = evidence.length
@@ -686,8 +703,13 @@ export async function probeAuto(ctx, hostRequire) {
       await withTimeout(b03MainEntered.promise, TURN_TIMEOUT_MS, 'B03 main request after menu max')
       expect(b03MainGate.sessionId === parentSessionId,
         `B03 main request paused for ${JSON.stringify(b03MainGate.sessionId)}, expected ${JSON.stringify(parentSessionId)}`)
+      const b03Pending = projectRoute(parent.model.current())
+      expectRoute(b03Pending, b03Expected, 'B03 next-step selection during the frozen request')
       b03MainGate.release()
       await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'B03 idle after main request')
+      const b03MenuAtIdle = await readSession('B03 menu after idle', parentSessionId)
+      expect(isDeepStrictEqual(b03MenuAtIdle, b03MenuAfter),
+        `B03 menu after idle: ${JSON.stringify(b03MenuAtIdle)}, expected enabled max`)
 
       const b03Calls = calls.slice(b03BeforeCalls)
       const b03JudgeCalls = b03Calls.filter(call => call.judge === true)
@@ -702,30 +724,33 @@ export async function probeAuto(ctx, hostRequire) {
       const b03EvidenceSelections = b03Evidence.filter(record => record.event === 'model/selection').map(projectRoute)
       const b03EvidenceHeaders = b03Evidence.filter(record => record.event === 'request/header').map(projectRoute)
       const b03EvidenceStreams = b03Evidence.filter(record => record.event === 'llm/stream').map(projectRoute)
-      const b03Expected = { provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'max' }
+      const b03ExpectedSelections = [b03Expected, b03Entry]
       const b03Current = projectRoute(parent.model.current())
       expect(b03JudgeCalls.length === 1, `B03 judge calls ${b03JudgeCalls.length}, expected 1`)
       expect(b03JudgeCalls[0]?.model === JUDGE_A, `B03 judge call model ${JSON.stringify(b03JudgeCalls[0]?.model)}, expected ${JUDGE_A}`)
       expect(b03MainCalls.length === 1, `B03 adapter main calls ${b03MainCalls.length}, expected 1`)
-      expectRoute(projectRoute(b03MainCalls[0]), b03Expected, 'B03 adapter')
+      expectRoute(projectRoute(b03MainCalls[0]), b03Entry, 'B03 adapter')
       expect(b03UserMessages.length === 1, `B03 user messages delivered ${b03UserMessages.length}, expected 1`)
-      expect(b03SelectionEvents.length === 1, `B03 session model/selection events ${b03SelectionEvents.length}, expected 1`)
-      expectRoute(b03SelectionEvents[0], b03Expected, 'B03 session model/selection')
+      expect(isDeepStrictEqual(b03SelectionEvents, b03ExpectedSelections),
+        `B03 session model/selection ${JSON.stringify(b03SelectionEvents)}, expected max then medium`)
       expect(b03HeaderEvents.length === 1, `B03 session request/header events ${b03HeaderEvents.length}, expected 1`)
-      expectRoute(b03HeaderEvents[0], b03Expected, 'B03 session request/header')
-      expect(b03EvidenceSelections.length === 1, `B03 evidence model/selection records ${b03EvidenceSelections.length}, expected 1`)
-      expectRoute(b03EvidenceSelections[0], b03Expected, 'B03 evidence model/selection')
+      expectRoute(b03HeaderEvents[0], b03Entry, 'B03 session request/header')
+      expect(isDeepStrictEqual(b03EvidenceSelections, b03ExpectedSelections),
+        `B03 evidence model/selection ${JSON.stringify(b03EvidenceSelections)}, expected max then medium`)
       expect(b03EvidenceHeaders.length === 1, `B03 evidence request/header records ${b03EvidenceHeaders.length}, expected 1`)
-      expectRoute(b03EvidenceHeaders[0], b03Expected, 'B03 evidence request/header')
+      expectRoute(b03EvidenceHeaders[0], b03Entry, 'B03 evidence request/header')
       expect(b03EvidenceStreams.length === 1, `B03 evidence llm/stream records ${b03EvidenceStreams.length}, expected 1`)
-      expectRoute(b03EvidenceStreams[0], b03Expected, 'B03 evidence llm/stream')
-      expectRoute(b03Current, b03Expected, 'B03 current selection')
+      expectRoute(b03EvidenceStreams[0], b03Entry, 'B03 evidence llm/stream')
+      expectRoute(b03Current, b03Entry, 'B03 restore the unused choice after a single step')
       menuDuringJudge = {
         pass: failures.length === b03BeforeFailures,
         sessionId: parentSessionId,
         menuBefore: b03MenuBefore,
         menuAfter: b03MenuAfter,
+        menuAtIdle: b03MenuAtIdle,
+        entry: b03Entry,
         expected: b03Expected,
+        pending: b03Pending,
         judgeCalls: b03JudgeCalls.map(call => ({ provider: call.provider, model: call.model, sessionId: call.sessionId ?? null })),
         adapterMainCalls: b03MainCalls.map(call => projectRoute(call) ?? null),
         userMessages: b03UserMessages.length,
@@ -746,6 +771,7 @@ export async function probeAuto(ctx, hostRequire) {
       const b04BeforeCalls = calls.length
       const b04BeforeEvents = parent.session.seq
       const b04BeforeEvidence = evidence.length
+      expectRoute(projectRoute(parent.model.current()), b03Entry, 'B04 selection before host takeover')
       parent.model.select({ provider: MOCK_PROVIDER, model: EXEC_MODEL, reasoningEffort: 'high' })
       await new Promise(resolve => setTimeout(resolve, MANUAL_SETTLE_MS))
       expect(calls.length === b04BeforeCalls, 'B04 host manual selection triggered an LLM call')
@@ -907,7 +933,7 @@ export async function probeAuto(ctx, hostRequire) {
     notes: [
       'Auto judge calls are independent no-sessionId calls; main execution calls are marked agent-loop requests for the selected session.',
       'The probe waits for the actual main request at the mock adapter, then releases it and waits for idle; it does not rely on whenIdle() alone.',
-      'B03 pauses the real Auto judge adapter call, writes the session-menu max selection through setSession(), then releases the stale low judge and checks model/selection, request/header, llm/stream, the adapter main request, and user/message delivery exactly once.',
+      'B03 changes the menu to max while the low judge is paused. The single request, header and stream stay medium; the unused max selection rolls back to medium at idle without reverting the menu.',
       'B04 selects high through the host Agent, changes only auto.timeoutMs from 5000 to 7000 through the entry config, then checks the menu still reports follow and the next request stays high with no judge call and a single delivery.',
       'P0-05 control only: with no ownership record, a plain user message 帮我查一下 reaches the local main adapter; an explicit agent/pre-step reject registered on a separate test agent\'s own scoped ctx blocks that agent\'s first step with no step/start, request/header, or adapter call. Automatic natural-language ownership inference and a deterministic ownership gate are not implemented or claimed.',
       'The P0-05 plain agent is a fresh session; its auxiliary session-title request is blocked by the same llm/stream guard as other auxiliary calls, so the control counts only the main adapter request and makes no external call.',

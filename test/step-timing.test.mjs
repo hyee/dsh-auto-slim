@@ -19,43 +19,50 @@ test('AgentLoop captures effort before pre-step, including parallel continuation
   assert.equal(result.effectiveTrigger, 'next-step')
   assert.deepEqual(result.main, { turn: 'supported', step: 'supported', adaptive: 'supported' })
   assert.equal(result.otherExecutors, 'unverified')
-  for (const [mode, effort] of [['local', 'low'], ['model', 'high']]) {
-    const { turn, step, adaptive, preset } = result.observations[mode]
-    assert.deepEqual(turn.requests, [effort])
+  for (const [mode, entry, effort] of [['local', 'high', 'low'], ['model', 'low', 'high']]) {
+    const { turn, step, adaptive, preset, chain } = result.observations[mode]
+    assert.deepEqual(turn.requests, [entry])
+    assert.deepEqual(turn.suggestions, [effort])
+    assert.deepEqual(turn.selections, [effort, entry])
+    assert.equal(turn.current, entry, 'a single step never consumed the task choice')
     for (const observation of [step, adaptive, preset]) {
       assert.deepEqual(observation.requestSteps, [1, 2, 2])
-      const second = observation === step ? 'low' : effort
-      assert.deepEqual(observation.requests, [effort, second, second])
-      assert.equal(observation.current, observation === preset ? effort : 'max')
-      assert.equal(observation.judges, mode === 'local' ? 0 : observation === step ? 2 : 1)
+      assert.deepEqual(observation.requests, [entry, effort, effort])
+      const final = observation === preset ? entry : 'max'
+      assert.deepEqual(observation.selections, [effort, final])
+      assert.equal(observation.current, final)
+      assert.equal(observation.judges, mode === 'local' ? 0 : 1)
     }
-    const { chain } = result.observations[mode]
     const raised = mode === 'local' ? 'high' : 'max'
-    assert.deepEqual(chain.turn.requests, Array(7).fill(effort))
+    assert.deepEqual(chain.turn.requests, [entry, ...Array(6).fill(effort)])
     assert.deepEqual(chain.turn.suggestions, [effort])
+    assert.deepEqual(chain.turn.selections, [effort])
+    assert.equal(chain.turn.current, effort)
     for (const trigger of ['step', 'adaptive']) {
       const run = chain[trigger]
       const perStep = trigger === 'step'
-      const second = perStep ? 'low' : effort
       assert.deepEqual(run.requestSteps, [1, 2, 2, 3, 3, 4, 5])
-      assert.deepEqual(run.requests, [effort, second, second, raised, raised, effort, effort])
-      assert.deepEqual(run.selections, [effort, ...(second === effort ? [] : [second]), raised, effort, raised, effort])
+      assert.deepEqual(run.requests, [entry, effort, effort, raised, raised, effort, effort])
+      assert.deepEqual(run.selections, [effort, raised, effort, raised, effort])
       assert.equal(run.current, effort, 'terminal proposal must not leak into the next turn')
-      assert.deepEqual(run.suggestions, perStep ? [effort, second, raised, effort, effort, raised] : [effort, raised, effort, raised])
+      assert.deepEqual(run.suggestions, perStep ? [effort, raised, effort, effort, raised] : [effort, raised, effort, raised])
       assert.deepEqual(run.phases, mode === 'local' ? [] : perStep
-        ? ['entry', 'working', 'tool-failure', 'working', 'working', 'tool-failure']
+        ? ['entry', 'tool-failure', 'working', 'working', 'tool-failure']
         : ['entry', 'tool-failure', 'working', 'tool-failure'])
     }
   }
   assert.deepEqual(result.empty.requests, [])
   assert.equal(result.rewrite.locked, true)
   assert.deepEqual(result.rewrite.requests, [])
-  assert.deepEqual(result.manual.requests, ['max'])
+  assert.deepEqual(result.manual.requests, ['low'])
+  assert.deepEqual(result.manual.selections, ['max'])
+  assert.equal(result.manual.current, 'max')
   for (const stopped of [result.rejected, result.cancelled]) {
-    assert.deepEqual(stopped.requests, ['high'])
-    assert.equal(stopped.current, 'high')
-    assert.deepEqual(stopped.selections, ['high', 'low', 'high'])
-    assert.equal(stopped.judges, 2)
+    assert.deepEqual(stopped.proposed, ['low', 'high'])
+    assert.deepEqual(stopped.requests, ['low'])
+    assert.equal(stopped.current, 'low')
+    assert.deepEqual(stopped.selections, ['high', 'low'])
+    assert.equal(stopped.judges, 1)
   }
 })
 

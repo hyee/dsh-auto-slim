@@ -40,12 +40,14 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
     const chain = kind === 'chain'
     const batch = chain || ['late', 'cancel', 'reject', 'preset'].includes(kind)
     const automatic = kind !== 'empty' && kind !== 'rewrite'
+    const entry = mode === 'local' ? 'high' : 'low'
+    const taskEffort = mode === 'local' ? 'low' : 'high'
     const ctx = new Context()
     const both = Promise.withResolvers(), judging = Promise.withResolvers(), verdict = Promise.withResolvers()
     const paused = Promise.withResolvers(), resume = Promise.withResolvers(), ended = Promise.withResolvers()
     const requests = [], proposed = [], started = [], ends = [], attempts = [], stops = []
-    const suggestions = [], selections = [], failures = [], phases = []
-    let tools = 0, results = 0, judges = 0, locked = false
+    const suggestions = [], selections = [], failures = [], phases = [], judgedSteps = []
+    let tools = 0, results = 0, locked = false
     let unmount
     try {
       for (const plugin of [MemoryData, SessionStore, SessionProjectionRegistry, AgentRegistry, SystemPrompt, ToolsService, LlmRuntime, AgentLoop]) {
@@ -81,12 +83,12 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
           let text = 'ok'
           if (main) requests.push(request.reasoningEffort)
           else {
-            judges++
             const prompt = JSON.stringify([request.system, request.messages])
             assert.doesNotMatch(prompt, /probe-private|probe_read/)
             const context = prompt.match(/Current step: (\d+); phase: ([a-z-]+)/)
+            judgedSteps.push(context ? Number(context[1]) : null)
             phases.push(context?.[2] ?? 'entry')
-            text = context?.[1] === '1' ? 'low' : context?.[2] === 'tool-failure' ? 'max' : 'high'
+            text = context?.[2] === 'tool-failure' ? 'max' : 'high'
             judging.resolve(request.signal)
             await verdict.promise
           }
@@ -108,7 +110,7 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
           }
         }
       }())
-      const { agent } = await ctx.agents.create({ agentOptions: select(mode === 'local' ? 'high' : 'low') })
+      const { agent } = await ctx.agents.create({ agentOptions: select(entry) })
       let config = { enabled: true, mainEffort: 'dynamic', auto: { mode, trigger, taskCard: false } }
       if (automatic) unmount = mountMainEffort(ctx, { current: () => config }, {
         autoUsage: { noteDecision: ({ decisionStats }) => suggestions.push(decisionStats.level) },
@@ -151,6 +153,7 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Fix a typo' }], source: { kind: 'user' } }))
       if (automatic && mode === 'model') {
         assert.ok(await Promise.race([judging.promise, ended.promise]) instanceof AbortSignal)
+        assert.deepEqual(proposed, [entry], 'the first selection is frozen before the task judgement')
         assert.deepEqual(requests, [])
         if (kind === 'manual') agent.model.select(select('max'))
         verdict.resolve()
@@ -170,19 +173,22 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       }
       const terminal = await ended.promise
       await agent.whenIdle()
-      const effort = kind === 'manual' ? 'max' : automatic && mode === 'model' ? 'high' : 'low'
-      const second = trigger === 'step' ? 'low' : effort
       const raised = mode === 'local' ? 'high' : 'max'
       const adjusting = chain && trigger !== 'turn'
-      const count = chain ? { turn: 1, step: 6, adaptive: 4 }[trigger] : trigger === 'step' ? 2 : Number(automatic)
-      assert.equal(judges, mode === 'model' ? count : 0, `${kind}/${mode}/${trigger} judges`)
+      // The task judgement has no step. Outside the chain, a second proposal is
+      // rejected, cancelled or superseded before the plugin resumes from next().
+      const judgements = chain ? { turn: [null], step: [null, 2, 3, 4, 5], adaptive: [null, 2, 3, 5] }[trigger]
+        : automatic ? [null] : []
+      assert.deepEqual(judgedSteps, mode === 'model' ? judgements : [], `${kind}/${mode}/${trigger} judges`)
+      assert.equal(suggestions.length, kind === 'manual' ? 0 : judgements.length)
       assert.equal(tools, chain ? 8 : batch ? 2 : 0)
       assert.equal(results, tools)
       assert.deepEqual(failures, chain ? [1, 4] : [])
       assert.equal(locked, kind === 'rewrite')
       assert.equal(terminal, ({ cancel: 'aborted', reject: 'blocked', rewrite: 'error' })[kind] ?? 'completed')
       const continued = kind === 'late' || kind === 'preset'
-      const expected = chain ? [effort, second, adjusting ? raised : effort, effort, effort] : batch ? [effort, second] : [effort]
+      const expected = chain ? [entry, taskEffort, adjusting ? raised : taskEffort, taskEffort, taskEffort]
+        : batch ? [entry, taskEffort] : [entry]
       assert.deepEqual(proposed, expected)
       assert.deepEqual(started, chain ? [1, 2, 3, 4, 5] : continued ? [1, 2] : kind === 'empty' ? [] : [1])
       assert.deepEqual(ends, started)
@@ -192,14 +198,16 @@ export async function probeStepTiming(root = process.env.DSH_HOST_ROOT) {
       assert.ok(attempts.every(a => a.attemptId))
       assert.equal(new Set(attempts.map(a => a.attemptId)).size, attempts.length)
       assert.deepEqual(requests, steps.map(step => expected[step - 1]))
-      if (chain) {
-        assert.equal(suggestions.length, count)
-        const firstChange = second === effort ? [] : [second]
-        assert.deepEqual(selections, adjusting ? [effort, ...firstChange, raised, effort, raised, effort] : [effort])
-      }
       const current = agent.model.current().reasoningEffort
-      if (automatic) assert.equal(current, kind === 'late' ? 'max' : effort)
-      return { terminal, proposed, started, tools, results, stops, requests, current, judges, selections, suggestions, phases,
+      if (chain) {
+        assert.deepEqual(selections, adjusting ? [taskEffort, raised, taskEffort, raised, taskEffort] : [taskEffort])
+        assert.equal(current, taskEffort)
+      } else {
+        const final = kind === 'manual' || kind === 'late' ? 'max' : entry
+        assert.deepEqual(selections, kind === 'manual' ? [final] : automatic ? [taskEffort, final] : [])
+        assert.equal(current, final)
+      }
+      return { terminal, proposed, started, tools, results, stops, requests, current, judges: judgedSteps.length, selections, suggestions, phases,
         requestSteps: attempts.map(a => a.step), locked }
     } finally {
       verdict.resolve()

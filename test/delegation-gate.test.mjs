@@ -44,10 +44,9 @@ function makePtcExec(session, options = {}) {
   return { agent, name: 'run_code' }
 }
 
-test('explicit council requests match imperative leading forms only', () => {
+test('natural language requests, style instructions and discussion never impose a council-first lock', () => {
   for (const text of [
     '启动议会，从性能，重构和缺陷三方面分析这个工作区的代码',
-    '/council 分析这个工作区',
     '请用议会分析一下',
     '请马上启动议会评审这次改动',
     '召开议会，讨论方案',
@@ -58,16 +57,13 @@ test('explicit council requests match imperative leading forms only', () => {
     '议会评审这个 PR',
     'Please start a council review of this repo',
     'Can you convene a council to review the design?',
-  ]) {
-    assert.equal(isExplicitCouncilRequest(text), true, text)
-  }
-  for (const text of [
+    'Use council style for this paragraph.',
+    '用议会的方式改写这段话',
     '为什么没启动议会？',
     '议会的结果怎么样？',
     '议会没启动',
     '给我讲讲 council 是什么',
     '不要启动议会',
-    '议会没启动',
     '运行测试，不要启动议会',
     '启动任务，但不用议会',
     'Run tests without council',
@@ -90,6 +86,7 @@ test('slash council is only a leading slash command with a valid boundary', () =
   for (const text of [
     '/council 评审这个工作区的门控改动',
     '  /council 评审这个 PR',
+    '\n\t/COUNCIL: review the PR',
     '/council',
     '/council?',
     '/council！',
@@ -104,7 +101,13 @@ test('slash council is only a leading slash command with a valid boundary', () =
     '请不要调用 /council 评审代码',
     '为什么没执行 /council 呢？',
     '请说明 /council 命令怎么用',
+    '“/council 评审这个 PR”',
+    '`/council` is a command',
+    '> /council review the PR',
+    'Discuss this:\n/council review the PR',
     '/councilx 不是命令',
+    '/council-review',
+    '/council_2',
     '/council/README.md 不存在',
   ]) {
     assert.equal(isExplicitCouncilRequest(text), false, text)
@@ -143,6 +146,7 @@ test('an empty real user turn resets both prior delegation unlock and council in
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    councilOwnershipOf: () => ({ route: 'native', state: 'own', registered: true }),
   })
   const exec = name => ({ agent: { session }, name })
   gate.observeUserMessage(session, 'complete the earlier task')
@@ -231,15 +235,16 @@ test('same-turn strategy changes use current policy and preserve only successful
   }
 })
 
-test('council-first lock is limited to explicit requests and lifted by the council tool', () => {
+test('only a leading /council locks other tools until the verified council tool starts', () => {
   const session = { id: 'session-main' }
   const config = { enabled: true, delegationStrategy: 'balanced', council: { enabled: true } }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    councilOwnershipOf: () => ({ route: 'native', state: 'own', registered: true }),
   })
   const exec = (name) => ({ agent: { session }, name })
-  gate.observeUserMessage(session, '启动议会，分析这个工作区')
+  gate.observeUserMessage(session, '  /council 分析这个工作区')
   assert.match(gate.check(exec('run_code')), /slim_auto_council/, 'an unconfirmed run_code must not bypass the council lock')
   const ptc = makePtcExec(session)
   assert.equal(gate.check(ptc), undefined, 'a confirmed PTC outer transport stays reachable')
@@ -256,7 +261,9 @@ test('council-first lock is limited to explicit requests and lifted by the counc
   gate.noteCouncilStarted(session)
   assert.equal(gate.check(exec('bash')), undefined)
 
-  for (const text of ['为什么没启动议会？', '运行测试，不要启动议会', '用这个分支修复议会统计',
+  for (const text of ['启动议会，分析这个工作区', 'Please start a council review.',
+    'Use council style for this paragraph.', '用议会的方式改写这段话', '“/council”',
+    '为什么没启动议会？', '运行测试，不要启动议会', '用这个分支修复议会统计',
     'Run tests without council', 'Use this branch to fix council stats']) {
     gate.observeUserMessage(session, text)
     assert.equal(gate.check(exec('bash')), undefined, text)
@@ -447,6 +454,7 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    councilOwnershipOf: () => ({ route: 'native', state: 'own', registered: true }),
     ownershipOf: (_session, _exec, name) => name === 'slim_auto_delegate'
       ? { route: 'native', state: 'own', stale: false, registered: true }
       : undefined,
@@ -511,81 +519,86 @@ test('aggressive shell denials recommend status only with exact verified ownersh
   assert.equal(statusCalls, before)
 })
 
-test('council-first stops recommending a positively shadowed, stale or missing council definition', () => {
+test('only a current conflict blocks the council call; uncertain ownership leaves all calls to the host', () => {
   const session = { id: 'session-council-ownership' }
   const config = { enabled: true, delegationStrategy: 'balanced', council: { enabled: true } }
   let proof = { route: 'native', state: 'own', stale: false, registered: true }
   let calls = 0
-  const gate = createDelegationGate({
+  const surface = { toolRegistered: true, councilRegistered: true }
+  const options = {
     effectiveConfigFor: () => config,
-    surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    surfaceOf: () => surface,
+  }
+  const gate = createDelegationGate({
+    ...options,
     councilOwnershipOf: () => {
       calls += 1
       if (proof === 'throw') throw new Error('council ownership unavailable')
       return proof
     },
   })
-  const exec = (name, extra = {}) => ({ agent: { session }, name, ...extra })
+  const exec = name => ({ agent: { session }, name })
+  const noProof = createDelegationGate(options)
+  noProof.observeUserMessage(session, '/council review this change')
+  assert.equal(noProof.check(exec('read')), undefined)
+  assert.equal(noProof.check(exec('slim_auto_council')), undefined)
+
   gate.observeUserMessage(session, '/council review this change')
   assert.equal(gate.check(exec('slim_auto_council')), undefined)
   assert.match(gate.check(exec('read')), /Call slim_auto_council now as your first tool call/)
 
-  for (const [sample, reason] of [
-    [{ route: 'native', state: 'conflict', stale: false, registered: true }, /same-name conflict or is shadowed by a definition this plugin does not own/],
-    [{ route: 'native', state: 'conflict', stale: true, registered: true }, /stale because the effective tool surface changed during this model step/],
-    [{ route: 'native', state: 'missing', stale: false, registered: true }, /missing from the current tool surface/],
-    [{ route: 'native', state: 'own', stale: false, registered: false }, /not registered for this step/],
-  ]) {
-    proof = sample
-    for (const name of ['slim_auto_council', 'read', 'bash']) {
-      const denied = gate.check(exec(name))
-      assert.equal(typeof denied, 'string', name)
-      assert.match(denied, reason)
-      assert.match(denied, /other tools remain blocked by the council-first request/i)
-      assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
-      assert.doesNotMatch(denied, /call tools\.slim_auto_council/)
-    }
-  }
-
-  proof = { route: 'ptc', state: 'unknown', source: 'opaque-wrapper', stale: false, registered: true }
-  assert.equal(gate.check(exec('slim_auto_council')), undefined)
-  assert.match(gate.check(exec('read')), /Call slim_auto_council now as your first tool call/)
-
   for (const sample of [
+    undefined,
+    'throw',
+    { route: 'native', state: 'conflict', stale: true, registered: true },
+    { route: 'native', state: 'own', stale: true, registered: true },
+    { route: 'native', state: 'missing', stale: false, registered: true },
+    { route: 'native', state: 'own', stale: false, registered: false },
     { route: 'native', state: 'unknown', stale: false, registered: true },
+    { route: 'ptc', state: 'unknown', source: 'opaque-wrapper', stale: false, registered: true },
     { route: 'unknown', state: 'unknown', stale: false, registered: true },
   ]) {
     proof = sample
-    for (const name of ['slim_auto_council', 'read', 'bash']) {
-      const denied = gate.check(exec(name))
-      assert.match(denied, /could not be verified/)
-      assert.match(denied, /other tools remain blocked by the council-first request/i)
-      assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
+    for (const name of ['slim_auto_council', 'read', 'bash', 'slim_auto_delegate']) {
+      assert.equal(gate.check(exec(name)), undefined, `${name}: ${JSON.stringify(sample)}`)
     }
   }
-  proof = 'throw'
-  const thrownDenial = gate.check(exec('slim_auto_council'))
-  assert.match(thrownDenial, /could not be verified/)
-  assert.doesNotMatch(thrownDenial, /Call slim_auto_council now as your first tool call/)
-  assert.match(gate.check(exec('bash')), /other tools remain blocked by the council-first request/i)
 
   proof = { route: 'native', state: 'own', stale: false, registered: true }
+  surface.councilRegistered = false
+  assert.equal(gate.check(exec('read')), undefined)
+  assert.equal(gate.check(exec('slim_auto_council')), undefined)
+  surface.councilRegistered = true
   const before = calls
   assert.equal(gate.check(exec('slim_auto_council')), undefined)
   assert.match(gate.check(exec('bash')), /Call slim_auto_council now as your first tool call/)
   assert.equal(calls - before, 2, 'the exact proof is re-read for each guarded call')
+
+  proof = { route: 'native', state: 'conflict', stale: false, registered: true }
+  for (const text of ['/council review this change', '请用议会分析一下', 'Please start a council review']) {
+    gate.observeUserMessage(session, text)
+    const count = calls
+    for (const name of ['read', 'bash', 'slim_auto_delegate']) assert.equal(gate.check(exec(name)), undefined)
+    if (!text.startsWith('/')) assert.equal(calls, count, 'no council lookup for ordinary calls without a command')
+    const denied = gate.check(exec('slim_auto_council'))
+    assert.match(denied, /council review is unavailable.*slim_auto_council.*same-name conflict.*No council was started/)
+    assert.doesNotMatch(denied, /first tool call|other tools remain blocked/)
+  }
 })
 
-test('PTC outer transport and council-first policy stay exactly as before with ownership wired', () => {
+test('PTC keeps the outer transport open and applies aggressive rules independently of council availability', () => {
   const session = { id: 'session-guard' }
   const config = { ...defaultConfig(), delegationStrategy: 'aggressive' }
   let ownershipCalls = 0
+  let councilProof = { route: 'ptc', state: 'own', registered: true }
+  let delegationProof = { route: 'ptc', state: 'unknown' }
   const gate = createDelegationGate({
     effectiveConfigFor: () => config,
     surfaceOf: () => ({ toolRegistered: true, councilRegistered: true }),
+    councilOwnershipOf: () => councilProof,
     ownershipOf: () => {
       ownershipCalls += 1
-      return { route: 'ptc', state: 'unknown' }
+      return delegationProof
     },
   })
   gate.observeUserMessage(session, '修复缺陷')
@@ -604,4 +617,17 @@ test('PTC outer transport and council-first policy stay exactly as before with o
   assert.equal(ownershipCalls, beforeCouncil)
   assert.equal(gate.check({ ...ptc, name: 'slim_auto_council' }), undefined)
   assert.equal(gate.check(wrapper), undefined)
+
+  delegationProof = { route: 'ptc', state: 'own', registered: true }
+  for (const sample of [undefined, { route: 'ptc', state: 'unknown', source: 'opaque-wrapper' },
+    { route: 'ptc', state: 'conflict', stale: true }, { route: 'ptc', state: 'conflict', stale: false }]) {
+    councilProof = sample
+    assert.equal(gate.check(wrapper), undefined)
+    assert.equal(gate.check({ ...ptc, name: 'read' }), undefined)
+    assert.equal(gate.check({ ...ptc, name: 'slim_auto_orchestrator' }), undefined)
+    assert.match(gate.check({ ...ptc, name: 'bash' }), /aggressive delegation is active.*tools\.slim_auto_orchestrator/)
+    const denial = gate.check({ ...ptc, name: 'slim_auto_council' })
+    if (sample?.stale === false) assert.match(denial, /same-name conflict/)
+    else assert.equal(denial, undefined)
+  }
 })

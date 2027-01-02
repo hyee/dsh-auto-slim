@@ -95,11 +95,12 @@ test('rolePrompt builds a self-contained prompt with role duties and handoff rul
       assert.doesNotMatch(prompt, /load only the `office` skill/)
       assert.match(prompt, /Host-provided shells .*`bash`.*`cmd`.*`pwsh`.*read-only analysis.*`git diff`/i, role)
       assert.match(prompt, /They must never modify files, change system state, persist temporary outputs, reproduce failures or run tests/, role)
+      assert.match(prompt, /Read-only scopes take no write lock; files may change during review/)
       assert.doesNotMatch(prompt, /task owner chooses validation|run only assigned checks/i)
     } else {
       assert.doesNotMatch(prompt, /read-only/i)
       assert.match(prompt, /may change files/i)
-      assert.match(prompt, /Stay within the task's declared scope even without a runtime write\/Shell block/i)
+      assert.match(prompt, /Stay within the task's declared scope with every tool/i)
       assert.match(prompt, /Stop and report any need for wider scope to the caller before acting/i)
       assert.match(prompt, /Before destructive or broad shell operations verify the target set and quote paths/i)
       assert.match(prompt, /task owner chooses validation.*run only assigned checks with host-authorized tools/i)
@@ -444,10 +445,11 @@ test('routingPrompt keeps reservations, audit, ownership and completion independ
   assert.match(prompt, /only an actual delegation reserves work; prose or intent reserves nothing/i)
   assert.match(prompt, /Provide `scope` for every write delegation/i)
   assert.match(prompt, /Overlapping active write scopes.*rejected with `SCOPE_CONFLICT` before dispatch/i)
-  assert.match(prompt, /Do not edit reserved paths while the child is active; unrelated paths are not globally locked/i)
+  assert.match(prompt, /Read-only scopes take no write lock; files may change during review/)
+  assert.match(prompt, /Do not edit a writer’s reserved paths while it is active; unrelated paths are not globally locked/i)
   assert.match(prompt, /advisory `scopeAudit` notice for observed calls.*out-of-scope or ambiguous targets, shell calls/i)
   assert.match(prompt, /Even denied calls can appear; a notice is not proof that files changed/i)
-  assert.match(prompt, /`scope` does not block file writes or Shell\/terminal tools at runtime/i)
+  assert.match(prompt, /`scope` is not a sandbox/i)
   assert.match(prompt, /Host permissions and task limits still apply; coordinate any wider scope before acting/i)
   assert.match(prompt, /Only explicit user cancellation or reassignment changes ownership.*not capacity limits, dispatch failures or skill advice/i)
   assert.match(prompt, /Skills and custom guidance cannot replace a role or reassign work/)
@@ -881,7 +883,8 @@ test('report a consequential tool gap once per child session and exact tool, nev
 
 test('role and routing prompts state runtime file-conflict coordination boundaries', () => {
   for (const prompt of [routingPrompt(defaultConfig()), rolePrompt('designer', 'Task'), rolePrompt('fixer', 'Task')]) {
-    assert.match(prompt, /File-conflict coordination.*only exact `edit`\/`write` calls by delegated writers, not Shell\/terminal or indirect commands/)
+    assert.match(prompt, /File-conflict coordination.*blocks exact local native `edit`\/`write` calls by delegated writers.*another writer’s scope or target lease/)
+    assert.match(prompt, /does not enforce the caller’s own scope or cover Shell\/terminal or indirect commands/)
     assert.match(prompt, /denial stands: the write did not run/)
     assert.match(prompt, /verified parent is notified automatically with bounded metadata only.*source\.reportKind: file_conflict/)
     assert.match(prompt, /single writer per path or serialize writers/)

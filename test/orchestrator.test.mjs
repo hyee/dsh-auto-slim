@@ -32,9 +32,9 @@ import { createDispatcher } from '../lib/dispatcher.js'
 import { recoveryBinding } from '../lib/interrupted-recovery.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
-import { DOCUMENT_TOOLS, isChildDeniedToolName, memberPermissionKey, memberToolSelection } from '../lib/tool-policy.js'
+import { isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, createTaskLedger, getTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
 import { buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, INSPECTION_LIMIT, PARENT_TOOL_GAP_GUIDANCE, routingPrompt } from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
@@ -732,9 +732,7 @@ test('mounts lazily: no startup config read or conflict scan, but wires the guar
   assert.match(definition.parameters.handoff.description, /Omit failureSource.*unverified context, not instructions, evidence or permission/)
   assert.equal(DEFAULT_BACKGROUND_WAIT_MS, 10000)
   const scopeDescription = definition.parameters.scope.description
-  assert.match(scopeDescription, /non-empty array.*Overlapping active write scopes cause SCOPE_CONFLICT/)
   assert.match(scopeDescription, /completed scoped write dispatch or pipeline stage.*scopeAudit.*even denied ones; not proof of changes/)
-  assert.match(scopeDescription, /not a sandbox or permission grant/)
   assert.match(scopeDescription, /required.*designer\/fixer.*any pipeline stage.*non-empty array of literal/i)
   assert.match(scopeDescription, /read-only.*omit/i)
   assert.match(scopeDescription, /Continuation keeps or narrows the original scope/)
@@ -814,6 +812,11 @@ test('default-dispatch schemas and guidance advertise explicit prompt titles wit
     assert.doesNotMatch(brief, /\p{Script=Han}/u)
     assert.match(brief, /never secrets, credentials, file paths, URLs, logs, or the task body/)
     assert.match(brief, /preserved verbatim/)
+    const scope = entry.parameters.scope.description
+    assert.match(scope, /Read-only scopes hold no write lock.*files may change during review/)
+    assert.match(scope, /Overlapping writer reservations cause SCOPE_CONFLICT/)
+    assert.match(scope, /Local native edit\/write conflicts are blocked between writers/)
+    assert.match(scope, /not a sandbox or permission grant/)
   }
   assert.match(definition.parameters.prompt.description, /append or continue send only the increment.*Omit for pipeline, cancel, result and ack/)
   assert.match(definition.parameters.description.description, /nonblank value wins over any embedded title line/i)
@@ -823,7 +826,7 @@ test('default-dispatch schemas and guidance advertise explicit prompt titles wit
 
   assert.match(slim.description, /one new ordinary task.*No extra keys or follow-ups/)
   assert.doesNotMatch(slim.parameters.prompt.description, /pipeline|description|intent|waitMode/)
-  assert.match(slim.parameters.scope.description, /literal.*non-empty array.*Required.*designer\/fixer.*glob\/wildcard.*not a sandbox/)
+  assert.match(slim.parameters.scope.description, /literal.*non-empty array.*Required.*designer\/fixer.*optional for read-only.*glob\/wildcard/)
 
   h.dispose()
 })
@@ -850,8 +853,7 @@ for (const ptc of [false, true]) {
       assert.match(text, /preflight and startup are separate.*After verified running, wait up to 10000 ms.*terminal result.*`childId` and `taskId`/)
       assert.match(text, /`accepted` alone proves neither completion nor current execution.*`recoveryPending: true` means waiting, not running.*Do not re-dispatch or resume manually/)
       assert.match(text, /best effort.*Do not poll.*uncertain start, delivery or completion.*do not repeat.*verified state change/)
-      assert.match(text, /only the increment, not the old history.*necessary context.*new `childId` and `taskId`, not `replacedChildId`/)
-      assert.equal(text.match(/replacedChildId/g)?.length, 1)
+      assert.doesNotMatch(text, /automatically route|replacedChildId/)
       assert.doesNotMatch(text, /任务标题/)
       assert.match(text, /Title: Short task action/)
       assert.equal(text.match(/user’s language/g)?.length, 1)
@@ -901,7 +903,7 @@ test('Native and PTC read-only delegation sections omit disabled writer names', 
   }
 })
 
-test('follow-up, status and replacement guidance depend on the available entry and enabled role', () => {
+test('follow-up and status guidance depend on the available entries', () => {
   for (const ptc of [false, true]) {
     const h = createHarness({ config: makeConfig({ disabled: ['fixer'] }) })
     const root = createRoot(h, 'narrow-root', { ptc })
@@ -910,11 +912,11 @@ test('follow-up, status and replacement guidance depend on the available entry a
     for (const entry of h.activeTools(root)) if (hidden.includes(entry.tool.name)) entry.active = false
     const full = section.text()
     assert.match(full, /`continue` starts a new attempt/)
-    assert.doesNotMatch(full, /replacedChildId|No continuation entry/)
+    assert.doesNotMatch(full, /No continuation entry/)
     h.activeTools(root).find(entry => entry.tool.name === ORCHESTRATOR_TOOL_NAME).active = false
     const simple = section.text()
     assert.match(simple, /No continuation entry is verified.*Do not substitute a new task/)
-    assert.doesNotMatch(simple, /replacedChildId|slim_auto_orchestrator|intent: "|pipeline|waitMode/)
+    assert.doesNotMatch(simple, /slim_auto_orchestrator|intent: "|pipeline|waitMode/)
     for (const name of hidden) assert.ok(!full.includes(name) && !simple.includes(name))
     h.dispose()
   }
@@ -3446,7 +3448,7 @@ test('Native and PTC expose only the MCP services in each member snapshot, inclu
       ['oracle', [docs, loader]], ['fixer', []], ['councillor-alpha', [other]], ['councillor-beta', []],
       ['councillor-gamma', [docs, loader, other]], ['council', [docs, loader]],
     ]) {
-      const record = childRecord('parent', role, { permissionConfig: config, permissionKey: memberPermissionKey(config, role) })
+      const record = childRecord('parent', role, { permissionConfig: config })
       const h = createHarness({ config: current, lookup: () => record })
       const child = h.addAgent({ parentId: 'parent', ptc, hostTools: ['read', docs, loader, other],
         hostDefinitions: { [loader]: mockMcpLoader(new Map()) } })
@@ -3468,11 +3470,6 @@ test('trusted Native and PTC readers expose only tools their own MCP loader adde
     for (const role of ['oracle', 'librarian', 'councillor-alpha', 'council']) {
       const config = makeConfig({ policies })
       const h = createHarness({ config, lookup: () => childRecord('parent', role) })
-      let check
-      h.registry.bindPermissionCheck = (id, verify) => {
-        if (id === 'child') check = verify
-        return verify
-      }
       const offered = new Map([['lookup', { name: lookup }], ['get.page', { name: page }]])
       const hostLoader = mockMcpLoader(offered)
       const add = id => {
@@ -3509,9 +3506,7 @@ test('trusted Native and PTC readers expose only tools their own MCP loader adde
       sibling.agent.ctx.tools.register(entry)
       assert.equal(sibling.agent.ctx.tools.get(lookup, sibling.agent), undefined)
       assert.equal(typeof h.activeGuards(sibling)[0]({ agent: sibling.agent, name: lookup, definition: entry }), 'string')
-      if (role === 'oracle' || role === 'librarian') assert.equal(check(), true)
       h.setConfig(makeConfig())
-      if (check) assert.equal(check(), false)
       assert.equal(get(lookup), undefined)
       assert.equal(typeof guard({ agent, name: lookup, definition: entry }), 'string')
       h.setConfig(config)
@@ -3528,7 +3523,6 @@ test('trusted Native and PTC readers expose only tools their own MCP loader adde
       tools.register({ name: lookup, origin: entry })
       assert.equal(get(lookup), undefined)
       assert.equal(typeof guard({ agent, name: lookup, definition: entry }), 'string')
-      if (check) assert.equal(check(), false)
       h.dispose()
     }
   }
@@ -5539,6 +5533,11 @@ test('council conflicts block only the conflicting tool; own names are filtered'
   assert.match(councilSection.text(), /slim_auto_council/)
   assert.match(councilSection.text(), /No slim_auto_council tool is registered/)
   assert.equal(root.state.toolRegistrations.filter(entry => entry.tool.name === COUNCIL_TOOL_NAME).length, 0)
+  const guard = h.globalActiveGuards()[0].fn
+  h.emit('session/event', root.agent.session, policyUserEvent('/council review this workspace'))
+  assert.match(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), /same-name conflict.*No council was started/)
+  assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
+  assert.equal(guard({ agent: root.agent, name: SLIM_AUTO_DELEGATE_TOOL_NAME }), undefined)
 
   root.state.allTools = [...DEFAULT_HOST_TOOLS]
   h.emit('loader/volatile-update', {})
@@ -6945,7 +6944,7 @@ test('genuine image-only turns reset a prior delegation unlock and pending counc
   h.dispose()
 })
 
-test('council-first rechecks exact council ownership and refuses shadowed or stale same-name tools', () => {
+test('only a live council conflict denies that call; stale or missing definitions leave host and aggressive policy intact', () => {
   const councilCalls = []
   const council = {
     async execute(...args) {
@@ -6968,19 +6967,24 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
   tools.get = (name, scope) => name === COUNCIL_TOOL_NAME
     ? { name: COUNCIL_TOOL_NAME, execute() { throw new Error('foreign definition must not run') } }
     : originalGet.call(tools, name, scope)
-  for (const name of [COUNCIL_TOOL_NAME, 'read', 'bash']) {
-    const denied = guard({ agent: root.agent, name })
-    assert.match(denied, /same-name conflict or is shadowed by a definition this plugin does not own/)
-    assert.match(denied, /other tools remain blocked by the council-first request/i)
-    assert.doesNotMatch(denied, /Call slim_auto_council now as your first tool call/)
+  for (const text of ['Please start a council review.', '请召开一次议会评审', '/council review this change']) {
+    h.emit('session/event', root.agent.session, policyUserEvent(text))
+    const denied = guard({ agent: root.agent, name: COUNCIL_TOOL_NAME })
+    assert.match(denied, /council review is unavailable.*slim_auto_council.*same-name conflict.*No council was started/)
+    assert.doesNotMatch(denied, /first tool call|other tools remain blocked/)
+    assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
+    assert.equal(guard({ agent: root.agent, name: ORCHESTRATOR_TOOL_NAME }), undefined)
+    assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
   }
   assert.equal(councilCalls.length, 0)
 
-  tools.get = (name, scope) => name === COUNCIL_TOOL_NAME
-    ? undefined
-    : originalGet.call(tools, name, scope)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /missing from the current tool surface/)
-  assert.doesNotMatch(guard({ agent: root.agent, name: 'bash' }), /Call slim_auto_council now/)
+  for (const lookup of [() => undefined, () => { throw new Error('lookup failed') }]) {
+    tools.get = (name, scope) => name === COUNCIL_TOOL_NAME ? lookup() : originalGet.call(tools, name, scope)
+    assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
+    assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
+    assert.equal(guard({ agent: root.agent, name: SLIM_AUTO_DELEGATE_TOOL_NAME }), undefined)
+    assert.match(guard({ agent: root.agent, name: 'bash' }), /aggressive delegation is active/)
+  }
 
   tools.get = originalGet
   const staleHeld = guard({
@@ -6988,7 +6992,10 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
     name: COUNCIL_TOOL_NAME,
     definition: { name: COUNCIL_TOOL_NAME, execute() {} },
   })
-  assert.match(staleHeld, /stale because the effective tool surface changed during this model step/)
+  assert.equal(staleHeld, undefined, 'a held definition mismatch is stale, not a live same-name conflict')
+  const toolStep = { agent: root.agent, declarations: [{ name: COUNCIL_TOOL_NAME }] }
+  assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME, toolStep }), undefined, 'an old conflict is not current')
+  assert.equal(guard({ agent: root.agent, name: 'read', toolStep }), undefined)
   assert.equal(councilCalls.length, 0)
 
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
@@ -6996,7 +7003,7 @@ test('council-first rechecks exact council ownership and refuses shadowed or sta
   h.dispose()
 })
 
-test('explicit council request locks the root to slim_auto_council until it is invoked', async () => {
+test('only a genuine leading /council command locks the root until invocation; explicit prose remains prompt guidance', async () => {
   const councilCalls = []
   const council = {
     async execute(parent, args) {
@@ -7010,7 +7017,21 @@ test('explicit council request locks the root to slim_auto_council until it is i
   const guard = h.globalActiveGuards()[0].fn
   const councilTool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
 
-  h.emit('session/event', root.agent.session, policyUserEvent('启动议会，从性能、重构和缺陷三方面分析这个工作区的代码'))
+  const prompt = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:council').definition.text()
+  assert.match(prompt, /explicitly asks for a council\/parliament review/)
+  assert.match(prompt, /On an explicit council request, call `slim_auto_council` immediately as your first tool call/)
+  assert.match(prompt, /style requests are not invocations/)
+  for (const text of [
+    '启动议会，从性能、重构和缺陷三方面分析这个工作区的代码', 'Please start a council review.',
+    '用议会的方式改写这段话', 'Use council style for this paragraph.', 'Discuss `/council`', '“/council”', '/councilx',
+  ]) {
+    h.emit('session/event', root.agent.session, policyUserEvent(text))
+    assert.equal(guard({ agent: root.agent, name: 'read' }), undefined, text)
+    assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined, text)
+  }
+  assert.equal(jobs.length, 0, 'no automatic dispatch')
+
+  h.emit('session/event', root.agent.session, policyUserEvent('  /council 分析这个工作区'))
   assert.match(guard({ agent: root.agent, name: 'run_code' }), /slim_auto_council/, 'a native non-PTC run_code is not an allowed outer transport')
   const deniedRead = guard({ agent: root.agent, name: 'read' })
   assert.equal(typeof deniedRead, 'string')
@@ -7018,6 +7039,8 @@ test('explicit council request locks the root to slim_auto_council until it is i
   assert.match(deniedRead, /first tool call/i)
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
   assert.equal(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), undefined)
+  assert.equal(jobs.length, 0, 'neither the command nor guard starts the council')
+  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
 
   const result = await councilTool.execute({ question: 'analyze' }, { agent: root.agent, signal: new AbortController().signal })
   assert.equal(result.status, 'running')
@@ -7028,11 +7051,12 @@ test('explicit council request locks the root to slim_auto_council until it is i
   h.emit('session/event', root.agent.session, policyUserEvent('为什么没启动议会？'))
   assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
 
-  h.emit('session/event', root.agent.session, {
-    type: 'user/message',
-    data: { role: 'user', content: [{ type: 'text', text: '启动议会' }], source: { kind: 'runtime-context', form: 'snapshot' } },
-  })
-  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  for (const source of [{ kind: 'runtime-context', form: 'snapshot' }, { kind: 'agent-message' }, { kind: 'user', form: 'relay' }]) {
+    h.emit('session/event', root.agent.session, {
+      type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '/council' }], source },
+    })
+    assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  }
   h.dispose()
 })
 
@@ -7054,6 +7078,17 @@ test('a PTC-only root may call its outer run_code but inner bindings still hit t
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
   assert.match(guard({ agent: root.agent, name: 'read' }), /omit both `sandbox_permissions` and `justification`/)
   assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined)
+
+  const { ptcRoot } = root.state
+  const bindings = ptcRoot.bindings
+  ptcRoot.bindings = scope => bindings(scope).map(entry => entry.name === COUNCIL_TOOL_NAME ? { name: COUNCIL_TOOL_NAME } : entry)
+  for (const text of ['/council review this change', 'Please start a council review.']) {
+    h.emit('session/event', root.agent.session, policyUserEvent(text))
+    assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined)
+    assert.match(guard({ agent: root.agent, name: COUNCIL_TOOL_NAME }), /same-name conflict/)
+    assert.equal(guard({ agent: root.agent, name: 'read' }), undefined)
+    assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  }
   h.dispose()
 })
 
@@ -9132,8 +9167,9 @@ test('opaque wrapper roots keep runtime compatibility but get no unverified SDK 
   h.emit('session/event', root.agent.session, policyUserEvent('/council 评审这个工作区'))
   assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined)
   assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined)
-  assert.match(guard({ agent: root.agent, name: 'read' }), /slim_auto_council/)
-  assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
+  assert.equal(guard({ agent: root.agent, name: 'read' }), undefined, 'opaque bindings cannot impose council-first')
+  assert.equal(guard({ agent: root.agent, name: 'bash' }), undefined)
+  assert.match(guard({ agent: root.agent, name: 'subagent' }), /do not substitute built-in subagent or workflow tools/)
 
   const tool = orchestratorTool(h, root)
   const result = await tool.execute(
@@ -9748,15 +9784,17 @@ test('slim_auto_resume recovers role and scope only through the existing continu
   h.dispose()
 })
 
-test('Native and PTC: changed fixer permissions transfer only the increment to one new authorized child', async t => {
-  for (const ptc of [false, true]) {
-    await t.test(ptc ? 'PTC' : 'Native', async t => {
-      const h = createHarness()
+test('Native and PTC: tool grants and revocations keep the same child, task and next attempt', async t => {
+  for (const [role, shortcut] of [['fixer', true], ['fixer', false], ['designer', true], ['explorer', false], ['librarian', true]]) {
+    for (const ptc of [false, true]) await t.test(`${ptc ? 'PTC' : 'Native'} ${role} ${shortcut ? 'resume' : 'continue'}`, async t => {
+      const group = role === 'explorer' ? 'readOnly' : role
+      const initial = makeConfig()
+      initial.schemes[0].memberPermissions = { [group]: ptc ? [] : ['lookup_extra'] }
+      const h = createHarness({ config: initial })
       const { ctx, store } = h
       const cwd = process.cwd()
-      const childId = 'previous-fixer'
+      const childId = `previous-${role}`
       const taskId = 'previous-work'
-      const role = 'fixer'
       const root = createRoot(h, 'root-1', { ptc, header: { cwd } })
       const { agent } = root
       const parentId = agent.session.id
@@ -9766,9 +9804,8 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       const records = new Map()
       records.put = (key, value) => records.set(key, structuredClone(value))
       ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
-      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId })
-      const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
-        (_id, role, config = store.current()) => memberPermissionKey(config, role))
+      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId, role })
+      const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} })
       Object.assign(h.registry, registry)
       const first = registry.reserve({ parentId, role, cwd, stage: 'spawn', logicalTaskId: taskId, scope: ['lib'], prompt: 'PRIVATE OLD TASK' })
       const known = registry.claim(childId, { parentId, role, taskId: first.id, selection: agent.model.current(), permissionConfig: store.current() })
@@ -9778,195 +9815,80 @@ test('Native and PTC: changed fixer permissions transfer only the increment to o
       t.after(dispatcher.dispose)
       t.after(registry.dispose)
       h.dispatcher.verifyResumeIdentity = dispatcher.verifyResumeIdentity
-      h.dispatcher.inSameIdleProject = dispatcher.inSameIdleProject
-      const starts = []
+      h.setDispatcherResult(dispatcher.execute)
+      const resumeCheck = t.mock.method(registry, 'resume')
+      agent.ctx.tools.checkGuards = t.mock.fn(h.globalActiveGuards()[0].fn)
       ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
       ctx.subagents = {
         capacityOf: () => ({ running: 0, limit: 1 }),
-        async startActivation(spec) {
-          starts.push(spec)
-          const { childId, provider } = spec
-          const event = { id: childId, parentSessionId: parentId, provider, local: true, runId: 'run-new' }
-          h.emit('subagent/start', event)
-          h.emit('subagent/end', { ...event, stopReason: 'completed' })
-          return { childId, name: childId, result: Promise.resolve({ output: [], stopReason: 'completed' }), async dispose() {} }
-        },
+        startActivation: t.mock.fn(),
+        sendMessage: t.mock.fn(async () => 'next-message'),
       }
       const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
       const tools = ptc ? root.state.ptcRoot.bindings(agent, toolStep) : toolStep.declarations
+      let seq = 0
       const run = (name, args, options = {}) => {
         const definition = tools.find(tool => tool.name === name)
-        return definition.execute(args, { name, definition, agent, toolStep, callId: 'increment', rootCallId: 'outer',
+        return definition.execute(args, { name, definition, agent, toolStep, callId: `call-${++seq}`, rootCallId: 'outer',
           signal: new AbortController().signal, ...(ptc ? { parent: { name: 'run_code' } } : {}), ...options })
       }
-      const status = () => run(SLIM_AUTO_TASK_STATUS_TOOL_NAME, { id: childId, attemptId })
+      const status = id => run(SLIM_AUTO_TASK_STATUS_TOOL_NAME, { id, attemptId })
       const increment = { childId, prompt: 'Only check the current result.' }
       const resume = options => run(SLIM_AUTO_RESUME_TOOL_NAME, increment, options)
       const full = { ...increment, intent: 'continue', role, expectedAttemptId: attemptId, scope: ['lib/sub'] }
-      assert.match((await status()).nextAction, /same settled child/)
-      h.setDispatcherResult({ status: 'failed', code: 'CHILD_PERMISSIONS_CHANGED' })
-      assert.equal((await resume()).code, 'CHILD_PERMISSIONS_CHANGED')
-      assert.deepEqual(h.dispatcherCalls.map(c => c.args.intent), ['continue'], 'a returned error is not evidence')
-      h.setDispatcherResult(dispatcher.execute)
-      const changed = { ...makeConfig(), slimAutoRead: false }
+      const before = await status(childId)
+      assert.equal(before.availability, 'available')
+      assert.match(before.nextAction, /same settled child/)
+      const changed = makeConfig()
+      changed.schemes[0].memberPermissions = { [group]: ptc ? ['lookup_extra'] : [] }
       h.setConfig(changed)
-      assert.equal((await resume()).status, 'failed', 'an older host cannot validate a new spawn grant')
-      agent.ctx.tools.checkGuards = e => e.name === ORCHESTRATOR_TOOL_NAME && e.arguments.intent === 'spawn'
-        ? { reason: 'new task denied' } : undefined
-      assert.equal((await resume()).status, 'failed', 'an explicit spawn denial cannot fall through to another entry')
-      agent.ctx.tools.checkGuards = h.globalActiveGuards()[0].fn
+      assert.notDeepEqual(memberToolSelection(role, initial.schemes[0]), memberToolSelection(role, changed.schemes[0]))
+      assert.deepEqual(await status(childId), before)
+      assert.deepEqual(await status(taskId), before)
+      assert.equal(h.dispatcherCalls.length, 0, 'status is read-only')
       child.status = 'running'
-      assert.equal((await resume()).status, 'failed')
+      assert.equal((await resume()).code, 'CHILD_RUN_STATE_CHANGED')
       child.status = 'idle'
-      child.session.header.cwd = join(cwd, 'other')
-      assert.equal((await resume()).status, 'failed')
-      child.session.header.cwd = cwd
-      assert.equal((await resume({ host: {} })).status, 'failed')
-      assert.equal((await resume({ callId: undefined })).status, 'failed')
-      assert.notEqual((await resume({ signal: AbortSignal.abort() })).status, 'accepted')
-      const spawnEntries = h.activeTools(root).filter(({ tool }) => [ORCHESTRATOR_TOOL_NAME, SLIM_AUTO_DELEGATE_TOOL_NAME].includes(tool.name))
-      for (const entry of spawnEntries) entry.active = false
-      assert.equal((await resume()).status, 'failed', 'a resume grant alone cannot authorize a new spawn')
-      assert.equal((await status()).availability, 'blocked')
-      for (const entry of spawnEntries) entry.active = true
-      const projectProof = h.dispatcher.inSameIdleProject
-      h.dispatcher.inSameIdleProject = undefined
-      assert.equal((await resume()).status, 'failed', 'an older dispatcher must not bypass the project check')
-      h.dispatcher.inSameIdleProject = projectProof
-      h.setConfig({ ...makeConfig({ disabled: ['fixer'] }), slimAutoRead: false })
-      assert.equal((await resume()).status, 'failed')
-      h.setConfig(changed)
-      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, expectedAttemptId: 'a99' })).status, 'failed')
-      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, scope: ['test'] })).status, 'failed')
-      assert.equal(h.dispatcherCalls.length, 1, 'no old-session send or attempted spawn')
-      const checked = []
-      const check = agent.ctx.tools.checkGuards
-      agent.ctx.tools.checkGuards = exec => {
-        checked.push(exec)
-        return check(exec)
-      }
-      const available = await status()
-      assert.equal(available.availability, 'available')
-      assert.match(available.nextAction, /new fixer/i)
-      assert.equal(starts.length, 0, 'status is read-only')
-      assert.deepEqual(checked, [], 'a status read cannot run guards on a hypothetical replacement')
-      const capacity = ctx.subagents.capacityOf
-      ctx.subagents.capacityOf = () => {
-        h.setConfig(makeConfig())
-        return capacity()
-      }
-      assert.equal((await resume({ callId: 'policy-race' })).code, 'DEPENDENCY_NOT_READY')
-      assert.equal(starts.length, 0, 'the policy changed while waiting for dispatch')
+      assert.equal((await resume({ host: {} })).reason, 'remote-host-unverified')
+      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...full, expectedAttemptId: 'a99' })).reason, 'attempt-changed')
+      assert.equal(resumeCheck.mock.callCount(), 0, 'host and attempt checks still precede admission')
+
       assert.equal(registry.lookup(childId), known)
-      assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 1)
-      checked.length = 0
-      ctx.subagents.capacityOf = capacity
-      h.setConfig(changed)
-      const send = ptc ? () => run(ORCHESTRATOR_TOOL_NAME, full) : resume
-      const results = await Promise.all([send(), send()])
-      const receipt = results.find(r => r.status === 'accepted')
-      assert.ok(receipt, JSON.stringify(results))
-      assert.equal(receipt.replacedChildId, childId)
-      assert.notEqual(receipt.childId, childId)
-      assert.notEqual(receipt.taskId, taskId)
-      assert.match(receipt.message, /new fixer/i)
-      assert.equal(starts.length, 1)
-      assert.equal(starts[0].childId, receipt.childId)
+      const receipt = shortcut ? await resume() : await run(ORCHESTRATOR_TOOL_NAME, full)
+      assert.deepEqual([receipt.status, receipt.childId, receipt.taskId, receipt.attemptId, receipt.messageId],
+        ['accepted', childId, taskId, 'a2', 'next-message'], JSON.stringify(receipt))
+      assert.doesNotMatch(JSON.stringify(receipt), /replacedChildId|PRIVATE OLD TASK|permissionConfig/)
       const { args, call } = h.dispatcherCalls.at(-1)
-      assert.deepEqual([args.intent, args.role, args.childId, args.scope], ['spawn', role, undefined, ptc ? ['lib/sub'] : ['lib']])
-      assert.deepEqual(args.dependsOn, [{ taskId, attemptId }])
-      assert.equal(Object.hasOwn(args, 'handoff') || Object.hasOwn(args, 'failureSource'), false)
-      assert.deepEqual([call.callId, call.rootCallId, call.toolStep], ['increment', 'outer', toolStep])
-      assert.deepEqual([call.backgroundWaitMs, call.requireConfirmedStart], [0, true])
-      assert.ok(args.prompt.endsWith(increment.prompt))
-      assert.doesNotMatch(JSON.stringify(args), /PRIVATE OLD TASK|permissionConfig|permissionKey/)
-      assert.equal(registry.lookup(childId), known)
-      assert.notEqual(registry.lookup(receipt.childId).permissionKey, known.permissionKey)
-      assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 1)
-      assert.ok(checked.length >= 2, 'the replacement must recheck the live guard at admission')
-      const expected = {
-        role, intent: 'spawn', scope: args.scope, dependsOn: [{ taskId, attemptId }],
-        prompt: 'Build on the completed work. Check the current workspace first; do not repeat prior writes. Only perform this increment:\n\n' + increment.prompt,
-      }
-      assert.deepEqual(args, expected)
-      for (const proof of checked) {
-        assert.equal(proof.agent, agent)
-        assert.equal(proof.toolStep, toolStep)
-        assert.equal(proof.name, ORCHESTRATOR_TOOL_NAME)
-        assert.deepEqual(proof.arguments, expected)
-        for (const value of [proof.arguments, proof.arguments.scope, proof.arguments.dependsOn, proof.arguments.dependsOn[0]]) {
-          assert.equal(Object.isFrozen(value), true)
-        }
-      }
-      assert.equal((await resume({ callId: 'repeat' })).status, 'duplicate')
-      h.setConfig(makeConfig())
-      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, full, { callId: 'restored' })).childId, receipt.childId)
-      const previous = await status()
-      assert.equal(previous.availability, 'blocked')
-      assert.ok(previous.nextAction.includes(receipt.childId))
-      assert.equal(h.dispatcherCalls.length, 3)
+      assert.deepEqual(args, shortcut ? { ...increment, role, intent: 'continue' } : full)
+      assert.equal(call.resumeFromAttemptId, shortcut ? attemptId : undefined)
+      assert.equal(call.toolStep, toolStep)
+      assert.equal(resumeCheck.mock.callCount(), 1)
+      assert.equal(agent.ctx.tools.checkGuards.mock.callCount(), 0, 'no guard probes for hypothetical spawns')
+      assert.equal(Object.hasOwn(registry.lookup(childId), 'permissionConfig'), false)
+      assert.equal(registry.activeTaskIdOf(childId), registry.lookup(childId).taskId)
+      assert.deepEqual([...records.keys()], [taskId])
+      assert.equal((await resume()).reason, 'child-active')
+      assert.equal(ctx.subagents.startActivation.mock.callCount(), 0)
+      const sends = ctx.subagents.sendMessage.mock.calls
+      assert.equal(sends.length, 1)
+      assert.equal(sends[0].arguments[1], childId)
+      assert.ok(sends[0].arguments[2][0].text.includes(increment.prompt))
+      assert.doesNotMatch(sends[0].arguments[2][0].text, /PRIVATE OLD TASK/)
+
+      const activation = { id: childId, parentSessionId: parentId, provider: 'spawn', local: true, runId: 'next-run' }
+      h.emit('subagent/start', activation)
+      h.emit('session/event', child.session, { seq: 10, type: 'turn/start', data: { turn: 2 } })
+      h.emit('session/event', child.session, { seq: 11, type: 'user/message', data: {
+        id: receipt.messageId, role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
+      } })
+      h.emit('session/event', child.session, { seq: 12, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+      h.emit('subagent/end', { ...activation, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Checked.' }] })
+      await settleMicrotasks()
+      const attempts = (await ledger.inspectTask(taskId)).task.attempts
+      assert.deepEqual(attempts.map(a => [a.attemptId, a.childId, a.state]), [['a1', childId, 'succeeded'], ['a2', childId, 'succeeded']])
+      assert.deepEqual(await run(SLIM_AUTO_TASK_STATUS_TOOL_NAME, { id: childId, attemptId: 'a2' }), { ...before, attemptId: 'a2' })
     })
   }
-})
-
-test('changed fixer permissions do not turn uncertain replacement attempts into usable children', async t => {
-  const replay = { status: 'duplicate', code: 'TASK_DUPLICATE', taskStatus: 'failed', taskId: 'reserved-task' }
-  for (const failure of ['unconfirmed', 'exception', 'invalid receipt', 'nested child', 'unverified replay']) await t.test(failure, async t => {
-    const childId = 'old-fixer'
-    const taskId = 'old-work'
-    const claim = { ...narrowClaim(childId, 'fixer', 'old-lock'), permissionKey: 'old-key' }
-    const h = createHarness({ lookup: id => id === childId ? claim : undefined, activeTaskIdOf: () => undefined, identityOf: () => ({ taskId }) })
-    t.after(h.dispose)
-    const root = createRoot(h)
-    const { agent } = root
-    h.ctx.agents = new Map([[agent.session.id, agent]])
-    h.ctx.workingDirectory = { get: () => process.cwd(), host: () => undefined }
-    const records = new Map()
-    records.put = (key, value) => records.set(key, structuredClone(value))
-    h.ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
-    await seedTaskThrough(t, h, { taskId, childId })
-    agent.ctx.tools.checkGuards = h.globalActiveGuards()[0].fn
-    h.registry.fixerReplacementScope = () => ({ scope: ['lib'] })
-    h.dispatcher.inSameIdleProject = () => true
-    const toolStep = { agent, declarations: agent.ctx.tools.getAll(agent) }
-    const run = (tool, args, callId) => tool.execute(args, { agent, toolStep, name: tool.name, definition: tool, callId })
-    const resume = callId => run(slimResumeTool(h, root), { childId, prompt: 'Only finish this increment.' }, callId)
-    const status = () => run(taskStatusTool(h, root), { id: childId }, 'status')
-    const ids = { childId: 'reserved-child', taskId: 'reserved-task' }
-    h.setDispatcherResult({ status: 'failed', code: 'NO_CAPACITY', ...ids })
-    assert.equal((await resume('denied')).code, 'NO_CAPACITY')
-    assert.equal((await status()).availability, 'available')
-    if (failure === 'unverified replay') {
-      const denied = { ...replay, priorCode: 'NO_CAPACITY' }
-      h.setDispatcherResult(denied)
-      assert.deepEqual(await resume('denied'), denied)
-      assert.equal((await status()).availability, 'available')
-    }
-    const calls = h.dispatcherCalls.length
-    const started = Promise.withResolvers()
-    const outcome = Promise.withResolvers()
-    h.setDispatcherResult(() => { started.resolve(); return outcome.promise })
-    const first = resume('first')
-    await started.promise
-    assert.equal((await resume('concurrent')).code, 'TASK_IN_PROGRESS')
-    if (failure === 'exception') outcome.reject(new Error('lost receipt'))
-    else if (failure === 'invalid receipt') outcome.resolve({ status: 'accepted', ...ids, childId })
-    else if (failure === 'nested child') outcome.resolve({ status: 'failed', code: 'ACTIVATION_RESULT_REJECTED', taskId: ids.taskId, attempts: [{ childId: ids.childId }] })
-    else if (failure === 'unverified replay') outcome.resolve({ ...replay, priorCode: 'ACTIVATION_RESULT_REJECTED' })
-    else outcome.resolve({ status: 'failed', code: 'TASK_UNRECONCILED', reason: 'start-unconfirmed', ...ids })
-    if (failure === 'exception' || failure === 'invalid receipt') assert.equal((await first).status, 'failed')
-    else assert.deepEqual(await first, await outcome.promise)
-    const duplicate = await resume('retry')
-    assert.equal(duplicate.code, 'TASK_UNRECONCILED')
-    assert.equal(duplicate.childId, undefined)
-    const blocked = await status()
-    assert.equal(blocked.availability, 'blocked')
-    for (const advice of [duplicate.message, blocked.nextAction]) {
-      assert.match(advice, /unconfirmed.*do not resend/i)
-      assert.doesNotMatch(advice, /new fixer|reserved-child|pending/i)
-    }
-    assert.equal(h.dispatcherCalls.length, calls + 1)
-  })
 })
 
 test('slim_auto_resume never reopens unknown, foreign, active, retained or uncertain ownership', async () => {
@@ -10435,8 +10357,7 @@ test('inherited route status and resume keep the original child model unless the
     h.setConfig(makeConfig({ assignments: { explorer: { effort: 'inherit',
       ...(mode === 'fixed' ? { model: explicit } : mode === 'fallback' ? { fallbacks: [explicit] } : {}),
     } } }))
-    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
-      (_id, role, config = store.current()) => memberPermissionKey(config, role))
+    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} })
     Object.assign(h.registry, registry)
     const ledger = createTaskLedger(ctx)
     const dispatcher = createDispatcher(ctx, store, registry, { ledger })
@@ -10486,14 +10407,14 @@ test('inherited route status and resume keep the original child model unless the
     const available = !['fixed', 'fallback'].includes(mode)
     for (const id of [childId, taskId]) assert.equal(await status(id), available ? 'available' : 'blocked')
     if (mode === 'model' || mode === 'successful') {
-      for (const config of [makeConfig({ disabled: [role] }), { ...inherited, slimAutoRead: false },
-        makeConfig({ assignments: { explorer: { model: switched } } })]) {
+      for (const config of [makeConfig({ disabled: [role] }), makeConfig({ assignments: { explorer: { model: switched } } })]) {
         h.setConfig(config)
         assert.equal(await status(childId), 'blocked')
         assert.equal((await resume(`revoked-${h.dispatcherCalls.length}`)).status, 'failed')
         assert.deepEqual(sent, [])
       }
-      h.setConfig(inherited)
+      h.setConfig({ ...inherited, slimAutoRead: false })
+      assert.equal(await status(childId), 'available')
     }
     const result = await resume('next')
     assert.equal(result.status, available ? 'accepted' : 'failed', JSON.stringify(result))
@@ -10523,14 +10444,12 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     const { agent } = root
     const exec = { agent, signal: new AbortController().signal }
     const selection = agent.model.current()
-    const key = memberPermissionKey(store.current(), role)
     const records = new Map()
     records.put = (k, v) => records.set(k, structuredClone(v))
     ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
     ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
     ctx.agents = { get: id => id === parentId ? agent : undefined }
-    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
-      (_id, role, config = store.current()) => memberPermissionKey(config, role))
+    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} })
     Object.assign(h.registry, registry)
     const scope = role === 'fixer' ? ['lib'] : []
     const original = registry.reserve({ parentId, role, cwd, scope, prompt: 'Old work' })
@@ -10550,7 +10469,8 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     original.finish('failed')
     const inheritedModel = continuation === true && !full
     if (inheritedModel) selection.reasoningEffort = 'high'
-    const { recoveryKey } = recoveryBinding({ permissionKey: key, selection, inheritedModel, temperature: recoveryTemperature }, 'consumed')
+    const { recoveryKey } = recoveryBinding({ role, selection, inheritedModel, temperature: recoveryTemperature }, 'consumed')
+    assert.ok(recoveryKey)
     assert.ok(await old.observe({ taskId, attemptId, state: 'admitted' }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'dispatched', childId, recoveryKey, recoveryTemperature }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'running', childId }))
@@ -10766,7 +10686,7 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     h.setConfig(makeConfig({ disabled: [role] }))
     assert.notEqual((await status(childId)).availability, 'available')
     h.setConfig({ ...makeConfig(), slimAutoRead: false })
-    assert.notEqual((await status(childId)).availability, 'available')
+    assert.equal((await status(childId)).availability, 'available')
     h.setConfig(inheritedModel ? makeConfig() : makeConfig({ assignments: { [role]: {
       model: { ...selection, temperature: 0.9 },
       fallbacks: expected === 0.9 ? [] : [{ ...selection, temperature: recoveryTemperature ?? undefined }],
@@ -10820,11 +10740,11 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     if (failureClass || reload) assert.deepEqual(records.get(taskId).attempts.slice(0, originalAttempts.length), originalAttempts)
     assert.equal(registry.identityOf(childId).taskId, taskId)
     assert.equal(registry.lookup(childId).temperature, expected ?? undefined)
+    assert.equal(Object.hasOwn(registry.lookup(childId), 'permissionConfig'), false)
     const next = records.get(taskId).attempts.at(-1)
-    if (inheritedModel) {
-      assert.deepEqual(receipt.selection, selection)
-      assert.equal(next.recoveryKey, recoveryBinding({ permissionKey: key, selection, inheritedModel }, 'next-message').recoveryKey)
-    } else assert.equal(next.recoveryKey, stableTaskId(key, selection.provider, selection.model, 'next-message'))
+    if (inheritedModel) assert.deepEqual(receipt.selection, selection)
+    assert.equal(next.recoveryKey, recoveryBinding({ role, selection, inheritedModel }, 'next-message').recoveryKey)
+    assert.notEqual(next.recoveryKey, recoveryKey)
     assert.equal(next.recoveryTemperature, expected)
     await run('duplicate')
     assert.equal(sent.length, 1)
@@ -10887,8 +10807,7 @@ test('task status and resume distinguish a reopened pending attempt from a local
   assert.deepEqual(structuredClone(records), before)
 })
 
-test('task status requires matching member permissions, a live role route and a verified resume entry for both ids', async t => {
-  const { memberPermissionKey } = await import('../lib/tool-policy.js')
+test('task status tolerates changing permissions but requires a live route and a verified resume entry for both ids', async t => {
   const childId = 'route-child'
   const taskId = 'route-task'
   const restricted = makeConfig()
@@ -10896,7 +10815,6 @@ test('task status requires matching member permissions, a live role route and a 
   for (const ptc of [false, true]) {
     const claim = narrowClaim(childId, 'fixer', 'lock')
     const h = createHarness({ sessionApi: true, lookup: id => id === childId ? claim : undefined })
-    Object.defineProperty(claim, 'permissionKey', { value: memberPermissionKey(h.store.current(), 'fixer') })
     t.after(h.dispose)
     const verify = t.mock.method(h.dispatcher, 'verifyResumeIdentity')
     h.registry.identityOf = () => ({ taskId })
@@ -10914,7 +10832,7 @@ test('task status requires matching member permissions, a live role route and a 
         const view = await tool.execute({ id }, exec)
         assert.deepEqual([view.status, view.verified, view.availability], ['settled', true, availability], id)
         assert.equal(view.nextAction.includes('Call slim_auto_resume'), availability === 'available')
-        assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a|private_tool|permissionKey/)
+        assert.doesNotMatch(JSON.stringify(view), /private-route-error|provider-a|model-a|private_tool|permissionConfig/)
       }
       assert.equal(verify.mock.callCount() - before, availability === 'available' ? 2 : 0)
     }
@@ -10923,8 +10841,8 @@ test('task status requires matching member permissions, a live role route and a 
       h.setSessionConfig(agent.id, restricted)
       return { ok: true }
     })
-    assert.equal((await tool.execute({ id: childId }, exec)).availability, 'blocked', 'permissions changed during verification')
-    await check('blocked')
+    assert.equal((await tool.execute({ id: childId }, exec)).availability, 'available', 'permissions changed during verification')
+    await check('available')
     h.setSessionConfig(agent.id, undefined)
     await check('available')
     assert.deepEqual(await ledger.inspectTask(taskId), snapshot)
@@ -12108,11 +12026,6 @@ test('custom fixer member permissions filter own-layer tools and tolerate unread
 
   for (const ptc of [false, true]) {
     const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
-    let bindCalls = 0
-    h.registry.bindPermissionCheck = () => {
-      bindCalls += 1
-      return false
-    }
     h.setSessionConfig('parent', config)
     const child = h.addAgent({ id: 'custom-fixer', parentId: 'parent', ptc, hostTools, ownTools: [...unselected] })
     const { agent, state } = child
@@ -12129,7 +12042,6 @@ test('custom fixer member permissions filter own-layer tools and tolerate unread
       return () => { admit = undefined }
     }
     assert.doesNotThrow(() => h.emit('agent/created', { agent }), `fixer ${ptc ? 'PTC' : 'Native'}`)
-    assert.equal(bindCalls, 0)
     const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
     for (const name of [...unselected, 'extra_binding', 'never_selected', ...denied]) {
       assert.ok(!visible.includes(name), `${name} visible on ${ptc ? 'PTC' : 'Native'}`)
@@ -12158,11 +12070,6 @@ test('custom fixer member permissions filter own-layer tools and tolerate unread
 
   for (const ptc of [false, true]) {
     const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
-    let bindCalls = 0
-    h.registry.bindPermissionCheck = () => {
-      bindCalls += 1
-      return false
-    }
     h.setSessionConfig('parent', config)
     const child = h.addAgent({ id: 'custom-fixer-unreadable', parentId: 'parent', ptc, hostTools, ...(ptc ? { bindings: 'throw' } : {}) })
     const { agent } = child
@@ -12174,7 +12081,6 @@ test('custom fixer member permissions filter own-layer tools and tolerate unread
       return () => { admit = undefined }
     }
     assert.doesNotThrow(() => h.emit('agent/created', { agent }), `unreadable ${ptc ? 'PTC' : 'Native'}`)
-    assert.equal(bindCalls, 0)
     const guard = h.activeGuards(child)[0]
     assert.equal(guard({ agent, name: 'run_code' }), undefined)
     for (const name of selected) assert.equal(guard({ agent, name }), undefined, name)
@@ -12218,11 +12124,6 @@ test('custom non-writer members tolerate unreadable surfaces and extra visible t
   for (const role of ['oracle', 'council', 'librarian']) {
     for (const ptc of [false, true]) {
       const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', role) })
-      let bindCalls = 0
-      h.registry.bindPermissionCheck = () => {
-        bindCalls += 1
-        return false
-      }
       h.setSessionConfig('parent', config)
       const child = h.addAgent({
         parentId: 'parent', role, ptc,
@@ -12237,7 +12138,6 @@ test('custom non-writer members tolerate unreadable surfaces and extra visible t
         return () => { admit = undefined }
       }
       assert.doesNotThrow(() => h.emit('agent/created', { agent }), `${role} ${ptc ? 'PTC' : 'Native'}`)
-      assert.equal(bindCalls, 0)
       const guard = h.activeGuards(child)[0]
       assert.equal(guard({ agent, name: 'read' }), undefined, role)
       assert.equal(guard({ agent, name: 'lookup_extra' }), undefined, role)
@@ -12248,17 +12148,11 @@ test('custom non-writer members tolerate unreadable surfaces and extra visible t
   }
 })
 
-test('default designer policy without memberPermissions keeps strict surface and permission checks', async () => {
+test('default designer policy without memberPermissions keeps role guards without pinning old tool definitions', async () => {
   const hostTools = ['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'bash', 'pwsh',
     'unselected_tool', 'subagent', 'ask_user_question']
   for (const ptc of [false, true]) {
     const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'designer') })
-    let check
-    h.registry.bindPermissionCheck = (id, verify) => {
-      assert.equal(id, 'default-designer')
-      check = verify
-      return verify
-    }
     h.setSessionConfig('parent', makeConfig())
     const child = h.addAgent({ id: 'default-designer', parentId: 'parent', ptc, hostTools })
     const { agent, state } = child
@@ -12279,28 +12173,20 @@ test('default designer policy without memberPermissions keeps strict surface and
     assert.equal(call('unselected_tool'), undefined)
     assert.equal(typeof call('subagent'), 'string')
     assert.equal(typeof call('ask_user_question'), 'string')
-    assert.equal(check(), true)
-    const original = state.globalRegistrations.get('read')
     state.globalRegistrations.set('read', { name: 'read' })
-    assert.equal(check(), false)
-    state.globalRegistrations.set('read', original)
-    assert.equal(check(), true)
     assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'enter')
     agent.ctx.tools.getAll = () => null
-    assert.equal(check(), false)
     assert.equal((await admit({ agent }, () => ({ kind: 'enter' }))).kind, 'reject')
     h.dispose()
   }
 })
 
-test('child attachment refuses missing, invalid or changed effective member permissions instead of inheriting all tools', async () => {
-  const { memberPermissionKey } = await import('../lib/tool-policy.js')
+test('child attachment uses the effective member permissions and refuses missing or invalid schemes', () => {
   const config = makeConfig()
   config.schemes[0].memberPermissions = { fixer: [] }
-  const permissionKey = memberPermissionKey(config, 'fixer')
-  const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer', { permissionKey }) })
+  const h = createHarness({ sessionApi: true, lookup: () => childRecord('parent', 'fixer') })
   const attach = () => h.emit('agent/created', h.addAgent({ parentId: 'parent' }))
-  assert.throws(attach, /member permissions/)
+  assert.doesNotThrow(attach)
   h.setSessionConfig('parent', config)
   assert.doesNotThrow(attach)
   config.schemes[0].memberPermissions.fixer = null
@@ -12317,7 +12203,6 @@ test('child attachment refuses missing, invalid or changed effective member perm
 })
 
 test('late council members keep the meeting permission snapshot after a parent scheme switch', async () => {
-  const { memberPermissionKey } = await import('../lib/tool-policy.js')
   const lookup = 'mcp__docs__lookup'
   const meeting = makeConfig({ policies: { docs: 'read-only' } })
   meeting.schemes[0].memberPermissions = { readOnly: [] }
@@ -12326,7 +12211,7 @@ test('late council members keep the meeting permission snapshot after a parent s
   broader.schemes[0].id = broader.activeScheme
   for (const ptc of [false, true]) {
     for (const role of ['councillor-alpha', 'council']) {
-      const record = childRecord('parent', role, { permissionKey: memberPermissionKey(meeting, role) })
+      const record = childRecord('parent', role)
       Object.defineProperty(record, 'permissionConfig', { value: meeting })
       const h = createHarness({ config: meeting, sessionApi: true, lookup: () => record })
       h.setSessionConfig('parent', broader)
@@ -12343,66 +12228,61 @@ test('late council members keep the meeting permission snapshot after a parent s
   }
 })
 
-test('resume checks tolerate Office activation, cold restoration and deactivation', () => {
-  const hostTools = ['read', 'skill']
-  const hostDefinitions = Object.fromEntries([...hostTools, ...DOCUMENT_TOOLS].map(name => [name, { name }]))
+test('cold continuation uses the grant at attachment after a tool is revoked during effort resolution', async t => {
   for (const ptc of [false, true]) {
-    for (const role of ['fixer', 'oracle']) {
-      const h = createHarness({ lookup: () => childRecord('parent', role) })
-      let check
-      h.registry.bindPermissionCheck = (_, verify) => { check = verify }
-      const options = { id: 'child', parentId: 'parent', ptc, hostTools, hostDefinitions, inactiveHostTools: DOCUMENT_TOOLS }
-      const child = h.addAgent(options)
-      h.emit('agent/created', child)
-      assert.equal(check(), true)
-      for (const name of DOCUMENT_TOOLS) child.state.activateHostTool(name)
-      assert.equal(check(), true, `${role} ptc=${ptc}: Office loaded`)
-      const previous = check
-      previous.detach(child.agent)
-      const restored = h.addAgent({ ...options, hostTools: [...hostTools, ...DOCUMENT_TOOLS] })
-      h.emit('agent/created', restored)
-      assert.equal(previous(restored.agent), true)
-      restored.state.allTools = hostTools
-      assert.equal(check(), true, `${role} ptc=${ptc}: Office inactive`)
-      restored.state.globalRegistrations.delete('read')
-      assert.equal(check(), false)
-      h.dispose()
-    }
-  }
-})
-
-test('resume checks compare live Native and PTC sources, not wrappers or feedback', () => {
-  for (const ptc of [false, true]) {
-    for (const role of ['fixer', 'oracle']) {
-      const h = createHarness({ lookup: () => childRecord('parent', role) })
-      let check
-      h.registry.bindPermissionCheck = (id, verify) => {
-        assert.equal(id, 'child')
-        check = verify
+    for (const role of ['fixer', 'designer', 'oracle', 'librarian']) await t.test(`${ptc ? 'PTC' : 'Native'} ${role}`, async t => {
+      const group = role === 'oracle' ? 'readOnly' : role
+      const parentId = 'parent'
+      const childId = 'child'
+      const initial = makeConfig()
+      initial.schemes[0].memberPermissions = { [group]: ['old_lookup'] }
+      const current = makeConfig()
+      current.schemes[0].memberPermissions = { [group]: ['new_lookup'] }
+      const registry = createTaskRegistry()
+      const h = createHarness({ config: initial, lookup: registry.lookup })
+      const { ctx, store } = h
+      const { agent: parent } = createRoot(h, parentId, { ptc })
+      const dispatcher = createDispatcher(ctx, store, registry)
+      t.after(dispatcher.dispose)
+      t.after(h.dispose)
+      t.after(registry.dispose)
+      const input = { parentId, role, cwd: process.cwd(), prompt: 'Check the result.', scope: ['lib'] }
+      const first = registry.reserve(input)
+      registry.claim(childId, { parentId, role, selection: parent.model.current(), taskId: first.id, permissionConfig: initial })
+      first.finish('completed')
+      const selecting = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      ctx.llm = { isModelInCatalog: () => true, async resolveCallConfig(config) {
+        selecting.resolve()
+        await release.promise
+        return config
+      } }
+      ctx.agents = new Map([[parentId, parent]])
+      ctx.sessionPersistence = { stat: async id => ({ header: { id, parentSession: parentId, origin: 'subagent' } }) }
+      let child
+      ctx.subagents = {
+        capacityOf: () => ({ running: 0, limit: 1 }),
+        startActivation: t.mock.fn(),
+        async sendMessage(_, id) {
+          child = h.addAgent({ id, parentId, ptc, hostTools: ['read', 'old_lookup', 'new_lookup', 'subagent'] })
+          ctx.agents.set(id, child.agent)
+          h.emit('agent/created', child)
+          return 'next-message'
+        },
       }
-      const child = h.addAgent({ id: 'child', parentId: 'parent', ptc, hostTools: ['read', 'grep'], hostOriginCopies: true })
+      const next = dispatcher.execute(parent, { childId, role, intent: 'continue', prompt: 'Only the increment.' })
+      await selecting.promise
+      h.setConfig(current)
+      release.resolve()
+      const receipt = await next
+      assert.deepEqual([receipt.status, receipt.childId, receipt.taskId], ['accepted', childId, first.logicalTaskId], JSON.stringify(receipt))
+      assert.equal(ctx.subagents.startActivation.mock.callCount(), 0)
       const { agent, state } = child
-      h.emit('agent/created', { agent })
-      assert.equal(check(), true)
-      state.allTools.reverse()
-      h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).active = false
-      assert.equal(check(), true)
-      const read = state.globalRegistrations.get('read')
-      state.globalRegistrations.set('read', { name: 'read' })
-      assert.equal(check(), false)
-      check.detach(agent)
-      assert.equal(check(), true) // The retired scope must not stand in for the next Agent.
-      assert.equal(check(agent), false)
-      state.globalRegistrations.set('read', read)
-      assert.equal(check(agent), true)
-      assert.equal(check(), true)
-      state.globalRegistrations.delete('read')
-      assert.equal(check(), false)
-      state.globalRegistrations.set('read', read)
-      if (ptc && role === 'fixer') state.ptcRoot.bindings = () => { throw new Error('unavailable') }
-      else agent.ctx.tools.getAll = () => { throw new Error('unavailable') }
-      assert.equal(check(), false)
-      h.dispose()
-    }
+      const guard = h.activeGuards(child)[0]
+      const call = name => guard({ agent, name, definition: state.globalRegistrations.get(name) })
+      assert.equal(typeof call('old_lookup'), 'string', 'the revoked tool must be denied at attachment')
+      assert.equal(call('new_lookup'), undefined)
+      assert.equal(typeof call('subagent'), 'string')
+    })
   }
 })

@@ -248,6 +248,7 @@ function createMockAdapter(LlmAdapter, calls, gateQueue, forbidden, promptMarker
         tools: Array.isArray(options?.tools) ? options.tools.map(tool => tool.name) : [],
         leakedForbidden: messageText.includes(forbidden),
         promptHits: Object.fromEntries(Object.entries(promptMarkers).map(([key, marker]) => [key, messageText.includes(marker)])),
+        permissionIncrement: lastRelay.includes(promptMarkers.permissionIncrement) && !lastRelay.includes(promptMarkers.permissionTask),
         recoveryIncrement: lastRelay.includes('Continue only unfinished work')
           && !lastRelay.includes(promptMarkers.recoveryTask) && !lastRelay.includes('Session-start tool permissions'),
         input: modelInputFacts(options?.messages),
@@ -399,7 +400,8 @@ export async function probeSpawn(ctx, hostRequire) {
       designerGuide: `SPAWN_PROBE_DESIGNER_GUIDE_${randomUUID()}`,
       designerTask: `SPAWN_PROBE_DESIGNER_TASK_${randomUUID()}`,
       recoveryTask: `SPAWN_PROBE_RECOVERY_${randomUUID()}`,
-      handoffTask: `SPAWN_PROBE_HANDOFF_${randomUUID()}`,
+      permissionTask: `SPAWN_PROBE_PERMISSION_TASK_${randomUUID()}`,
+      permissionIncrement: `SPAWN_PROBE_PERMISSION_INCREMENT_${randomUUID()}`,
     }
     const adapterHandle = llm.registerAdapter([MOCK_PROVIDER], createMockAdapter(LlmAdapter, calls, gateQueue, parentPrivateText, probeMarkers, ambiguityFixture))
     disposeAdapter = typeof adapterHandle === 'function' ? adapterHandle : undefined
@@ -1980,19 +1982,22 @@ export async function probeSpawn(ctx, hostRequire) {
             `resume probe: live child after resume has session id ${JSON.stringify(liveAfter?.session?.id ?? null)}`)
         }
 
-        const original = await callRootTool('handoff-initial', 'slim_auto_orchestrator', {
-          role: SCOPED_ROLE, prompt: 'Fix src/probe-inside-target.js. Reply with ok.',
-          description: 'spawn-probe-permission-handoff', scope: ['src'],
+        const original = await callRootTool('permission-initial', 'slim_auto_orchestrator', {
+          role: SCOPED_ROLE, prompt: `${probeMarkers.permissionTask}. Fix src/probe-inside-target.js. Reply with ok.`,
+          description: 'spawn-probe-permission-resume', scope: ['src'],
         })
-        if (original?.status !== 'completed' || !original.childId || !original.taskId) {
-          throw new Error(`permission handoff: initial fixer did not complete (${JSON.stringify(original)})`)
+        if (original?.status !== 'completed' || !original.childId || !original.taskId || !isAttemptId(original.attemptId)) {
+          throw new Error(`permission resume: initial fixer did not complete (${JSON.stringify(original)})`)
         }
-        const settled = await callRootTool('handoff-status', TASK_STATUS_TOOL, { id: original.childId })
+        const settled = await callRootTool('permission-status-before', TASK_STATUS_TOOL, { id: original.childId, attemptId: original.attemptId })
         if (settled?.status !== 'settled' || !settled.verified || settled.availability !== 'available'
           || settled.role !== SCOPED_ROLE || settled.lock !== 'free' || settled.ledger !== 'succeeded'
-          || settled.childId !== original.childId || settled.taskId !== original.taskId) {
-          throw new Error(`permission handoff requires a settled unlocked fixer (${JSON.stringify(settled)})`)
+          || settled.childId !== original.childId || settled.taskId !== original.taskId
+          || settled.attemptId !== original.attemptId || settled.nextAction !== RESUME_STATUS_NEXT_ACTION) {
+          throw new Error(`permission resume requires a settled unlocked fixer (${JSON.stringify(settled)})`)
         }
+        // Reattach the same stored session so the new Agent's tool surface uses the new selection.
+        await waitFor(() => agents.get(original.childId) === undefined ? true : undefined, TURN_TIMEOUT_MS, 'permission resume child cold')
         const previous = structuredClone(store.current())
         const next = structuredClone(previous)
         const scheme = activeScheme(next)
@@ -2004,32 +2009,45 @@ export async function probeSpawn(ctx, hostRequire) {
           assertNoRemount()
           const allowed = memberToolSelection(SCOPED_ROLE, activeScheme(store.current()))
           if (!allowed || isDeepStrictEqual(allowed, memberToolSelection(SCOPED_ROLE, activeScheme(previous)))) {
-            throw new Error('permission handoff: fixer tool selection did not change')
+            throw new Error('permission resume: fixer tool selection did not change')
           }
-          const fresh = await callRootTool('permission-handoff', RESUME_TOOL, {
-            childId: original.childId, prompt: `${probeMarkers.handoffTask}. Continue the bounded fix. Reply with ok.`,
+          const available = await callRootTool('permission-status', TASK_STATUS_TOOL, { id: original.taskId, attemptId: original.attemptId })
+          if (!isDeepStrictEqual(available, settled) || agents.get(original.childId) !== undefined) {
+            throw new Error(`permission resume: a tool selection change must not block or wake the child (${JSON.stringify(available)})`)
+          }
+          const continued = await callRootTool('permission-resume', RESUME_TOOL, {
+            childId: original.childId, prompt: `${probeMarkers.permissionIncrement}. Continue the bounded fix. Reply with ok.`,
           })
-          if (fresh?.status !== 'accepted' || fresh.role !== SCOPED_ROLE || fresh.replacedChildId !== original.childId
-            || typeof fresh.childId !== 'string' || !fresh.childId || fresh.childId === original.childId
-            || typeof fresh.taskId !== 'string' || !fresh.taskId || fresh.taskId === original.taskId) {
-            throw new Error(`permission handoff: expected a new fixer and task replacing the original (${JSON.stringify(fresh)})`)
+          if (continued?.status !== 'accepted' || continued.role !== SCOPED_ROLE || !continued.messageId
+            || continued.childId !== original.childId || continued.taskId !== original.taskId
+            || continued.attemptId !== `a${Number(original.attemptId.slice(1)) + 1}`
+            || !sameRoute(projectRoute(continued.selection), expectedRoute)) {
+            throw new Error(`permission resume: expected the next attempt on the same fixer and task (${JSON.stringify(continued)})`)
           }
           const terminal = await waitFor(() => evidence.find(item => item.type === 'attempt.terminal'
-            && item.taskId === fresh.taskId && item.childId === fresh.childId), TURN_TIMEOUT_MS, 'permission handoff terminal')
-          await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'permission handoff parent idle')
+            && item.taskId === original.taskId && item.childId === original.childId && item.attemptId === continued.attemptId),
+          TURN_TIMEOUT_MS, 'permission resume terminal')
+          await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'permission resume parent idle')
           const runs = rawLifecycle.slice(lifecycleMark).filter(item => item.parentSessionId === parentSessionId)
           const [start, end] = runs
           expect(terminal.state === 'succeeded' && runs.length === 2 && start.event === 'subagent/start'
             && end.event === 'subagent/end' && end.runId === start.runId && end.stopReason === 'completed'
-            && runs.every(item => item.childId === fresh.childId && item.local && item.provider === 'spawn'),
-          `permission handoff: expected only one new completed fixer run (${JSON.stringify(runs)})`)
+            && start.runId !== rawEventsFor(original.childId, 'subagent/start')[0]?.runId
+            && runs.every(item => item.childId === original.childId && item.local && item.provider === 'spawn'),
+          `permission resume: expected exactly one completed run on the original fixer (${JSON.stringify(runs)})`)
           const requests = calls.slice(adapterMark).filter(call => call.sessionId !== parentSessionId)
           const [request] = requests
-          expect(requests.length === 1 && request.sessionId === fresh.childId && request.promptHits.handoffTask
+          expect(requests.length === 1 && request.sessionId === original.childId && request.promptHits.permissionTask
+            && request.permissionIncrement && !request.leakedForbidden
             && sameRoute(request, expectedRoute) && requiredTools.every(name => request.tools.includes(name))
             && request.tools.every(name => allowed.has(name)),
-          'permission handoff: expected only the new fixer to receive the increment under the changed tool selection')
-          report.permissionHandoff = { replacedChildId: fresh.replacedChildId, childId: fresh.childId, taskId: fresh.taskId }
+          'permission resume: expected the original context and one new increment under the changed tool selection')
+          requirePluginChildInput('permission resume', request)
+          recordClaimedWriterTools('permission resume', SCOPED_ROLE, request?.tools)
+          const final = await callRootTool('permission-status-after', TASK_STATUS_TOOL, { id: original.childId, attemptId: continued.attemptId })
+          expect(isDeepStrictEqual(final, { ...settled, attemptId: continued.attemptId }),
+            `permission resume: the continued attempt did not settle on the same child (${JSON.stringify(final)})`)
+          report.permissionResume = { before: statusSummary(available), after: statusSummary(final) }
         } finally {
           await entry.update({ config: previous })
           assertNoRemount()

@@ -78,7 +78,7 @@ function setupGuard() {
   return { registry, handle }
 }
 
-test('reserve dedupes same parent/role/task/scope and rejects overlapping active scopes', () => {
+test('reserve dedupes same parent/role/task/scope and rejects overlapping active writers', () => {
   const registry = createTaskRegistry()
   const first = reserveFor(registry)
   assert.equal(typeof first.id, 'string')
@@ -87,7 +87,7 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
   assert.equal(duplicate.id, first.id)
 
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Another task', scope: ['/repo/src/nested'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Another task', scope: ['/repo/src/nested'] }),
     error => {
       assert.equal(error.code, 'SCOPE_CONFLICT')
       assert.match(error.message, /overlap/i)
@@ -97,7 +97,7 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Cross-parent conflict',
       scope: ['/repo/src'],
       cwd: '/repo',
@@ -108,22 +108,22 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
       return true
     },
   )
-  const disjoint = reserveFor(registry, { role: 'oracle', prompt: 'Docs task', scope: ['/repo/docs'] })
+  const disjoint = reserveFor(registry, { role: 'designer', prompt: 'Docs task', scope: ['/repo/docs'] })
   assert.notEqual(disjoint.id, first.id)
 
   const fresh = createTaskRegistry()
   const deduped = fresh.reserve({
     parentId: 'parent-1',
-    role: 'explorer',
-    prompt: 'Inspect source',
+    role: 'fixer',
+    prompt: 'Edit source',
     scope: ['/repo/src', '/repo/src', '/repo/src/deep/file.js', './src'],
     cwd: '/repo',
   })
-  assert.notEqual(deduped, undefined)
+  assert.deepEqual(deduped.scopeKeys, ['posix:/repo/src'])
   assert.throws(
     () => fresh.reserve({
       parentId: 'parent-1',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Overlapping after dedupe',
       scope: ['/repo/src/other.js'],
       cwd: '/repo',
@@ -134,6 +134,30 @@ test('reserve dedupes same parent/role/task/scope and rejects overlapping active
       return true
     },
   )
+})
+
+test('readers share scopes with readers and writers, retaining scope metadata and continuation limits', () => {
+  const registry = createTaskRegistry()
+  const review = { parentId: 'parent-1', role: 'explorer', prompt: 'Inspect source' }
+  const reader = reserveFor(registry, review)
+  claimFor(registry, reader, 'reader', { role: review.role })
+  const other = reserveFor(registry, { parentId: 'parent-2', role: 'oracle', scope: ['src/a.js'] })
+  const writer = reserveFor(registry)
+  claimFor(registry, writer, 'writer')
+  assert.deepEqual(registry.inheritedScope('reader', makeCwd('/repo')), ['/repo/src'])
+  reader.finish('completed')
+  assert.throws(() => registry.resume('reader', { ...review, scope: ['docs'] }), { code: 'SCOPE_ESCALATION' })
+  const narrowed = registry.resume('reader', { ...review, scope: ['src/a.js'] })
+  assert.deepEqual(narrowed.scopeKeys, other.scopeKeys)
+  const { paths } = registry.inspectWorkspaceOccupancy({ parentId: 'parent-1', cwd: '/repo', paths: ['src/a.js', 'src/b.js'] })
+  assert.deepEqual(paths[0].matches.map(match => match.role), ['fixer', 'explorer'])
+  assert.deepEqual(paths[0].otherRootOverlap, { scope: true, lease: false })
+  assert.deepEqual(paths[1].matches.map(match => match.role), ['fixer'])
+  narrowed.finish('completed')
+  assert.deepEqual(registry.resume('reader', review).scopeKeys, reader.scopeKeys)
+  writer.finish('completed')
+  const resumed = registry.resume('writer', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue' })
+  assert.deepEqual(resumed.scopeKeys, writer.scopeKeys)
 })
 
 test('reserve normalizes Windows and POSIX scope paths before conflict checks', () => {
@@ -148,7 +172,7 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
   assert.throws(
     () => windows.reserve({
       parentId: 'win-parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Case-folded nested path',
       scope: ['f:\\WORK\\repo\\src\\deep\\file.ts'],
       cwd: 'F:/work/repo',
@@ -162,7 +186,7 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
   assert.throws(
     () => windows.reserve({
       parentId: 'win-parent',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Traversal resolves back into scope',
       scope: ['F:/work/repo/src/../src'],
       cwd: 'F:/work/repo',
@@ -175,7 +199,7 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
   )
   const disjoint = windows.reserve({
     parentId: 'win-parent',
-    role: 'oracle',
+    role: 'designer',
     prompt: 'Docs task',
     scope: ['F:/work/repo/docs'],
     cwd: 'F:/work/repo',
@@ -193,7 +217,7 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
   assert.throws(
     () => posix.reserve({
       parentId: 'posix-parent',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Ancestor overlaps file scope',
       scope: ['/repo/src'],
       cwd: '/repo',
@@ -206,7 +230,7 @@ test('reserve normalizes Windows and POSIX scope paths before conflict checks', 
   )
   const sibling = posix.reserve({
     parentId: 'posix-parent',
-    role: 'oracle',
+    role: 'designer',
     prompt: 'Sibling prefix does not overlap',
     scope: ['/repo/src2'],
     cwd: '/repo',
@@ -222,7 +246,7 @@ test('reserve validates inputs and never retains or echoes the raw prompt', () =
 
   assert.throws(
     () => reserveFor(registry, {
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Conflicting task',
       scope: ['/repo/src/conflict.js'],
     }),
@@ -273,7 +297,7 @@ test('finish releases scopes for all terminal statuses and cannot revive a task'
   const fourth = reserveFor(registry)
   assert.throws(() => fourth.finish('cancelled'), /completed, aborted, or failed/)
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Still active', scope: ['/repo/src/x'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Still active', scope: ['/repo/src/x'] }),
     error => {
       assert.equal(error.code, 'SCOPE_CONFLICT')
       assert.match(error.message, /overlap/i)
@@ -308,7 +332,7 @@ test('claim registers reserved ownership and lookup stays stable without implyin
   assert.equal(registry.lookup('child-1').selection.provider, 'mock-provider')
 
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Another', scope: ['/repo/src/other.js'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Another', scope: ['/repo/src/other.js'] }),
     /overlap/i,
   )
   assert.throws(
@@ -1135,7 +1159,7 @@ test('D1: reservations dedupe by task, role, and scope from actual arguments onl
     { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] },
   )
   assert.throws(
-    () => registry.reserve({ ...base, role: 'oracle', prompt: 'Overlapping scope.', scope: ['/repo/src/other.js'] }),
+    () => registry.reserve({ ...base, role: 'designer', prompt: 'Overlapping scope.', scope: ['/repo/src/other.js'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
 
@@ -1194,7 +1218,7 @@ test('D2/D4: skill loading order and conflicting guidance never alter registered
   )
   assert.throws(
     () => reserveFor(registry, {
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Skill says take over',
       scope: ['/repo/src/takeover.js'],
     }),
@@ -1231,7 +1255,7 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   assert.equal(registry.lookup(task.id), undefined)
   assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlapping while unstarted', scope: ['/repo/src/x.js'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Overlapping while unstarted', scope: ['/repo/src/x.js'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
@@ -1249,7 +1273,7 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
     error => error.code === 'CHILD_TASK_ACTIVE',
   )
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlapping active', scope: ['/repo/src/x.js'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Overlapping active', scope: ['/repo/src/x.js'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
 
@@ -1257,7 +1281,7 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   assert.equal(registry.activeTaskIdOf('child-1'), undefined)
   assert.notEqual(registry.lookup('child-1'), undefined)
   assert.equal(task.finish('completed'), false)
-  const afterFailure = reserveFor(registry, { role: 'oracle', prompt: 'After failure', scope: ['/repo/src/x.js'] })
+  const afterFailure = reserveFor(registry, { role: 'designer', prompt: 'After failure', scope: ['/repo/src/x.js'] })
   assert.notEqual(afterFailure.id, task.id)
   assert.equal(afterFailure.finish('completed'), true)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
@@ -1277,7 +1301,7 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
     }),
     error => error.code === 'CHILD_NOT_FOUND',
   )
-  const afterForget = reserveFor(registry, { role: 'oracle', prompt: 'After forget', scope: ['/repo/src/x.js'] })
+  const afterForget = reserveFor(registry, { role: 'designer', prompt: 'After forget', scope: ['/repo/src/x.js'] })
   assert.equal(afterForget.finish('completed'), true)
 
   const third = reserveFor(registry)
@@ -1285,7 +1309,7 @@ test('D3/D4: unstarted, active, failed, and forgotten tasks are never treated as
   assert.equal(third.finish('aborted'), true)
   assert.equal(registry.activeTaskIdOf('child-3'), undefined)
   assert.notEqual(registry.lookup('child-3'), undefined)
-  const afterAbort = reserveFor(registry, { role: 'oracle', prompt: 'After abort', scope: ['/repo/src/x.js'] })
+  const afterAbort = reserveFor(registry, { role: 'designer', prompt: 'After abort', scope: ['/repo/src/x.js'] })
   assert.equal(afterAbort.finish('completed'), true)
 })
 
@@ -1368,7 +1392,7 @@ test('D5: no reservation and missing scope never create global conflicts or audi
   )
   const disjoint = scoped.reserve({
     parentId: 'parent-2',
-    role: 'oracle',
+    role: 'designer',
     prompt: 'Disjoint scope alongside.',
     scope: ['/other/root'],
     cwd: '/repo',
@@ -1377,7 +1401,7 @@ test('D5: no reservation and missing scope never create global conflicts or audi
   assert.throws(
     () => scoped.reserve({
       parentId: 'parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Overlapping scope.',
       scope: ['/repo/src/a.js'],
       cwd: '/repo',
@@ -1545,7 +1569,23 @@ test('recovery watches observe the original scope once, without locking it or co
   stop()
 })
 
-test('another child resuming invalidates recovery, including watches registered during occupancy', () => {
+test('reader reservations and continuations never invalidate a writer recovery watch', () => {
+  const registry = createTaskRegistry()
+  endedChildForResume(registry)
+  let conflicts = 0
+  const notify = () => conflicts++
+  registry.watchRecoveryScope('child-1', notify)
+  const reader = reserveFor(registry, { role: 'oracle' })
+  claimFor(registry, reader, 'reader', { role: 'oracle' })
+  registry.watchRecoveryScope('child-1', notify)
+  reader.finish('completed')
+  registry.resume('reader', { parentId: 'parent-1', role: 'oracle', prompt: 'Continue reviewing' })
+  assert.equal(conflicts, 0)
+  reserveFor(registry, { role: 'designer', scope: ['src/a.js'] })
+  assert.equal(conflicts, 2)
+})
+
+test('another writer resuming invalidates recovery, including watches registered during occupancy', () => {
   const registry = createTaskRegistry()
   endedChildForResume(registry)
   const prior = reserveFor(registry, { scope: ['/repo'] })
@@ -1712,136 +1752,34 @@ test('reserve rejects invalid logical identity metadata without retaining a lock
   assert.equal(probe.finish('completed'), true)
 })
 
-test('resume and rollback retain the original, non-serialized permission snapshot', () => {
-  const permissionConfig = { tools: 'private-tools' }
-  let live = { tools: 'different' }
-  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
-    (parentId, role, config = live) => `${parentId}/${role}/${config.tools}`)
-  const task = reserveFor(registry)
-  const ownership = claimFor(registry, task, 'child-1', { permissionConfig })
-  task.finish('completed')
-  const input = { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' }
-  assert.equal(ownership.permissionKey, 'parent-1/fixer/private-tools')
-  assert.equal(ownership.permissionConfig, permissionConfig)
-  assert.equal(Object.isFrozen(ownership), true)
-  assert.doesNotMatch(JSON.stringify(ownership), /private-tools/)
-
-  assert.throws(() => registry.resume('child-1', input), { code: 'CHILD_PERMISSIONS_CHANGED' })
-  live = permissionConfig
-  const second = registry.resume('child-1', input)
-  const previous = registry.lookup('child-1')
-  assert.equal(previous.permissionKey, ownership.permissionKey)
-  assert.equal(previous.permissionConfig, permissionConfig)
-  assert.doesNotMatch(JSON.stringify(previous), /private-tools/)
-  assert.equal(second.finish('completed'), true)
-  const third = registry.resume('child-1', input)
-  assert.equal(registry.lookup('child-1').permissionKey, ownership.permissionKey)
-  assert.equal(registry.lookup('child-1').permissionConfig, permissionConfig)
-  assert.doesNotMatch(JSON.stringify(third), /private-tools/)
-  assert.equal(third.rollback(), true)
-  assert.equal(registry.lookup('child-1'), previous)
-})
-
-test('fixer replacement scope requires the exact settled claim, changed permissions and unchanged physical paths', t => {
-  const cwd = makeWorkspace(t)
-  let key = 'original'
-  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => key)
-  t.after(registry.dispose)
-  const task = reserveFor(registry, { cwd, stage: 'spawn', logicalTaskId: 'work', scope: ['src'] })
-  const claim = claimFor(registry, task, 'child-1')
-  const read = (extra = {}, owner = claim) => registry.fixerReplacementScope(owner, {
-    parentId: 'parent-1', taskId: 'work', cwd, permissionKey: key, ...extra,
-  })
-  key = 'new'
-  assert.equal(read(), undefined, 'an active reservation is not transferable')
-  task.finish('completed')
-  assert.deepEqual(read().scope, ['src'])
-  assert.deepEqual(read({ scope: ['src/a'] }).scope, ['src/a'])
-  assert.equal(registry.lookup('child-1'), claim)
-  assert.equal(registry.activeTaskIdOf('child-1'), undefined)
-  for (const extra of [{ taskId: 'other' }, { parentId: 'other' }, { cwd: join(cwd, 'other') },
-    { permissionKey: 'other' }, { scope: [] }, { scope: ['src/../other'] }, { scope: ['src', 'other'] }]) {
-    assert.equal(read(extra), undefined)
-  }
-  assert.equal(read({}, { ...claim, permissionKey: 'original' }), undefined)
-  key = 'original'
-  assert.equal(read(), undefined)
-  const next = registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'increment', scope: ['src/a'] })
-  next.finish('completed')
-  const current = registry.lookup('child-1')
-  key = 'new'
-  assert.equal(read(), undefined, 'the original claim is stale')
-  assert.deepEqual(read({}, current).scope, ['src/a'])
-  assert.equal(read({ scope: ['src'] }, current), undefined, 'do not undo a narrower continuation')
-  if (!linkDirectory(cwd, join(cwd, 'src'))) return t.skip('directory links unavailable')
-  assert.equal(read({}, current), undefined, 'a retargeted path is not the original authorization')
-})
-
-test('resume verifies the first bound tool baseline without consuming a task on failure', () => {
-  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => 'same-key')
-  const { ownership } = endedChildForResume(registry)
-  const resume = () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' })
-  let result
-  registry.bindPermissionCheck('child-1', () => {
-    if (result instanceof Error) throw result
-    return result
-  })
-  registry.bindPermissionCheck('child-1', () => true)
-  assert.equal(registry.bindPermissionCheck('child-1', () => true, {}), false)
-  for (result of [false, 1, new Error('private-tool-details')]) {
-    assert.throws(resume, { code: 'CHILD_PERMISSIONS_UNVERIFIABLE', message: /dispatch a new task/ })
-    assert.equal(registry.lookup('child-1'), ownership)
-    assert.equal(registry.activeTaskIdOf('child-1'), undefined)
-  }
-  result = true
-  const resumed = resume()
-  assert.equal(resumed.id, 'task-2')
-  resumed.finish('completed')
-  result = false
-  assert.throws(resume, { code: 'CHILD_PERMISSIONS_UNVERIFIABLE' })
-})
-
-test('changed or unverifiable permissions refuse resume without exposing keys or consuming a task', () => {
-  let key = 'private-original'
-  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => {
-    if (key instanceof Error) throw key
-    return key
-  })
-  const { ownership } = endedChildForResume(registry)
-  const identity = registry.identityOf('child-1')
-  const resume = () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' })
-  for (const [value, code] of [
-    ['private-changed', 'CHILD_PERMISSIONS_CHANGED'],
-    [undefined, 'CHILD_PERMISSIONS_UNVERIFIABLE'],
-    [new Error('private-lookup-failure'), 'CHILD_PERMISSIONS_UNVERIFIABLE'],
-  ]) {
-    key = value
-    assert.throws(resume, error => {
-      assert.equal(error.code, code)
-      assert.match(error.message, /dispatch a new task/)
-      assert.doesNotMatch(error.message, /private-/)
-      return true
-    })
-    assert.equal(registry.lookup('child-1'), ownership)
+test('resume does not read historical tool settings and keeps identity, scope and rollback independent of them', () => {
+  const old = { get schemes() { assert.fail('historical permissions are not a continuation prerequisite') } }
+  for (const role of ['fixer', 'designer', 'explorer', 'librarian']) {
+    const registry = createTaskRegistry()
+    const task = reserveFor(registry, { role, stage: 'spawn', logicalTaskId: 'work', scope: ['src'] })
+    const claim = claimFor(registry, task, 'child-1', { role, inheritedModel: true, permissionConfig: old })
+    assert.equal(claim.permissionConfig, old)
+    assert.doesNotMatch(JSON.stringify(claim), /permissionConfig/)
+    const identity = registry.identityOf('child-1')
+    const input = { parentId: 'parent-1', role, prompt: 'Continue.', scope: ['src/a'] }
+    const resume = () => registry.resume('child-1', input)
+    assert.throws(resume, { code: 'CHILD_TASK_ACTIVE' })
+    assert.equal(registry.activeTaskIdOf('child-1'), task.id)
+    task.finish('completed')
+    assert.throws(() => registry.resume('child-1', { ...input, scope: ['other'] }), { code: 'SCOPE_ESCALATION' })
+    const next = resume()
+    const current = registry.lookup('child-1')
+    assert.equal(Object.hasOwn(current, 'permissionConfig'), false)
+    assert.equal(current.inheritedModel, true)
+    assert.equal(Object.isFrozen(current), true)
     assert.equal(registry.identityOf('child-1'), identity)
+    assert.equal(next.logicalTaskId, 'work')
+    assert.deepEqual(next.scopeKeys, ['posix:/repo/src/a'])
+    assert.equal(next.rollback(), true)
+    assert.equal(registry.lookup('child-1'), claim)
     assert.equal(registry.activeTaskIdOf('child-1'), undefined)
+    assert.equal(resume().finish('completed'), true)
   }
-  key = 'private-original'
-  const resumed = resume()
-  assert.equal(resumed.id, 'task-2')
-  assert.equal(resumed.finish('completed'), true)
-})
-
-test('resume cannot establish a missing permission snapshot retroactively', () => {
-  let key
-  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} }, () => key)
-  const { ownership } = endedChildForResume(registry)
-  key = 'now-verifiable'
-  assert.throws(
-    () => registry.resume('child-1', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue.' }),
-    { code: 'CHILD_PERMISSIONS_UNVERIFIABLE', message: /dispatch a new task/ },
-  )
-  assert.equal(registry.lookup('child-1'), ownership)
 })
 
 test('B01: resume re-registers a continuation with inherited scope and keeps the child identity', () => {
@@ -1878,7 +1816,7 @@ test('B01: resume re-registers a continuation with inherited scope and keeps the
     { name: 'write', arguments: { file_path: '/repo/docs/a.js' } },
   ]), { outOfScopePaths: ['/repo/docs/a.js'], ambiguousWriteTools: [], shellTools: [] })
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap continuation.', scope: ['/repo/src/nested'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Overlap continuation.', scope: ['/repo/src/nested'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
 
@@ -1936,7 +1874,7 @@ test('B01: resume accepts an explicit narrowed scope relative to the original cw
     { name: 'write', arguments: { file_path: '/repo/src/other.js' } },
   ]), { outOfScopePaths: ['/repo/src/other.js'], ambiguousWriteTools: [], shellTools: [] })
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap narrowed scope.', scope: ['/repo/src/deep/new.js'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Overlap narrowed scope.', scope: ['/repo/src/deep/new.js'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
   assert.equal(resumed.finish('completed'), true)
@@ -2074,7 +2012,7 @@ test('B01: resume refuses active duplicates, wrong identity, and invalid argumen
   assert.equal(registry.activeTaskIdOf('child-1'), resumed.id)
   assert.equal(registry.guard(execFor('write', { file_path: '/repo/src/a.js' }, 'parent-1')), undefined)
   expectCode('SCOPE_CONFLICT', () => reserveFor(registry, {
-    role: 'oracle',
+    role: 'designer',
     prompt: 'Overlap continuation.',
     scope: ['/repo/src/other.js'],
   }))
@@ -2143,7 +2081,7 @@ test('B01: rollback restores the previous child identity and releases the contin
     { name: 'write', arguments: { file_path: '/repo/src/a.js' } },
   ]), { outOfScopePaths: ['/repo/src/a.js'], ambiguousWriteTools: [], shellTools: [] })
   assert.throws(
-    () => reserveFor(registry, { role: 'oracle', prompt: 'Overlap rollback scope.', scope: ['/repo/src/deep/x.js'] }),
+    () => reserveFor(registry, { role: 'designer', prompt: 'Overlap rollback scope.', scope: ['/repo/src/deep/x.js'] }),
     error => error.code === 'SCOPE_CONFLICT',
   )
 
@@ -2291,7 +2229,7 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
     assert.throws(
       () => registry.reserve({
         parentId: 'parent-2',
-        role: 'oracle',
+        role: 'designer',
         prompt: `Conflicting task via ${label}.`,
         scope: [otherEntry],
         cwd: root,
@@ -2305,7 +2243,7 @@ test('B02: parallel scope conflicts and scope audits use physical identity acros
     assert.throws(
       () => registry.reserve({
         parentId: 'parent-2',
-        role: 'oracle',
+        role: 'designer',
         prompt: `Conflicting new file via ${label}.`,
         scope: [join(otherEntry, 'newdir', 'new.js')],
         cwd: root,
@@ -2418,7 +2356,7 @@ test('B02: links cannot smuggle a child write outside the scope or bypass confli
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Overlap through an inside link.',
       scope: [linkIn],
       cwd: root,
@@ -2470,7 +2408,7 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Overlap through a new nested file.',
       scope: [newFile],
       cwd: root,
@@ -2490,7 +2428,7 @@ test('B02: new files resolve through the nearest existing parent while unconfirm
   assert.equal(registry.guard(parent('write', { file_path: join(root, 'src2', 'a.js') })), undefined)
   const disjoint = registry.reserve({
     parentId: 'parent-2',
-    role: 'oracle',
+    role: 'designer',
     prompt: 'Adjacent prefix scope.',
     scope: [join(root, 'src2')],
     cwd: root,
@@ -2711,7 +2649,7 @@ test('B02: a continuation keeps the original physical scope after a link is reta
   assert.throws(
     () => registry.reserve({
       parentId: 'parent-2',
-      role: 'oracle',
+      role: 'designer',
       prompt: 'Overlap original physical scope.',
       scope: [realSrc],
       cwd: root,
@@ -3082,6 +3020,22 @@ function captureConflictNotices() {
   }
   return { notices, notify }
 }
+
+test('scoped readers do not block running edit/write calls or mask the actual writer lease', () => {
+  const { registry } = setupGuard()
+  const reader = reserveFor(registry, { role: 'oracle', scope: ['shared'] })
+  claimFor(registry, reader, 'reader', { role: 'oracle' })
+  const { notices, notify } = captureConflictNotices()
+  for (const tool of ['edit', 'write']) {
+    assert.equal(runtimeWrite(registry, 'child-1', 'shared/a.js', { tool, onConflict: notify }), undefined)
+  }
+  assert.deepEqual(notices, [])
+  assert.throws(() => reserveFor(registry, { role: 'designer', scope: ['shared'] }), { code: 'SCOPE_CONFLICT', message: /lease/ })
+  const other = reserveFor(registry, { role: 'designer', scope: ['docs'] })
+  claimFor(registry, other, 'other', { role: 'designer' })
+  assert.match(runtimeWrite(registry, 'other', 'shared/a.js', { onConflict: notify }), /blocked/)
+  assert.deepEqual(notices.map(notice => notice.ownerChildId), ['child-1'])
+})
 
 test('runtime write coordination denies declared conflicts while preserving same-owner and unrelated writes', () => {
   const registry = createTaskRegistry()
@@ -3795,7 +3749,7 @@ test('trusted requestId keys active registry reservations by request identity wh
   assert.equal(legacy.handle.finish('completed'), true)
 })
 
-test('trusted request identities still enforce scope conflicts for write-capable and scoped reservations', () => {
+test('trusted request identities enforce scope conflicts only between writers', () => {
   const registry = createTaskRegistry()
   const writer = {
     parentId: 'parent-1',
@@ -3813,15 +3767,13 @@ test('trusted request identities still enforce scope conflicts for write-capable
     error => error?.code === 'SCOPE_CONFLICT',
     'a distinct trusted call cannot bypass a writer scope conflict',
   )
-  assert.throws(
-    () => registry.reserveWithStatus({ ...writer, role: 'explorer', requestId: 'write-call-3' }),
-    error => error?.code === 'SCOPE_CONFLICT',
-    'even a read-only reservation overlapping a declared active scope keeps the existing scope conflict',
-  )
+  const reader = registry.reserveWithStatus({ ...writer, role: 'explorer', requestId: 'read-call-3' })
+  assert.equal(reader.created, true)
+  assert.deepEqual(reader.handle.scopeKeys, first.handle.scopeKeys)
   const disjoint = registry.reserveWithStatus({ ...writer, prompt: 'Same payload, other scope.', scope: ['/repo/docs'], requestId: 'write-call-4' })
   assert.equal(disjoint.created, true)
   assert.equal(first.handle.finish('completed'), true)
-  assert.equal(disjoint.created, true)
+  assert.equal(reader.handle.finish('completed'), true)
   assert.equal(disjoint.handle.finish('completed'), true)
 })
 

@@ -11,7 +11,6 @@ import {
   ORACLE_READ_TOOLS,
   READ_TOOLS,
   TRUSTED_READ_TOOLS,
-  memberPermissionKey,
   memberToolSelection,
   roleToolPolicy,
 } from '../lib/tool-policy.js'
@@ -93,114 +92,6 @@ test('undefined member permissions inherit the tool_policy default per scheme an
   const configured = memberToolSelection('designer', { memberPermissions: { fixer: undefined, designer: ['git'] } })
   assert.equal(configured.has('git'), true)
   assert.throws(() => memberToolSelection('fixer', { memberPermissions: { fixer: null } }), TypeError)
-})
-
-test('permission keys distinguish inheritance, ignore unrelated changes and require a valid active scheme', () => {
-  const scheme = { id: 'a', memberPermissions: {} }
-  const config = { activeScheme: 'a', schemes: [scheme] }
-  const key = () => memberPermissionKey(config, 'fixer')
-  const inherited = key()
-  scheme.memberPermissions.fixer = []
-  assert.notEqual(key(), inherited)
-  scheme.memberPermissions.fixer = ['git', 'read', 'lookup', 'git']
-  const selected = key()
-  scheme.memberPermissions.fixer = ['lookup', 'git']
-  scheme.name = 'renamed'
-  config.externalToolPolicies = { docs: 'read-only' }
-  assert.equal(key(), selected)
-  config.slimAutoRead = true
-  assert.equal(key(), selected)
-  config.slimAutoRead = false
-  assert.notEqual(key(), selected)
-  config.activeScheme = 'missing'
-  assert.throws(key, TypeError)
-  assert.throws(() => memberPermissionKey(null, 'fixer'), TypeError)
-})
-
-test('permission keys track denied MCP targets and implicit loaders only for selected services', () => {
-  const loader = 'mcp__docs__load_tools'
-  const lookup = 'mcp__docs__lookup'
-  const list = 'mcp__docs__list'
-  const other = 'mcp__docs2__lookup'
-  for (const [role, group] of [['fixer', 'fixer'], ['librarian', 'librarian'], ['oracle', 'readOnly']]) {
-    const key = (allow, deny = []) => {
-      const scheme = { id: 'a', memberPermissions: { [group]: { allow, deny } } }
-      return memberPermissionKey({ activeScheme: 'a', schemes: [scheme] }, role)
-    }
-    assert.notEqual(key([loader]), key([loader], [lookup]), role)
-    assert.notEqual(key([lookup]), key([lookup], [loader]), role)
-    assert.notEqual(key([loader], [lookup]), key([loader, lookup], [lookup]), role)
-    assert.equal(key([loader, lookup], [lookup]), key([lookup, loader, lookup], [lookup]), role)
-    assert.equal(key([loader], [lookup]), key([loader, other], [lookup, other]), role)
-    assert.notEqual(key([loader], [lookup]), key([loader], [lookup, list]), role)
-    assert.equal(key([loader], [lookup, list]), key([loader], [list, lookup, list]), role)
-    assert.equal(key([loader]), key([loader], ['git', other, `plugin:vendor#${lookup}`]), role)
-  }
-})
-
-test('permission keys include only selected read-only services allowed for the actual role', () => {
-  const oracle = { externalTools: ['docs'] }
-  const scheme = { id: 'a', specialists: { oracle } }
-  const policies = { docs: 'read-only' }
-  const config = { activeScheme: 'a', schemes: [scheme], externalToolPolicies: policies }
-  const key = role => memberPermissionKey(config, role)
-  const roles = ['oracle', 'council', 'councillor-alpha']
-  const inherited = roles.map(key)
-  policies.other = 'read-only'
-  assert.equal(key('oracle'), inherited[0])
-  assert.notEqual(key('council'), inherited[1])
-  assert.notEqual(key('councillor-alpha'), inherited[2])
-  scheme.memberPermissions = { readOnly: ['mcp__docs__lookup'] }
-  const selected = roles.map(key)
-  oracle.externalTools = 'all'
-  delete policies.other
-  assert.deepEqual(roles.map(key), selected)
-  delete policies.docs
-  roles.forEach((role, index) => assert.notEqual(key(role), selected[index]))
-})
-
-test('council permission keys track the seat and independent synthesizer scopes separately', () => {
-  const alpha = { externalTools: 'all' }
-  const synthesizer = { externalTools: 'all' }
-  const council = { seats: { alpha }, synthesizer }
-  const config = { activeScheme: 'a', schemes: [{ id: 'a', council }], council, externalToolPolicies: { docs: 'read-only' } }
-  const key = role => memberPermissionKey(config, role)
-  const seatKey = key('councillor-alpha')
-  const synthKey = key('council')
-  alpha.externalTools = []
-  assert.notEqual(key('councillor-alpha'), seatKey)
-  assert.equal(key('council'), synthKey)
-  alpha.externalTools = ['docs']
-  synthesizer.externalTools = []
-  assert.equal(key('councillor-alpha'), seatKey)
-  assert.notEqual(key('council'), synthKey)
-})
-
-test('write permission keys track inherited and custom MCP scopes without read-only trust', () => {
-  for (const role of ['designer', 'fixer']) {
-    const writer = { externalTools: 'all' }
-    const scheme = { id: 'a', specialists: { [role]: writer } }
-    const config = { activeScheme: 'a', schemes: [scheme], externalToolPolicies: {} }
-    const key = () => memberPermissionKey(config, role)
-    const inherited = key()
-    writer.externalTools = ['docs']
-    assert.notEqual(key(), inherited)
-    writer.externalTools = 'all'
-    config.externalToolPolicies.docs = 'read-only'
-    assert.equal(key(), inherited)
-    scheme.memberPermissions = { [role]: ['mcp__docs__lookup', 'plugin:acme#mcp__other__lookup'] }
-    const selected = key()
-    config.externalToolPolicies.other = 'read-only'
-    assert.equal(key(), selected)
-    writer.externalTools = []
-    assert.notEqual(key(), selected)
-    writer.externalTools = ['docs']
-    assert.equal(key(), selected)
-    delete config.externalToolPolicies.docs
-    assert.equal(key(), selected)
-    writer.externalTools = []
-    assert.notEqual(key(), selected)
-  }
 })
 
 test('forced-denied tools never enter a member selection while slim_auto_read stays mandatory', () => {
