@@ -830,7 +830,7 @@ test('a session change cancels only its own judgment, then re-enabling uses the 
   assert.equal(entered[2].route.effort, 'dynamic')
 })
 
-test('manual stops survive global tuning; explicit effort while disabled or a session toggle resumes only that session', async t => {
+test('manual stops survive global tuning and toggles until the session explicitly selects effort', async t => {
   const a = setup(t, { resolve: input => advice(input.route.effort === 'dynamic' ? 'high' : input.route.effort) })
   const b = createAgent(a.host, { id: 'other' })
   a.host.emit('agent/created', { agent: b.agent })
@@ -851,6 +851,11 @@ test('manual stops survive global tuning; explicit effort while disabled or a se
   a.store.setSession(b.agent.id, { enabled: false })
   a.store.setSession(b.agent.id, { enabled: true })
   await b.start(2)
+  assert.equal(a.calls.length, 1)
+  assert.deepEqual(b.selections, [selection('max')])
+  b.end(2)
+  a.store.setSession(b.agent.id, { mainEffort: 'dynamic' })
+  await b.start(3)
   assert.equal(a.calls.at(-1).sessionId, b.agent.id)
   assert.equal(a.calls.at(-1).route.effort, 'dynamic')
 })
@@ -869,20 +874,26 @@ test('global-only stores resume manual stops only after an enable or effort chan
   assert.equal(calls.at(-1).route.effort, 'low')
 })
 
-test('session-only settings support default dynamic, explicit follow and idempotent teardown', async t => {
+test('session-only settings follow by default, allow explicit Auto and tear down idempotently', async t => {
   let subscriber, unsubscribed = 0
   const config = { enabled: true }
   const store = {
     effectiveConfig: () => config,
     subscribeSession(fn) { subscriber = fn; return () => { unsubscribed++ } },
   }
-  const { agent, start, calls, end, dispose } = setup(t, { store })
+  const { agent, start, calls, selections, end, dispose } = setup(t, { store })
   await start()
   end()
+  assert.deepEqual(calls, [])
+  assert.deepEqual(selections, [])
+  config.mainEffort = 'dynamic'
+  subscriber(agent.id, config, { mainEffort: 'dynamic' })
+  await start(2)
+  end(2)
   assert.equal(calls[0].route.effort, 'dynamic')
   config.mainEffort = 'follow'
   subscriber(agent.id, config, { mainEffort: 'follow' })
-  await start(2)
+  await start(3)
   assert.equal(calls.length, 1)
   dispose()
   dispose()

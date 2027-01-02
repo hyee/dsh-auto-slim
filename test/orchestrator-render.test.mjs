@@ -25,6 +25,19 @@ test('delegation orders route, error, advisory, stage, failure notice and extra 
   assert.deepEqual(renderResult({ status: 'pending', intent: 'cancel' }), block('Cancellation requested; termination is not confirmed.\n\n{\n  "intent": "cancel"\n}'))
 })
 
+test('a completed dispatch displays a delivery note once without empty quotes or a second stage body', () => {
+  const message = 'Delivery note'
+  const stage = { status: 'completed', role: 'explorer', taskId: 't', childId: 'c', stopReason: 'completed', text: '' }
+  for (const result of [{ ...stage, message }, { ...stage, message, stages: [stage] }]) {
+    const before = structuredClone(result)
+    const text = renderResult(result)[0].text
+    assert.equal(text.split(message).length - 1, 1)
+    assert.doesNotMatch(text, /""|deliveryKind|failureStage/)
+    assert.deepEqual(result, before)
+  }
+  assert.match(renderResult(stage)[0].text, /""/)
+})
+
 test('only the matching last pipeline stage shares the top-level original', () => {
   const stage = { status: 'completed', role: 'oracle', taskId: 't2', childId: 'c2', attemptId: 'a2',
     stopReason: 'completed', text: 'same original', selection: { provider: 'p', model: 'm' }, extra: 'stage detail' }

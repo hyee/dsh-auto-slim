@@ -90,18 +90,18 @@ test('layers session defaults over the live global snapshot', () => {
   const settings = createSessionSettings(base)
   assert.equal(base.calls.current, 0)
 
-  assert.deepEqual(settings.getSession('A'), { enabled: false, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.getSession('A'), { enabled: false, mainEffort: 'follow' })
   assert.equal(base.calls.current, 1)
 
   const effective = settings.effectiveConfig('A')
   assert.equal(effective.enabled, false)
-  assert.equal(effective.mainEffort, 'dynamic')
+  assert.equal(effective.mainEffort, 'follow')
   assert.equal(effective.specialistsFirst, false)
   assert.equal(effective.marker, 'global')
-  assert.deepEqual(settings.getSession('B'), { enabled: false, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.getSession('B'), { enabled: false, mainEffort: 'follow' })
 
-  base.update({ enabled: true, mainEffort: 'follow' })
-  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'follow' })
+  base.update({ enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'dynamic' })
 
   assert.equal(settings.current(), base.current())
   assert.equal(settings.revision(), base.revision())
@@ -110,7 +110,7 @@ test('layers session defaults over the live global snapshot', () => {
   assert.equal(base.calls.dispose, 0)
 })
 
-test('isolates session switches and effort, keeps disabled values, and forces dynamic on enable', () => {
+test('isolates session switches and preserves explicit effort across enable transitions', () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'high', marker: 'global' })
   const settings = createSessionSettings(base)
   const globalBefore = base.current()
@@ -132,8 +132,8 @@ test('isolates session switches and effort, keeps disabled values, and forces dy
   assert.deepEqual(settings.getSession('A'), { enabled: false, mainEffort: 'low' })
   assert.deepEqual(settings.getSession('B'), { enabled: true, mainEffort: 'high' })
 
-  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
-  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'low' })
+  assert.deepEqual(settings.getSession('A'), { enabled: true, mainEffort: 'low' })
 
   assert.deepEqual(settings.setSession('A', { mainEffort: 'max' }), { enabled: true, mainEffort: 'max' })
   assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'max' })
@@ -184,7 +184,7 @@ test('subscribeSession reports only session writes, isolates failures, and stops
   assert.equal(seen.length, afterManual)
 
   settings.setSession('A', { enabled: true })
-  assert.deepEqual(seen.at(-1), ['A', { enabled: true, mainEffort: 'dynamic' }])
+  assert.deepEqual(seen.at(-1), ['A', { enabled: true, mainEffort: 'follow' }])
   const beforeOff = seen.length
   offBad()
   offGood()
@@ -273,8 +273,8 @@ test('manual takeover survives tuning and global defaults until this session exp
   assert.equal(settings.getSession('A').mainEffort, 'follow')
   assert.deepEqual(settings.setSession('A', { enabled: false }), { enabled: false, mainEffort: 'follow' })
   assert.equal(settings.getSession('A').mainEffort, 'follow')
-  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
-  assert.equal(settings.getSession('A').mainEffort, 'dynamic')
+  assert.deepEqual(settings.setSession('A', { enabled: true }), { enabled: true, mainEffort: 'follow' })
+  assert.equal(settings.getSession('A').mainEffort, 'follow')
 
   settings.setManual('C')
   assert.equal(settings.getSession('C').mainEffort, 'follow')
@@ -284,7 +284,7 @@ test('manual takeover survives tuning and global defaults until this session exp
   off()
 })
 
-test('only explicit effort or a transition to enabled takes over a manual state', () => {
+test('only explicit effort takes over a manual state', () => {
   const base = createBaseStore({ enabled: true, mainEffort: 'dynamic' })
   const settings = createSessionSettings(base)
 
@@ -300,7 +300,7 @@ test('only explicit effort or a transition to enabled takes over a manual state'
   settings.setManual('C')
   assert.deepEqual(settings.setSession('C', { enabled: false }), { enabled: false, mainEffort: 'follow' })
   assert.deepEqual(settings.getSession('C'), { enabled: false, mainEffort: 'follow' })
-  assert.deepEqual(settings.setSession('C', { enabled: true }), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(settings.setSession('C', { enabled: true }), { enabled: true, mainEffort: 'follow' })
 
   settings.setSession('D', { mainEffort: 'max' })
   settings.setManual('D')
@@ -457,7 +457,7 @@ test('registers one owner-only GET/POST route and reads and writes one session',
     body: JSON.stringify({ enabled: true }),
   }))
   assert.equal(enabled.status, 200)
-  assert.deepEqual(await enabled.json(), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(await enabled.json(), { enabled: true, mainEffort: 'low' })
 
   const other = await handle(request(`${SESSION_API_PATH}?sessionId=session-2`))
   assert.deepEqual(await other.json(), { enabled: true, mainEffort: 'high' })
@@ -949,7 +949,24 @@ function postSession(handler, id, patch) {
   }))
 }
 
-test('scheme selection isolates work, preserves manual effort and only resumes Auto when enabling', () => {
+test('enabling inherits the configured effort without saving a synthetic override', async t => {
+  const base = createBaseStore(normalizeConfig({
+    enabled: false,
+    schemes: [{ id: 'default' }, { id: 'auto', mainEffort: 'dynamic' }],
+  }))
+  const storage = createStorageFacility()
+  const settings = createSessionSettings(base, { storageDomain: storage.facility })
+  await settings.ready()
+  t.after(() => settings.disposeSessions())
+  assert.equal((await settings.setSessionPersisted('a', { enabled: true })).mainEffort, 'follow')
+  assert.deepEqual(storage.records.get('a'), { schema: 1, sessionId: 'a', enabled: true })
+  settings.setSession('a', { enabled: false })
+  assert.equal(settings.setSession('a', { enabled: true }).mainEffort, 'follow')
+  assert.equal(settings.setSession('b', { schemeId: 'default' }).mainEffort, 'follow')
+  assert.equal(settings.setSession('c', { schemeId: 'auto' }).mainEffort, 'dynamic')
+})
+
+test('scheme selection isolates work and preserves session effort and manual protection', () => {
   const base = schemeStore()
   const global = base.current()
   const settings = createSessionSettings(base)
@@ -984,8 +1001,9 @@ test('scheme selection isolates work, preserves manual effort and only resumes A
   assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'follow')
   assert.deepEqual(patches.at(-1), { schemeId: 'code' })
   settings.setSession('a', { schemeId: null })
-  assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'dynamic')
+  assert.equal(settings.setSession('a', { schemeId: 'code' }).mainEffort, 'follow')
   assert.deepEqual(patches.at(-1), { schemeId: 'code', enabled: true })
+  assert.equal(settings.setSession('b', { schemeId: 'code' }).mainEffort, 'low')
 })
 
 test('HTTP exposes only valid scheme labels and restores stable IDs, disabled and legacy rows', async t => {
@@ -1194,8 +1212,9 @@ test('persists session overrides across plugin restart and awaits durable HTTP w
     body: JSON.stringify({ enabled: true }),
   }))
   assert.equal(enable.status, 200)
-  assert.deepEqual(await enable.json(), { enabled: true, mainEffort: 'dynamic' })
+  assert.deepEqual(await enable.json(), { enabled: true, mainEffort: 'low' })
   assert.equal(storage.records.get('session-1').enabled, true)
+  assert.equal(storage.records.get('session-1').mainEffort, 'low')
   await restarted.disposeSessions()
 })
 
@@ -1440,10 +1459,10 @@ test('a corrupt stored record fails strict merges until it is readable again', a
   storage.records.set('session-1', fixed)
   assert.deepEqual(settings.getSession('session-1'), { enabled: false, mainEffort: 'max' })
   assert.deepEqual(await settings.setSessionPersisted('session-1', { enabled: true }), {
-    enabled: true, mainEffort: 'dynamic',
+    enabled: true, mainEffort: 'max',
   })
   assert.deepEqual(storage.records.get('session-1'), {
-    schema: 1, sessionId: 'session-1', enabled: true, mainEffort: 'dynamic', manual: false,
+    schema: 1, sessionId: 'session-1', enabled: true, mainEffort: 'max',
   })
   await settings.disposeSessions()
 })

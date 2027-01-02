@@ -26,7 +26,7 @@ const DEFAULT_ASSIGNMENT = {
 }
 const MEMBER = { model: 'inherit', effort: 'inherit', prompt: '', externalTools: 'all' }
 const DEFAULT_WORK = {
-  specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic',
+  specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'follow',
   slimAutoRead: true, slimAutoReadMaxRequests: 4, slimAutoReadMaxReadLines: 80,
   slimAutoReadMaxOutputBytes: 8192, slimAutoReadAlignReadLimit: true, slimAutoReadSpill: false,
   auto: { trigger: 'adaptive', mode: 'local', judgeModel: 'model', timeoutMs: 5000, failure: 'local', taskCard: false },
@@ -187,6 +187,15 @@ test('empty or non-object input yields a complete default scheme and its project
   assert.notEqual(defaultConfig(), defaultConfig())
   assert.deepEqual(defaultConfig().schemes[0].specialists.librarian, DEFAULT_ASSIGNMENT)
   assert.equal(MAX_FALLBACKS, 3)
+})
+
+test('main effort respects explicit global and scheme choices', () => {
+  for (const mainEffort of ['dynamic', 'default', 'auto', 'high', 'follow']) {
+    const config = normalizeConfig({ mainEffort, schemes: [{ id: 'other', mainEffort: 'low' }] })
+    assert.equal(config.mainEffort, mainEffort)
+    assert.equal(activeSchemeOf(config).mainEffort, mainEffort)
+    assert.equal(config.schemes[1].mainEffort, 'low')
+  }
 })
 
 test('member MCP scopes inherit per seat, preserve empty lists and default malformed legacy values to all', () => {

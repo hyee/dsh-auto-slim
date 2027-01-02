@@ -15,7 +15,7 @@ export default function createSettingsDraft({ roles, strategies, seats, defaultA
   const allowedPermissionIds = ids => ids.filter(id => !isForcedDeniedMemberTool(id))
 
   const work = {
-    specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'dynamic', slimAutoRead: true,
+    specialistsFirst: true, delegationStrategy: 'balanced', mainEffort: 'follow', slimAutoRead: true,
     slimAutoReadMaxRequests: 4, slimAutoReadMaxReadLines: 80, slimAutoReadMaxOutputBytes: 8192,
     slimAutoReadAlignReadLimit: true, slimAutoReadSpill: false,
   }

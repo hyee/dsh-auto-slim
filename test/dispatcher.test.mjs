@@ -672,7 +672,8 @@ function dispatchPhaseEvents(recorded) {
 }
 
 function assertDispatchPhaseMetadata(event) {
-  const allowed = ['type', 'taskId', 'attemptId', 'childId', 'sessionId', 'callId', 'rootCallId', 'stage', 'state', 'at', 'reason']
+  const allowed = ['type', 'taskId', 'attemptId', 'childId', 'sessionId', 'callId', 'rootCallId', 'stage', 'state', 'at', 'reason', 'failureStage']
+  if ('failureStage' in event) assert.ok(['admission', 'start', 'turn', 'teardown'].includes(event.failureStage))
   for (const [key, value] of Object.entries(event)) {
     assert.ok(allowed.includes(key), 'unexpected dispatch.phase field: ' + key)
     assert.ok(typeof value === 'string' || (key === 'at' && typeof value === 'number'))
@@ -1484,10 +1485,14 @@ function completedWithoutOutput({ childId }) {
   return { childId, result: Promise.resolve({ stopReason: 'completed' }), async dispose() {} }
 }
 
+const unknownDeliveryMessage = 'Execution completed, but no result text could be reliably attributed to this task.'
+
 test('an empty completion fails the first pipeline stage without a fallback or a dependent stage', async t => {
   for (const text of [startupTable, ' \n\t ', `${startupTable}\n| MCP · repo | \`lookup\` |`]) {
     const ledger = createRecordingLedger(t)
+    const recorded = []
     const env = environment({ ledger, config: ledgerConfig({ fallback: true }),
+      recordEvent: event => recorded.push(event),
       host: { start: spec => settledActivation(spec.childId, text) } })
     t.after(() => env.dispatcher.dispose())
     const result = await env.dispatcher.execute(env.parent, { pipeline: [
@@ -1498,6 +1503,7 @@ test('an empty completion fails the first pipeline stage without a fallback or a
     assert.equal(result.text, text)
     assert.equal(result.stopReason, 'completed')
     assert.match(result.message, /check existing.*only.*unfinished/i)
+    assert.equal(dispatchPhaseEvents(recorded).some(event => 'failureStage' in event), false)
     assert.equal(result.stages.length, 1)
     assert.equal(env.host.starts.length, 1)
     assert.equal(ledger.observes.at(-1).state, 'failed')
@@ -1528,6 +1534,8 @@ test('a single-turn pipeline stage without output cannot start the next stage', 
   const returned = phases.at(-1)
   assertDispatchPhaseMetadata(returned)
   assert.equal(returned.reason, 'RESULT_UNVERIFIED')
+  assert.equal('failureStage' in returned, false)
+  assert.equal('message' in result.stages[0], false)
   assert.equal(returned.taskId, result.stages[0].taskId)
   assert.equal(returned.attemptId, result.stages[0].attemptId)
   assert.equal(returned.childId, result.stages[0].childId)
@@ -1580,6 +1588,9 @@ test('the final pipeline stage can complete without output', async t => {
   assert.equal(env.host.starts.length, 2)
   assert.equal(result.status, 'completed')
   assert.equal(result.text, '')
+  assert.equal(result.stopReason, 'completed')
+  assert.equal(result.message, unknownDeliveryMessage)
+  assert.equal(result.stages.some(stage => 'message' in stage), false)
   assert.deepEqual(result.stages.map(stage => stage.text), ['A', ''])
 })
 
@@ -1592,6 +1603,7 @@ test('a missing output, normal table or body after the startup table does not re
     const result = await env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read A.' })
     assert.equal(result.status, 'completed')
     assert.equal(result.text, text ?? '')
+    assert.equal(result.message, text === undefined ? unknownDeliveryMessage : undefined)
   }
 })
 
@@ -2206,9 +2218,11 @@ test('a confirmed pre-delivery continuation rejection restores selection, persis
   const { low, high } = effortConfigs()
   let rejectSend = true
   const ledger = createRecordingLedger(t)
+  const recorded = []
   const env = environment({
     configs: [low, high],
     ledger,
+    recordEvent: event => recorded.push(event),
     host: {
       send() {
         if (rejectSend) {
@@ -2243,6 +2257,7 @@ test('a confirmed pre-delivery continuation rejection restores selection, persis
   assert.equal(rejected.code, 'CHILD_CONTINUATION_UNAVAILABLE')
   assert.equal(rejected.causeCode, 'PERSISTENCE_UNAVAILABLE')
   assert.equal(rejected.attemptId, 'a2')
+  assert.equal(dispatchPhaseEvents(recorded).at(-1).failureStage, 'start')
   assert.equal(Object.hasOwn(rejected, 'effortRollbackFailed'), false)
   assert.doesNotMatch(rejected.message, /start a new full task|can no longer be continued/i)
   assert.match(rejected.message, /was not sent/i)
@@ -2278,6 +2293,7 @@ test('a confirmed pre-delivery continuation rejection restores selection, persis
   assert.equal(retried.taskId, first.taskId)
   assert.equal(retried.attemptId, 'a3')
   assert.equal(retried.messageId, 'message-after-retry')
+  assert.equal('failureStage' in dispatchPhaseEvents(recorded).at(-1), false)
   assert.equal(env.host.starts.length, 1, 'the retry reused the same child')
   assert.equal(env.host.sends.length, 2, 'only the successful retry was delivered')
   assert.deepEqual(env.host.selects.map(entry => entry.selection.reasoningEffort), ['high', 'low', 'high'])
@@ -2915,6 +2931,8 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
     const text = spec.prompt[0].text
     assert.ok(text.startsWith(buildChildPermissionTableGuidance()))
     assert.equal(text.split(requiredTitle).length, 2)
+    assert.equal(text.split('sandbox_permissions').length - 1, 1)
+    assert.equal(text.split('`justification`').length - 1, 1)
     assert.doesNotMatch(text, /PRIVATE_PARENT_CONVERSATION/)
   }
   assert.ok(env.host.starts[1].prompt[0].text.includes(prompt))
@@ -2933,6 +2951,7 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
   assert.equal(env.host.sends.length, 1)
   const continueText = env.host.sends[0].content[0].text
   assert.equal(continueText.includes(requiredTitle), false)
+  assert.doesNotMatch(continueText, /sandbox_permissions|`justification`/)
   assert.doesNotMatch(continueText, /PRIVATE_PARENT_CONVERSATION|Trace parser behavior/)
   assert.ok(continueText.includes('CONTINUE_INCREMENT'))
 
@@ -2949,6 +2968,7 @@ test('permission table guidance is prepended only to new spawn and pipeline prom
   assert.equal(context.live.sent.length, 1)
   const appendText = context.live.sent[0].message.content[0].text
   assert.equal(appendText.includes(requiredTitle), false)
+  assert.doesNotMatch(appendText, /sandbox_permissions|`justification`/)
   assert.ok(appendText.includes('APPEND_INCREMENT'))
   await finishSteerable(context)
 })
@@ -4895,6 +4915,7 @@ test('ledger: unverifiable capacity blocks instead of being guessed and emits a 
   assert.equal(env.host.starts.length, 0)
   assert.equal(env.registry.calls.claim.length, 0)
   assert.equal(recorded.find(event => event.type === 'dispatch.gated').reason, 'capacity-unavailable')
+  assert.equal(dispatchPhaseEvents(recorded).at(-1).failureStage, 'admission')
 })
 
 test('ledger: continuation preflights capacity before acquiring or sending to the child', async (t) => {
@@ -4936,6 +4957,7 @@ test('ledger: continuation preflights capacity before acquiring or sending to th
   assert.equal(recorded.at(-1).type, 'dispatch.phase')
   assert.equal(recorded.at(-1).state, 'returned')
   assert.equal(recorded.at(-1).reason, 'NO_CAPACITY')
+  assert.equal(recorded.at(-1).failureStage, 'admission')
 })
 
 test('ledger: cancellation after start records a cancelled attempt with the real child and no fallback', async (t) => {
@@ -9037,10 +9059,18 @@ test('a same-turn append keeps the initial answer inside the wait budget', async
 })
 
 test('a queued turn cannot supply the initial answer inside the wait budget', async t => {
-  const { result, ledger } = await dispatchTurns(t)
+  const { result, ledger, dispatch, env } = await dispatchTurns(t)
   assert.equal(result.status, 'completed')
+  assert.equal(result.stopReason, 'completed')
+  assert.equal(result.text, '')
+  assert.equal(result.message, unknownDeliveryMessage)
   assert.equal((await ledger.inspectTask(result.taskId)).task.attempts.at(-1).state, 'succeeded')
-  assert.doesNotMatch(result.text ?? '', /foreign B answer/)
+  assert.doesNotMatch(JSON.stringify(result), /foreign B answer/)
+  const replay = await dispatch()
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.taskStatus, 'completed')
+  assert.equal(replay.message.includes(unknownDeliveryMessage), false)
+  assert.equal(env.host.starts.length, 1)
 })
 
 async function assertEmptyMultiturn({ env, ledger, storage, result }, stage = result) {
@@ -9264,6 +9294,7 @@ test('background completion without output evidence points to the child instead 
   assert.equal(notices[0].source.stopReason, 'completed')
   const text = noticeText(notices[0])
   assert.match(text, /Final text unavailable.*open the child conversation/i)
+  assert.equal(text.includes(unknownDeliveryMessage), false)
   assert.doesNotMatch(text, /\(none\)|EMPTY_COMPLETION|multiple turns|intent:"result"/)
   assert.equal(env.dispatcher.readBackgroundResult(parent, receipt.taskId), undefined)
 })
@@ -18054,6 +18085,62 @@ test('explicit spawn uses the ordinary first-dispatch path and omitted intent pr
   assert.equal(legacy.host.sends.length, 0)
 })
 
+test('returned phases diagnose only a proven failure of the final route or pipeline stage', async t => {
+  for (const [mode, code, phase, starts] of [
+    ['startup', 'MODEL_UNAVAILABLE', 'start', 1],
+    ['uncertain', 'TASK_UNRECONCILED', undefined, 1],
+    ['turn', 'CHILD_ERROR', 'turn', 1],
+    ['unverified', 'CHILD_ERROR', undefined, 1],
+    ['fallback', 'CHILD_ERROR', undefined, 2],
+    ['pipeline', 'COMPLETION_UNVERIFIED', 'teardown', 2],
+    ['cancel', undefined, undefined, 1],
+  ]) {
+    const recorded = []
+    const env = environment({
+      agents: createAgentsService(), ledger: createRecordingLedger(t),
+      config: ledgerConfig({ fallback: mode === 'fallback' || mode === 'pipeline' }),
+      recordEvent: event => recorded.push(event),
+      host: { start(spec, tools) {
+        if (mode === 'startup' || mode === 'uncertain') {
+          throw Object.assign(new Error('private startup detail'), {
+            code: 'MODEL_UNAVAILABLE', ...(mode === 'startup' ? { name: 'SubagentError' } : {}),
+          })
+        }
+        if (mode === 'turn' || (mode === 'fallback' && env.host.starts.length === 1)) {
+          return providerFailure(env, spec, tools)
+        }
+        if (mode === 'pipeline') {
+          if (env.host.starts.length === 1) return settledActivation(spec.childId, 'first answer')
+          tools.manual()
+          tools.startEvent()
+          tools.endEvent('error')
+          return settledActivation(spec.childId, 'private unverified answer')
+        }
+        return settledActivation(spec.childId, '', mode === 'cancel' ? 'aborted' : 'error')
+      } },
+    })
+    t.after(() => env.dispatcher.dispose())
+    const task = { role: 'explorer', prompt: 'Check this task.' }
+    const args = mode === 'pipeline' ? { pipeline: [task, { ...task, prompt: 'Use first answer.' }] } : task
+    const result = await env.dispatcher.execute(env.parent, args, undefined, {
+      ...EXEC_INFO.spawn('phase-' + mode), failureStage: 'admission',
+    })
+    assert.equal(result.code, code, mode)
+    assert.equal(result.status, mode === 'cancel' ? 'aborted' : 'failed', mode)
+    assert.equal(env.host.starts.length, starts, mode)
+    assert.equal(JSON.stringify(result).includes('failureStage'), false, mode)
+    const phases = dispatchPhaseEvents(recorded)
+    for (const event of phases) assertDispatchPhaseMetadata(event)
+    assert.equal(phases.filter(event => event.state === 'returned').length, 1, mode)
+    assert.equal(phases.at(-1).stage, mode === 'pipeline' ? 'pipeline' : 'spawn', mode)
+    assert.equal(phases.at(-1).reason, code, mode)
+    assert.equal(phases.at(-1).attemptId, result.attemptId, mode)
+    assert.deepEqual(phases.filter(event => 'failureStage' in event).map(event => [event.state, event.failureStage]),
+      phase ? [['returned', phase]] : [], mode)
+    assert.doesNotMatch(JSON.stringify(phases), /private|first answer/)
+  }
+})
+
 test('dispatch phases copy actual host call ids and parent session across the spawn lifecycle', async () => {
   const recorded = []
   const env = environment({
@@ -18070,6 +18157,7 @@ test('dispatch phases copy actual host call ids and parent session across the sp
   const requested = recorded.filter(event => event.type === 'dispatch.requested')
   assert.equal(requested.length, 1)
   for (const event of [...phases, ...requested]) {
+    assert.equal('failureStage' in event, false)
     assert.equal(event.callId, 'host-call-link')
     assert.equal(event.rootCallId, 'host-root-link')
     assert.equal(event.sessionId, 'parent-1')
@@ -20090,7 +20178,9 @@ test('explicit host ACTIVATION_LIMIT_REACHED is a no-fallback capacity refusal, 
   const progress = []
   const roles = []
   const ledger = createRecordingLedger(t)
+  const recorded = []
   const env = environment({
+    recordEvent: event => recorded.push(event),
     config: makeConfig({
       explorer: assignment({
         model: { provider: 'p', model: 'm1' }, effort: 'low',
@@ -20117,6 +20207,7 @@ test('explicit host ACTIVATION_LIMIT_REACHED is a no-fallback capacity refusal, 
   assert.equal(original.code, 'NO_CAPACITY')
   assert.equal(original.reason, 'no-capacity')
   assert.equal(original.causeCode, 'ACTIVATION_LIMIT_REACHED')
+  assert.equal(dispatchPhaseEvents(recorded).at(-1).failureStage, 'start')
   assert.equal(original.field, 'capacity')
   assert.match(original.message, /ACTIVATION_LIMIT_REACHED/)
   assert.equal(original.roles, undefined)

@@ -796,6 +796,8 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
   for (const prompt of [...seatPrompts, synthPrompt]) {
     assertFindingRules(prompt)
     assert.equal(prompt.split(buildChildPermissionTableGuidance()).length - 1, 1)
+    assert.equal(prompt.split('sandbox_permissions').length - 1, 1)
+    assert.equal(prompt.split('`justification`').length - 1, 1)
     assert.equal(prompt.split(READ_ONLY_TOOL_GUIDANCE).length - 1, 1)
     assert.match(prompt, /For read-only analysis \(e\.g\. `git diff`\), you may use `bash`, `cmd`, or `pwsh` if available/)
     assert.match(prompt, /Load any host-available skill as needed/)

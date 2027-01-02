@@ -734,7 +734,7 @@ test('host entry exports Config, required inject services and the index runtime 
   assert.deepEqual(fields.externalToolPolicies.defaultValue, {})
 
   assert.equal(fields.mainEffort.kind, 'string')
-  assert.equal(fields.mainEffort.defaultValue, 'dynamic')
+  assert.equal(fields.mainEffort.defaultValue, 'follow')
 
   assert.equal(fields.auto.kind, 'object')
   assert.deepEqual(fields.auto.defaultValue, {
@@ -949,7 +949,7 @@ test('settings schema adds role prompts without losing stored routing or validat
   assert.equal(explorer.externalTools, 'all')
 
   const defaults = Config({})
-  assert.equal(defaults.mainEffort.get(), 'dynamic')
+  assert.equal(defaults.mainEffort.get(), 'follow')
   assert.equal(defaults.slimAutoRead.get(), true)
   assert.equal(Config({ slimAutoRead: false }).slimAutoRead.get(), false)
   assert.equal(defaults.slimAutoReadMaxRequests.get(), 4)
@@ -975,6 +975,7 @@ test('settings schema adds role prompts without losing stored routing or validat
   assert.throws(() => Config({ slimAutoReadMaxReadLines: 501 }), /slimAutoReadMaxReadLines/)
   assert.throws(() => Config({ slimAutoReadMaxOutputBytes: 1023 }), /slimAutoReadMaxOutputBytes/)
   assert.throws(() => Config({ slimAutoReadMaxOutputBytes: 65537 }), /slimAutoReadMaxOutputBytes/)
+  assert.equal(Config({ mainEffort: 'dynamic' }).mainEffort.get(), 'dynamic')
   assert.equal(Config({ mainEffort: 'follow' }).mainEffort.get(), 'follow')
   assert.equal(defaults.council.get().mainEffort, 'inherit')
   assert.equal(Config({ council: { useMain: false, mainEffort: 'high' } }).council.get().mainEffort, 'high')
@@ -1726,6 +1727,7 @@ test('host diagnostics publish whitelisted events and report only real config re
     state: 'succeeded',
     stage: 'main',
     reason: 'completed',
+    failureStage: 'turn',
     at: 1760000000123,
     text: secret,
     message: secret,
@@ -1827,6 +1829,18 @@ test('host diagnostics publish whitelisted events and report only real config re
     recordEvent({ type: 'entry.surface', callId: 'call-2', rootCallId: 'call-2', layer, state: 'own' })
     assert.equal(host.evidence.at(-1).record.layer, layer)
   }
+  for (const failureStage of ['admission', 'start', 'turn', 'teardown']) {
+    recordEvent({ type: 'dispatch.phase', stage: 'pipeline', state: 'returned', failureStage, text: secret })
+    const { at, ...record } = host.evidence.at(-1).record
+    assert.deepEqual(record, { type: 'dispatch.phase', stage: 'pipeline', state: 'returned', failureStage })
+  }
+  for (const failureStage of ['unknown', 'TURN', ['turn'], secret]) {
+    recordEvent({ type: 'dispatch.phase', state: 'returned', failureStage, message: secret })
+    assert.deepEqual(Object.keys(host.evidence.at(-1).record).sort(), ['at', 'state', 'type'])
+  }
+  recordEvent({ type: 'dispatch.phase', state: 'preflight', failureStage: 'turn' })
+  assert.equal('failureStage' in host.evidence.at(-1).record, false)
+  assert.equal(JSON.stringify(host.evidence).includes(secret), false)
 
   await dispose()
   assert.equal(hostEntry.getTaskLedger(host.ctx), undefined)

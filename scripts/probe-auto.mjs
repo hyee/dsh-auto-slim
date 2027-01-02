@@ -242,8 +242,8 @@ export async function probeAuto(ctx, hostRequire) {
     expect(typeof tracker?.report === 'function', 'the usage tracker is not mounted')
     const pluginUid = pluginFiber.uid
     initialConfig = store.current()
-    expect(initialConfig.mainEffort === 'dynamic',
-      `initial store mainEffort ${JSON.stringify(initialConfig.mainEffort)}, expected default dynamic`)
+    expect(initialConfig.mainEffort === 'follow',
+      `initial store mainEffort ${JSON.stringify(initialConfig.mainEffort)}, expected default follow`)
     const getSessionSettings = entry.moduleNamespace?.getSessionSettings
     expect(typeof getSessionSettings === 'function', 'entry module does not export getSessionSettings')
     const rawSessionSettings = typeof getSessionSettings === 'function' ? getSessionSettings(entry.fiber.ctx) : undefined
@@ -254,6 +254,12 @@ export async function probeAuto(ctx, hostRequire) {
       && typeof sessionSettings.setSession === 'function'
       && typeof sessionSettings.getSession === 'function'
     expect(sessionSettingsAvailable, 'session settings API is unavailable')
+
+    const setSession = async (label, id, patch) => {
+      const before = calls.length
+      await withTimeout(Promise.resolve().then(() => sessionSettings.setSession(id, patch)), TURN_TIMEOUT_MS, `${label} setSession`)
+      expect(calls.length === before, `${label}: setSession triggered an LLM call`)
+    }
 
     parentSessionId = `auto-probe-parent-${randomUUID()}`
     parentHandle = await withTimeout(agents.create({
@@ -301,6 +307,8 @@ export async function probeAuto(ctx, hostRequire) {
           meta: { cwd: process.cwd() },
         }), CREATE_TIMEOUT_MS, 'P0-05 reject agent creation')
         const reject = rejectHandle.agent
+        await setSession('P0-05 plain', plainSessionId, { mainEffort: 'dynamic' })
+        await setSession('P0-05 reject', rejectSessionId, { mainEffort: 'dynamic' })
 
         offReject = reject.ctx.on('agent/pre-step', async (payload) => {
           rejectedPayloads.push({
@@ -421,7 +429,7 @@ export async function probeAuto(ctx, hostRequire) {
       expect(calls.length === before, 'Auto config update triggered an LLM call')
       assertNoRemount()
       const snapshot = store.current()
-      expect(snapshot.mainEffort === 'dynamic', `store mainEffort ${JSON.stringify(snapshot.mainEffort)}, expected dynamic`)
+      expect(snapshot.mainEffort === 'follow', `store mainEffort ${JSON.stringify(snapshot.mainEffort)}, expected follow`)
       expect(snapshot.auto?.mode === 'model' && snapshot.auto?.judgeModel?.provider === MOCK_PROVIDER
         && snapshot.auto?.judgeModel?.model === judgeModel, 'store auto config mismatch')
       configChanged = true
@@ -509,6 +517,7 @@ export async function probeAuto(ctx, hostRequire) {
     }
 
     await setAuto(JUDGE_A)
+    await setSession('A dynamic', parentSessionId, { mainEffort: 'dynamic' })
     await runTurn('auto-a', parent, parentSessionId, 'low', JUDGE_A)
     await setAuto(JUDGE_B)
     await runTurn('auto-b', parent, parentSessionId, 'high', JUDGE_B, { expectHeaderReuse: true })
@@ -577,11 +586,6 @@ export async function probeAuto(ctx, hostRequire) {
         const result = await withTimeout(Promise.resolve().then(() => sessionSettings.getSession(id)), TURN_TIMEOUT_MS, `${label} getSession`)
         return sessionSummary(result)
       }
-      const setSession = async (label, id, patch) => {
-        const before = calls.length
-        await withTimeout(Promise.resolve().then(() => sessionSettings.setSession(id, patch)), TURN_TIMEOUT_MS, `${label} setSession`)
-        expect(calls.length === before, `${label}: setSession triggered an LLM call`)
-      }
       const sessionReport = {
         available: true,
         initialMainEffort: initialConfig.mainEffort ?? null,
@@ -607,20 +611,23 @@ export async function probeAuto(ctx, hostRequire) {
 
       await setSession('B enable', peerSessionId, { enabled: true })
       sessionReport.bEnabled = await readSession('B enabled', peerSessionId)
-      expect(sessionReport.bEnabled?.enabled === true && sessionReport.bEnabled?.mainEffort === 'dynamic',
-        `B session after enable: ${JSON.stringify(sessionReport.bEnabled)}, expected enabled dynamic`)
+      expect(sessionReport.bEnabled?.enabled === true && sessionReport.bEnabled?.mainEffort === 'follow',
+        `B session after enable: ${JSON.stringify(sessionReport.bEnabled)}, expected enabled follow`)
       toolVisibility.aOff = await checkTools('A plugin tools disabled (B enabled)', parent, false)
       toolVisibility.bOn = await checkTools('B plugin tools enabled', peer, true)
 
       await runTurn('a-disabled', parent, parentSessionId, 'max', null, { actor: 'A', sessionMode: 'disabled' })
+      await setSession('B dynamic', peerSessionId, { mainEffort: 'dynamic' })
       await runTurn('b-dynamic', peer, peerSessionId, 'high', JUDGE_B, { actor: 'B', sessionMode: 'dynamic' })
 
       await setSession('A enable', parentSessionId, { enabled: true })
       sessionReport.aEnabled = await readSession('A enabled', parentSessionId)
-      expect(sessionReport.aEnabled?.enabled === true && sessionReport.aEnabled?.mainEffort === 'dynamic',
-        `A session after enable: ${JSON.stringify(sessionReport.aEnabled)}, expected enabled dynamic`)
+      expect(sessionReport.aEnabled?.enabled === true && sessionReport.aEnabled?.mainEffort === 'follow',
+        `A session after enable: ${JSON.stringify(sessionReport.aEnabled)}, expected enabled follow`)
       toolVisibility.aOn = await checkTools('A plugin tools re-enabled', parent, true)
-      await runTurn('a-default-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic', entryEffort: 'max' })
+      await runTurn('a-follow', parent, parentSessionId, 'max', null, { actor: 'A', sessionMode: 'follow' })
+      await setSession('A explicit Auto', parentSessionId, { mainEffort: 'dynamic' })
+      await runTurn('a-explicit-dynamic', parent, parentSessionId, 'high', JUDGE_B, { actor: 'A', sessionMode: 'dynamic', entryEffort: 'max', expectHeaderReuse: true })
 
       await setSession('A manual max', parentSessionId, { mainEffort: 'max' })
       sessionReport.aManual = await readSession('A manual', parentSessionId)
@@ -644,7 +651,7 @@ export async function probeAuto(ctx, hostRequire) {
       sessionReport.globalRevisionUnchanged = store.revision() === globalRevisionBeforeSession
       expect(sessionReport.globalUnchanged, 'session settings wrote the global config store')
       expect(sessionReport.globalRevisionUnchanged, 'session settings bumped the global config revision')
-      expect(store.current().mainEffort === 'dynamic', `global mainEffort after session settings ${JSON.stringify(store.current().mainEffort)}, expected dynamic`)
+      expect(store.current().mainEffort === 'follow', `global mainEffort after session settings ${JSON.stringify(store.current().mainEffort)}, expected follow`)
       const currentEntry = [...ctx.loader.entries()].find(candidate => candidate.options.id === 'auto-slim')
       expect(currentEntry === entry && currentEntry?.fiber === pluginFiber && currentEntry?.fiber?.uid === pluginUid,
         'plugin remounted after session settings')

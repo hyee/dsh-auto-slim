@@ -40,6 +40,35 @@ test('backups round-trip unsaved presets and restore through the ordinary draft/
   assert.deepEqual(restore(backup({ activeScheme: 'default', schemes: [{ id: 'default' }] })), draftOf({ schemes: [{ id: 'default' }] }))
 })
 
+test('missing main effort defaults to host-follow in drafts, new presets and backups', () => {
+  for (const raw of [{}, { schemes: [] }, { schemes: [{ id: 'default' }] }, { schemes: [{ id: 'legacy', name: 'Legacy' }] }]) {
+    const draft = draftOf(freeze(raw))
+    assert.equal(draft.schemes.find(scheme => scheme.id === 'default').mainEffort, 'follow')
+  }
+  assert.equal(completeScheme({ id: 'preset-1', name: 'New' }).mainEffort, 'follow')
+  assert.equal(restore(backup({ activeScheme: 'default', schemes: [{ id: 'default' }] })).schemes[0].mainEffort, 'follow')
+})
+
+test('explicit main effort choices survive drafts, copies and unrelated saves', () => {
+  const stored = freeze({ activeScheme: 'chosen', schemes: [
+    { id: 'default' },
+    { id: 'chosen', mainEffort: 'dynamic' },
+    { id: 'model-default', mainEffort: 'default' },
+    { id: 'native-auto', mainEffort: 'auto' },
+    { id: 'manual', mainEffort: 'high' },
+  ] })
+  const base = freeze(draftOf(stored))
+  assert.deepEqual(base.schemes.map(scheme => scheme.mainEffort), ['follow', 'dynamic', 'default', 'auto', 'high'])
+  assert.deepEqual(operations(base, base, new Set(), stored), [])
+  assert.equal(completeScheme(base.schemes[1]).mainEffort, 'dynamic')
+  assert.equal(draftOf({ mainEffort: 'dynamic', schemes: [{ id: 'default' }] }).schemes[0].mainEffort, 'dynamic')
+  const edit = updateDraft(base, base, new Set(), [[['schemes', 0, 'name'], 'Renamed']])
+  const saved = operations(base, edit.value, edit.dirty, stored)
+  assert.deepEqual(saved.map(op => op.path), [['schemes']])
+  assert.equal(saved[0].value[0].name, 'Renamed')
+  assert.deepEqual(saved[0].value.map(scheme => scheme.mainEffort), ['follow', 'dynamic', 'default', 'auto', 'high'])
+})
+
 test('restore rejects an invalid envelope, reference or field in any preset before replacing the draft', () => {
   const current = freeze(draftOf({ schemes: [{ id: 'default' }, { id: 'other' }] }))
   const file = backup(current)

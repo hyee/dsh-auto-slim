@@ -9,6 +9,7 @@ import {
   MAX_ROLE_PROMPT_LENGTH,
   READ_ONLY_ROLES,
   ROLE_IDS,
+  SANDBOX_ARGUMENT_GUIDANCE,
   roleGuidance,
   rolePrompt,
   roleRoutes,
@@ -198,6 +199,9 @@ test('rolePrompt validates role and task', () => {
 test('child permission table guidance is shared, self-contained, and not embedded in rolePrompt', () => {
   const guidance = buildChildPermissionTableGuidance()
   assert.equal(guidance, CHILD_PERMISSION_TABLE_GUIDANCE)
+  assert.ok(Buffer.byteLength(SANDBOX_ARGUMENT_GUIDANCE) <= 140)
+  assert.match(SANDBOX_ARGUMENT_GUIDANCE, /host.*omit both `sandbox_permissions` and `justification` \(no placeholders\) unless retrying a sandbox denial with a nonblank reason/)
+  assert.ok(guidance.includes(SANDBOX_ARGUMENT_GUIDANCE))
   assert.match(guidance, /^## Session-start tool permissions table \(diagnostic\)/)
   assert.match(guidance, /New session only.*start your first visible progress message with the exact plain-text prefix “任务简报：” followed on the same line by a concise summary of your assigned goal and deliverable/)
   assert.match(guidance, /no Markdown heading or bold.*\nFollow with one blank line and one Markdown table \(分组 \| 工具\)/)
@@ -217,6 +221,7 @@ test('child permission table guidance is shared, self-contained, and not embedde
     assert.equal(wrapped, `${guidance}\n\n${prompt}`)
     assert.equal(wrapped.match(/任务简报：/g)?.length, 1)
     assert.equal(wrapped.match(/分组 \| 工具/g)?.length, 1)
+    assert.equal(wrapped.split(SANDBOX_ARGUMENT_GUIDANCE).length - 1, 1)
     assert.doesNotMatch(guidance, /Final report:|few short bullets/)
     assert.ok(wrapped.indexOf('Final report:') > wrapped.indexOf('## Handoff'))
     assert.ok(wrapped.includes('Task body.'))

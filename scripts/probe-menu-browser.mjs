@@ -211,9 +211,10 @@ async function probe(page, url) {
   try {
     report.stage = 'enable-scheme'
     if (original.enabled) await switchTo(null)
-    check((await switchTo(first)).mainEffort === 'dynamic')
+    const switched = await switchTo(first)
     report.stage = 'dynamic-pane'
-    await pane('dynamic')
+    await pane(switched.mainEffort)
+    if (switched.mainEffort !== 'dynamic') await choose('dynamic')
     report.auto = true
     const manual = await options.locator('option:enabled').evaluateAll((rows, policy) =>
       rows.map(row => row.value).find(value => value && !policy.includes(value)), policy)

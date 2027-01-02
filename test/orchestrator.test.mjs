@@ -38,7 +38,7 @@ import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_RESUMAB
 import { createProgressTracker } from '../lib/progress.js'
 import {
   buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, COUNCIL_CHECK_ROUTING, INSPECTION_LIMIT,
-  PARENT_TOOL_GAP_GUIDANCE, READ_ONLY_TOOL_GUIDANCE, rolePrompt, routingPrompt,
+  PARENT_TOOL_GAP_GUIDANCE, READ_ONLY_TOOL_GUIDANCE, rolePrompt, routingPrompt, SANDBOX_ARGUMENT_GUIDANCE,
 } from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
@@ -813,6 +813,10 @@ test('Native and PTC expose the same six compact declarations and bounded static
     if (ptc) assert.deepEqual(declarations, native)
     else native = declarations
     const section = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:delegation').definition.text()
+    const combined = h.activeSections(root).map(entry => entry.definition.text()).join('\n\n')
+    assert.ok(section.includes(SANDBOX_ARGUMENT_GUIDANCE))
+    assert.equal(combined.split('sandbox_permissions').length - 1, 1)
+    assert.equal(combined.split('`justification`').length - 1, 1)
     const bytes = Buffer.byteLength(JSON.stringify(declarations))
     const full = Buffer.byteLength(JSON.stringify(declarations.find(entry => entry.name === ORCHESTRATOR_TOOL_NAME)))
     const guidance = Buffer.byteLength(section.replace(routingPrompt(config), '').replace(CHILD_TITLE_METADATA_GUIDANCE, ''))
@@ -872,6 +876,8 @@ for (const ptc of [false, true]) {
       const text = section.definition.text()
       assert.equal(text.startsWith('PTC transport:'), ptc)
       assert.ok(text.includes(routingPrompt(config)), 'the common role guidance is included unchanged')
+      assert.equal(text.split(SANDBOX_ARGUMENT_GUIDANCE).length - 1, 1)
+      assert.doesNotMatch(text, /invalid justification/)
       assert.doesNotMatch(text, /Choose whether to delegate execution|takes precedence over strategy defaults and role selection/)
       if (hidden) assert.equal(text.includes(hidden), false)
       assert.equal(/verified[^\n]{0,100}\bslim_auto_delegate\b|\bslim_auto_delegate\b[^\n]{0,100}\bverified\b/i.test(text), hidden !== SLIM_AUTO_DELEGATE_TOOL_NAME)
@@ -2769,6 +2775,8 @@ test('config changes re-read the same session and stay reversible', () => {
   assert.equal(h.activeTools(root).length, 5)
   assert.equal(h.activeRestrictions(root).length, 0)
   assert.match(section.text(), /## Delegating work to specialists/)
+  assert.ok(section.text().includes(SANDBOX_ARGUMENT_GUIDANCE))
+  assert.equal(h.dispatcherCalls.length, 0)
 
   h.setConfig(makeConfig({ disabled: ROLE_LIST }))
   h.emit('loader/volatile-update', {})
@@ -2776,6 +2784,7 @@ test('config changes re-read the same session and stay reversible', () => {
   assert.equal(h.activeRestrictions(root).length, 0)
   assert.match(section.text(), /`todo_write` before the first edit/)
   assert.doesNotMatch(section.text(), /You can hand self-contained tasks/)
+  assert.ok(section.text().includes(SANDBOX_ARGUMENT_GUIDANCE))
 
   h.setConfig(makeConfig({ disabled: ['librarian'] }))
   h.emit('loader/volatile-update', {})
@@ -5490,6 +5499,7 @@ test('a missing global guard leaves delegation unregistered with a visible reaso
   const section = h.activeSections(root)[0].definition
   assert.match(section.text(), /host tool guard is unavailable/i)
   assert.match(section.text(), /No dispatch entry is registered/)
+  assert.ok(section.text().includes(SANDBOX_ARGUMENT_GUIDANCE))
   assert.equal(h.warnings.some(message => /ctx\.tools\.guard is unavailable/.test(message)), true)
   assert.equal(h.conflictCalls.length, 0)
 })
@@ -7286,10 +7296,13 @@ test('a PTC-only root may call its outer run_code but inner bindings still hit t
   h.emit('session/event', root.agent.session, policyUserEvent('/council 评审这个工作区'))
   assert.equal(guard({ agent: root.agent, name: 'run_code' }), undefined, 'the confirmed PTC outer transport stays reachable')
   const sections = h.activeSections(root).map(entry => entry.definition.text()).join('\n')
-  assert.match(sections, /omit both `sandbox_permissions` and `justification`/)
-  assert.match(sections, /rejected before the program starts/)
+  for (const text of [sections, guard({ agent: root.agent, name: 'read' })]) {
+    assert.match(text, /omit both `sandbox_permissions` and `justification` \(no placeholders\)/)
+    assert.match(text, /`run_code`: only `code` and a non-empty `description`.*Never request broader access/)
+    assert.match(text, /Only if rejected before the program starts for `invalid justification`, remove both sandbox fields and retry once/)
+    assert.match(text, /Never replay if execution or dispatch is uncertain/)
+  }
   assert.match(guard({ agent: root.agent, name: 'bash' }), /slim_auto_council/)
-  assert.match(guard({ agent: root.agent, name: 'read' }), /omit both `sandbox_permissions` and `justification`/)
   assert.equal(guard({ agent: root.agent, name: 'slim_auto_council' }), undefined)
 
   const { ptcRoot } = root.state

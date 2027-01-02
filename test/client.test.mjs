@@ -9,6 +9,8 @@ import { AGENT_IDS, defaultConfig as runtimeDefaults } from '../lib/normalize-co
 function defaultConfig() {
   const raw = runtimeDefaults()
   raw.schemes = raw.schemes.map(({ id, name, specialists }) => ({ id, name, specialists }))
+  // Exercise the settings draft's unconfigured default, not the runtime default.
+  delete raw.mainEffort
   return raw
 }
 const active = config => config.schemes.find(s => s.id === (config.activeScheme ?? 'default'))
@@ -525,6 +527,7 @@ test('model checks ignore responses after discard, revision conflict or connecti
 
 test('model check lives in General and tests unsaved settings', async t => {
   const config = defaultConfig()
+  config.mainEffort = 'dynamic'
   config.schemes[0].specialists.explorer.fallbacks = [{ provider: 'p', model: 'b', effort: 'low', temperature: 0 }]
   config.schemes[0].specialists.oracle.enabled = false
   config.schemes[0].specialists.oracle.fallbacks = [{ provider: 'q', model: 'c', effort: 'default' }]
@@ -1418,7 +1421,7 @@ test('settings put core controls first and keep diagnostics, policies and role d
   const order = ['Slim Delegation', 'Enable delegation', 'Active preset', 'Model availability check', 'Advanced tools'].map(text => visible.indexOf(text))
   assert.ok(order.every(index => index >= 0))
   assert.deepEqual([...order].sort((a, b) => a - b), order)
-  assert.match(visible, /Balanced · Dynamic Auto · Auto: Local rules/)
+  assert.match(visible, /Balanced · Follow host \(no override\)/)
   assert.doesNotMatch(visible, /Paste redacted|Service IDs|Fallbacks and retries|Additional instructions/)
 
   const advanced = findNode(root, node => hasClass(node, 'advanced-settings'))
@@ -1434,11 +1437,13 @@ test('settings put core controls first and keep diagnostics, policies and role d
   assert.match(readingView(host.tab('specialists')), /Prefer specialists.*Strategy/)
   assert.match(readingView(host.tab('other')), /Main model effort/)
   assert.equal(textOf(findNode(root, node => hasClass(node, 'overview-summary'))),
+    'Balanced · Follow host (no override)')
+  host.change('Main model effort', 'dynamic')
+  assert.equal(textOf(findNode(host.render('en'), node => hasClass(node, 'overview-summary'))),
     'Balanced · Dynamic Auto · Auto: Local rules')
   host.change('Main model effort', 'follow')
   assert.equal(textOf(findNode(host.render('en'), node => hasClass(node, 'overview-summary'))),
     'Balanced · Follow host (no override)')
-  host.change('Main model effort', 'dynamic')
 
   host.expand(0)
   const opened = host.render('en')
@@ -2849,14 +2854,14 @@ test('settings backup includes the current draft and restore validates before re
     window: { confirm(message) { prompts.push(message); return accept } },
   })
   host.render()
-  host.change('Main model effort', 'follow')
+  host.change('Main model effort', 'dynamic')
   assert.equal(host.page().dirty, true)
   host.click('Back up settings')
   assert.equal(blobs.length, 1)
   assert.equal(downloads[0].download, 'dsh-auto-slim-settings.json')
   const exported = JSON.parse(await blobs[0].text())
   assert.deepEqual([exported.format, exported.version], ['dsh-auto-slim-settings', 1])
-  assert.equal(exported.config.schemes[0].mainEffort, 'follow')
+  assert.equal(exported.config.schemes[0].mainEffort, 'dynamic')
   assert.equal(exported.config.schemes[0].specialists.explorer.externalTools, 'all')
   assert.equal(host.writes.length, 0)
 
@@ -3067,7 +3072,8 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   const host = fixture(t)
   host.render()
   const main = () => host.find('label', 'Main model effort').children[1]
-  assert.equal(main().value, 'dynamic')
+  assert.equal(main().value, 'follow')
+  assert.match(readingView(host.render()), /Balanced · Follow host \(no override\)/)
   main().onFocus()
   await setImmediate()
   host.render()
@@ -3110,6 +3116,40 @@ test('main effort distinguishes host, dynamic and native Auto; judge route and t
   await host.click('Save changes')
   assert.equal(active(host.snapshot.value).mainEffort, 'auto')
   assert.equal(host.snapshot.value.schemes[0].specialists.explorer.effort, 'dynamic')
+})
+
+test('main effort keeps explicit choices across presets while new presets default to host-follow', async t => {
+  const config = { ...defaultConfig(), activeScheme: 'dynamic', schemes: [
+    { id: 'default' },
+    { id: 'dynamic', name: 'Dynamic', mainEffort: 'dynamic' },
+    { id: 'model-default', name: 'Model default', mainEffort: 'default' },
+    { id: 'native-auto', name: 'Native Auto', mainEffort: 'auto' },
+  ] }
+  const host = fixture(t, config)
+  host.render()
+  const main = () => host.find('label', 'Main model effort').children[1]
+  assert.equal(main().value, 'dynamic')
+  host.change('Active preset', 'default')
+  assert.equal(main().value, 'follow')
+  assert.match(readingView(host.render()), /Balanced · Follow host \(no override\)/)
+  host.change('Active preset', 'model-default')
+  assert.equal(main().value, 'default')
+  host.change('Active preset', 'native-auto')
+  assert.equal(main().value, 'auto')
+  host.change('Active preset', 'dynamic')
+  host.click('Duplicate')
+  host.render()
+  assert.equal(host.scheme().mainEffort, 'dynamic')
+  assert.equal(main().value, 'dynamic')
+  host.click('New')
+  host.render()
+  assert.equal(host.scheme().mainEffort, 'follow')
+  assert.equal(main().value, 'follow')
+  assert.equal(host.writes.length, 0)
+  await host.click('Save changes')
+  assert.deepEqual(host.snapshot.value.schemes.slice(0, 4).map(scheme => scheme.mainEffort),
+    ['follow', 'dynamic', 'default', 'auto'])
+  assert.equal(active(host.snapshot.value).mainEffort, 'follow')
 })
 
 test('council accepts 2–5 active seats and checks each selected model and effort', async t => {
@@ -3199,7 +3239,7 @@ test('background main synthesis preserves unused settings without validating or 
   const [{ init, reply }] = host.requests
   const { targets } = JSON.parse(init.body)
   assert.deepEqual(targets.filter(target => ['main', 'main-synthesis', 'synthesis'].includes(target.id)),
-    [{ id: 'main', route: 'inherit', effort: 'dynamic' }])
+    [{ id: 'main', route: 'inherit', effort: 'follow' }])
   reply({ interrupted: false, rows: targets.map(({ id }) => ({ id, modelCheck: { status: 'passed' } })) })
   await pending
   host.useMain(false)
