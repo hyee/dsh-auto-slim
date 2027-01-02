@@ -123,6 +123,7 @@ export function createTaskRegistry(ctx, getPermissionKey) {
   state.calls.createTaskRegistry = { ctx, getPermissionKey }
   if (state.failOn === 'createTaskRegistry') throw new Error('createTaskRegistry failed')
   const registry = {
+    releaseDetachedWriters() { registry.released = true },
     dispose() {
       state.events.push('registry.dispose')
       if (state.failOn === 'registry.dispose') throw new Error('registry.dispose failed')
@@ -164,6 +165,9 @@ export function createDispatcher(ctx, store, registry, options) {
   state.calls.createDispatcher = { ctx, store, registry, options }
   if (state.failOn === 'createDispatcher') throw new Error('createDispatcher failed')
   const dispatcher = {
+    recovered: [],
+    takeReloadHandoffs() { return [] },
+    async recoverReloaded(handoff) { dispatcher.recovered.push(handoff); return { status: 'accepted' } },
     dispose() {
       return Promise.resolve().then(() => {
         state.events.push('dispatcher.dispose')
@@ -480,7 +484,10 @@ function createEntryContext() {
   let evidenceFailure = false
   let evidenceRejects = false
   let rootEffects = 0
-  const fiber = { marker: 'plugin-fiber' }
+  const controller = new AbortController()
+  const fiber = { marker: 'plugin-fiber', signal: controller.signal, abort: () => controller.abort(),
+    tasks: [], task(callback) { const work = callback(); this.tasks.push(work); return work },
+  }
   const registeredTools = new Set()
   const toolRegistrations = []
   const toolDisposals = []
@@ -2058,6 +2065,47 @@ test('host apply shares one disposal promise across synchronous unmount reentry'
   assert.deepEqual(host.toolDisposals, host.toolRegistrations)
   assert.equal([...host.listeners.values()].every(set => set.size === 0), true)
   assert.equal(hostEntry.getConfigStore(host.ctx), undefined)
+})
+
+test('host abort drains dispatch before the fiber releases its event listeners', async () => {
+  resetStubState()
+  const entry = await loadHostEntry()
+  const host = createEntryContext()
+  const dispose = await entry.apply(host.ctx, {})
+  const dispatcher = stubState.dispatcher
+  const gate = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  dispatcher.dispose = () => { started.resolve(); return gate.promise }
+  host.fiber.abort()
+  let cleared = false
+  const effects = Promise.allSettled(host.fiber.tasks).then(() => { cleared = true })
+  await started.promise
+  assert.equal(cleared, false)
+  gate.resolve()
+  await effects
+  assert.equal(stubState.registry.released, true)
+  await dispose()
+})
+
+test('host reload publishes only after dispatcher drain and survives unrelated cleanup errors', async t => {
+  for (const failure of ['dispatcher.dispose', 'progress.dispose']) await t.test(failure, async () => {
+    resetStubState()
+    const entry = await loadHostEntry()
+    const host = createEntryContext()
+    host.ctx[Symbol.for('cordis.root')] = {}
+    const dispose = await entry.apply(host.ctx, {})
+    const work = { parentId: 'root', role: 'fixer', taskId: 'task', attemptId: 'a1', childId: 'child' }
+    const old = stubState.registry
+    stubState.dispatcher.takeReloadHandoffs = () => [work]
+    stubState.failOn = failure
+    await assert.rejects(dispose(), error => error.message === `${failure} failed`)
+    assert.equal(old.released === true, failure !== 'dispatcher.dispose')
+    stubState.failOn = undefined
+    const close = await entry.apply(host.ctx, {})
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(stubState.dispatcher.recovered, failure === 'dispatcher.dispose' ? [] : [work])
+    await close()
+  })
 })
 
 test('host apply preserves the first teardown error and isolates a reload from stale listeners', async t => {

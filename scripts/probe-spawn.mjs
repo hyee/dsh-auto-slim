@@ -653,11 +653,31 @@ export async function probeSpawn(ctx, hostRequire) {
     }
     orchestratorToolAvailable = orchestratorTool !== undefined && typeof parentTools?.execute === 'function'
     expect(orchestratorToolAvailable, 'orchestrator tool is not mounted on the parent tools root')
+    const toolResultOf = outcome => outcome?.value?.results?.[0]?.result
+    const orchestratorFailure = outcome => {
+      if (outcome.error !== undefined) return `tool execute failed: ${errorMessage(outcome.error)}`
+      const toolResult = toolResultOf(outcome)
+      if (toolResult === undefined) return 'tool returned no result'
+      if (toolResult.isError) return `tool error: ${toolResult.error?.message ?? 'unknown'}`
+      const receipt = toolResult.value
+      if (receipt?.isError === true || receipt?.status === 'failed' || receipt?.status === 'aborted') {
+        return [receipt.status ?? 'failed', receipt.code, receipt.message].filter(Boolean).join(': ')
+      }
+    }
+    const waitForOrchestratorChild = (gate, execution, label) => withTimeout(Promise.race([
+      gate.entered,
+      execution.then(outcome => {
+        const failure = orchestratorFailure(outcome)
+        // An accepted background receipt can precede the first child request.
+        return failure === undefined ? gate.entered : { outcome, failure }
+      }),
+    ]), TURN_TIMEOUT_MS, `${label} child request`)
     const runOrchestrator = async (label, expectedSelection, expectedEffective, options = {}) => {
       if (!orchestratorToolAvailable) return
       const role = options.role ?? ROLE
       const taskText = options.taskText ?? `spawn probe orchestrator ${label}. Report only.`
       const args = { role, prompt: taskText, description: `spawn-probe-orchestrator-${label}` }
+      if (options.scope !== undefined) args.scope = options.scope
       const controller = new AbortController()
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -677,22 +697,11 @@ export async function probeSpawn(ctx, hostRequire) {
         agent: parent,
       }).then(value => ({ value }), error => ({ error }))
       pendingToolExecutions.push(executePromise)
-      const gateWait = Promise.race([
-        gate.entered,
-        executePromise.then(outcome => outcome.error === undefined ? new Promise(() => {}) : Promise.reject(outcome.error)),
-      ])
       try {
-        await withTimeout(gateWait, TURN_TIMEOUT_MS, `orchestrator ${label} child request`)
+        const early = await waitForOrchestratorChild(gate, executePromise, `orchestrator ${label}`)
+        if (early) throw new Error(early.failure)
       } catch (error) {
-        const settled = await settleWithin(executePromise, 0)
-        const result = settled.settled ? settled.value?.value?.results?.[0]?.result : undefined
-        if (settled.settled && settled.value?.error !== undefined) {
-          failures.push(`orchestrator ${label}: tool execute failed: ${errorMessage(settled.value.error)}`)
-        } else if (result?.isError) {
-          failures.push(`orchestrator ${label}: tool error: ${result.error?.message ?? 'unknown'}`)
-        } else {
-          failures.push(`orchestrator ${label}: ${errorMessage(error)}`)
-        }
+        failures.push(`orchestrator ${label}: ${errorMessage(error)}`)
         dropGate(gate)
         gate.release()
         return
@@ -717,10 +726,9 @@ export async function probeSpawn(ctx, hostRequire) {
       })
       gate.release()
       const outcome = await executePromise
-      const toolResult = outcome.value?.results?.[0]?.result
-      if (outcome.error !== undefined) failures.push(`orchestrator ${label}: tool execute failed: ${errorMessage(outcome.error)}`)
-      else if (toolResult === undefined) failures.push(`orchestrator ${label}: tool returned no result`)
-      else if (toolResult.isError) failures.push(`orchestrator ${label}: tool error: ${toolResult.error?.message ?? 'unknown'}`)
+      const toolResult = toolResultOf(outcome)
+      const failure = orchestratorFailure(outcome)
+      if (failure !== undefined) failures.push(`orchestrator ${label}: ${failure}`)
       let end
       try {
         end = await waitFor(() => eventOf(childId, 'subagent/end'), TURN_TIMEOUT_MS, `orchestrator ${label} end`)
@@ -879,7 +887,6 @@ export async function probeSpawn(ctx, hostRequire) {
         agent: parent,
       }).then(value => ({ value }), error => ({ error }))
       pendingToolExecutions.push(executePromise)
-      const toolResultOf = outcome => outcome?.value?.results?.[0]?.result
       const resultOf = outcome => {
         const toolResult = toolResultOf(outcome)
         return toolResult?.isError === true ? undefined : toolResult?.value
@@ -900,45 +907,25 @@ export async function probeSpawn(ctx, hostRequire) {
           toolErrorCode: toolResult?.isError === true ? toolResult.error?.info?.code ?? null : null,
         }
       }
-      const earlyFailure = executePromise.then(outcome => {
-        const toolResult = toolResultOf(outcome)
-        const result = resultOf(outcome)
-        if (outcome.error !== undefined || result?.isError === true
-          || toolResult?.isError === true
-          || result?.status === 'failed' || result?.status === 'aborted') {
-          return { settledEarly: true, outcome }
-        }
-        return new Promise(() => {})
-      })
       const gateMark = { raw: lifecycleMark, evidence: evidenceMark }
-      let winner
+      let early
       try {
-        winner = await withTimeout(Promise.race([
-          gate.entered.then(() => ({ entered: true })),
-          earlyFailure,
-        ]), TURN_TIMEOUT_MS, `${label} child request`)
+        early = await waitForOrchestratorChild(gate, executePromise, label)
       } catch (error) {
         dropGate(gate)
         gate.release()
         failures.push(`${label}: ${errorMessage(error)}`)
         return { label, gateEntered: false, error: errorMessage(error), gateMark }
       }
-      if (winner?.settledEarly) {
+      if (early) {
         dropGate(gate)
         gate.release()
-        let outcome
-        try {
-          outcome = await withTimeout(executePromise, TURN_TIMEOUT_MS, `${label} early tool outcome`)
-        } catch (error) {
-          failures.push(`${label}: ${errorMessage(error)}`)
-          return { label, gateEntered: false, gateMark }
-        }
         return {
           label,
           gateEntered: false,
           childId: options.expectedChildId ?? null,
           runId: null,
-          outcome: outcomeFor(outcome),
+          outcome: outcomeFor(early.outcome),
           rawLifecycle: rawLifecycle.slice(lifecycleMark),
           pluginEvidence: evidence.slice(evidenceMark),
           gateMark,
@@ -1319,7 +1306,8 @@ export async function probeSpawn(ctx, hostRequire) {
       role: 'oracle', taskText: `${probeMarkers.oracleTask}. Report only.`, readOnly: true, promptRole: 'oracle',
     })
     await runOrchestrator('designer-inherit-high', designerExpected, designerExpected, {
-      role: 'designer', taskText: `${probeMarkers.designerTask}. Report only.`, forbidDelegation: true, promptRole: 'designer',
+      role: 'designer', taskText: `${probeMarkers.designerTask}. Suggest a color for probe-designer.css. Report only.`,
+      scope: ['probe-designer.css'], forbidDelegation: true, promptRole: 'designer',
     })
     await runOrchestrator('librarian', librarianExpected, librarianExpected, {
       role: 'librarian', taskText: 'spawn probe librarian tool policy. Report only.',
@@ -2306,9 +2294,6 @@ export async function probeSpawn(ctx, hostRequire) {
           || (typeof view.nextAction === 'string'
             && (view.nextAction.startsWith('Call slim_auto_resume')
               || view.nextAction.includes('use slim_auto_resume with exactly'))))
-      const terminalStatus = view => view !== null && typeof view === 'object'
-        && (view.verified === true || view.status === 'settled'
-          || view.ledger === 'cancelled' || view.ledger === 'succeeded')
       const report = {
         pass: false,
         childId: resumeScenario?.childId ?? null,
@@ -2373,6 +2358,7 @@ export async function probeSpawn(ctx, hostRequire) {
         const lifecycleMark = rawLifecycle.length
         const evidenceMark = evidence.length
         const adapterMark = calls.length
+        const parentEventMark = parent.session.seq
         const executePromise = parentTools.execute({
           calls: [{
             type: 'tool-call',
@@ -2456,12 +2442,6 @@ export async function probeSpawn(ctx, hostRequire) {
         const newCalls = calls.slice(adapterMark)
         const childCalls = newCalls.filter(call => call.sessionId === childId)
         report.runId = typeof startEvents[0]?.runId === 'string' ? startEvents[0].runId : null
-        report.calls = {
-          total: newCalls.length,
-          child: childCalls.length,
-          parent: newCalls.filter(call => call.sessionId === parentSessionId).length,
-          other: newCalls.filter(call => call.sessionId !== childId && call.sessionId !== parentSessionId).length,
-        }
         report.hostBefore = {
           childLive: agents.get(childId) === child,
           sameChildSession: child.session?.id === childId,
@@ -2517,6 +2497,7 @@ export async function probeSpawn(ctx, hostRequire) {
             lastState: attempts.at(-1)?.state ?? null,
             lastAttemptId: attempts.at(-1)?.attemptId ?? null,
             lastChildId: attempts.at(-1)?.childId ?? null,
+            sameParent: attempts.at(-1)?.parentId === parentSessionId,
           }
         }
         const callRootStatus = async (label, id) => {
@@ -2608,40 +2589,65 @@ export async function probeSpawn(ctx, hostRequire) {
         expect(report.journalAfter.taskId === taskId
           && report.journalAfter.attemptCount === report.journalBefore.attemptCount
           && report.journalAfter.lastAttemptId === report.attemptId
-          && report.journalAfter.lastChildId === childId
-          && report.journalAfter.lastState !== 'cancelled' && report.journalAfter.lastState !== 'succeeded',
-          `reattach probe: journal after reattach terminalized the accepted continuation as ${JSON.stringify(report.journalAfter.lastState)} (${JSON.stringify(report.journalAfter.attempts)})`)
-        expect(!terminalStatus(afterTask) && !terminalStatus(afterChild)
-          && !advertisesResume(afterTask) && !advertisesResume(afterChild),
-          `reattach probe: status after reattach was ${JSON.stringify({
-            byTask: report.status.byTaskAfter, byChild: report.status.byChildAfter,
-          })}`)
-        for (const view of [afterTask, afterChild]) {
+          && report.journalAfter.lastChildId === childId && report.journalAfter.sameParent
+          && report.journalAfter.lastState === 'unreconciled',
+          `reattach probe: journal did not preserve the same-parent unreconciled attempt (${JSON.stringify(report.journalAfter)})`)
+        for (const [lookup, view] of [['task', afterTask], ['child', afterChild]]) {
           expect(view?.status === 'unreconciled' && view.verified === false && view.lock === 'held'
             && view.availability === 'blocked' && view.ledger === 'unreconciled' && view.role === SCOPED_ROLE
-            && view.taskId === undefined && view.childId === undefined && view.attemptId === undefined,
-          `reattach probe: old writer was not reported as held without restored capability (${JSON.stringify(view)})`)
+            && view.attemptId === undefined && !advertisesResume(view) && /not confirmed this writer stopped/.test(view.nextAction),
+          `reattach probe: old writer was not held and blocked by ${lookup} (${JSON.stringify(statusView(view))})`)
         }
+        // Only the task lookup has a same-parent ledger record; the child lookup sees just the fence.
+        expect(afterTask?.taskId === taskId && afterTask.childId === childId,
+          'reattach probe: task lookup did not identify the original same-parent writer')
+        expect(afterChild?.taskId === undefined && afterChild?.childId === undefined,
+          'reattach probe: child-only fence disclosed an unproven task or child identity')
         expect(!terminalEvidence.some(item => item.state === 'cancelled' || item.state === 'succeeded'),
           `reattach probe: plugin evidence synthesized a terminal outcome for the accepted continuation (${JSON.stringify(report.evidenceTerminals)})`)
+        await withTimeout(parent.whenIdle(), TURN_TIMEOUT_MS, 'reattach interruption parent idle')
+        const parentEvents = await parent.session.readEvents(parentEventMark)
+        const isInterruption = message => message.source?.kind === 'auto-slim:interruption'
+        const queued = parentEvents.flatMap(event => event.type === 'agent/inbox/spliced' ? event.data.inserted : []).filter(isInterruption)
+        const notices = parentEvents.filter(event => event.type === 'user/message' && isInterruption(event.data))
+        const notice = notices[0]?.data
+        const lines = notice?.content?.[0]?.text?.split('\n') ?? []
+        report.interruption = {
+          queued: queued.length,
+          delivered: notices.length,
+          sameMessage: notices[0]?.surfaceOp === 'append' && !!notice.id && notice.id === queued[0]?.id,
+          sameAttempt: notice?.source?.senderSessionId === childId && notice.source.form === 'notice'
+            && lines.includes(`Task: ${taskId}`) && lines.includes(`Child: ${childId}`) && lines.includes(`Attempt: ${report.attemptId}`),
+        }
+        const requests = calls.slice(adapterMark)
+        report.calls = {
+          total: requests.length,
+          child: requests.filter(call => call.sessionId === childId).length,
+          parent: requests.filter(call => call.sessionId === parentSessionId).length,
+          other: requests.filter(call => call.sessionId !== childId && call.sessionId !== parentSessionId).length,
+        }
+        expect(report.calls.parent === 1 && report.interruption.queued === 1 && report.interruption.delivered === 1
+          && report.interruption.sameMessage && report.interruption.sameAttempt,
+          `reattach probe: expected one parent wake and one matching interruption (${JSON.stringify({ calls: report.calls, interruption: report.interruption })})`)
         const liveAfter = agents.get(childId)
         const nextTurnAfter = Array.isArray(liveAfter?.inbox?.nextTurn) ? liveAfter.inbox.nextTurn : []
         report.hostAfter = {
           childLive: liveAfter === child,
           sameChildSession: liveAfter?.session?.id === childId,
-          sameParent: agents.get(parentSessionId) === parent,
+          sameParent: agents.get(parentSessionId) === parent && liveAfter?.session?.header?.parentSession === parentSessionId,
           status: typeof liveAfter?.status === 'string' ? liveAfter.status : null,
           parkedResident: nextTurnAfter.some(item => item?.id === parkedMessage.id),
           parkedCount: nextTurnAfter.length,
           rawStarts: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId && item.event === 'subagent/start').length,
           rawEnds: rawLifecycle.slice(lifecycleMark).filter(item => item.childId === childId && item.event === 'subagent/end').length,
-          adapterCallsSinceStart: calls.length - adapterMark,
+          adapterCallsSinceStart: report.calls.total,
         }
         expect(report.hostAfter.childLive && report.hostAfter.sameChildSession && report.hostAfter.sameParent
           && report.hostAfter.status === 'idle' && report.hostAfter.parkedResident
-          && report.hostAfter.rawStarts === 1 && report.hostAfter.rawEnds === 0
-          && report.hostAfter.adapterCallsSinceStart === 1,
+          && report.hostAfter.rawStarts === 1 && report.hostAfter.rawEnds === 0,
           `reattach probe: host child or parked input did not survive plugin reattach (${JSON.stringify(report.hostAfter)})`)
+        expect(report.calls.child === 1 && report.calls.other === 0,
+          `reattach probe: unexpected replay or unrelated model request (${JSON.stringify(report.calls)})`)
         const writerLifecycleMark = rawLifecycle.length
         report.writerAdmission = await probeActiveScopeConflict('reattach new writer', {
           role: SCOPED_ROLE,

@@ -29,11 +29,12 @@ import {
 import { detectConflicts as realDetectConflicts } from '../lib/compatibility.js'
 import { PTC_RESULT_CALL, PTC_RESULT_GUIDANCE } from '../lib/communication-guidance.js'
 import { createDispatcher } from '../lib/dispatcher.js'
+import { recoveryBinding } from '../lib/interrupted-recovery.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { SLIM_AUTO_READ_TOOL_NAME } from '../lib/tool-names.js'
 import { DOCUMENT_TOOLS, isChildDeniedToolName, memberPermissionKey, memberToolSelection } from '../lib/tool-policy.js'
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
-import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, createTaskLedger, getTaskLedger, stableTaskId } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, createTaskLedger, getTaskLedger, stableTaskId } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
 import { buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, INSPECTION_LIMIT, PARENT_TOOL_GAP_GUIDANCE, routingPrompt } from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
@@ -7138,6 +7139,45 @@ test('main council relays early reports only to its live owner while the job is 
   assert.equal(notices.length, 3)
 })
 
+test('main council early reports reserve only on a waking channel and never replay an uncertain send', async t => {
+  const calls = []
+  const reports = [
+    { seatId: 'alpha', text: 'first finding' },
+    { seatId: 'beta', text: 'another finding' },
+    { seatId: 'gamma', text: ' another finding ' },
+  ]
+  const council = {
+    async execute(parent, _args, _signal, { onSeatReport }) {
+      parent.send = () => calls.push('quiet')
+      onSeatReport(reports[0])
+      parent.followup = message => calls.push(['followup', message])
+      onSeatReport(reports[0])
+      parent.steer = message => {
+        calls.push(['steer', message])
+        throw new Error('reply lost after insertion')
+      }
+      onSeatReport(reports[1])
+      onSeatReport({ ...reports[1], text: 'same seat' })
+      onSeatReport(reports[2])
+      return { status: 'ready_for_main', mode: 'main', seats: reports.map(({ seatId, text }) => ({ id: seatId, status: 'completed', text })) }
+    },
+  }
+  const h = createHarness({ council, config: makeConfig({ council: councilSettings({ useMain: true }) }) })
+  t.after(h.dispose)
+  const root = createRoot(h)
+  const { agent } = root
+  h.ctx.agents = { get: id => id === agent.session.id ? agent : undefined }
+  const jobs = captureCouncilJobs(agent.ctx)
+  const tool = h.activeTools(root).find(entry => entry.tool.name === COUNCIL_TOOL_NAME).tool
+  await tool.execute({ question: 'Review', seats: reports.map(report => report.seatId) }, { agent })
+  const outcome = await jobs[0].done
+  assert.equal(outcome.status, 'completed')
+  assert.match(outcome.result, /Seat gamma \[completed\]/)
+  assert.deepEqual(calls.map(([channel]) => channel), ['followup', 'steer'])
+  assert.match(calls[0][1].content[0].text, /seat alpha/)
+  assert.match(calls[1][1].content[0].text, /seat beta/)
+})
+
 test('Native and PTC council return one owned job before seats finish, detached from the outer call', async t => {
   for (const ptc of [false, true]) {
     await t.test(ptc ? 'PTC' : 'Native', async t => {
@@ -8094,6 +8134,17 @@ test('slim_auto_feedback refuses borrowed callers, changed ownership, and missin
   assert.equal(deliveries.length, 1)
 })
 
+function feedbackLog(session) {
+  const events = []
+  session.seq = 0
+  session.readEvents = async (from, to) => events.slice(from, to)
+  return message => {
+    const event = { type: 'user/message', surfaceOp: 'append', seq: events.length, data: message }
+    session.seq = events.push(event)
+    return event
+  }
+}
+
 test('a report admitted before send rejects keeps the same delivered id across ACK, deduplication and teardown', async t => {
   const claim = childRecord('owner', 'fixer')
   const h = createHarness({ lookup: id => id === 'child' ? claim : undefined })
@@ -8106,10 +8157,11 @@ test('a report admitted before send rejects keeps the same delivered id across A
   const report = h.activeTools(child).find(entry => entry.tool.name === REPORT_TO_PARENT_TOOL_NAME).tool
   let sends = 0
   let admitted
+  const append = feedbackLog(root.agent.session)
   root.agent.send = async (message, target, wake) => {
     sends++
     admitted = { message, target, wake }
-    h.emit('session/event', root.agent.session, { type: 'user/message', surfaceOp: 'append', data: message })
+    h.emit('session/event', root.agent.session, append(message))
     throw new Error('reply lost after commit')
   }
   const send = () => report.execute({ kind: 'evidence', message: 'one finding' }, { agent: child.agent })
@@ -8171,6 +8223,7 @@ test('slim_auto_feedback ack requires the original root’s admitted report on N
       const gate = () => guard({ agent, name: 'edit' })
       assert.match(gate(), /slim_auto_orchestrator/)
       const sent = []
+      const append = feedbackLog(agent.session)
       agent.steer = message => { sent.push(message) }
       const give = message => report.execute({ kind: 'decision_needed', message }, { agent: child.agent })
       const receipt = await give('Approve the missing fixture?')
@@ -8198,11 +8251,14 @@ test('slim_auto_feedback ack requires the original root’s admitted report on N
       ]) {
         assert.equal((await ack(agent, input)).code, 'INVALID_ARGUMENT')
       }
-      const event = { type: 'user/message', surfaceOp: 'append', data: sent[0] }
+      const event = append(sent[0])
       h.emit('session/event', other.session, event)
       h.emit('session/event', { ...agent.session }, event)
       await denied()
       h.emit('session/event', agent.session, { ...event, surfaceOp: 'update' })
+      await denied()
+      h.emit('session/event', agent.session, { ...event })
+      await settleMicrotasks(1)
       await denied()
       agent.inbox = { nextStep: [], nextTurn: [] }
       const endTurn = (turn, session = agent.session) => h.emit('session/event', session, {
@@ -8212,7 +8268,7 @@ test('slim_auto_feedback ack requires the original root’s admitted report on N
       assert.equal(progressOf().state, 'queued')
       h.emit('session/event', agent.session, event)
       endTurn(1)
-      await Promise.resolve()
+      await settleMicrotasks(1)
       const { at: deliveredAt, ...delivered } = progressOf()
       assert.deepEqual(delivered, { ...queued, state: 'delivered' })
       assert.ok(deliveredAt >= at)
@@ -8427,7 +8483,7 @@ test('runtime file-conflict denials notify only the verified live parent with me
     registryGuard(exec, onConflict) {
       guardCalls.push({ exec, onConflict })
       assert.equal(typeof onConflict, 'function')
-      if (conflict !== null) onConflict(conflict)
+      if (conflict !== null) onConflict(conflict, () => true)
       return returnsDenial ? denial : undefined
     },
   })
@@ -8558,12 +8614,13 @@ test('runtime file-conflict denials notify only the verified live parent with me
 test('runtime file-conflict notices refuse parent mismatches and never publish across parents', () => {
   const lookupTable = new Map()
   let conflict = null
+  let reservations = 0
   const denial = 'dsh-auto-slim: blocked edit write to src/a.js: target overlaps another active task from a different parent.'
   const h = createHarness({
     lookup: id => lookupTable.get(id),
     registryGuard(exec, onConflict) {
       if (exec.name === 'edit' || exec.name === 'write') {
-        if (conflict !== null) onConflict(conflict)
+        if (conflict !== null) onConflict(conflict, () => ++reservations === 1)
         return denial
       }
       return undefined
@@ -8624,10 +8681,45 @@ test('runtime file-conflict notices refuse parent mismatches and never publish a
   h.ctx.agents = {
     get: id => (id === 'root-1' ? root1.agent : id === 'root-2' ? root2.agent : undefined),
   }
+  assert.equal(reservations, 0)
   assert.equal(attempt({}), denial)
+  assert.equal(reservations, 1)
   assert.equal(deliveries.length, 1)
   assert.equal(deliveries[0][0], 'root-1')
   assert.match(deliveries[0][1].content[0].text, /Child: child-1/)
+})
+
+test('runtime file-conflict deduplication starts only when the verified parent has a channel', t => {
+  const registry = createTaskRegistry()
+  t.after(registry.dispose)
+  const h = createHarness({ lookup: registry.lookup, registryGuard: registry.guard })
+  t.after(h.dispose)
+  const { agent: parent } = createRoot(h)
+  const parentId = parent.session.id
+  for (const [childId, scope] of [['owner', 'src'], ['writer', 'docs']]) {
+    const task = registry.reserve({ parentId, role: 'fixer', cwd: '/repo', prompt: childId, scope: [scope] })
+    registry.claim(childId, childRecord(parentId, 'fixer', { taskId: task.id }))
+  }
+  const { agent } = h.addAgent({ id: 'writer', parentId })
+  h.emit('agent/created', { agent })
+  h.ctx.agents = { get: id => id === parentId ? parent : undefined }
+  const guard = h.globalActiveGuards()[0].fn
+  const exec = { agent, name: 'write', arguments: { file_path: '/repo/src/a.js' } }
+  const sent = []
+  parent.send = () => sent.push('quiet')
+  const denial = guard(exec)
+  assert.match(denial, /blocked write write/)
+  assert.deepEqual(sent, [])
+  parent.followup = () => sent.push('followup')
+  parent.steer = message => {
+    sent.push(message.source.reportKind)
+    throw new Error('reply lost after insertion')
+  }
+  assert.equal(guard(exec), denial)
+  assert.deepEqual(sent, ['file_conflict'])
+  delete parent.steer
+  assert.equal(guard(exec), denial)
+  assert.deepEqual(sent, ['file_conflict'], 'the same conflict remains reserved after an uncertain send')
 })
 
 test('runtime file-conflict notification failures are contained and never weaken the denial', async () => {
@@ -8637,7 +8729,7 @@ test('runtime file-conflict notification failures are contained and never weaken
   const h = createHarness({
     lookup: id => lookupTable.get(id),
     registryGuard(exec, onConflict) {
-      if (conflict !== null) onConflict(conflict)
+      if (conflict !== null) onConflict(conflict, () => true)
       return denial
     },
   })
@@ -8677,6 +8769,9 @@ test('runtime file-conflict notification failures are contained and never weaken
   const followed = []
   root.agent.followup = message => { followed.push(message) }
   assert.equal(guard(exec), denial)
+  assert.equal(followed.length, 0, 'a throwing steer may already have inserted the notice')
+  delete root.agent.steer
+  assert.equal(guard(exec), denial)
   assert.equal(followed.length, 1)
   assert.equal(followed[0].source.reportKind, 'file_conflict')
 
@@ -8705,8 +8800,10 @@ test('runtime file-conflict notification failures are contained and never weaken
   assert.equal(delivered.length, 1)
 
   root.agent.steer = () => Promise.reject(new Error('async steer failed'))
+  root.agent.followup = message => { followed.push(message) }
   assert.equal(guard(exec), denial)
   await new Promise(resolve => setImmediate(resolve))
+  assert.equal(followed.length, 1)
 
   assert.equal(h.dispatcherCalls.length, 0)
 })
@@ -9293,7 +9390,7 @@ async function seedTaskThrough(t, h, {
   const ledger = createTaskLedger(h.ctx)
   t.after(() => ledger.close())
   const begun = await ledger.beginAttempt({
-    taskId, requestId, parentId, role, scopeKeys: [], stage: 'spawn',
+    taskId, requestId, parentId, role, scopeKeys: [], stage: continuation ? 'continue' : 'spawn',
     ...(retry ? { retry: true } : {}),
     ...(continuation ? { continuation: true } : {}),
   })
@@ -9449,6 +9546,8 @@ test('Native and PTC: exact task status separates historical attempts, current p
       for (const id of [taskId, childId]) {
         const detached = await read(id)
         assert.deepEqual([detached.status, detached.lock, detached.availability], ['unreconciled', 'held', 'blocked'])
+        if (id === taskId) assert.equal(detached.ledger, 'failed', 'the fence does not mask the persisted outcome')
+        assert.match(detached.nextAction, /not confirmed this writer stopped/)
         assert.doesNotMatch(JSON.stringify(detached), /must-not-leak/)
       }
       assert.deepEqual(await read(childId, begun.attemptId), unknown)
@@ -10164,15 +10263,18 @@ test('slim_auto_task_status does not verify a legacy not-completed record alone'
   }
 })
 
-test('a verified continuation failure is settled but is not eligible for slim_auto_resume', async t => {
+test('slim_auto_resume and task status agree on the exact verified continuation failure', async t => {
   const childId = 'continuation-failed-child'
   const taskId = 'continuation-failed-task'
-  for (const failureClass of [undefined, 'provider-transport', 'transient-provider']) {
-    await t.test(failureClass ?? 'unclassified', async t => {
+  for (const [failureClass, eligible] of [[undefined, false], ['provider-transport', false], ['transient-provider', false],
+    ['delivery-unknown', false], ['denied', false], ['provider-transport', true], ['transient-provider', true]]) {
+    await t.test(`${failureClass ?? 'unclassified'} / ${eligible ? 'safe' : 'no safety proof'}`, async t => {
       const claim = narrowClaim(childId, 'fixer', 'old-lock')
+      let lock
       const h = createHarness({
         lookup: id => id === childId ? claim : undefined,
-        identityOf: () => ({ taskId }), activeTaskIdOf: () => undefined,
+        identityOf: () => ({ taskId }), activeTaskIdOf: () => lock,
+        dispatcherResult: { status: 'accepted', childId, taskId, attemptId: 'a3' },
       })
       t.after(h.dispose)
       const records = new Map()
@@ -10180,19 +10282,38 @@ test('a verified continuation failure is settled but is not eligible for slim_au
       h.ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
       const root = createRoot(h)
       const exec = { agent: root.agent, signal: new AbortController().signal, callId: 'continuation-status' }
-      const { ledger, attemptId } = await seedTaskThrough(t, h, { taskId, childId, through: 'pending' })
-      assert.ok(attemptId)
+      await seedTaskThrough(t, h, { taskId, childId })
+      const { ledger, attemptId } = await seedTaskThrough(t, h, {
+        taskId, childId, requestId: 'increment', continuation: true, through: 'pending',
+      })
+      assert.equal(attemptId, 'a2')
       assert.equal(await ledger.observe({
-        taskId, attemptId, childId, state: 'failed', reason: VERIFIED_CONTINUATION_FAILURE, failureClass,
+        taskId, attemptId, childId, state: 'failed', failureClass,
+        reason: eligible ? VERIFIED_RESUMABLE_CONTINUATION : VERIFIED_CONTINUATION_FAILURE,
       }), true)
 
+      const args = { childId, prompt: 'Review tool results and finish only the remaining work.' }
+      lock = 'still-stopping'
+      assert.equal((await taskStatusTool(h, root).execute({ id: childId }, exec)).availability, 'blocked')
+      assert.equal((await slimResumeTool(h, root).execute(args, exec)).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal(h.dispatcherCalls.length, 0)
+      lock = undefined
       for (const id of [childId, taskId]) {
         const status = await taskStatusTool(h, root).execute({ id }, exec)
         assert.deepEqual([status.status, status.verified, status.ledger, status.lock, status.availability, status.failureClass],
-          ['settled', true, 'failed', 'free', 'blocked', failureClass])
+          ['settled', true, 'failed', 'free', eligible ? 'available' : 'blocked', failureClass])
+        assert.equal((await taskStatusTool(h, root).execute({ id, attemptId: 'a1' }, exec)).availability, 'blocked')
+        if (eligible) assert.match(status.nextAction, /slim_auto_resume/)
         if (!failureClass) assert.match(status.nextAction, /ended without success/)
       }
-      const resume = await slimResumeTool(h, root).execute({ childId, prompt: 'Try the increment again.' }, exec)
+      const resume = await slimResumeTool(h, root).execute(args, exec)
+      if (eligible) {
+        assert.equal(resume.status, 'accepted')
+        assert.equal(h.dispatcherCalls.length, 1)
+        assert.deepEqual(h.dispatcherCalls[0].args, { ...args, role: 'fixer', intent: 'continue' })
+        assert.equal(h.dispatcherCalls[0].call.resumeFromAttemptId, attemptId)
+        return
+      }
       assert.equal(resume.status, 'failed')
       assert.equal(resume.code, 'TASK_CONTINUATION_DENIED')
       assert.match(resume.message, /nothing was sent/)
@@ -10299,10 +10420,100 @@ test('task status rechecks the root, claim, attempt, lock and route after host v
   }
 })
 
-test('cold recovery reconciles only the exact interruption or verified first provider failure', async t => {
+test('inherited route status and resume keep the original child model unless the route was revoked', async t => {
+  for (const mode of ['model', 'effort', 'successful', 'fixed', 'fallback', 'unclassified']) await t.test(mode, async t => {
+    const h = createHarness()
+    const { ctx, store } = h
+    const role = 'explorer'
+    const root = createRoot(h, 'root-1', { header: { cwd: process.cwd() } })
+    const { agent } = root
+    const original = { ...agent.model.current(), reasoningEffort: 'high' }
+    agent.model.current = () => original
+    agent.session.requestHeader = () => ({ config: agent.model.current() })
+    const explicit = { provider: 'p', model: 'explicit', temperature: 0.25 }
+    const inherited = makeConfig({ assignments: { explorer: { effort: 'inherit' } } })
+    h.setConfig(makeConfig({ assignments: { explorer: { effort: 'inherit',
+      ...(mode === 'fixed' ? { model: explicit } : mode === 'fallback' ? { fallbacks: [explicit] } : {}),
+    } } }))
+    const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} },
+      (_id, role, config = store.current()) => memberPermissionKey(config, role))
+    Object.assign(h.registry, registry)
+    const ledger = createTaskLedger(ctx)
+    const dispatcher = createDispatcher(ctx, store, registry, { ledger })
+    h.setDispatcherResult(dispatcher.execute)
+    h.dispatcher.verifyResumeIdentity = dispatcher.verifyResumeIdentity
+    t.after(h.dispose)
+    t.after(dispatcher.dispose)
+    t.after(registry.dispose)
+    t.after(ledger.close)
+    const sent = []
+    const selected = []
+    ctx.agents = new Map([[agent.id, agent]])
+    ctx.llm = { isModelInCatalog: (_, model) => mode !== 'fallback' || model !== original.model, resolveCallConfig: config => config }
+    ctx.subagents = {
+      capacityOf: () => ({ running: 0, limit: 1 }),
+      async startActivation({ childId, provider }) {
+        const stopReason = mode === 'successful' ? 'completed' : 'error'
+        const log = []
+        const session = { id: childId, header: { origin: 'subagent', parentSession: agent.id },
+          get seq() { return log.length }, readEvents: async (from, to) => log.slice(from, to) }
+        ctx.agents.set(childId, { id: childId, session, status: 'idle' })
+        const event = { id: childId, parentSessionId: agent.id, provider, local: true, runId: 'first' }
+        h.emit('subagent/start', event)
+        function commit(type, data) {
+          const entry = { seq: log.length, type, data }
+          log.push(entry)
+          h.emit('session/event', session, entry)
+        }
+        commit('turn/start', { turn: 1 })
+        commit('user/message', { id: 'first', role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: agent.id } })
+        commit('turn/end', { turn: 1, reason: { kind: stopReason, error: { status: mode === 'unclassified' ? 400 : 504 } } })
+        h.emit('subagent/end', { ...event, stopReason })
+        return { childId, messageId: 'first', result: Promise.resolve({ output: [{ type: 'text', text: 'Done' }], stopReason }), async dispose() {} }
+      },
+      async sendMessage(_, id) { sent.push(id); return 'second' },
+      async selectModel(_, selection) { selected.push(selection) },
+    }
+    const { childId, taskId, attemptId } = await dispatcher.execute(agent, { role, prompt: 'Inspect.' }, undefined, { callId: 'first' })
+    const claim = registry.lookup(childId)
+    assert.equal(claim.selection.model, ['fixed', 'fallback'].includes(mode) ? explicit.model : original.model)
+    const exec = { agent, signal: new AbortController().signal }
+    const status = async id => (await taskStatusTool(h, root).execute({ id }, exec)).availability
+    const resume = callId => slimResumeTool(h, root).execute({ childId, prompt: 'Only remaining work.' }, { ...exec, callId })
+    const switched = { provider: 'other', model: 'other', reasoningEffort: 'low' }
+    agent.model.current = () => mode === 'effort' ? { ...original, reasoningEffort: 'low' } : switched
+    h.setConfig(inherited)
+    const available = !['fixed', 'fallback'].includes(mode)
+    for (const id of [childId, taskId]) assert.equal(await status(id), available ? 'available' : 'blocked')
+    if (mode === 'model' || mode === 'successful') {
+      for (const config of [makeConfig({ disabled: [role] }), { ...inherited, slimAutoRead: false },
+        makeConfig({ assignments: { explorer: { model: switched } } })]) {
+        h.setConfig(config)
+        assert.equal(await status(childId), 'blocked')
+        assert.equal((await resume(`revoked-${h.dispatcherCalls.length}`)).status, 'failed')
+        assert.deepEqual(sent, [])
+      }
+      h.setConfig(inherited)
+    }
+    const result = await resume('next')
+    assert.equal(result.status, available ? 'accepted' : 'failed', JSON.stringify(result))
+    assert.deepEqual(sent, available ? [childId] : [])
+    const adjustEffort = mode === 'successful' || mode === 'unclassified'
+    const expected = adjustEffort ? { ...original, reasoningEffort: 'low' } : original
+    assert.deepEqual(selected, adjustEffort ? [expected] : [])
+    if (available) {
+      assert.deepEqual(result.selection, expected)
+      assert.equal(result.attemptId, 'a2')
+    } else assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).attemptId, attemptId)
+  })
+})
+
+test('cold recovery reconciles only the exact interruption or verified provider failure', async t => {
   const cases = [[false, null], [true, 0], [false, 0.35], [true, undefined, 0.9], [false, undefined, null],
-    [false, null, null, 'provider-transport'], [true, 0, 0, 'transient-provider']]
-  for (const [full, recoveryTemperature, expected = recoveryTemperature, failureClass] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${failureClass ?? recoveryTemperature}`, async t => {
+    [false, null, null, 'provider-transport'], [true, 0, 0, 'transient-provider'],
+    [false, null, null, 'provider-transport', false, true], [true, 0, 0, 'transient-provider', false, true],
+    [false, null, null, undefined, true], [true, 0, 0, undefined, true]]
+  for (const [full, recoveryTemperature, expected = recoveryTemperature, failureClass, reload, continuation] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${reload ? 'plugin-reload' : failureClass ?? recoveryTemperature}${continuation ? ' after increment' : ''}`, async t => {
     const h = createHarness()
     const { ctx, store } = h
     const parentId = 'root-1', childId = 'cold-child', taskId = 'cold-task'
@@ -10330,13 +10541,22 @@ test('cold recovery reconciles only the exact interruption or verified first pro
       const preflight = await old.beginAttempt(first)
       assert.ok(await old.observe({ taskId, attemptId: preflight.attemptId, state: 'failed', reason: 'invalid-selection' }))
     }
-    const { attemptId } = await old.beginAttempt({ ...first, retry: fallback })
+    let { attemptId } = await old.beginAttempt({ ...first, retry: fallback })
+    if (continuation) {
+      assert.ok(await old.observe({ taskId, attemptId, childId, state: 'dispatched' }))
+      assert.ok(await old.observe({ taskId, attemptId, childId, state: 'succeeded' }))
+      attemptId = (await old.beginAttempt({ ...first, requestId: 'second', stage: 'continue', continuation: true })).attemptId
+    }
     original.finish('failed')
-    const recoveryKey = stableTaskId(key, selection.provider, selection.model, 'consumed')
+    const inheritedModel = continuation === true && !full
+    if (inheritedModel) selection.reasoningEffort = 'high'
+    const { recoveryKey } = recoveryBinding({ permissionKey: key, selection, inheritedModel, temperature: recoveryTemperature }, 'consumed')
     assert.ok(await old.observe({ taskId, attemptId, state: 'admitted' }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'dispatched', childId, recoveryKey, recoveryTemperature }))
     assert.ok(await old.observe({ taskId, attemptId, state: 'running', childId }))
-    if (failureClass) assert.ok(await old.observe({ taskId, attemptId, state: 'failed', childId, reason: VERIFIED_CHILD_FAILURE, failureClass }))
+    if (failureClass) assert.ok(await old.observe({ taskId, attemptId, state: 'failed', childId,
+      reason: continuation ? VERIFIED_RESUMABLE_CONTINUATION : VERIFIED_CHILD_FAILURE, failureClass }))
+    else if (reload) assert.ok(await old.observe({ taskId, attemptId, state: 'cancelled', childId, reason: 'plugin-reload' }))
     else if (full) assert.ok(await old.observe({ taskId, attemptId, state: 'unreconciled', childId, reason: 'stop-unconfirmed' }))
     await old.close()
     t.after(h.dispose)
@@ -10361,6 +10581,11 @@ test('cold recovery reconciles only the exact interruption or verified first pro
     const events = [
       { type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
       { type: 'model/selection', data: selection },
+      ...(continuation ? [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { id: 'first', role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ] : []),
       { type: 'turn/start', data: { turn: 2 } },
       { type: 'user/message', data: { source: { kind: 'runtime-context', form: 'snapshot' } } },
       { type: 'user/message', data: { source: { kind: 'time-context', form: 'snapshot' } } },
@@ -10378,7 +10603,7 @@ test('cold recovery reconciles only the exact interruption or verified first pro
     ]
     if (failureClass) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'error',
       error: { code: full ? 'SERVER' : 'TRANSPORT' } } } })
-    else if (full) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } })
+    else if (full || reload) events.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: { kind: reload ? 'parent' : 'disposed' } } } })
     ctx.sessionPersistence = {
       async stat() { return { header, revision: 'r1' } },
       async open() { return { header, inheritedEventCount: 0, async read() { return { events: events.map((e, seq) => ({ seq, ...e })) } }, async close() {} } },
@@ -10407,13 +10632,27 @@ test('cold recovery reconciles only the exact interruption or verified first pro
       : slimResumeTool(h, root).execute(increment, { ...exec, callId, toolStep })
     const before = structuredClone(records)
     assert.notEqual((await status(childId, 'a9')).availability, 'available')
+    const current = agent.model.current
+    agent.model.current = () => ({ provider: 'new-parent', model: 'other', reasoningEffort: 'low' })
+    assert.equal((await status(childId)).availability === 'available', inheritedModel, 'only a bound inherited route survives a model switch')
+    if (!inheritedModel) {
+      assert.equal((await run('missing-source')).status, 'failed')
+      agent.model.current = current
+    }
+    if (continuation) {
+      const stopped = registry.hasDetachedWrites
+      registry.hasDetachedWrites = () => true
+      assert.notEqual((await status(childId)).availability, 'available')
+      assert.equal((await run('detached-writer')).status, 'failed')
+      registry.hasDetachedWrites = stopped
+    }
     const withoutResume = { ...exec, toolStep: { agent, declarations: [tool] } }
     for (const [availability, context] of [['available', exec], ['blocked', withoutResume]]) {
       for (const id of [childId, taskId]) {
         const view = await tool.execute({ id }, context)
         assert.deepEqual(JSON.parse(tool.output.render({ id }, view)[0].text), {
           status: 'settled', verified: true, lock: 'free',
-          ...(failureClass ? { ledger: 'failed', failureClass } : { interrupted: true, ledger: full ? 'unreconciled' : 'pending' }),
+          ...(failureClass ? { ledger: 'failed', failureClass } : { interrupted: true, ledger: reload ? 'cancelled' : full ? 'unreconciled' : 'pending' }),
           taskId, childId, role, availability, nextAction: view.nextAction,
         })
         assert.deepEqual(await tool.execute({ id, attemptId }, context), { ...view, attemptId })
@@ -10470,6 +10709,10 @@ test('cold recovery reconciles only the exact interruption or verified first pro
     result.error.code = full ? 'TOOL_NOT_STARTED' : 'TOOL_EXECUTION_FAILED'
     if (failureClass) {
       delete result.error
+      if (continuation) {
+        assert.notEqual((await status(childId)).availability, 'available', 'a failed tool cannot corroborate the recorded safe result')
+        result.message.isError = false
+      }
       assert.equal((await status(childId)).availability, 'available', 'a completed tool error need not include an error code')
       const end = events.pop()
       const context = events.find(e => e.data.source?.kind === 'agent-instructions').data
@@ -10524,7 +10767,7 @@ test('cold recovery reconciles only the exact interruption or verified first pro
     assert.notEqual((await status(childId)).availability, 'available')
     h.setConfig({ ...makeConfig(), slimAutoRead: false })
     assert.notEqual((await status(childId)).availability, 'available')
-    h.setConfig(makeConfig({ assignments: { [role]: {
+    h.setConfig(inheritedModel ? makeConfig() : makeConfig({ assignments: { [role]: {
       model: { ...selection, temperature: 0.9 },
       fallbacks: expected === 0.9 ? [] : [{ ...selection, temperature: recoveryTemperature ?? undefined }],
     } } }))
@@ -10574,11 +10817,14 @@ test('cold recovery reconciles only the exact interruption or verified first pro
     assert.deepEqual(sent.map(s => s.id), [childId])
     assert.match(sent[0].content[0].text, /Inspect progress first/)
     assert.doesNotMatch(sent[0].content[0].text, /Old work/)
-    if (failureClass) assert.deepEqual(records.get(taskId).attempts.slice(0, originalAttempts.length), originalAttempts)
+    if (failureClass || reload) assert.deepEqual(records.get(taskId).attempts.slice(0, originalAttempts.length), originalAttempts)
     assert.equal(registry.identityOf(childId).taskId, taskId)
     assert.equal(registry.lookup(childId).temperature, expected ?? undefined)
     const next = records.get(taskId).attempts.at(-1)
-    assert.equal(next.recoveryKey, stableTaskId(key, selection.provider, selection.model, 'next-message'))
+    if (inheritedModel) {
+      assert.deepEqual(receipt.selection, selection)
+      assert.equal(next.recoveryKey, recoveryBinding({ permissionKey: key, selection, inheritedModel }, 'next-message').recoveryKey)
+    } else assert.equal(next.recoveryKey, stableTaskId(key, selection.provider, selection.model, 'next-message'))
     assert.equal(next.recoveryTemperature, expected)
     await run('duplicate')
     assert.equal(sent.length, 1)

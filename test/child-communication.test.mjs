@@ -42,7 +42,11 @@ test('receipt ownership is exact across report, admission, current claim, ACK an
   const [{ message, target, wake }] = sent
   assert.deepEqual([message.id, target, wake], [messageId, 'next-step', false])
   assert.equal(ack(messageId).code, 'FEEDBACK_ACK_UNAVAILABLE')
-  owner.observeSession(parent.session, { type: 'user/message', surfaceOp: 'append', data: message })
+  const event = { type: 'user/message', surfaceOp: 'append', seq: 0, data: message }
+  await owner.observeSession(parent.session, event)
+  assert.equal(ack(messageId).code, 'FEEDBACK_ACK_UNAVAILABLE')
+  parent.session.readEvents = async () => [event]
+  await owner.observeSession(parent.session, event)
   assert.equal(ack(messageId, { ...parent }).code, 'FEEDBACK_ACK_UNAVAILABLE')
   assert.deepEqual(ack(messageId), { status: 'acknowledged', messageId })
   assert.deepEqual(ack(messageId), { status: 'acknowledged', messageId })
@@ -92,6 +96,63 @@ test('quiet failure never wakes the parent and altered live identities cannot se
   current.disposed = true
   assert.equal((await send('late', 'blocker')).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
   assert.deepEqual(sent, [])
+})
+
+test('missing channels leave both report and missing-tool deduplication free for the first real send', async () => {
+  const { parent, send, sent } = fixture()
+  const text = '[missing-tool:read] cannot read'
+  const { send: quiet, steer } = parent
+  delete parent.send
+  delete parent.steer
+  for (const kind of ['evidence', 'blocker']) {
+    const failure = await send(text, kind)
+    assert.equal(failure.deliveryState, 'not_delivered')
+    assert.equal(failure.messageId, undefined)
+  }
+  parent.send = quiet
+  parent.steer = steer
+  assert.equal((await send(text)).status, 'accepted')
+  assert.equal((await send(text, 'blocker')).status, 'suppressed')
+  assert.equal(sent.length, 1)
+})
+
+test('the same attempt admits different reports but suppresses exact in-flight and unconfirmed duplicates', async () => {
+  const { owner, parent, send, sent, ack } = fixture()
+  const pending = Promise.withResolvers()
+  parent.steer = message => { sent.push(message); return pending.promise }
+  parent.followup = () => { sent.push('unexpected fallback') }
+  const blocker = text => send(text, 'blocker')
+  const first = blocker('question A')
+  const duplicate = await blocker('question A')
+  const second = blocker('question B')
+  assert.equal(sent.length, 2)
+  assert.equal(duplicate.messageId, sent[0].id)
+  assert.equal(duplicate.status, 'suppressed')
+  pending.reject(new Error('reply lost'))
+  const results = await Promise.all([first, second])
+  assert.deepEqual(results.map(result => result.deliveryState), ['unconfirmed', 'unconfirmed'])
+  assert.notEqual(results[0].messageId, results[1].messageId)
+  assert.equal((await blocker('question B')).messageId, sent[1].id)
+  assert.equal(sent.length, 2)
+  const event = { type: 'user/message', surfaceOp: 'append', seq: 0, data: sent[1] }
+  parent.session.readEvents = async () => [event]
+  await owner.observeSession(parent.session, event)
+  assert.equal(ack(sent[0].id).code, 'FEEDBACK_ACK_UNAVAILABLE')
+  assert.equal(ack(sent[1].id).status, 'acknowledged')
+})
+
+test('a committed report wins the send race even if the host then rejects', async () => {
+  const { owner, parent, send, ack } = fixture()
+  parent.send = async message => {
+    const event = { type: 'user/message', surfaceOp: 'append', seq: 0, data: message }
+    parent.session.readEvents = async () => [event]
+    void owner.observeSession(parent.session, event)
+    throw new Error('reply lost after commit')
+  }
+  const result = await send('observed during send')
+  assert.equal(result.status, 'unconfirmed')
+  assert.equal(result.deliveryState, 'delivered')
+  assert.equal(ack(result.messageId).status, 'acknowledged')
 })
 
 test('pending guidance binds only the matching start and both scope and mount teardown release it once', () => {

@@ -132,7 +132,7 @@ function quote(text) {
 export function matchesDispatchGuidance(systemText, route) {
   const entry = route === 'ptc' ? '`tools.slim_auto_orchestrator` inside `run_code`' : '`slim_auto_orchestrator`'
   return systemText.includes('Use ' + entry)
-    && /\{\s*role,\s*prompt\s*\}.*non-empty `scope` array for writes.*Omit `childId` and `pipeline`.*Optional `intent: "spawn"`/.test(systemText)
+    && /\{\s*role,\s*prompt\s*\}.*non-empty `scope` array of literal paths for write-capable roles.*Omit `childId` and `pipeline`.*Optional `intent: "spawn"`/.test(systemText)
 }
 
 export function matchesPtcSignature(systemText, version, name) {

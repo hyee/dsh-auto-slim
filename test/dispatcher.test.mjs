@@ -4,15 +4,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { BACKGROUND_FINAL_TEXT_LIMIT, createDispatcher } from '../lib/dispatcher.js'
+import { publishReloadHandoffs, subscribeReloadHandoffs } from '../lib/reload-recovery.js'
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
-import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_MULTITURN_FAILURE, createTaskLedger, stableTaskId, taskLedgerStorageKey } from '../lib/task-ledger.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_MULTITURN_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, createTaskLedger, stableTaskId, taskLedgerStorageKey } from '../lib/task-ledger.js'
 import { normalizeConfig } from '../lib/normalize-config.js'
 import { displayPath, makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
 import { createProgressTracker } from '../lib/progress.js'
 import { buildChildPermissionTableGuidance, ROLE_IDS, rolePrompt, withChildPermissionTableGuidance } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
+import { memberPermissionKey } from '../lib/tool-policy.js'
 
 const CWD = '/repo'
 
@@ -79,8 +81,10 @@ function createLlm({ catalog, resolve } = {}) {
   }
 }
 
-function createRegistrySpy({ onClaim, onResume } = {}) {
-  const inner = createTaskRegistry()
+function createRegistrySpy({ onClaim, onResume, getPermissionKey, registryRoot = {} } = {}) {
+  const inner = getPermissionKey === undefined
+    ? createTaskRegistry()
+    : createTaskRegistry({ [Symbol.for('cordis.root')]: registryRoot }, getPermissionKey)
   const calls = { reserve: [], finish: [], lookup: [], claim: [], forget: [], resume: [], rollback: [] }
   const wrapHandle = (handle, withRollback) => ({
     id: handle.id,
@@ -126,6 +130,8 @@ function createRegistrySpy({ onClaim, onResume } = {}) {
     },
     inheritedScope: inner.inheritedScope,
     watchRecoveryScope: inner.watchRecoveryScope,
+    confirmWriterStopped: inner.confirmWriterStopped,
+    hasDetachedWrites: inner.hasDetachedWrites,
     claim(childId, input) {
       calls.claim.push({ childId, ...input })
       if (typeof onClaim === 'function') onClaim(childId, input)
@@ -424,17 +430,9 @@ function steerMessageOf(live, messageId) {
 }
 
 function emitAdmittedUserMessage(env, session, message) {
-  env.events.emit('session/event', session, {
-    type: 'user/message',
-    seq: 900,
-    time: 900,
-    data: {
-      id: message.id,
-      role: message.role,
-      content: message.content.map(block => ({ ...block })),
-      source: { ...message.source },
-    },
-  })
+  session.commit ??= committedSession(env.events, session)
+  session.commit('user/message', structuredClone(message))
+  return new Promise(resolve => setImmediate(resolve))
 }
 
 function committedSession(events, session) {
@@ -442,7 +440,7 @@ function committedSession(events, session) {
   Object.defineProperty(session, 'seq', { get: () => log.length })
   session.readEvents = async (from, to) => log.slice(from, to)
   return (type, data) => {
-    const event = { type, data, seq: log.length }
+    const event = { type, data, seq: log.length, ...(type === 'user/message' ? { surfaceOp: 'append' } : {}) }
     log.push(event)
     events.emit('session/event', session, event)
     return event
@@ -558,7 +556,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function createRecordingLedger(t, { recordEvent, beginAttempt, observe, storageDomain } = {}) {
+function createRecordingLedger(t, { recordEvent, beginAttempt, observe, storageDomain, notifications } = {}) {
   const events = []
   const real = createTaskLedger({ storageDomain }, {
     recordEvent: event => {
@@ -577,7 +575,9 @@ function createRecordingLedger(t, { recordEvent, beginAttempt, observe, storageD
     observes,
     hasRequest: real.hasRequest,
     inspectTask: real.inspectTask,
+    findInterrupted: real.findInterrupted,
     isRunningAttempt: real.isRunningAttempt,
+    ...(notifications ? { recordNotification: real.recordNotification, listNotifications: real.listNotifications } : {}),
     get mode() {
       return real.mode
     },
@@ -8626,7 +8626,7 @@ test('a slow background dispatch returns accepted after its budget, keeps its lo
   assert.equal(finishes, 1, 'the notice is delivered only after task finish and lock release')
   assert.equal(activeTaskId, undefined)
   assert.equal(typeof message.id, 'string')
-  assert.match(message.id, /^[0-9a-f-]{36}$/)
+  assert.match(message.id, /^[0-9a-f-]{36}\.[0-9a-f]{64}$/, 'unique notice id with its reload fingerprint')
   assert.equal(message.role, 'user')
   assert.deepEqual(message.source, {
     kind: 'subagent-settled',
@@ -9580,7 +9580,12 @@ test('background aborts distinguish unverified cancellation records from verifie
       scenario.verified ? true : undefined,
       scenario.label,
     )
-    assert.equal(notices.length, scenario.verified ? 1 : 0, scenario.label)
+    assert.equal(notices.length, 1, scenario.label)
+    if (!scenario.verified) {
+      assert.equal(notices[0].source.kind, 'auto-slim:interruption')
+      assert.match(noticeText(notices[0]), /not settlement.*slim_auto_task_status/)
+      assert.equal(notices[0].source.stopReason, undefined)
+    }
     if (scenario.verified) {
       assert.equal(notices[0].source.kind, 'subagent-settled', scenario.label)
       assert.equal(notices[0].source.stopReason, 'aborted', scenario.label)
@@ -9591,7 +9596,7 @@ test('background aborts distinguish unverified cancellation records from verifie
   }
 })
 
-test('dispatcher dispose aborts and awaits a slow accepted background child, releasing its lock exactly once', async (t) => {
+test('dispatcher dispose marks a slow accepted background child as plugin-reload and queues one reload handoff', async (t) => {
   const unhandled = []
   const onUnhandled = reason => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
@@ -9646,27 +9651,611 @@ test('dispatcher dispose aborts and awaits a slow accepted background child, rel
     assert.equal(env.registry.inner.activeTaskIdOf(accepted.childId), undefined)
     const observes = ledger.observes.filter(entry => entry.attemptId === accepted.attemptId)
     assert.deepEqual(observes.map(entry => entry.state), ['admitted', 'dispatched', 'running', 'cancelled'])
-    assert.equal(observes.at(-1).reason, RUNTIME_REASONS.VERIFIED_CANCELLATION)
+    assert.equal(observes.at(-1).reason, RUNTIME_REASONS.PLUGIN_RELOAD)
     assert.equal(observes.at(-1).childId, accepted.childId)
     assert.equal(env.events.total(), 0)
-    assert.equal(notices.length, 1, 'the accepted background job posts one aborted notice')
-    assert.equal(notices[0].finishes, 1, 'the notice follows task finish and lock release')
-    assert.equal(notices[0].activeTaskId, undefined)
-    assert.equal(notices[0].message.role, 'user')
-    assert.equal(notices[0].message.source.kind, 'subagent-settled')
-    assert.equal(notices[0].message.source.stopReason, 'aborted')
-    assert.equal(notices[0].message.source.senderSessionId, accepted.childId)
-    assert.match(noticeText(notices[0].message), /^Background delegation was aborted\./)
-    assert.match(noticeText(notices[0].message), /Status: aborted/)
+    assert.deepEqual(notices, [], 'the old generation hands off instead of publishing a terminal notice')
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [{
+      parentId: env.parent.session.id,
+      childId: accepted.childId,
+      taskId: accepted.taskId,
+      role: 'explorer',
+      attemptId: accepted.attemptId,
+    }])
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [], 'a handoff can be consumed only once')
 
     await env.dispatcher.dispose()
     assert.equal(env.registry.calls.finish.length, 1, 'dispose must not finish the background task twice')
-    assert.equal(notices.length, 1, 'dispose must not post a second notice')
+    assert.equal(notices.length, 0, 'dispose must not post a second notice')
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
     await new Promise(resolve => setTimeout(resolve, 10))
     assert.deepEqual(unhandled, [])
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
+})
+
+for (const [mode, title] of [
+  ['clean', 'a new generation resumes the same idle child after a clean plugin-dispose handoff'],
+  ['inherited', 'plugin-reload recovers the original inherited model after the parent switches models'],
+  ['interrupt', 'repeat reload after reclaim but before send does not strand a writer'],
+  ['ambiguous', 'ambiguous reload delivery reports the actual attempt and does not replay the handoff'],
+]) test(title, async t => {
+  const storage = createTaskLedgerStorage()
+  const ledger = createRecordingLedger(t, { storageDomain: storage.facility })
+  const cwd = mkdtempSync(join(tmpdir(), 'slim-reload-recovery-'))
+  const scope = [join(cwd, 'src')]
+  mkdirSync(scope[0])
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const parent = createParent({ cwd })
+  parent.session.inheritedEventCount = 0
+  parent.session.readEvents = async () => [{
+    type: 'tool/call',
+    data: { name: 'slim_auto_delegate', arguments: JSON.stringify({ role: 'fixer', scope }) },
+  }]
+  const inherited = mode === 'inherited'
+  const config = makeConfig({ fixer: assignment(inherited ? { model: 'inherit', effort: 'inherit' } : {}) })
+  parent.session.requestHeader = () => ({ config: parent.model.current() })
+  const gate = deferred()
+  const old = environment({
+    parent,
+    config,
+    ledger,
+    registry: { getPermissionKey: (parentId, role, permissionConfig) => memberPermissionKey(permissionConfig, role) },
+    host: {
+      start(spec) {
+        return {
+          childId: spec.childId,
+          name: spec.childId,
+          messageId: 'child-task-message',
+          result: gate.promise,
+          async dispose() {
+            gate.resolve({ output: [], stopReason: 'aborted' })
+          },
+        }
+      },
+    },
+  })
+  old.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  const accepted = await old.dispatcher.execute(parent, {
+    role: 'fixer', prompt: 'Change the UI.', scope,
+  }, undefined, backgroundExec('call-plugin-reload-recover', 10))
+  assert.equal(accepted.status, 'accepted')
+  const firstAttemptId = accepted.attemptId
+  await withTimeout(old.dispatcher.dispose(), 'old dispatcher dispose')
+  const handoffs = old.dispatcher.takeReloadHandoffs()
+  assert.deepEqual(handoffs, [{
+    parentId: parent.session.id, childId: accepted.childId, taskId: accepted.taskId,
+    role: 'fixer', attemptId: firstAttemptId,
+  }])
+  const stored = await ledger.inspectTask(accepted.taskId)
+  assert.equal(stored.task.attempts.at(-1).state, 'cancelled')
+  assert.equal(stored.task.attempts.at(-1).recoverableCancellation, true)
+
+  const selection = old.host.starts[0].agentOptions
+  if (inherited) {
+    assert.deepEqual(selection, { provider: 'p', model: 'parent-model', reasoningEffort: 'high' })
+    parent.model.current = () => ({ provider: 'new', model: 'new-model', reasoningEffort: 'low' })
+  }
+  const agents = new Map([[parent.session.id, parent]])
+  const recoveryRegistry = { registryRoot: {}, getPermissionKey: (_parentId, role, cfg) => memberPermissionKey(cfg, role) }
+  const notices = []
+  parent.steer = message => notices.push(message)
+  const next = environment({ parent, config, ledger: mode === 'ambiguous' ? ledger.real : ledger, agents, registry: recoveryRegistry,
+    host: mode === 'ambiguous' ? { send() { throw new Error('receipt unavailable after send') } } : {},
+  })
+  next.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  next.ctx.sessionPersistence = {
+    async stat() { return { revision: 'reload-revision', eventCount: 5 } },
+    async open(id) {
+      return {
+        header: { id, parentSession: parent.session.id, origin: 'subagent', cwd },
+        inheritedEventCount: 0,
+        async read() {
+          return { events: [
+            { seq: 0, type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
+            { seq: 1, type: 'model/selection', data: selection },
+            { seq: 2, type: 'turn/start', data: { turn: 1 } },
+            { seq: 3, type: 'user/message', data: { id: 'child-task-message', role: 'user',
+              source: { kind: 'agent-message', form: 'relay', senderSessionId: parent.session.id } } },
+            { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } } },
+          ] }
+        },
+        async close() {},
+      }
+    },
+  }
+  t.after(async () => { await next.dispatcher.dispose() })
+
+  if (mode === 'interrupt') {
+    const writing = deferred()
+    const proceed = deferred()
+    const observe = ledger.observe
+    ledger.observe = async input => {
+      const ok = await observe(input)
+      if (input.attemptId === 'a2' && input.state === 'admitted') {
+        writing.resolve()
+        await proceed.promise
+      }
+      return ok
+    }
+    const recovering = next.dispatcher.recoverReloaded(handoffs[0])
+    await withTimeout(writing.promise, 'claimed a2 before send')
+    next.registry.inner.freeze()
+    assert.equal(next.registry.inner.hasDetachedWrites(), true)
+    const disposing = next.dispatcher.dispose()
+    proceed.resolve()
+    const result = await recovering
+    await disposing
+    next.registry.inner.dispose()
+    assert.equal(next.host.sends.length, 0)
+    assert.equal((await ledger.inspectTask(accepted.taskId)).task.attempts.at(-1).noSend, true)
+    assert.equal(next.registry.inner.releaseDetachedWriters(), true, 'no activation exists for a rolled back reservation')
+    assert.equal(result.code, 'RELOAD_NOT_STARTED')
+    const successor = environment({ parent, config, ledger, agents, registry: recoveryRegistry })
+    t.after(successor.dispatcher.dispose)
+    successor.ctx.workingDirectory = next.ctx.workingDirectory
+    successor.ctx.sessionPersistence = next.ctx.sessionPersistence
+    const resumed = await successor.dispatcher.recoverReloaded(handoffs[0])
+    assert.equal(resumed.status, 'accepted', JSON.stringify(resumed))
+    assert.equal(resumed.attemptId, 'a3')
+    assert.deepEqual(successor.host.sends.map(call => call.childId), [accepted.childId])
+    return
+  }
+  const recovered = await withTimeout(next.dispatcher.recoverReloaded(handoffs[0]), 'automatic reload recovery')
+  if (mode === 'ambiguous') {
+    assert.deepEqual([recovered.code, recovered.attemptId], ['TASK_UNRECONCILED', 'a2'])
+    assert.equal((await next.dispatcher.recoverReloaded(handoffs[0])).status, 'duplicate')
+    assert.equal(next.host.sends.length, 1)
+    assert.equal(notices.length, 1)
+    assert.match(noticeText(notices[0]), /Attempt: a2\nReason: delivery-unknown/)
+    assert.ok(noticeText(notices[0]).includes(JSON.stringify({ id: accepted.taskId, attemptId: 'a2' })))
+    assert.deepEqual(await ledger.real.listNotifications(parent.session.id), [{ taskId: accepted.taskId,
+      childId: accepted.childId, attemptId: 'a2', kind: 'interruption', messageId: notices[0].id, state: 'queued' }])
+    assert.ok(next.registry.activeTaskIdOf(accepted.childId), 'no change to the retained write lock')
+    return
+  }
+  assert.equal(recovered.status, 'accepted', JSON.stringify(recovered))
+  assert.equal(recovered.childId, accepted.childId)
+  assert.equal(recovered.attemptId, 'a2')
+  assert.deepEqual(recovered.selection, selection)
+  assert.deepEqual(next.host.selects, [])
+  assert.deepEqual(next.registry.lookup(accepted.childId).selection, selection)
+  assert.equal(next.host.starts.length, 0, 'automatic recovery never spawns a new child')
+  assert.equal(next.host.sends.length, 1)
+  assert.equal(next.host.sends[0].childId, accepted.childId)
+  assert.match(JSON.stringify(next.host.sends[0].content), /plugin generation was reloaded/)
+  assert.ok(next.registry.inner.lookup(accepted.childId), 'the same child is reclaimed in the new registry')
+  assert.equal(next.registry.calls.reserve.length, 1)
+  assert.deepEqual(next.registry.calls.reserve[0].scope, scope)
+  const after = await ledger.inspectTask(accepted.taskId)
+  assert.equal(after.task.attempts.length, 2)
+  assert.equal(after.task.attempts.at(-1).attemptId, 'a2')
+  assert.notEqual(after.task.attempts.at(-1).state, 'cancelled')
+  assert.deepEqual(after.task.attempts[0], stored.task.attempts[0], 'a1 remains a reload cancellation')
+  const { childId } = accepted
+  const live = createLiveChildAgent(childId, { cwd })
+  agents.set(childId, live.child)
+  const commit = committedSession(next.events, live.child.session)
+  const active = { childId, runId: 'resumed-activation' }
+  emitRun(next, 'subagent/start', active)
+  commit('turn/start', { turn: 2 })
+  commit('user/message', initialMessage(recovered.messageId))
+  agents.turnBoundaryOf = () => ({ openTurnStartSeq: 0 })
+  await waitFor(() => ledger.observes.some(fact => fact.attemptId === 'a2' && fact.state === 'running'), 'a2 started')
+  let interrupts = 0
+  next.ctx.subagents.interrupt = (id, authority) => {
+    interrupts++
+    assert.equal(id, childId)
+    assert.deepEqual(authority, { kind: 'ancestor', agent: parent })
+    commit('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'parent' } } })
+    agents.delete(childId)
+    emitRun(next, 'subagent/end', { ...active, stopReason: 'aborted' })
+  }
+  next.registry.inner.freeze()
+  await withTimeout(next.dispatcher.dispose(), 'second reload')
+  assert.equal(interrupts, 1)
+  const [again] = next.dispatcher.takeReloadHandoffs()
+  assert.deepEqual(again, { ...handoffs[0], attemptId: 'a2' })
+  next.registry.inner.dispose()
+  assert.equal(next.registry.inner.releaseDetachedWriters(), true)
+  const log = (await (await next.ctx.sessionPersistence.open(childId)).read()).events
+  for (const event of await live.child.session.readEvents(0)) log.push({ ...event, seq: log.length })
+  const third = environment({ parent, config, ledger, agents,
+    registry: { getPermissionKey: (_parentId, role, config) => memberPermissionKey(config, role) },
+  })
+  t.after(third.dispatcher.dispose)
+  third.ctx.workingDirectory = next.ctx.workingDirectory
+  third.ctx.sessionPersistence = {
+    stat: async () => ({ revision: 'after-a2', eventCount: log.length }),
+    open: async id => ({ ...await next.ctx.sessionPersistence.open(id), read: async () => ({ events: log }) }),
+  }
+  const thirdReceipt = await third.dispatcher.recoverReloaded(again)
+  assert.equal(thirdReceipt.status, 'accepted', JSON.stringify(thirdReceipt))
+  assert.equal(thirdReceipt.attemptId, 'a3')
+  assert.equal(third.host.starts.length, 0)
+  assert.deepEqual(third.host.sends.map(s => s.childId), [childId])
+  assert.deepEqual(third.registry.calls.reserve[0].scope, scope)
+  assert.equal((await third.dispatcher.recoverReloaded(again)).status, 'duplicate')
+  assert.equal(third.host.sends.length, 1)
+})
+
+test('reload cause does not depend on the caller already holding a background receipt', async t => {
+  for (const mode of ['default', 'foreground', 'pipeline']) await t.test(mode, async t => {
+    const notices = []
+    const parent = createParent({ steer: message => notices.push(message) })
+    const gate = deferred()
+    const ledger = createRecordingLedger(t, { storageDomain: createTaskLedgerStorage().facility })
+    const config = makeConfig({ explorer: assignment() })
+    const env = environment({ parent, ledger, config,
+      registry: { getPermissionKey: () => memberPermissionKey(config, 'explorer') },
+      host: { start: spec => ({ childId: spec.childId, messageId: 'original', result: gate.promise,
+        async dispose() { gate.resolve({ output: [], stopReason: 'aborted' }) } }) },
+    })
+    const stage = { role: 'explorer', prompt: 'Inspect the current work.' }
+    const input = mode === 'pipeline' ? { pipeline: [stage, stage] } : stage
+    const call = mode === 'default' ? confirmedBackgroundExec('default', 10_000) : EXEC_INFO.spawn(mode)
+    const result = env.dispatcher.execute(parent, input, undefined, call)
+    await waitFor(() => ledger.observes.some(f => f.state === 'running'), 'started before receipt')
+    env.registry.inner.freeze()
+    await env.dispatcher.dispose()
+    const response = await result
+    assert.equal(response.status, 'aborted')
+    assert.equal(response.code, 'DISPATCHER_DISPOSED')
+    assert.equal(ledger.observes.at(-1).reason, RUNTIME_REASONS.PLUGIN_RELOAD)
+    assert.match(response.nextAction, /reload/i)
+    if (mode !== 'pipeline') assert.equal((await ledger.findInterrupted(parent.session.id, response.childId)).attemptId, 'a1')
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+    assert.deepEqual(notices, [])
+  })
+})
+
+test('late continuation end releases only the matching writer after the old dispatcher is gone', async t => {
+  for (const beforeEnd of [false, true]) await t.test(beforeEnd ? 'host flushing' : 'slow stop', async t => {
+    const root = {}
+    const liveEvents = createEventBus()
+    const parent = { ...createParent(), ctx: liveEvents }
+    const agents = createAgentsService()
+    agents.add(parent)
+    agents.turnBoundaryOf = () => ({ openTurnStartSeq: 0 })
+    const config = writeConfig()
+    const ledger = createRecordingLedger(t)
+    const env = environment({ parent, config, ledger, agents, dispatcherOptions: { cancelGraceMs: 5 },
+      registry: { registryRoot: root, getPermissionKey: () => memberPermissionKey(config, 'fixer') },
+    })
+    const first = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'First', scope: ['src'] })
+    const { childId, role } = first
+    const live = createLiveChildAgent(childId, { status: 'idle' })
+    agents.add(live.child)
+    const receipt = await env.dispatcher.execute(parent, { role, childId, prompt: 'Next' })
+    assert.equal(receipt.status, 'accepted', JSON.stringify(receipt))
+    live.setStatus('running')
+    const commit = committedSession(env.events, live.child.session)
+    emitRun(env, 'subagent/start', { childId, runId: 'exact-run' })
+    commit('turn/start', { turn: 2 })
+    commit('user/message', initialMessage(receipt.messageId))
+    await waitFor(() => ledger.observes.some(f => f.attemptId === 'a2' && f.state === 'running'), 'running a2')
+    const interrupts = []
+    env.ctx.subagents.interrupt = id => interrupts.push(id)
+    if (beforeEnd) commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    const old = env.registry.inner
+    old.freeze()
+    await env.dispatcher.dispose()
+    old.dispose()
+    old.releaseDetachedWriters()
+    assert.deepEqual(interrupts, beforeEnd ? [] : [childId])
+    const next = createTaskRegistry({ [Symbol.for('cordis.root')]: root })
+    t.after(next.dispose)
+    const write = () => next.reserve({ parentId: parent.session.id, role, cwd: CWD, scope: ['elsewhere'], prompt: 'Other' })
+    assert.throws(write, { code: 'WRITES_UNRECONCILED' })
+    const end = { id: childId, parentSessionId: parent.session.id, runId: 'exact-run', local: true, provider: 'spawn',
+      stopReason: beforeEnd ? 'completed' : 'aborted' }
+    for (const wrong of [{ runId: 'wrong' }, { id: 'other' }, { parentSessionId: 'other' }, { local: false }]) {
+      liveEvents.emit('subagent/end', { ...end, ...wrong })
+      assert.equal(next.hasDetachedWrites(), true)
+    }
+    agents.remove(childId)
+    liveEvents.emit('subagent/end', end)
+    assert.equal(next.hasDetachedWrites(), false)
+    assert.equal(liveEvents.total(), 0)
+    write().finish('completed')
+    assert.equal(env.host.sends.length, 1)
+  })
+})
+
+test('a delayed reload stop reconciles the old spawn only after both host proofs', async t => {
+  for (const mode of ['parent', 'user', 'superseded']) await t.test(mode, async t => {
+    const root = {}
+    const context = { [Symbol.for('cordis.root')]: root }
+    const closing = deferred()
+    const storage = createTaskLedgerStorage()
+    const prior = createRecordingLedger(t, { storageDomain: storage.facility })
+    const cwd = process.cwd()
+    const scope = [join(cwd, 'lib')]
+    const parent = createParent({ cwd })
+    parent.session.readEvents = async () => [{ type: 'tool/call',
+      data: { name: 'slim_auto_delegate', arguments: JSON.stringify({ role: 'fixer', scope }) } }]
+    const config = makeConfig({ fixer: assignment({ model: { provider: 'p', model: 'm1' } }) })
+    const registry = { registryRoot: root, getPermissionKey: (_parentId, role) => memberPermissionKey(config, role) }
+    const gate = deferred()
+    const old = environment({ parent, config, ledger: prior, registry, dispatcherOptions: { cancelGraceMs: 5 },
+      host: { start: spec => ({ childId: spec.childId, messageId: 'child-task-message',
+        result: gate.promise, dispose: () => closing.promise }) },
+    })
+    const receipt = await old.dispatcher.execute(parent, { role: 'fixer', prompt: 'Keep working', scope },
+      undefined, confirmedBackgroundExec('delayed'))
+    assert.equal(receipt.status, 'accepted')
+    const { taskId, childId, attemptId } = receipt
+    old.registry.inner.freeze()
+    await old.dispatcher.dispose()
+    old.registry.inner.dispose()
+    old.registry.inner.releaseDetachedWriters()
+    const batch = old.dispatcher.takeReloadHandoffs()
+    assert.equal((await prior.inspectTask(taskId)).task.attempts[0].state, 'unreconciled')
+    await prior.close()
+    const ledger = createRecordingLedger(t, { storageDomain: storage.facility })
+    const agents = new Map([[parent.session.id, parent]])
+    const next = environment({ parent, config, ledger, agents, registry })
+    t.after(next.dispatcher.dispose)
+    next.ctx.workingDirectory = { get: s => s.header.cwd, host: () => undefined }
+    const cause = mode === 'user' ? 'user' : 'parent'
+    next.ctx.sessionPersistence = {
+      stat: async () => ({ revision: 'r1', eventCount: 5 }),
+      open: async id => ({ header: { id, parentSession: parent.session.id, origin: 'subagent', cwd },
+        inheritedEventCount: 0, close() {}, read: async () => ({ events: [
+          { type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
+          { type: 'model/selection', data: { provider: 'p', model: 'm1' } },
+          { type: 'turn/start', data: { turn: 1 } },
+          { type: 'user/message', data: initialMessage('child-task-message', parent.session.id) },
+          { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: cause } } } },
+        ].map((e, seq) => ({ ...e, seq })) }) }),
+    }
+    if (mode === 'superseded') {
+      assert.ok(await ledger.observe({ taskId, childId, attemptId, state: 'succeeded' }))
+    }
+    const consumed = []
+    t.after(subscribeReloadHandoffs(context, async ([item], signal) => {
+      const result = await next.dispatcher.recoverReloaded(item, signal)
+      consumed.push(result)
+      return result
+    }))
+    publishReloadHandoffs(context, batch)
+    gate.resolve({ stopReason: 'aborted', output: [] })
+    await settle()
+    assert.equal(next.registry.inner.hasDetachedWrites(), true)
+    assert.equal(next.host.sends.length, 0)
+    closing.resolve()
+    await waitFor(() => !next.registry.inner.hasDetachedWrites(), 'exact stop')
+    await settle(15)
+    const after = (await ledger.inspectTask(taskId)).task.attempts
+    if (mode === 'parent') {
+      assert.equal(after[0].state, 'cancelled')
+      assert.equal(after[0].recoverableCancellation, true)
+      assert.equal(after[1].attemptId, 'a2')
+      assert.deepEqual(next.host.sends.map(s => s.childId), [childId])
+      assert.deepEqual(consumed.map(r => r.status), ['accepted'])
+    } else {
+      assert.equal(next.host.sends.length, 0)
+      assert.equal(after.length, 1)
+      assert.notEqual(after[0].recoverableCancellation, true)
+      if (mode === 'superseded') assert.equal(after[0].state, 'succeeded')
+    }
+    assert.equal(next.host.starts.length, 0)
+  })
+})
+
+test('reload retains a slow writer until host stop proof, not merely dispatcher cleanup', async t => {
+  const parent = createParent()
+  const gate = deferred()
+  const closing = deferred()
+  const env = environment({ parent, config: writeConfig(), ledger: createRecordingLedger(t),
+    registry: { getPermissionKey: () => 'permission' }, dispatcherOptions: { cancelGraceMs: 5 },
+    host: { start: spec => ({ childId: spec.childId, result: gate.promise, dispose: () => closing.promise }) },
+  })
+  const task = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Edit once', scope: ['src'] },
+    undefined, backgroundExec('slow-reload', 0))
+  assert.equal(task.status, 'accepted')
+  const registry = env.registry.inner
+  registry.freeze()
+  await withTimeout(env.dispatcher.dispose(), 'unconfirmed slow writer')
+  registry.dispose()
+  assert.equal(registry.releaseDetachedWriters(), false)
+  assert.equal(registry.hasDetachedWrites(), true)
+  assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+  gate.resolve({ stopReason: 'aborted', output: [] })
+  await settle()
+  assert.equal(registry.hasDetachedWrites(), true, 'the result alone does not prove disposal')
+  closing.resolve()
+  await waitFor(() => !registry.hasDetachedWrites(), 'late proof released the exact writer')
+  assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+})
+
+test('explicit cancellation wins against simultaneous reload', async t => {
+  const { env, cancel, commit, events, gate, ledger } = await runningForCancel(t)
+  assert.equal((await cancel('cancel-now')).status, 'pending')
+  const closing = env.dispatcher.dispose()
+  commit('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } })
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted', output: [] })
+  await closing
+  assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+  assert.equal(ledger.observes.some(x => x.reason === RUNTIME_REASONS.PLUGIN_RELOAD), false)
+})
+
+test('background notifications reconcile only an exact committed input on the resumed original parent', async t => {
+  const { facility, records } = createTaskLedgerStorage()
+  const ledger = createRecordingLedger(t, { storageDomain: facility }).real
+  const gate = deferred()
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const parentId = parent.session.id
+  const agents = createAgentsService()
+  agents.add(parent)
+  const env = environment({ parent, agents, ledger, host: gatedActivationHost(gate) })
+  t.after(env.dispatcher.dispose)
+  const result = await env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read.' }, undefined, backgroundExec('receipt', 0))
+  assert.equal(result.status, 'accepted')
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'PRIVATE_RESULT' }] })
+  await waitFor(() => notices.length === 1, 'background notice')
+  await env.dispatcher.dispose()
+  const [notice] = notices
+  const fact = { taskId: result.taskId, childId: result.childId, attemptId: 'a1', kind: 'background', messageId: notice.id }
+  assert.deepEqual(await ledger.listNotifications(parentId), [{ ...fact, state: 'queued' }])
+  assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_RESULT|Background delegation/)
+  await ledger.close()
+
+  const append = data => ({ type: 'user/message', surfaceOp: 'append', data })
+  const reopen = async (events, expected, created = false) => {
+    const reopened = createRecordingLedger(t, { storageDomain: facility }).real
+    const owner = agents.add(createParent({ steer: message => notices.push(message) }))
+    const reads = []
+    const end = 10_000
+    Object.assign(owner.session, { seq: end, firstLifecycleSeq: end, inheritedEventCount: 17,
+      async readEvents(from, to) {
+        reads.push([from, to])
+        return Array.from({ length: to - from }, (_, i) => ({
+          seq: from + i, type: 'other', ...events[from + i - end + events.length],
+        }))
+      },
+    })
+    agents.list = () => created ? [] : [owner]
+    const next = environment({ parent: owner, agents, ledger: reopened })
+    t.after(next.dispatcher.dispose)
+    if (created) next.events.emit('agent/created', { agent: owner })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(await reopened.listNotifications(parentId), [{ ...fact, state: expected }])
+    assert.deepEqual(reads, [[end - 1024, end]], 'one bounded read of this parent, never an unbounded log scan')
+    assert.equal(notices.length, 1, 'reconciliation must not send a second notice')
+    await next.dispatcher.dispose()
+    assert.equal(next.events.total(), 0)
+    await reopened.close()
+  }
+  await reopen([
+    { type: 'agent/inbox/spliced', data: { inserted: [notice] } },
+    append({ ...notice, source: { ...notice.source, senderSessionId: 'another-child' } }),
+    append({ ...notice, source: { ...notice.source, summary: 'different' } }),
+    append({ ...notice, content: [{ type: 'text', text: 'altered' }] }),
+    append({ ...notice, id: 'another-id' }),
+    { ...append(notice), surfaceOp: 'replace' },
+  ], 'queued')
+  await reopen([append(structuredClone(notice))], 'delivered', true)
+})
+
+test('reload warnings reserve one intent per attempt and kind; an ambiguous send can only wake its own queued input', async t => {
+  const { facility, records } = createTaskLedgerStorage()
+  const ledger = createRecordingLedger(t, { storageDomain: facility }).real
+  const owner = { taskId: 'interrupted', parentId: 'parent-1', childId: 'child', role: 'explorer', attemptId: 'a1' }
+  await ledger.beginAttempt({ taskId: owner.taskId, parentId: owner.parentId, role: owner.role, requestId: 'request' })
+  await ledger.observe({ ...owner, state: 'dispatched' })
+  const calls = []
+  let wakes = 0
+  const parent = createParent({
+    steer: () => calls.push('unexpected fallback'),
+    followup(message) {
+      calls.push(message)
+      this.inbox.nextTurn.push(message)
+      throw new Error('lost after enqueue')
+    },
+  })
+  Object.assign(parent, { status: 'idle', inbox: { nextStep: [], nextTurn: [] }, wake() { wakes++ } })
+  const agents = createAgentsService()
+  agents.add(parent)
+  const env = environment({ parent, agents, ledger })
+  t.after(env.dispatcher.dispose)
+  const report = () => env.dispatcher.reportReloadIssue(owner, 'stop-unconfirmed')
+  await Promise.all([report(), report()])
+  assert.equal(calls.length, 1)
+  assert.equal(wakes, 1)
+  const [message] = calls
+  const list = () => ledger.listNotifications(owner.parentId)
+  assert.deepEqual((await list()).map(f => [f.kind, f.state]), [['interruption', 'unconfirmed']])
+  await env.dispatcher.dispose()
+  await ledger.close()
+  assert.doesNotMatch(JSON.stringify([...records.values()]), /stop-unconfirmed|Automatic continuation/)
+
+  const reopened = createRecordingLedger(t, { storageDomain: facility }).real
+  agents.list = () => [parent]
+  const next = environment({ parent, agents, ledger: reopened })
+  t.after(next.dispatcher.dispose)
+  const commit = committedSession(next.events, parent.session)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(wakes, 2, 'wake without reinserting the pending notice after reload')
+  await next.dispatcher.reportReloadIssue(owner, 'reload-unclaimed')
+  assert.equal(calls.length, 1)
+  assert.equal(parent.inbox.nextTurn.shift(), message)
+  const states = async () => (await reopened.listNotifications(owner.parentId)).map(f => [f.kind, f.state])
+  next.events.emit('agent/inbox/claimed', { agent: parent, message, turn: 2 })
+  next.events.emit('session/event', parent.session, { type: 'user/message', surfaceOp: 'append', data: message, seq: 0 })
+  committedSession(next.events, { ...parent.session })('user/message', message)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await states(), [['interruption', 'unconfirmed']])
+  commit('user/message', message)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(await states(), [['interruption', 'delivered']])
+  parent.status = 'running'
+  parent.steer = message => { calls.push(message); commit('user/message', message); throw new Error('after commit') }
+  for (let i = 0; i < 2; ++i) assert.equal((await next.dispatcher.recoverReloaded(owner)).code, 'RELOAD_UNVERIFIED')
+  assert.equal(calls.length, 2)
+  assert.deepEqual(await states(), [['interruption', 'delivered'], ['recovery-failure', 'delivered']])
+  assert.match(noticeText(calls[1]), /slim_auto_task_status once with \{"id":"interrupted","attemptId":"a1"\}/)
+})
+
+test('reload notifications reject a replaced parent and only use the closed-generation wake path once', async t => {
+  const ledger = createRecordingLedger(t).real
+  const notices = []
+  const parent = createParent()
+  const parentId = parent.session.id
+  const agents = new Map([[parentId, parent]])
+  const env = environment({ parent, agents, ledger })
+  t.after(env.dispatcher.dispose)
+  const owner = { parentId, childId: 'child', role: 'explorer', attemptId: 'a1' }
+  const report = taskId => env.dispatcher.reportReloadIssue({ ...owner, taskId }, 'reload-unclaimed', parent)
+  for (const taskId of ['unavailable', 'replaced', 'after-close']) {
+    await ledger.beginAttempt({ taskId, parentId, requestId: taskId, role: owner.role })
+    await ledger.observe({ ...owner, taskId, state: 'dispatched' })
+  }
+  await report('unavailable')
+  parent.steer = message => notices.push(message)
+  const pending = report('replaced')
+  agents.set(parentId, { ...parent })
+  await pending
+  assert.deepEqual(notices, [])
+  assert.deepEqual((await ledger.listNotifications(parentId)).map(item => item.state), ['not_delivered', 'not_delivered'])
+  agents.set(parentId, parent)
+  await env.dispatcher.dispose()
+  await ledger.close()
+  await report('after-close')
+  await report('after-close')
+  assert.equal(notices.length, 1)
+  assert.match(noticeText(notices[0]), /Task: after-close/)
+})
+
+test('a failed automatic reload recovery sends the waiting parent an explicit notice', async t => {
+  const notices = []
+  const parent = createParent({ steer: message => notices.push(message) })
+  const agents = new Map([[parent.session.id, parent]])
+  const env = environment({ parent, agents })
+  t.after(async () => { await env.dispatcher.dispose() })
+
+  const failed = await env.dispatcher.recoverReloaded({
+    parentId: parent.session.id,
+    childId: 'missing-child',
+    taskId: 'missing-task',
+    role: 'explorer',
+    attemptId: 'a1',
+  })
+  assert.equal(failed.status, 'failed')
+  assert.equal(notices.length, 1)
+  const text = noticeText(notices[0])
+  assert.match(text, /could not be resumed automatically/)
+  assert.match(text, /Child: missing-child/)
+  assert.match(text, /Task: missing-task/)
+  assert.match(text, /Attempt: a1/)
+  assert.match(text, /slim_auto_resume/)
+  assert.equal(notices[0].source.kind, 'subagent-settled')
+  assert.equal(notices[0].source.stopReason, 'aborted')
 })
 
 test('background flags are ignored for pipelines and childId continuations', async () => {
@@ -10895,6 +11484,7 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   const childId = initial.childId
   const eventsBefore = env.events.total()
   const live = createLiveChildAgent(childId, { sendError: new Error('inbox write refused') })
+  committedSession(env.events, live.child.session)
   agents.add(live.child)
 
   const failed = await env.dispatcher.execute(env.parent, {
@@ -10905,6 +11495,7 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
   assert.equal(failed.status, 'failed')
   assert.equal(failed.code, 'CHILD_STEER_FAILED')
   assert.equal(failed.reason, 'steer-send-failed')
+  assert.equal(failed.deliveryState, 'not_delivered')
   assert.equal(live.sent.length, 1)
   assert.equal(env.events.total(), eventsBefore, 'the listener installed for this steer was removed after the send failure')
   assert.equal(env.registry.calls.resume.length, 0)
@@ -10917,6 +11508,7 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
 
 async function runningForCancel(t, {
   role = 'fixer', noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, beforeReceipt, recordEvent,
+  workingDirectory, scope = ['src/a.js'], config = role === 'fixer' ? writeConfig() : makeConfig({ [role]: assignment(), fixer: assignment() }),
 } = {}) {
   const gate = deferred()
   const agents = createAgentsService()
@@ -10929,7 +11521,6 @@ async function runningForCancel(t, {
   const first = initialMessage('first-message', parent.id)
   const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
     { intent: 'cancel', role, childId: live.child.id, ...patch }, undefined, EXEC_INFO.spawn(callId))
-  const config = role === 'fixer' ? writeConfig() : makeConfig({ [role]: assignment(), fixer: assignment() })
   const env = environment({ parent, agents, ledger, onMessageProgress, recordEvent, config, host: {
     capacity,
     async start(spec, tools) {
@@ -10948,9 +11539,10 @@ async function runningForCancel(t, {
     },
   } })
   env.ctx.subagents.interrupt = (...args) => interrupts.push(args)
+  if (workingDirectory) env.ctx.workingDirectory = workingDirectory
   t.after(() => env.dispatcher.dispose())
   const task = role === 'fixer' || role === 'designer'
-    ? { role, prompt: 'Fix A.', scope: ['src/a.js'] }
+    ? { role, prompt: 'Fix A.', scope }
     : { role, prompt: 'Read A.' }
   const receipt = await env.dispatcher.execute(parent, task,
     undefined, noStart ? backgroundExec('first', 0) : confirmedBackgroundExec('first'))
@@ -10964,8 +11556,8 @@ async function advanceRecovery(t, ms = 0) {
   await new Promise(resolve => setImmediate(resolve))
 }
 
-function recoveryWrite(commit, mode) {
-  const native = { turn: 1, step: 1 }
+function recoveryWrite(commit, mode, turn = 1) {
+  const native = { turn, step: 1 }
   const args = { file_path: mode === 'outside' ? 'other.js' : 'src/a.js' }
   const ptc = mode.startsWith('ptc')
   const name = ptc ? 'run_code' : mode === 'unknown' ? 'pwsh' : mode === 'edit' ? 'edit' : 'write'
@@ -11068,6 +11660,15 @@ test('same-child recovery sends only one increment after a verified background f
     assert.equal(env.host.sends.length, 1)
     assert.equal(env.host.starts.length, 1)
     assert.deepEqual(notices, [], 'the host, not a stale first-attempt notice, reports the continuation')
+    if (stopReason === 'error') {
+      assert.equal((await last()).resumableFailure, true, 'the automatic budget does not consume explicit eligibility')
+      live.setStatus('idle')
+      const rescued = await env.dispatcher.execute(parent, { intent: 'continue', role, childId, prompt: 'Report remaining work.' },
+        undefined, { callId: 'rescue-after-budget', resumeFromAttemptId: 'a2' })
+      assert.deepEqual([rescued.status, rescued.attemptId, rescued.childId], ['accepted', 'a3', childId])
+      assert.equal(env.host.sends.length, 2)
+      assert.equal(env.host.starts.length, 1)
+    }
   })
 })
 
@@ -11425,6 +12026,30 @@ test('recovery watches for cold takeover while the first failure is being record
   })
 })
 
+test('automatic recovery keeps the inherited child model and effort across a parent switch during backoff', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const parent = createParent()
+  parent.session.requestHeader = () => ({ config: parent.model.current() })
+  const env = environment({ parent, agents: createAgentsService(), ledger: createRecordingLedger(t),
+    config: makeConfig({ explorer: assignment({ effort: 'inherit', model: 'inherit' }) }),
+    host: { start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'),
+      { status: 504, providerRetryAfterMs: 500 }) },
+  })
+  t.after(env.dispatcher.dispose)
+  env.ctx.agents.add(parent)
+  const job = env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read.' }, undefined, confirmedBackgroundExec('switch', 10_000))
+  await advanceRecovery(t)
+  const original = parent.model.current()
+  parent.model.current = () => ({ provider: 'new', model: 'different', reasoningEffort: 'low' })
+  await advanceRecovery(t, 500)
+  const result = await job
+  assert.equal(result.status, 'accepted')
+  assert.deepEqual(result.selection, original)
+  assert.deepEqual(env.llm.configCalls, [original, original])
+  assert.deepEqual(env.host.selects, [])
+  assert.deepEqual(env.host.sends.map(s => s.childId), [env.host.starts[0].childId])
+})
+
 test('recovery retains the confirmed child effort and temperature while the parent changes effort', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const parent = createParent()
@@ -11511,6 +12136,85 @@ test('aborting the initial wait cancels the pending delay without reporting a co
   assert.deepEqual(env.host.sends, [])
   assert.equal(ledger.begins.length, 1)
   assert.equal(env.events.total(), 0)
+})
+
+test('reload during automatic recovery preflight reports only the original verified failure', async t => {
+  for (const mode of ['before begin', 'after begin', 'cancel', 'takeover']) await t.test(mode, async t => {
+    const blocked = deferred()
+    const { env, live, gate, events, ledger, commit, receipt, cancel, interrupts, notices, last } = await runningForCancel(t, {
+      ledgerOptions: { notifications: true, storageDomain: createTaskLedgerStorage().facility,
+        async beginAttempt(input, real) {
+          if (!input.continuation) return real.beginAttempt(input)
+          if (mode !== 'after begin') await blocked.promise
+          const result = await real.beginAttempt(input)
+          if (mode === 'after begin') await blocked.promise
+          return result
+        },
+      },
+    })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { taskId, childId, attemptId } = receipt
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    try {
+      await advanceRecovery(t)
+      await advanceRecovery(t, 500)
+      assert.equal(ledger.begins[1]?.continuation, true)
+      assert.equal((await last()).state, mode === 'after begin' ? 'planned' : 'failed')
+      if (mode === 'cancel') assert.equal((await cancel('cancel-preflight')).code, 'RECOVERY_CANCELLED')
+      if (mode === 'takeover') commit('turn/start', { turn: 2 })
+    } finally {
+      const disposing = env.dispatcher.dispose()
+      blocked.resolve()
+      await disposing
+    }
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(interrupts, [])
+    if (mode === 'cancel' || mode === 'takeover') return assert.deepEqual(notices, [])
+    if (mode === 'after begin') assert.equal((await last()).noSend, true)
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].source.stopReason, 'error')
+    assert.match(noticeText(notices[0]), /plugin reload.*automatic continuation was not sent/i)
+    assert.deepEqual(await ledger.listNotifications(env.parent.session.id), [{ taskId, childId, attemptId,
+      kind: 'background', messageId: notices[0].id, state: 'queued' }])
+  })
+})
+
+test('reload during an automatic recovery send never reports the original failure as unsent', async t => {
+  for (const mode of ['accepted', 'unknown']) await t.test(mode, async t => {
+    const { env, live, gate, events, commit, notices, last } = await runningForCancel(t, {
+      ledgerOptions: { notifications: true, storageDomain: createTaskLedgerStorage().facility },
+    })
+    const blocked = deferred()
+    const send = env.ctx.subagents.sendMessage
+    env.ctx.subagents.sendMessage = async (...args) => {
+      const receipt = await send(...args)
+      await blocked.promise
+      if (mode === 'unknown') throw new Error('receipt missing')
+      return receipt
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    await advanceRecovery(t, 500)
+    const disposing = env.dispatcher.dispose()
+    blocked.resolve()
+    await disposing
+    assert.equal(env.host.sends.length, 1)
+    assert.equal((await last()).state, 'unreconciled')
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].source.kind, 'auto-slim:interruption')
+    const reason = mode === 'unknown' ? 'recovery-delivery-unknown' : 'stop-unconfirmed'
+    assert.ok(noticeText(notices[0]).includes(`Attempt: a2\nReason: ${reason}`))
+    assert.doesNotMatch(noticeText(notices[0]), /was not sent|Attempt: a1/)
+  })
 })
 
 test('recovery still cancels or rolls back without delivery while its new admission is blocked', async t => {
@@ -11662,6 +12366,14 @@ test('pending recovery can be cancelled or superseded without interrupting a set
     assert.equal(env.host.starts.length, 1)
     assert.equal(env.host.sends.length, mode === 'resume' ? 1 : 0)
     if (mode === 'resume') assert.match(env.host.sends[0].content[0].text, /My manual increment/)
+    if (mode === 'dispose') {
+      assert.equal(notices.length, 1)
+      assert.equal(notices[0].source.stopReason, 'error')
+      const text = noticeText(notices[0])
+      for (const line of ['Status: failed', `Task: ${receipt.taskId}`, `Child: ${childId}`, `Attempt: ${attemptId}`,
+        'automatic continuation was not sent']) assert.ok(text.includes(line), text)
+      assert.deepEqual((await ledger.inspectTask(receipt.taskId)).task.attempts.map(a => a.state), ['failed'])
+    }
     if (['resume', 'attempt', 'new turn'].includes(mode)) assert.deepEqual(notices, [])
     if (!['resume', 'continue rollback'].includes(mode)) assert.equal(ledger.begins.length, 1)
   })
@@ -11669,7 +12381,8 @@ test('pending recovery can be cancelled or superseded without interrupting a set
 
 test('recovery never overrides cancellation, another turn, lost ownership, shutdown or uncertain delivery', async t => {
   for (const mode of ['interrupt', 'later turn', 'foreign end', 'lock', 'claim', 'shutdown', 'delivery unknown']) await t.test(mode, async t => {
-    const { env, live, gate, events, receipt: { childId }, cancel, notices, commit, last } = await runningForCancel(t)
+    const ledgerOptions = mode === 'delivery unknown' ? { notifications: true, storageDomain: createTaskLedgerStorage().facility } : undefined
+    const { env, live, gate, events, receipt: { childId, taskId }, cancel, notices, commit, last, ledger } = await runningForCancel(t, { ledgerOptions })
     if (mode === 'interrupt') assert.equal((await cancel('stop')).status, 'pending')
     if (mode === 'lock') env.registry.activeTaskIdOf = () => 'still-owned'
     if (mode === 'claim') env.registry.lookup = id => ({ ...env.registry.inner.lookup(id) })
@@ -11690,9 +12403,25 @@ test('recovery never overrides cancellation, another turn, lost ownership, shutd
     else if (mode === 'delivery unknown') {
       await advanceRecovery(t)
       await advanceRecovery(t, 5000)
+      const attempt = await last()
+      assert.deepEqual([attempt.state, attempt.attemptId], ['unreconciled', 'a2'])
+      const replay = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'Fix A.', scope: ['src/a.js'] },
+        undefined, confirmedBackgroundExec('first'))
+      assert.deepEqual([replay.code, replay.attemptId], ['TASK_UNRECONCILED', attempt.attemptId])
+      assert.equal(env.host.starts.length, 1)
       assert.equal(env.host.sends.length, 1)
-      assert.equal((await last()).state, 'unreconciled')
-      assert.deepEqual(notices, [])
+      assert.equal(notices.length, 1)
+      assert.equal(notices[0].source.kind, 'auto-slim:interruption')
+      assert.equal(notices[0].source.senderSessionId, childId)
+      assert.equal(notices[0].source.stopReason, undefined)
+      const text = noticeText(notices[0])
+      assert.match(text, /TASK_UNRECONCILED/)
+      assert.match(text, /Attempt: a2\nReason: recovery-delivery-unknown/)
+      assert.match(text, /not settlement.*slim_auto_task_status once/)
+      assert.ok(text.includes(JSON.stringify({ id: taskId, attemptId: attempt.attemptId })))
+      assert.doesNotMatch(text, /reload|Status:|Attempt: a1/i)
+      assert.deepEqual(await ledger.listNotifications(env.parent.session.id), [{ taskId, childId, attemptId: 'a2',
+        kind: 'interruption', messageId: notices[0].id, state: 'queued' }])
       expectScopeConflict(env.registry, ['src/a.js'], mode)
       return
     } else await waitFor(() => notices.length || env.host.sends.length, 'first run settled')
@@ -11768,6 +12497,54 @@ test('classified background failure requires the committed turn and a durable te
     assert.doesNotMatch(noticeText(notices[0]), /PRIVATE_/)
     if (expected) assert.match(noticeText(notices[0]), new RegExp(`Failure class: ${expected}`))
     else assert.doesNotMatch(noticeText(notices[0]), /Failure class:/)
+  })
+})
+
+test('a throwing append keeps the original steer receipt until delivery can be verified', async t => {
+  for (const mode of ['queued', 'claimed', 'admitted', 'unreadable', 'withdrawn']) await t.test(mode, async t => {
+    const states = []
+    const { env, parent, live, receipt, notices, commit } = await runningForCancel(t, { onMessageProgress: e => states.push(e.state) })
+    const { childId, attemptId, role } = receipt
+    const { child, inbox } = live
+    const send = child.send
+    child.send = (...args) => {
+      send(...args)
+      if (mode === 'admitted') commit('user/message', inbox.nextStep.shift())
+      if (mode === 'claimed') {
+        commit('agent/inbox/spliced', { target: 'next-step', inserted: [inbox.nextStep[0]] })
+        env.events.emit('agent/inbox/claimed', { agent: child, message: inbox.nextStep.shift(), turn: 1 })
+      }
+      if (mode === 'unreadable') child.inbox = undefined
+      throw new Error('after mutation')
+    }
+    const append = () => env.dispatcher.execute(parent, { intent: 'append', role, childId, prompt: 'Only once.', expectedAttemptId: attemptId },
+      undefined, EXEC_INFO.spawn('throwing-append'))
+    const result = await append()
+    const { messageId } = result
+    const { message } = live.sent[0]
+    child.inbox = inbox
+    const initial = mode === 'queued' || mode === 'withdrawn' ? 'queued' : 'unconfirmed'
+    assert.deepEqual([result.delivery, result.deliveryState, messageId, result.attemptId], ['steer', initial, message.id, attemptId])
+    assert.doesNotMatch(result.message, /nothing was queued/i)
+    if (initial === 'unconfirmed') assert.match(result.message, /do not resend/i)
+    const replay = await append()
+    assert.deepEqual([replay.code, replay.messageId], ['TASK_DUPLICATE', messageId])
+    assert.equal(live.sent.length, 1)
+    if (mode === 'withdrawn') {
+      env.events.emit('agent/status', { agent: child, status: 'idle' })
+      assert.deepEqual(live.removed, [messageId])
+      assert.deepEqual(states, ['queued', 'not_delivered'])
+      return
+    }
+    if (mode !== 'admitted') {
+      assert.deepEqual(states, [initial])
+      assert.equal(env.dispatcher.acknowledgeSteer(child, messageId), false)
+      commit('user/message', inbox.nextStep.shift() ?? message)
+    }
+    await waitFor(() => states.includes('delivered'), 'committed steer after send error')
+    assert.equal(env.dispatcher.acknowledgeSteer(child, messageId), true)
+    assert.deepEqual(states, [initial, 'delivered', 'acknowledged'])
+    assert.deepEqual(notices, [])
   })
 })
 
@@ -12741,18 +13518,19 @@ async function sendContinuation({ env, agents, parent, events, gate, receipt }) 
 async function continueForCancel(context, committed = false, sender = context.parent.id) {
   const { env, agents, receipt: { childId }, cancel, ledger } = context
   const next = await sendContinuation(context)
-  const child = agents.add(createLiveChildAgent(childId).child)
+  const live = createLiveChildAgent(childId)
+  const child = agents.add(live.child)
+  const commit = committed && committedSession(env.events, child.session)
   const run = { childId, runId: 'continued' }
   emitRun(env, 'subagent/start', run)
   await waitFor(() => ledger.observes.some(e => e.attemptId === 'a2' && e.state === 'running'), 'continuation running')
   assert.equal((await cancel('before-commit')).status, 'failed')
   if (committed) {
-    const commit = committedSession(env.events, child.session)
     commit('turn/start', { turn: 2 })
     const message = initialMessage(next.messageId, sender)
     env.events.emit('agent/inbox/claimed', { agent: child, message, turn: 2 })
     commit('user/message', message)
-    return { child, run, commit }
+    return { child, run, commit, live }
   }
   agents.turnBoundaryOf = () => ({ openTurnStartSeq: 10 })
   env.events.emit('session/event', child.session, { type: 'turn/start', seq: 10, data: { turn: 2 } })
@@ -12971,7 +13749,10 @@ test('the continuation commits a class only for the receipt-matching turn and ex
     const data = { turn: 2, reason: { kind: 'error', error: { status: 504, message: 'PRIVATE_CONTINUATION' } } }
     const pending = deferred()
     let end
-    if (mode === 'pending' || mode === 'delayed') child.session.readEvents = () => pending.promise
+    if (mode === 'pending' || mode === 'delayed') {
+      const read = child.session.readEvents
+      child.session.readEvents = (from, to) => to - from === 1 ? pending.promise : read(from, to)
+    }
     if (mode === 'cross-session') {
       const impostor = { ...child.session }
       committedSession(env.events, impostor)('turn/end', data)
@@ -12995,7 +13776,9 @@ test('the continuation commits a class only for the receipt-matching turn and ex
     assert.equal(attempt.state, 'failed')
     assert.equal(attempt.failureClass, mode === 'exact-session' || mode === 'delayed' ? 'transient-provider' : undefined)
     const failed = ledger.observes.filter(o => o.state === 'failed' && o.attemptId === 'a2')
-    assert.deepEqual(failed.map(o => o.reason), [VERIFIED_CONTINUATION_FAILURE])
+    const verified = mode === 'exact-session' || mode === 'delayed'
+    assert.deepEqual(failed.map(o => o.reason), [verified ? VERIFIED_RESUMABLE_CONTINUATION : VERIFIED_CONTINUATION_FAILURE])
+    assert.equal(attempt.resumableFailure, verified ? true : undefined)
     assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a2'), false)
     assert.doesNotMatch(JSON.stringify([...records.values()]), /PRIVATE_CONTINUATION/)
     assert.equal(env.host.starts.length, 1)
@@ -13007,6 +13790,186 @@ test('the continuation commits a class only for the receipt-matching turn and ex
       const next = env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Use released slot.', scope: ['src/a.js'] })
       assert.equal((await withTimeout(next, 'capacity released')).status, 'completed')
     }
+  })
+})
+
+test('same-child rescue cannot use a replaced live session, later turn or a stale disk prefix', async t => {
+  const context = await runningForCancel(t)
+  const { env, parent, agents, receipt: { childId, role }, last } = context
+  const { child, run, commit, live } = await continueForCancel(context, true)
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+  live.setStatus('idle')
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+  await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+  assert.equal((await last()).resumableFailure, true)
+  const resume = callId => env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Continue remaining work.' },
+    undefined, { callId, resumeFromAttemptId: 'a2' })
+  const session = child.session
+  child.session = { ...session, seq: session.seq }
+  assert.equal((await resume('replaced')).code, 'CHILD_RUN_STATE_CHANGED')
+  child.session = session
+  agents.remove(childId)
+  const stored = { header: { ...session.header, id: childId }, revision: 'durable', eventCount: session.seq - 1 }
+  env.ctx.sessionPersistence = { stat: async () => stored }
+  assert.equal((await resume('stale')).code, 'CHILD_RUN_STATE_CHANGED')
+  stored.eventCount = session.seq
+  agents.add(child)
+  commit('turn/start', { turn: 3 })
+  assert.equal((await resume('newer')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(env.host.sends.length, 1)
+  agents.remove(childId)
+  stored.eventCount = session.seq
+  assert.equal((await resume('newer-disk')).code, 'CHILD_RUN_STATE_CHANGED')
+})
+
+test('same-child rescue retains an inherited model across a successful increment and a failed increment', async t => {
+  const context = await runningForCancel(t, { config: makeConfig({ fixer: assignment({ model: 'inherit', effort: 'inherit' }) }) })
+  const { env, parent, receipt: { childId, role } } = context
+  const original = parent.model.current()
+  parent.model.current = () => ({ ...original, model: 'other-parent-model' })
+  parent.session.requestHeader = () => ({ config: parent.model.current() })
+  const { run, commit, live } = await continueForCancel(context, true)
+  assert.deepEqual(env.registry.lookup(childId).selection, original)
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+  live.setStatus('idle')
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+  await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+  parent.model.current = () => ({ provider: 'new', model: 'different', reasoningEffort: 'low' })
+  const result = await env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Finish only the missing work.' },
+    undefined, { callId: 'rescue-inherited', resumeFromAttemptId: 'a2' })
+  assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a3', childId])
+  assert.deepEqual(result.selection, original)
+  assert.deepEqual(env.host.selects.map(s => s.selection), [original], 'only the ordinary increment changed effort')
+  assert.deepEqual(env.host.sends.map(s => s.childId), [childId, childId])
+})
+
+test('same-child rescue retains the failed continuation route without changing the stored revision', async t => {
+  const context = await runningForCancel(t)
+  const { env, parent, agents, receipt: { childId, role } } = context
+  const config = temperature => makeConfig({ fixer: assignment({
+    effort: 'inherit', model: { provider: 'p', model: 'm1', temperature },
+  }) })
+  parent.session.requestHeader = () => ({ config: parent.model.current() })
+  env.store.current = () => config(0.3)
+  const { child, run, commit } = await continueForCancel(context, true)
+  assert.deepEqual(env.host.selects.map(call => call.selection.reasoningEffort), ['high'], 'a normal continuation can change effort')
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+  agents.remove(childId)
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+  await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+  assert.equal((await context.last()).resumableFailure, true)
+  const stored = { header: { ...child.session.header, id: childId }, revision: 'original', eventCount: child.session.seq }
+  env.ctx.sessionPersistence = { stat: async () => ({ ...stored }) }
+  env.ctx.subagents.selectModel = async (_id, selection) => {
+    // A cold selectModel appends model/selection. Restoring the setting cannot undo the append.
+    stored.revision = `changed-${++stored.eventCount}`
+    return selection
+  }
+  parent.model.current = () => ({ provider: 'new-parent', model: 'new-model', reasoningEffort: 'low' })
+  env.store.current = () => config(0.8)
+  const result = await env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Continue remaining work.' },
+    undefined, { callId: 'rescue-same-tail', resumeFromAttemptId: 'a2' })
+  assert.equal(stored.revision, 'original')
+  assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a3', childId])
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'high' })
+  assert.equal(env.registry.calls.resume.at(-1).temperature, 0.3)
+  assert.equal(env.host.sends.length, 2)
+})
+
+test('same-child rescue rechecks the stored failure after admission without consuming a no-send attempt', async t => {
+  const context = await runningForCancel(t)
+  const { env, parent, agents, receipt: { childId, role } } = context
+  const { child, run, commit } = await continueForCancel(context, true)
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+  agents.remove(childId)
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+  await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+  const resume = callId => env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Continue remaining work.' },
+    undefined, { callId, resumeFromAttemptId: 'a2' })
+  let reads = 0
+  env.ctx.sessionPersistence = { stat: async () => ({ header: { ...child.session.header, id: childId },
+    revision: ++reads === 2 ? 'taken-over' : 'original', eventCount: child.session.seq }) }
+  assert.equal((await resume('changed')).status, 'failed')
+  assert.equal(env.host.sends.length, 1)
+  assert.equal((await context.last()).noSend, true)
+  const result = await resume('same-tail')
+  assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a4', childId])
+  assert.equal(env.host.sends.length, 2)
+})
+
+test('continuation rescue audits relative writes against the child working directory captured at execution', async t => {
+  for (const mode of ['relative', 'old scope', 'changed', 'missing', 'remote', 'no write']) await t.test(mode, async t => {
+    const workingDirectory = {
+      get: () => '/workspace/live',
+      host: session => mode === 'remote' && session.header.parentSession ? { id: 'remote' } : undefined,
+    }
+    const context = await runningForCancel(t, { workingDirectory, scope: [mode === 'old scope' ? `${CWD}/src` : 'src'] })
+    const { env, last } = context
+    if (mode === 'missing' || mode === 'no write') delete env.ctx.workingDirectory
+    const { child, run, commit, live } = await continueForCancel(context, true)
+    assert.equal(child.session.header.cwd, CWD)
+    if (mode === 'changed') commit('workspace-root/change', { cwd: CWD })
+    if (mode !== 'no write') recoveryWrite(commit, 'write', 2)
+    commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+    live.setStatus('idle')
+    delete env.ctx.workingDirectory // No late lookup after the child stops.
+    emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
+    await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+    assert.equal((await last()).resumableFailure, mode === 'relative' || mode === 'no write' ? true : undefined)
+  })
+})
+
+test('explicit rescue of a failed continuation requires a local stop and safe committed effects, not just HTTP 504', async t => {
+  for (const mode of ['write', 'ptc', 'pending', 'wrong id', 'error', 'outside', 'unknown', 'ptc pending', 'ptc error',
+    'cancel', 'wrong source', 'nonlocal', 'mismatched stop', 'later turn', 'duplicate input', 'delivery unknown',
+    'denied', 'unreadable tools', 'pending tools', 'unverified read', 'queued', 'detached writer']) await t.test(mode, async t => {
+    const context = await runningForCancel(t)
+    const { env, parent, receipt: { childId, taskId, role }, cancel, last } = context
+    env.ctx.workingDirectory = { get: () => CWD, host: () => undefined }
+    const { child, run, commit, live } = await continueForCancel(context, true, mode === 'wrong source' ? 'foreign' : parent.id)
+    const resume = (callId, resumeFromAttemptId = 'a2') => env.dispatcher.execute(parent,
+      { intent: 'continue', childId, role, prompt: 'Inspect previous results; finish only remaining work.' },
+      undefined, { callId, resumeFromAttemptId })
+    if (mode === 'cancel') assert.equal((await cancel('cancel-increment')).status, 'pending')
+    if (mode === 'duplicate input') commit('user/message', initialMessage('more'))
+    if (mode === 'queued') child.inbox.nextTurn.push(initialMessage('another'))
+    if (mode === 'unverified read') {
+      commit('tool/call', { turn: 2, step: 1, callId: 'batch', name: 'slim_auto_read' })
+      commit('tool/result', { turn: 2, step: 1, message: { role: 'tool', toolCallId: 'batch', isError: false } })
+    }
+    if (['write', 'ptc', 'pending', 'wrong id', 'error', 'outside', 'unknown', 'ptc pending', 'ptc error'].includes(mode)) {
+      recoveryWrite(commit, mode, 2)
+    }
+    const error = mode === 'delivery unknown' ? { code: 'AMBIGUOUS_DELIVERY', status: 504 }
+      : mode === 'denied' ? { status: 403 } : { status: 504 }
+    commit('turn/end', { turn: 2, reason: { kind: 'error', error } })
+    if (mode === 'later turn') commit('turn/start', { turn: 3 })
+    if (mode === 'unreadable tools') child.session.readEvents = async () => { throw new Error('unreadable') }
+    if (mode === 'pending tools') child.session.readEvents = () => new Promise(() => {})
+    assert.equal((await resume('before-stop')).code, 'CHILD_RUN_STATE_CHANGED')
+    assert.equal(env.host.sends.length, 1)
+    live.setStatus('idle')
+    emitRun(env, 'subagent/end', { ...run, local: mode !== 'nonlocal', stopReason: mode === 'mismatched stop' ? 'completed' : 'error' })
+    await waitFor(() => env.registry.calls.finish.length === 2, 'settled continuation')
+    const safe = mode === 'write' || mode === 'ptc' || mode === 'detached writer'
+    assert.equal((await last()).resumableFailure, safe ? true : undefined)
+    assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a2'), false)
+    assert.equal((await resume('stale-attempt', 'a1')).code, 'TASK_CONTINUATION_DENIED')
+    if (mode === 'detached writer') {
+      env.registry.hasDetachedWrites = () => true
+      assert.equal((await resume('before-previous-writer-stopped')).code, 'CHILD_RUN_STATE_CHANGED')
+      assert.equal(env.host.sends.length, 1)
+      env.registry.hasDetachedWrites = () => false
+    }
+    const result = await resume('rescue-increment')
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.host.sends.length, safe ? 2 : 1)
+    if (!safe) return assert.equal(result.code, 'TASK_CONTINUATION_DENIED')
+    assert.deepEqual([result.status, result.attemptId, result.childId, result.taskId], ['accepted', 'a3', childId, taskId])
+    assert.equal(env.host.sends[1].childId, childId)
+    assert.doesNotMatch(env.host.sends[1].content[0].text, /Fix again\./)
+    expectScopeConflict(env.registry, context.scope, 'the original write scope is re-acquired')
   })
 })
 
@@ -13170,6 +14133,7 @@ async function setupSteerable(t, {
   const notices = []
   const progress = []
   const parentAgent = parent ?? createParent({ steer: message => notices.push(message) })
+  agents.add(parentAgent)
   const ledger = createRecordingLedger(t)
   const env = environment({
     config: makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm1' }, effort: 'low' }) }),
@@ -13272,7 +14236,7 @@ test('unrelated append refusals cannot evict queued or unconfirmed steer receipt
     assert.deepEqual(live.inbox.nextStep.map(m => m.id), [first.messageId, second.messageId])
   }
 
-  emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.pop())
+  await emitAdmittedUserMessage(env, live.child.session, live.inbox.nextStep.pop())
   t.mock.timers.tick(300_000)
   live.setStatus('idle')
   for (const id of ['queued', 'unconfirmed']) assert.equal((await append(id)).code, 'TASK_DUPLICATE')
@@ -13383,7 +14347,7 @@ test('pending steer tracking caps at 256 before host send or replace, retains qu
   assert.deepEqual(live.inbox.nextStep.map(message => message.id), beforeFull.inbox)
 
   const firstRelay = steerMessageOf(live, first.messageId)
-  emitAdmittedUserMessage(env, live.child.session, firstRelay)
+  await emitAdmittedUserMessage(env, live.child.session, firstRelay)
   assert.equal(progress.length, beforeFull.progress, 'expired tracking ignores late evidence')
   assert.equal(progress.some(event => event.messageId === first.messageId && event.state === 'delivered'), false)
   const staleReplace = await env.dispatcher.execute(env.parent, {
@@ -13471,7 +14435,7 @@ test('unconfirmed steer retention starts once, is not renewed by later failed wi
   assert.deepEqual(live.removeCalls, [accepted.messageId, accepted.messageId], 'expiry never claims withdrawal')
 
   const relay = steerMessageOf(live, accepted.messageId)
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 2, 'late admission after expiry cannot resolve the forgotten record')
   env.events.emit('agent/status', { agent: live.child, status: 'idle' })
   assert.deepEqual(live.removeCalls, [accepted.messageId, accepted.messageId], 'expired tracking no longer retries idle withdrawal')
@@ -13518,7 +14482,7 @@ test('an unconfirmed steer still accepts exact late admission during the normal 
   t.mock.timers.tick(299999)
   const relay = steerMessageOf(live, accepted.messageId)
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.deepEqual(progress.map(event => event.state), ['queued', 'unconfirmed', 'delivered'])
   assert.equal(progress.at(-1).messageId, accepted.messageId)
   assert.equal(env.events.total(), eventsBefore, 'terminal evidence clears the watch and retention timer')
@@ -13529,7 +14493,7 @@ test('an unconfirmed steer still accepts exact late admission during the normal 
   assert.equal(progress.length, 3)
   assert.equal(env.events.total(), eventsBefore)
   assert.deepEqual(live.removeCalls, [accepted.messageId], 'resolved tracking never withdraws or expires')
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 3, 'duplicate late evidence is ignored after resolution')
   t.mock.timers.reset()
   await finishSteerable(context)
@@ -13585,18 +14549,25 @@ test('an accepted steer publishes queued progress and becomes delivered only fro
     content: [{ type: 'text', text: 'not the dispatcher relay header' }],
   })
   assert.equal(progress.length, 1)
-  emitAdmittedUserMessage(env, live.child.session, { ...relay, id: 'other-message-id' })
+  await emitAdmittedUserMessage(env, live.child.session, { ...relay, id: 'other-message-id' })
+  await emitAdmittedUserMessage(env, live.child.session, {
+    ...relay, content: [{ type: 'text', text: relay.content[0].text + ' altered' }],
+  })
+  env.events.emit('session/event', live.child.session, {
+    type: 'user/message', surfaceOp: 'append', seq: live.child.session.seq, data: relay,
+  })
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(progress.length, 1)
 
   live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== accepted.messageId)
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: accepted.messageId, state: 'delivered' })
   assert.equal(JSON.stringify(progress[1]).includes(prompt), false, 'delivery progress is metadata-only')
   assert.equal(notices.length, 0, 'delivery state is never relayed or woken to the parent')
   assert.equal(env.events.total(), eventsBeforeSteer, 'delivery observation stops its listeners once nothing is pending')
 
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 2)
   const removalsBeforeIdle = live.removeCalls.length
   env.events.emit('agent/status', { agent: live.child, status: 'idle' })
@@ -13640,7 +14611,7 @@ test('observer throws and rejections are contained: message progress never wakes
   let relay = steerMessageOf(live, first.messageId)
   live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== first.messageId)
   mode = 'reject'
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: first.messageId, state: 'delivered' })
 
@@ -13656,7 +14627,7 @@ test('observer throws and rejections are contained: message progress never wakes
   mode = 'throw'
   relay = steerMessageOf(live, second.messageId)
   live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== second.messageId)
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 4)
   assertMessageProgress(progress[3], { taskId, childId, messageId: second.messageId, state: 'delivered' })
   await new Promise(resolve => setImmediate(resolve))
@@ -13681,7 +14652,7 @@ test('observer throws and rejections are contained: message progress never wakes
   assert.equal(absent.env.events.total(), beforeAbsentSteer + 2)
   const absentRelay = steerMessageOf(absent.live, absentAccepted.messageId)
   absent.live.inbox.nextStep = []
-  emitAdmittedUserMessage(absent.env, absent.live.child.session, absentRelay)
+  await emitAdmittedUserMessage(absent.env, absent.live.child.session, absentRelay)
   assert.equal(absent.env.events.total(), beforeAbsentSteer, 'admission still resolves the record without an observer')
   assert.equal(absent.progress.length, 0)
   assert.equal(notices.length, 0, 'no observer means no state wake and no fallback')
@@ -13747,7 +14718,7 @@ test('a throwing withdrawal reports unconfirmed once, keeps the pending steer fo
   assert.equal(progress.length, 2)
 
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 3)
   assertMessageProgress(progress[2], { taskId, childId, messageId: accepted.messageId, state: 'delivered' })
   assert.equal(notices.length, 0, 'no state transition woke the parent')
@@ -13906,7 +14877,7 @@ test('replaceMessageId rejects invalid, unknown, cross-parent, non-running, and 
 
   const relay = steerMessageOf(live, old.messageId)
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   const resolved = await env.dispatcher.execute(env.parent, {
@@ -14083,10 +15054,10 @@ test('replaceMessageId with a host inbox replace() swaps atomically in place, re
 
   const newRelay = steerMessageOf(live, replaced.messageId)
   live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== replaced.messageId)
-  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  await emitAdmittedUserMessage(env, live.child.session, newRelay)
   assert.equal(progress.length, 5)
   assertMessageProgress(progress[4], { taskId, childId, messageId: replaced.messageId, state: 'delivered' })
-  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  await emitAdmittedUserMessage(env, live.child.session, newRelay)
   assert.equal(progress.length, 5, 'duplicate new admission progress is ignored')
   assert.equal(notices.length, 0)
   await finishSteerable(context)
@@ -14139,7 +15110,7 @@ test('replaceMessageId fallback without inbox.replace() sends the new update fir
 
   const newRelay = steerMessageOf(live, replaced.messageId)
   live.inbox.nextStep = live.inbox.nextStep.filter(message => message.id !== replaced.messageId)
-  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  await emitAdmittedUserMessage(env, live.child.session, newRelay)
   assert.equal(progress.length, 5)
   assertMessageProgress(progress[4], { taskId, childId, messageId: replaced.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
@@ -14187,7 +15158,7 @@ test('a replacement send failure leaves the old pending steer intact and tracked
   assert.equal(notices.length, 0, 'the still-pending old update gets no wake')
 
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  await emitAdmittedUserMessage(env, live.child.session, oldRelay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
@@ -14235,7 +15206,7 @@ test('a replacement removal failure rolls the new append back, keeps the old ste
   assert.equal(JSON.stringify(failed).includes('old steer removal refused'), false, 'raw host error text is not echoed in the receipt')
 
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  await emitAdmittedUserMessage(env, live.child.session, oldRelay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
@@ -14283,10 +15254,10 @@ test('when both old removal and new rollback fail, the replacement reports expli
   const newRelay = steerMessageOf(live, newId)
 
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, newRelay)
+  await emitAdmittedUserMessage(env, live.child.session, newRelay)
   assert.equal(progress.length, 3)
   assertMessageProgress(progress[2], { taskId, childId, messageId: newId, state: 'delivered' })
-  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  await emitAdmittedUserMessage(env, live.child.session, oldRelay)
   assert.equal(progress.length, 4)
   assertMessageProgress(progress[3], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.deepEqual(progress.map(event => event.state), ['queued', 'queued', 'delivered', 'delivered'])
@@ -14342,14 +15313,15 @@ for (const atomic of [true, false]) {
       } else {
         assert.equal(result.code, 'CHILD_STEER_REPLACE_PARTIAL', result.message)
         assert.equal(result.partial, true)
-        assert.equal(result.oldState, outcome)
-        assert.equal(result.newState, 'delivered')
+        assert.equal(result.oldState, outcome === 'delivered' ? 'unconfirmed' : outcome)
+        assert.equal(result.newState, 'unconfirmed', 'the host callback cannot synchronously prove a commit')
         assert.equal(result.queuedMessageId, replacement.id)
         assert.doesNotMatch(result.message, /not[_ ]queued|nothing new|withdrawn/i)
       }
+      await emitAdmittedUserMessage(env, live.child.session, replacement)
       assert.deepEqual(states(old.messageId), outcome === 'still_pending' ? ['queued']
-        : ['queued', outcome === 'withdrawn' ? 'not_delivered' : outcome])
-      emitAdmittedUserMessage(env, live.child.session, replacement)
+        : outcome === 'delivered' ? ['queued', 'unconfirmed', 'delivered']
+          : ['queued', outcome === 'withdrawn' ? 'not_delivered' : outcome])
       const replay = await replace()
       assert.equal(replay.code, 'TASK_DUPLICATE')
       assert.equal(replay.messageId, replacement.id)
@@ -14391,10 +15363,10 @@ test('if the old steer is admitted reentrantly during a replacement send, the ne
   assert.equal(conflict.status, 'failed')
   assert.equal(conflict.code, 'CHILD_STEER_REPLACE_CONFLICT')
   assert.equal(conflict.reason, 'replace-target-not-pending')
-  assert.equal(conflict.oldState, 'delivered')
+  assert.equal(conflict.oldState, 'unconfirmed')
   assert.equal(Object.hasOwn(conflict, 'queuedMessageId'), false)
-  assert.equal(progress.length, 2)
-  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'unconfirmed', 'delivered'])
+  assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
   assert.equal(live.sent.length, 2, 'the replacement was appended before the race was noticed')
   const newId = live.sent[1].message.id
@@ -14439,7 +15411,7 @@ test('an atomic inbox.replace throwing before mutation leaves the old steer pend
   assert.equal(JSON.stringify(failed).includes('SECRET_ATOMIC_REFUSED_NEW_PROMPT'), false)
 
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  await emitAdmittedUserMessage(env, live.child.session, oldRelay)
   assert.equal(progress.length, 2)
   assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
@@ -14488,7 +15460,7 @@ test('an atomic inbox.replace interrupted after removing the old message reports
   assert.equal(partialJson.includes(newPrompt), false)
   assert.equal(JSON.stringify(progress[1]).includes(oldPrompt), false)
 
-  emitAdmittedUserMessage(env, live.child.session, oldRelay)
+  await emitAdmittedUserMessage(env, live.child.session, oldRelay)
   assert.equal(progress.length, 3)
   assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(notices.length, 0)
@@ -14599,12 +15571,12 @@ test('a reentrant old admission during atomic inbox.replace withdraws the new en
   assert.equal(conflict.status, 'failed')
   assert.equal(conflict.code, 'CHILD_STEER_REPLACE_CONFLICT')
   assert.equal(conflict.reason, 'replace-target-not-pending')
-  assert.equal(conflict.oldState, 'delivered')
+  assert.equal(conflict.oldState, 'unconfirmed')
   assert.equal(Object.hasOwn(conflict, 'queuedMessageId'), false)
   const newId = live.replaceCalls[0].newMessage.id
   assert.notEqual(newId, old.messageId)
-  assert.deepEqual(progress.map(event => event.state), ['queued', 'delivered'])
-  assertMessageProgress(progress[1], { taskId, childId, messageId: old.messageId, state: 'delivered' })
+  assert.deepEqual(progress.map(event => event.state), ['queued', 'unconfirmed', 'delivered'])
+  assertMessageProgress(progress[2], { taskId, childId, messageId: old.messageId, state: 'delivered' })
   assert.equal(progress.some(event => event.messageId === newId), false, 'the withdrawn replacement never reports queued')
   assert.deepEqual(live.removeCalls, [newId], 'the replacement appended by replace() was withdrawn')
   assert.deepEqual(live.removed, [newId])
@@ -14689,7 +15661,7 @@ test('explicit append queues only to the same active verified run, accepts repla
 
   const relay = steerMessageOf(live, second.messageId)
   live.inbox.nextStep = []
-  emitAdmittedUserMessage(env, live.child.session, relay)
+  await emitAdmittedUserMessage(env, live.child.session, relay)
   assert.equal(progress.length, 4)
   assertMessageProgress(progress[3], { taskId, childId, messageId: second.messageId, state: 'delivered' })
   assert.equal(env.events.total(), eventsBaseline, 'terminal delivery removed the shared watch')
@@ -18807,7 +19779,7 @@ test('a linked abort at begin, admission, or dispatch.requested rolls a proven-u
       role: 'fixer', childId, prompt: 'Cancelled before the real send.', scope: ['src'],
     }, controller.signal, EXEC_INFO.spawn(`call-cancel-boundary-continue-${point}`))
 
-    assert.equal(result.status, 'aborted', point)
+    assert.equal(result.status, 'aborted', `${point}: ${JSON.stringify(result)}`)
     assert.equal(env.host.sends.length, 0, point)
     assert.equal(env.registry.calls.rollback.length, 1, point)
     assert.equal(env.registry.inner.activeTaskIdOf(childId), undefined, point)

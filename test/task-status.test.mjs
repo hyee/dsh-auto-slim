@@ -123,3 +123,21 @@ test('does not project raw host errors, diagnostics or non-allowlisted classes',
     assert.doesNotMatch(renderTaskStatus(v)[0].text, /PRIVATE-|requestId|traceId/)
   }
 })
+
+test('a verified plugin-reload cancellation is resumable instead of unreconciled', () => {
+  const reload = { ...terminal, ledger: 'cancelled', verifiedCancellation: false,
+    recoverableCancellation: true, resumable: true }
+  const available = buildTaskStatusView(reload)
+  assert.deepEqual([available.status, available.verified, available.availability, available.lock],
+    ['settled', true, 'available', 'free'])
+  assert.match(available.nextAction, /Call slim_auto_resume/)
+  assert.doesNotMatch(available.nextAction, /Do not resume|Do not retry/)
+
+  const waiting = buildTaskStatusView({ ...reload, resumable: false })
+  assert.deepEqual([waiting.status, waiting.verified, waiting.availability], ['settled', false, 'blocked'])
+  assert.match(waiting.nextAction, /plugin reload.*child session is preserved/i)
+  assert.doesNotMatch(waiting.nextAction, /Do not resume|unreconciled/)
+
+  const unknown = buildTaskStatusView({ ...reload, verifiedCancellation: false, recoverableCancellation: false })
+  assert.deepEqual([unknown.status, unknown.availability], ['unreconciled', 'blocked'])
+})

@@ -577,6 +577,34 @@ test('same-root reload refuses managed writes even outside the old scope and obs
   assert.equal(unrelated.guard(execFor('write', { file_path: gap }, 'old-child')), undefined)
 })
 
+test('a fully drained generation releases only its own detached writer fence', () => {
+  const root = Symbol.for('cordis.root')
+  const hostRoot = {}
+  const ctx = { [root]: hostRoot }
+  const first = createTaskRegistry(ctx)
+  const firstHandle = reserveFor(first, { logicalTaskId: 'first-task' })
+  claimFor(first, firstHandle, 'first-child')
+  const second = createTaskRegistry(ctx)
+  const secondHandle = reserveFor(second, { logicalTaskId: 'second-task' })
+  claimFor(second, secondHandle, 'second-child')
+  first.freeze()
+  second.freeze()
+  first.dispose()
+  second.dispose()
+
+  const next = createTaskRegistry(ctx)
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  first.confirmWriterStopped(firstHandle.id, 'second-child')
+  assert.equal(first.releaseDetachedWriters(), false, 'neither teardown nor a foreign end proves stop')
+  first.confirmWriterStopped(firstHandle.id, 'first-child')
+  assert.equal(first.releaseDetachedWriters(), false, 'a late proof releases its own closed generation once')
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  assert.equal(first.releaseDetachedWriters(), false)
+  second.confirmWriterStopped(secondHandle.id, 'second-child')
+  assert.equal(second.releaseDetachedWriters(), true)
+  assert.ok(reserveFor(next, { scope: ['/repo/anywhere'] }))
+})
+
 test('detached detail overflow fences the 65th preclaimed writer, not verified unrelated sessions', () => {
   const parent = { session: { id: 'parent-1' } }
   const reader = { session: { id: 'new-reader', header: { parentSession: parent.session.id } } }
@@ -3047,14 +3075,21 @@ function runtimeWrite(registry, childId, file, { tool = 'write', cwd = '/repo', 
   return registry.guard(execFor(tool, args, childId, cwd, { parentSession, ...header }), onConflict)
 }
 
+function captureConflictNotices() {
+  const notices = []
+  const notify = (notice, reserve) => {
+    if (reserve()) notices.push(notice)
+  }
+  return { notices, notify }
+}
+
 test('runtime write coordination denies declared conflicts while preserving same-owner and unrelated writes', () => {
   const registry = createTaskRegistry()
   const owner = reserveFor(registry, { prompt: 'Owner source edits.', scope: ['/repo/src'] })
   claimFor(registry, owner, 'owner-child')
   const other = reserveFor(registry, { prompt: 'Other docs edits.', scope: ['/repo/docs'] })
   claimFor(registry, other, 'other-child')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const write = (childId, file, tool = 'write', onConflict = notify) => runtimeWrite(registry, childId, file, { tool, onConflict })
 
   assert.equal(write('owner-child', '/repo/src/a.js'), undefined)
@@ -3116,8 +3151,7 @@ test('unscoped runtime leases block reserve/resume and release on finish and rol
   claimFor(registry, a, 'child-a')
   const b = reserveFor(registry, { prompt: 'Unscoped writer B.', scope: [] })
   claimFor(registry, b, 'child-b')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const write = (childId, file, onConflict = notify) => runtimeWrite(registry, childId, file, { onConflict })
 
   const shared = '/repo/shared/discovered.js'
@@ -3244,8 +3278,7 @@ test('forget and dispose release runtime target leases and stop notices', () => 
   const disposable = createTaskRegistry()
   const holder = reserveFor(disposable, { prompt: 'Disposable holder.', scope: ['/repo/src'] })
   claimFor(disposable, holder, 'child-holder')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   assert.equal(runtimeWrite(disposable, 'child-holder', '/repo/disposable/one.js', { onConflict: notify }), undefined)
   const other = reserveFor(disposable, { prompt: 'Disposable other.', scope: ['/repo/docs'] })
   claimFor(disposable, other, 'child-disposable')
@@ -3286,8 +3319,7 @@ test('runtime target leases follow physical aliases, Windows case, and fresh jun
     cwd: root,
   })
   registry.claim('child-b', { parentId: 'parent-2', role: 'designer', selection: SELECTION, taskId: b.id })
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const realFile = join(realShared, 'discovered.txt')
   const aliasFile = join(alias, 'shared', 'discovered.txt')
   const expected = displayPath(resolvePhysicalPath(realFile, makeCwd(root)).key)
@@ -3379,14 +3411,38 @@ test('runtime target leases follow physical aliases, Windows case, and fresh jun
   assert.equal(existsSync(secondFile), false)
 })
 
+test('runtime conflict notices without a delivery channel leave the next reservation available', () => {
+  const { registry, handle } = setupGuard()
+  reserveFor(registry, { parentId: 'parent-2', scope: ['/repo/docs'] })
+  const pending = []
+  const deny = () => runtimeWrite(registry, 'child-1', '/repo/docs/a.js', {
+    onConflict: (notice, reserve) => pending.push({ notice, reserve }),
+  })
+
+  const denial = deny()
+  assert.match(denial, /different parent/)
+  assert.equal(deny(), denial)
+  assert.equal(pending.length, 2)
+  assert.deepEqual(pending[1].notice, {
+    parentId: 'parent-1',
+    childId: 'child-1',
+    role: 'fixer',
+    taskId: handle.id,
+    path: '/repo/docs/a.js',
+    tool: 'write',
+  })
+  assert.equal(pending[1].reserve(), true)
+  assert.equal(pending[1].reserve(), false)
+  assert.equal(pending[0].reserve(), false)
+})
+
 test('runtime conflict notices are deduplicated per attempt/file/owner and bounded', () => {
   const registry = createTaskRegistry()
   const owner = reserveFor(registry, { prompt: 'Notice owner.', scope: ['/repo/src'] })
   claimFor(registry, owner, 'owner-child')
   const caller = reserveFor(registry, { prompt: 'Notice caller.', scope: ['/repo/docs'] })
   claimFor(registry, caller, 'caller-child')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const deny = (file, tool = 'write') => runtimeWrite(registry, 'caller-child', file, { tool, onConflict: notify })
 
   assert.match(deny('/repo/src/a.js'), /blocked/)
@@ -3451,8 +3507,7 @@ test('runtime coordination leaves shell, apply_patch, non-native aliases, read-o
     cwd: '/repo',
   })
   claimFor(registry, oracleTask, 'child-o', { role: 'oracle' })
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const locked = '/repo/shared/locked.js'
   assert.equal(runtimeWrite(registry, 'owner-child', locked, { onConflict: notify }), undefined)
   assert.equal(notices.length, 0)
@@ -3525,8 +3580,7 @@ test('runtime write coordination excludes remote execution hosts without leasing
   claimFor(registry, a, 'child-a')
   const b = reserveFor(registry, { prompt: 'Remote writer.', scope: ['/repo/docs'] })
   claimFor(registry, b, 'child-b')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const local = '/repo/shared/remote.js'
   assert.equal(runtimeWrite(registry, 'child-a', local, { onConflict: notify }), undefined)
   const remoteExec = (file, header = { parentSession: 'parent-1' }) => ({
@@ -3559,8 +3613,7 @@ test('runtime coordination prefers the live projected working directory and neve
   claimFor(registry, owner, 'owner-child')
   const worker = reserveFor(registry, { prompt: 'Live cwd worker.', scope: ['/repo/docs'] })
   claimFor(registry, worker, 'child-b')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   let observedSession
   const agentWithService = service => ({
     id: 'child-b',
@@ -3631,8 +3684,7 @@ test('runtime notices omit an unclaimed owner child and re-notify when the block
   const unclaimed = reserveFor(registry, { prompt: 'Unclaimed blocker.', scope: ['/repo/src'] })
   const caller = reserveFor(registry, { prompt: 'Caller against unclaimed.', scope: ['/repo/docs'] })
   claimFor(registry, caller, 'caller-child')
-  const notices = []
-  const notify = notice => notices.push(notice)
+  const { notices, notify } = captureConflictNotices()
   const target = '/repo/src/a.js'
 
   assert.match(runtimeWrite(registry, 'caller-child', target, { onConflict: notify }), /blocked/)

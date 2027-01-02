@@ -366,7 +366,7 @@ export async function probeFileConflict(ctx, hostRequire) {
             const callId = 'fcp-orchestrator-holder-' + randomUUID()
             state.parentInitialCallId = callId
             state.parentCallsWithHolder = state.parentCalls
-            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: holderPrompt, description: 'fcp-holder' })
+            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: holderPrompt, description: 'fcp-holder', scope: [sharedPath] })
             return
           }
           if (state.parentRequesterCallId === null) {
@@ -378,7 +378,8 @@ export async function probeFileConflict(ctx, hostRequire) {
             const callId = 'fcp-orchestrator-requester-' + randomUUID()
             state.parentRequesterCallId = callId
             state.parentCallsWithRequester = state.parentCalls
-            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: requesterPrompt, description: 'fcp-requester' })
+            // Keep dispatch scopes disjoint so the shared edit and write exercise the runtime guard.
+            yield* yieldToolCall(callId, 'slim_auto_orchestrator', { role: ROLE, prompt: requesterPrompt, description: 'fcp-requester', scope: [unrelatedPath] })
             return
           }
           if (state.parentCalls >= 3) parentPastRequester.resolve()

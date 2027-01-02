@@ -63,14 +63,14 @@ test('Child handoff requires host delivery and no duplicate report in the delega
 })
 
 test('Minimal dispatch requires the matching route, role/prompt, write scope and omitted placeholders', () => {
-  const task = 'New ordinary task: `{ role, prompt }` plus a non-empty `scope` array for writes. Omit `childId` and `pipeline`. Optional `intent: "spawn"`.'
+  const task = 'New ordinary task: `{ role, prompt }` plus a non-empty `scope` array of literal paths for write-capable roles. Omit `childId` and `pipeline`. Optional `intent: "spawn"`.'
   const native = 'Use `slim_auto_orchestrator` for advanced dispatch.\n' + task
   const ptc = 'Use `tools.slim_auto_orchestrator` inside `run_code` for advanced dispatch.\n' + task
   assert.ok(matchesDispatchGuidance(native, 'native'))
   assert.ok(matchesDispatchGuidance(ptc, 'ptc'))
   assert.equal(matchesDispatchGuidance(native, 'ptc'), false)
   assert.equal(matchesDispatchGuidance(ptc, 'native'), false)
-  for (const part of ['role', 'prompt', 'non-empty', 'scope', 'childId', 'pipeline', 'Optional']) {
+  for (const part of ['role', 'prompt', 'non-empty', 'scope', 'literal paths', 'write-capable roles', 'childId', 'pipeline', 'Optional']) {
     assert.equal(matchesDispatchGuidance(ptc.replace(part, ''), 'ptc'), false, part)
   }
 })

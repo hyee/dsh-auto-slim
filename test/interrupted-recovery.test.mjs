@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { interruptedEvidence, interruptedScope, recoveryBinding, storedRecoveryTail } from '../lib/interrupted-recovery.js'
-import { VERIFIED_CHILD_FAILURE, stableTaskId } from '../lib/task-ledger.js'
+import { interruptedEvidence, interruptedScope, recoveryBinding, storedRecoveryTail, verifiedContinuationFailure } from '../lib/interrupted-recovery.js'
+import { makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
+import { VERIFIED_CHILD_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, stableTaskId } from '../lib/task-ledger.js'
+import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 
 const message = { id: 'm', role: 'user', turn: 1, source: { kind: 'agent-message', form: 'relay', senderSessionId: 'root' } }
 const selection = { provider: 'p', model: 'm' }
@@ -30,6 +32,83 @@ test('cold history binds one consumed relay to its owner, route, permission key 
   assert.equal(interruptedEvidence(events, attempt, 'foreign', () => 'key'), undefined)
 })
 
+test('cold history proves the original inheritance from the existing binding, not the role or current parent', () => {
+  const claim = { permissionKey: 'key', selection, inheritedModel: true }
+  const inherited = { ...attempt, ...recoveryBinding(claim, message.id) }
+  assert.notEqual(inherited.recoveryKey, attempt.recoveryKey)
+  const proof = (entry, history = events, key = claim.permissionKey) => interruptedEvidence(history, entry, 'root', () => key)
+  assert.equal(proof(inherited).inheritedModel, true)
+  assert.equal(proof({ ...attempt, inheritedModel: true }).inheritedModel, undefined)
+  assert.equal(proof(inherited, events, 'revoked'), undefined)
+  assert.equal(proof(inherited, [...events, { type: 'model/selection', data: { ...selection, model: 'other' } }]), undefined)
+})
+
+test('cold continuation rescue requires a distinct relay in a later, completed failed turn', () => {
+  const continuation = { ...attempt, stage: 'continue', state: 'failed', reason: VERIFIED_RESUMABLE_CONTINUATION }
+  const prefix = events.slice(0, 2)
+  const prior = [events[2], { ...events[3], data: { ...message, id: 'earlier' } }, end]
+  const target = [{ type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', data: { ...message, turn: 2 } },
+    { ...end, data: { ...end.data, turn: 2 } }]
+  const check = (history, tail = target) => interruptedEvidence([...prefix, ...history, ...tail].map((e, seq) => ({ ...e, seq })),
+    continuation, 'root', () => 'key')
+  assert.ok(check(prior))
+  assert.equal(check([]), undefined, 'a continuation cannot be the first turn')
+  assert.equal(check(prior.slice(0, -1)), undefined, 'previous turn is open')
+  assert.equal(check(events.slice(2)), undefined, 'duplicate message id')
+  assert.equal(check(prior, target.slice(0, -1)), undefined)
+  assert.equal(check(prior, [...target, { type: 'turn/start', data: { turn: 3 } }]), undefined)
+})
+
+function continuationProof({ cwd, scope = 'src', beforeTurn = [], tools = [] }) {
+  const activation = [...beforeTurn, events[2], events[3], ...tools, end].map((event, seq) => ({ ...event, seq }))
+  const session = { header: { cwd: 'C:/old' }, seq: activation.length, readEvents: async () => activation }
+  const parentSession = {}
+  const child = { id: attempt.childId, session, inbox: { nextTurn: [], nextStep: [] } }
+  const run = { stopped: true, startSeq: 0, child, childId: child.id, session, parentSession,
+    parent: { session: parentSession }, parentId: 'root' }
+  const record = { parentReceipt: true, turn: message.turn, messageId: message.id, seq: beforeTurn.length + 1,
+    activationEnd: { localEnd: { stopReason: 'error' } } }
+  const scopeKeys = [resolvePhysicalPath(scope, makeCwd('C:/live')).key]
+  return verifiedContinuationFailure(run, record, attempt.failureClass, scopeKeys, cwd)
+}
+
+function successfulCall(name, args = { file_path: 'src/a.js' }) {
+  return [
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'a', name, arguments: JSON.stringify(args) } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'a', isError: false } } },
+  ]
+}
+
+test('continuation resolves relative writes from the child working directory, not the inherited header', async () => {
+  const tools = successfulCall('write')
+  assert.ok(await continuationProof({ cwd: 'C:/live', tools }))
+  assert.equal(await continuationProof({ cwd: 'C:/live', scope: 'C:/old/src', tools }), false)
+})
+
+test('continuation writes require a known local directory stable throughout the activation', async () => {
+  const tools = successfulCall('edit', { file_path: 'C:/live/src/a.js' })
+  const change = { type: 'workspace-root/change', data: { cwd: 'C:/other' } }
+  assert.ok(await continuationProof({ cwd: 'C:/live', tools }))
+  assert.equal(await continuationProof({ tools }), false, 'even an absolute target requires local execution')
+  assert.equal(await continuationProof({ cwd: 'C:/live', beforeTurn: [change], tools }), false)
+  assert.equal(await continuationProof({ cwd: 'C:/live', tools: [...tools, change] }), false)
+})
+
+test('nested continuation writes use the same directory proof as direct writes', async () => {
+  const [call, result] = successfulCall('run_code', {})
+  const inner = { rootCallId: 'a', parentCallId: 'a', subCallId: 'b', name: 'write', arguments: { file_path: 'src/a.js' } }
+  const tools = [call, { type: 'tool/ptc-dispatch-start', data: inner },
+    { type: 'tool/ptc-dispatch', data: { ...inner, isError: false } }, result]
+  assert.ok(await continuationProof({ cwd: 'C:/live', tools }))
+  assert.equal(await continuationProof({ scope: 'C:/old/src', tools }), false)
+})
+
+test('continuations without writes need no directory proof', async () => {
+  const change = { type: 'workspace-root/change', data: { cwd: 'C:/other' } }
+  assert.ok(await continuationProof({ beforeTurn: [change], tools: successfulCall('read') }))
+  assert.ok(await continuationProof({}))
+})
+
 test('missing original scope never grants an unscoped writer', async () => {
   const scopeDigest = stableTaskId()
   assert.equal(await interruptedScope({}, { role: 'fixer', scopeDigest }), undefined)
@@ -55,4 +134,58 @@ test('the storage tail probe reads exactly two positions and closes even on a re
   await assert.rejects(probe(), /read unavailable/)
   assert.deepEqual(reads, [[4, 2], [4, 2], [4, 2]])
   assert.equal(closes, 3)
+})
+
+test('a plugin-reload cancellation accepts only an aborted parent/disposed turn', () => {
+  const reload = { ...attempt, state: 'cancelled', reason: RUNTIME_REASONS.PLUGIN_RELOAD }
+  const ending = reason => [...events.slice(0, -1), { ...end, data: { ...end.data, reason } }]
+  for (const kind of ['parent', 'disposed']) {
+    assert.ok(interruptedEvidence(ending({ kind: 'aborted', reason: { kind } }), reload, 'root', () => 'key'))
+  }
+  for (const reason of [
+    { kind: 'aborted', reason: { kind: 'user' } },
+    { kind: 'error', error: { status: 503 } },
+  ]) {
+    assert.equal(interruptedEvidence(ending(reason), reload, 'root', () => 'key'), undefined)
+  }
+  const ordinaryCancel = { ...reload, reason: 'aborted' }
+  assert.equal(
+    interruptedEvidence(ending({ kind: 'aborted', reason: { kind: 'parent' } }), ordinaryCancel, 'root', () => 'key'),
+    undefined,
+  )
+})
+
+test('reload accepts consumed parent steers but rejects unclaimed, cancelled or unrelated input', () => {
+  const reload = { ...attempt, state: 'cancelled', reason: RUNTIME_REASONS.PLUGIN_RELOAD }
+  const last = { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } } }
+  const proof = extra => interruptedEvidence([...events.slice(0, -1), ...extra, last]
+    .map((e, seq) => ({ ...e, seq })), reload, 'root', () => 'key')
+  const splice = data => ({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [], ...data } })
+  const steer = id => {
+    const item = { id, role: 'user', source: message.source }
+    return [splice({ inserted: [item] }), splice({ removedCount: 1 }), { type: 'user/message', data: item }]
+  }
+  const [queued, removed, consumed] = steer('A')
+  assert.ok(proof([...steer('A'), ...steer('B')]))
+  for (const bad of [[queued], [queued, removed], [consumed], [queued, consumed, removed],
+    [queued, splice({ removedCount: 1, outcome: 'canceled' }), consumed],
+    [...steer('A'), ...steer('A')], steer(message.id),
+    [queued, removed, { ...consumed, data: { ...consumed.data, source: { ...message.source, senderSessionId: 'other' } } }]]) {
+    assert.equal(proof(bad), undefined)
+  }
+})
+
+test('reload requires closed, matching native and nested calls, not successful tool outcomes', () => {
+  const reload = { ...attempt, state: 'cancelled', reason: RUNTIME_REASONS.PLUGIN_RELOAD }
+  const last = { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } } }
+  const root = { turn: 1, step: 35, callId: 'R', name: 'cua_run_code', arguments: '{}' }
+  const inner = { rootCallId: 'R', parentCallId: 'R', subCallId: 'S', name: 'cua', arguments: {} }
+  const result = { turn: 1, step: 35, message: { role: 'tool', toolCallId: 'R' } }
+  const check = delta => interruptedEvidence([...events.slice(0, -1),
+    { type: 'tool/call', data: root }, { type: 'tool/ptc-dispatch-start', data: inner },
+    ...(delta ? [{ type: 'tool/ptc-dispatch', data: { ...inner, ...delta } }] : []),
+    { type: 'tool/result', data: result }, last].map((e, seq) => ({ ...e, seq })), reload, 'root', () => 'key')
+  assert.ok(check({ isError: true, error: { code: 'UNSUPPORTED' } }))
+  for (const bad of [null, { parentCallId: 'wrong' }, { rootCallId: 'wrong' }, { subCallId: 'wrong' },
+    { name: 'unknown' }, { error: { code: 'TOOL_OUTCOME_UNKNOWN' } }]) assert.equal(check(bad), undefined)
 })

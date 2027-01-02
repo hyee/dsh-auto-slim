@@ -12,6 +12,7 @@ import {
   VERIFIED_CHILD_FAILURE,
   VERIFIED_CONTINUATION_FAILURE,
   VERIFIED_INTERRUPTED_FAILURE,
+  VERIFIED_RESUMABLE_CONTINUATION,
   isNoSendRejectedAttempt,
   logicalTaskAttempt,
   createTaskLedger,
@@ -1301,7 +1302,84 @@ test('a provably no-send rejected continuation is skipped as logical predecessor
   }
 })
 
-test('only an anchored resume can continue a verified first model interruption, never a failed continuation', async t => {
+test('notification facts survive reload on the original task, attempt and kind without message contents', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  const id = { taskId: 'task', attemptId: 'a1' }
+  const fact = { messageId: 'm1', kind: 'background', state: 'unconfirmed' }
+  const record = { ...id, ...fact, body: 'PRIVATE_TEXT', content: ['PRIVATE_CONTENT'] }
+  const first = { taskId: id.taskId, parentId: 'parent', role: 'fixer', requestId: 'first' }
+  const owner = { childId: 'child' }
+  await ledger.beginAttempt(first)
+  assert.equal(await ledger.recordNotification(record), false, 'no child bound yet')
+  await ledger.observe({ ...id, ...owner, state: 'dispatched' })
+  assert.equal(await ledger.recordNotification(record), true)
+  assert.equal(await ledger.observe({ ...id, ...owner, state: 'succeeded' }), true)
+  const next = await ledger.beginAttempt({ ...first, requestId: 'next', continuation: true })
+  const second = { taskId: id.taskId, attemptId: next.attemptId }
+  await ledger.observe({ ...second, ...owner, state: 'dispatched' })
+  const otherKind = { messageId: 'm2', kind: 'interruption', state: 'queued' }
+  const otherAttempt = { ...fact, messageId: 'm3' }
+  assert.deepEqual(await Promise.all([
+    ledger.recordNotification({ ...id, ...otherKind }),
+    ledger.recordNotification({ ...second, ...otherAttempt }),
+    ledger.recordNotification({ ...record, state: 'queued' }),
+    ledger.observe({ ...second, ...owner, state: 'running' }),
+  ]), [true, true, true, true])
+  const otherTask = { taskId: 'other-task', attemptId: 'a1' }
+  await ledger.beginAttempt({ ...first, taskId: otherTask.taskId, parentId: 'other-parent' })
+  await ledger.observe({ ...otherTask, ...owner, state: 'dispatched' })
+  assert.ok(await ledger.recordNotification({ ...otherTask, ...fact }))
+  assert.doesNotMatch(JSON.stringify(recordOf(storage, id.taskId)), /PRIVATE_|body|content/)
+
+  const { ledger: reopened } = await reopen(ledger, storage, storage.medium)
+  t.after(reopened.close)
+  const queued = { ...fact, state: 'queued' }
+  const expected = [{ ...id, ...owner, ...queued }, { ...id, ...owner, ...otherKind }, { ...second, ...owner, ...otherAttempt }]
+  assert.deepEqual(await reopened.listNotifications('parent'), expected)
+  assert.deepEqual(await reopened.listNotifications('other-parent'), [{ ...otherTask, ...owner, ...fact }])
+  assert.deepEqual(await reopened.listNotifications('stranger'), [])
+  const history = (await reopened.inspectTask(id.taskId)).task.attempts
+  assert.deepEqual(history.map(a => [a.state, a.notifications]), [['succeeded', [queued, otherKind]], ['running', [otherAttempt]]])
+  history[0].notifications[0].state = 'delivered'
+  assert.deepEqual(await reopened.listNotifications('parent'), expected, 'inspection cannot mutate the stored facts')
+  assert.ok(await reopened.recordNotification({ ...record, state: 'delivered' }))
+  assert.ok(await reopened.recordNotification({ ...record, state: 'acknowledged' }))
+  assert.deepEqual(await reopened.listNotifications('parent'), [{ ...expected[0], state: 'acknowledged' }, ...expected.slice(1)])
+})
+
+test('notification updates reject stale identity, regression and storage failures without changing task ownership', async t => {
+  const storage = createStorage()
+  const ledger = createTaskLedger(ctxFor(storage))
+  t.after(ledger.close)
+  const id = { taskId: 'task', attemptId: 'a1' }
+  const fact = { ...id, messageId: 'm', kind: 'recovery-failure', state: 'queued' }
+  await ledger.beginAttempt({ taskId: id.taskId, parentId: 'parent' })
+  await ledger.observe({ ...id, childId: 'child', state: 'dispatched' })
+  storage.control.failPutAfter = 0
+  assert.equal(await ledger.recordNotification(fact), false)
+  assert.deepEqual(await ledger.listNotifications('parent'), [])
+  assert.equal(await ledger.recordNotification(fact), true)
+  const before = clone(storage.medium)
+  for (const change of [{ messageId: 'another' }, { state: 'unconfirmed' }, { kind: 'private body' },
+    { parentId: 'foreign', state: 'delivered' }, { childId: 'foreign', state: 'delivered' },
+    { state: 'unknown' }, { taskId: 'other' }, { attemptId: 'a2' }, { messageId: '' }]) {
+    assert.equal(await ledger.recordNotification({ ...fact, ...change }), false)
+  }
+  assert.deepEqual(storage.medium, before)
+  const update = state => ledger.recordNotification({ ...fact, state })
+  assert.deepEqual(await Promise.all(['delivered', 'queued', 'not_delivered', 'delivered', 'acknowledged', 'delivered'].map(update)),
+    [true, false, false, true, true, false])
+  const discarded = { ...fact, kind: 'interruption', messageId: 'm2', state: 'not_delivered' }
+  assert.ok(await ledger.recordNotification(discarded))
+  assert.equal(await ledger.recordNotification({ ...discarded, state: 'queued' }), false)
+  assert.equal((await ledger.inspectTask('task')).task.attempts[0].state, 'dispatched')
+  await ledger.close()
+  assert.equal(await update('acknowledged'), false)
+  assert.equal(await ledger.listNotifications('parent'), undefined)
+})
+
+test('only an anchored resume can continue a verified provider failure, including a safe failed continuation', async t => {
   const ledger = createTaskLedger(ctxFor(createStorage()))
   t.after(() => ledger.close())
   const childId = 'child'
@@ -1309,12 +1387,14 @@ test('only an anchored resume can continue a verified first model interruption, 
     ['TRANSPORT', 'provider-transport'],
     ['SERVER', 'transient-provider'],
     ['TIMEOUT', 'delivery-unknown'],
+    ['AUTH', 'denied'],
+    ['CANCELLED', 'unknown'],
   ]) {
     const task = { taskId: `transport-${nextCode}`, parentId: 'parent', role: 'fixer' }
-    let current = await ledger.beginAttempt({ ...task, requestId: 'first' })
+    let current = await ledger.beginAttempt({ ...task, stage: 'spawn', requestId: 'first' })
     for (const [reason, code, expectedClass, allowed] of [
       [VERIFIED_CHILD_FAILURE, 'TRANSPORT', 'provider-transport', true],
-      [VERIFIED_CONTINUATION_FAILURE, nextCode, nextClass, false],
+      [VERIFIED_RESUMABLE_CONTINUATION, nextCode, nextClass, ['SERVER', 'TRANSPORT'].includes(nextCode)],
     ]) {
       const attempt = { taskId: task.taskId, attemptId: current.attemptId, childId }
       for (const state of ['admitted', 'dispatched', 'running']) {
@@ -1322,8 +1402,14 @@ test('only an anchored resume can continue a verified first model interruption, 
       }
       assert.equal(await ledger.observe({ ...attempt, state: 'failed', reason, failureClass: classifyFailure({ code }) }), true)
       const latest = (await ledger.inspectTask(task.taskId)).task.attempts.at(-1)
-      const next = { ...task, continuation: true, requestId: `after-${attempt.attemptId}` }
+      const next = { ...task, stage: 'continue', continuation: true, requestId: `after-${attempt.attemptId}` }
       assert.equal((await ledger.beginAttempt({ ...next, continuationChildId: childId })).reason, 'continuation-denied')
+      if (attempt.attemptId === 'a2') {
+        for (const mismatch of [{ resumeChildId: 'other' }, { resumeFromAttemptId: 'a1' }, { role: 'explorer' }, { parentId: 'other' }]) {
+          assert.equal((await ledger.beginAttempt({ ...next, resumeFromAttemptId: 'a2', resumeChildId: childId, ...mismatch })).reason,
+            'continuation-denied')
+        }
+      }
       current = await ledger.beginAttempt({ ...next, resumeFromAttemptId: attempt.attemptId, resumeChildId: childId })
       assert.deepEqual([latest.failureClass, latest.verifiedFailure, latest.resumableFailure, current.ok],
         [expectedClass, true, allowed ? true : undefined, allowed], `${reason}: ${code}`)
