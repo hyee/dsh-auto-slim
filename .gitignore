@@ -1,9 +1,11 @@
 node_modules/
 coverage/
+docs/*.md
 *.log
 *.tgz
 .DS_Store
 .dsh-super-code/index/
+replace-installed.cmd
 # Artifacts from local Windows tooling; never ship them with the plugin.
 /%SystemDrive%/
 /undefined/temp/
