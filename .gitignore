@@ -1,6 +1,7 @@
 node_modules/
 coverage/
 docs/*.md
+!docs/token_savings.md
 *.log
 *.tgz
 .DS_Store
