@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { registerCommunicationContext } from '../lib/communication-guidance.js'
 import { BACKGROUND_FINAL_TEXT_LIMIT, createDispatcher } from '../lib/dispatcher.js'
 import { publishReloadHandoffs, subscribeReloadHandoffs } from '../lib/reload-recovery.js'
 import { markChildAttachFailure } from '../lib/child-lifecycle.js'
@@ -173,6 +174,11 @@ function createEventBus() {
     },
     emit(name, ...args) {
       for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
+    preStep(agent, messages = []) {
+      const hooks = [...listeners.get('agent/pre-step')]
+      assert.equal(hooks.length, 1)
+      return hooks[0]({ agent, messages, step: 2 }, async () => ({ kind: 'enter', messages }))
     },
     count(name) {
       return listeners.get(name)?.size ?? 0
@@ -12162,6 +12168,10 @@ test('same-child recovery sends only one increment after a verified background f
     assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a1'), true)
     assert.equal(env.dispatcher.isRecoveryPending({ ...parent }, childId, 'a1'), false)
     assert.equal(env.dispatcher.isRecoveryPending(parent, childId, 'a9'), false)
+    assert.deepEqual(env.dispatcher.runningTaskReview(parent), [
+      { role, childId, taskId, attemptId: 'a1', state: 'recovery-pending' },
+    ])
+    assert.deepEqual(env.dispatcher.runningTaskReview({ ...parent }), [])
     assert.equal(env.registry.activeTaskIdOf(childId), undefined)
     assert.equal((await last()).state, 'failed')
     assert.equal((await replay()).code, 'TASK_IN_PROGRESS')
@@ -12202,6 +12212,9 @@ test('same-child recovery sends only one increment after a verified background f
     commit('user/message', message)
     await advanceRecovery(t)
     assert.ok(ledger.observes.some(o => o.attemptId === 'a2' && o.state === 'running'))
+    assert.deepEqual(env.dispatcher.runningTaskReview(parent), [
+      { role, childId, taskId, attemptId: 'a2', state: 'running' },
+    ])
     if (stopReason === 'aborted') assert.equal((await cancel('stop-recovery')).status, 'pending')
     commit('turn/end', { turn: 2, reason: { kind: stopReason, ...(stopReason === 'error' ? { error } : {}) } })
     emitRun(env, 'subagent/end', { ...run, stopReason, lastAssistantMessage: [{ type: 'text', text: 'recovered' }] })
@@ -13622,7 +13635,7 @@ for (const prelude of ['skill-catalog', 'time-context', 'plugin-context']) {
 }
 
 async function checkFirstTurn({ env, parent, agents, receipt, cancel, interrupts, events, gate, notices, last, commit }, role) {
-  assert.doesNotMatch(receipt.message, /before waiting/i)
+  assert.doesNotMatch(receipt.message, /at handoff/i)
   assert.equal(interrupts.length, 0)
   commit('user/message', { id: 'context', role: 'user', source: { kind: 'runtime-context' } })
   const fixers = deferred()
@@ -13642,10 +13655,10 @@ async function checkFirstTurn({ env, parent, agents, receipt, cancel, interrupts
   assert.equal(result.status, 'pending', result.code)
   assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
   if (handoff) {
-    assert.match(handoff.message, /before waiting/i)
+    assert.match(handoff.message, /Reviewable siblings at handoff:/)
     assert.match(handoff.message, new RegExp(`\\b${role}\\b`))
     assert.ok(handoff.message.includes(receipt.childId), handoff.message)
-    assert.doesNotMatch(foreign.message, /before waiting/i)
+    assert.doesNotMatch(foreign.message, /at handoff/i)
     assert.ok(!foreign.message.includes(receipt.childId))
     const afterStop = await spawn(parent, 'after-stop')
     assert.ok(!afterStop.message.includes(receipt.childId))
@@ -13833,25 +13846,21 @@ for (const [role, outcome] of [
     assert.deepEqual(interrupts, [])
     if (owner !== parent) {
       assert.ok(!b.message?.includes(receipt.childId))
-      assert.equal(env.dispatcher.runningTaskReview(owner), '')
+      assert.deepEqual(env.dispatcher.runningTaskReview(owner), [])
       return
     }
     const target = /(?<role>\w+) \(childId: (?<childId>[^)]+)\)/.exec(b.message)?.groups
     assert.equal(target?.role, role, b.message ?? `missing ${role} review`)
     assert.equal(target.childId, receipt.childId)
     const snapshot = env.dispatcher.runningTaskReview(parent)
-    assert.ok(snapshot.includes(`${target.role} (childId: ${target.childId})`))
-    assert.match(b.message, /handoff.*before waiting.*final delivery/i)
-    assert.match(snapshot, /on new evidence.*ask now: what independent output/i)
-    assert.match(snapshot, /you or another task.*none remains.*immediately.*intent "cancel".*exact role and childId/i)
-    assert.match(snapshot, /no extra scope, questions, summary or waiting/i)
-    assert.match(snapshot, /keep needed or uncertain work.*requested independent reviews/i)
-    assert.match(snapshot, /summary first only.*suspected duplication without new evidence/i)
-    assert.match(snapshot, /pending is not termination.*do not repeat or poll/i)
-    assert.ok(b.message.endsWith(snapshot.slice(snapshot.indexOf('On new evidence'))), 'same decision at handoff')
+    assert.deepEqual(snapshot, [{ role, childId: receipt.childId, taskId: receipt.taskId, attemptId: receipt.attemptId, state: 'running' }])
+    const handoff = `Reviewable siblings at handoff: ${role} (childId: ${receipt.childId}) ${receipt.attemptId}.`
+    assert.ok(b.message.endsWith(handoff), 'unmounted step source retains exact sibling identity')
+    assert.doesNotMatch(b.message, /on new evidence|intent "cancel"|summary first|what independent output/i)
+    assert.ok(Buffer.byteLength(handoff) < 128)
     if (failed) {
       assert.equal(b.code, 'CHILD_ERROR')
-      assert.match(env.dispatcher.runningTaskReview(parent, undefined), /intent "cancel"/)
+      assert.deepEqual(env.dispatcher.runningTaskReview(parent), snapshot, 'the failure did not change the live sibling')
       assert.match(b.message, /stopReason error/)
       assert.equal((await last()).state, 'running')
       return
@@ -13867,13 +13876,13 @@ for (const [role, outcome] of [
       assert.deepEqual(interrupts, [])
       assert.equal((await last()).state, 'succeeded')
       assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
-      assert.equal(env.dispatcher.runningTaskReview(parent), '')
+      assert.deepEqual(env.dispatcher.runningTaskReview(parent), [])
       return
     }
     const pending = await cancel('answered-by-fixer', parent, target)
     assert.deepEqual([pending.status, pending.role, pending.childId], ['pending', role, receipt.childId])
     assert.match(pending.message, /not confirmed.*verified settlement/i)
-    assert.equal(env.dispatcher.runningTaskReview(parent), '')
+    assert.deepEqual(env.dispatcher.runningTaskReview(parent), [{ ...snapshot[0], state: 'cancel-pending' }])
     assert.equal((await cancel('already-pending', parent, target)).status, 'failed')
     assert.deepEqual(interrupts, [[receipt.childId, { kind: 'ancestor', agent: parent }]])
     assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), lock)
@@ -13891,10 +13900,163 @@ for (const [role, outcome] of [
     assert.equal((await last()).state, 'cancelled')
     assert.equal(env.registry.inner.activeTaskIdOf(receipt.childId), undefined)
     if (scope) expectScopeAvailable(env.registry, scope, `${role} cancellation confirmed`)
-    assert.equal(env.dispatcher.runningTaskReview(parent), '')
+    assert.deepEqual(env.dispatcher.runningTaskReview(parent), [])
     assert.equal(interrupts.length, 1)
   })
 }
+
+test('first-turn cancellation remains pending after verified turn/end until the paired host end, without unlocking', async t => {
+  const { env, parent, receipt, cancel, interrupts, commit, gate, events, notices, last, agents, live, scope } = await runningForCancel(t)
+  const { role, childId, taskId, attemptId } = receipt
+  const expected = [{ role, childId, taskId, attemptId, state: 'cancel-pending' }]
+  const review = () => env.dispatcher.runningTaskReview(parent)
+  const lock = env.registry.activeTaskIdOf(childId)
+  assert.equal((await cancel('interrupt')).status, 'pending')
+  commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  live.setStatus('idle')
+  await Promise.resolve() // allow the existing committed-event proof to resolve
+  assert.deepEqual(review(), expected)
+  assert.equal(env.registry.activeTaskIdOf(childId), lock)
+  expectScopeConflict(env.registry, scope, 'original turn ended, resource release not confirmed')
+  const blocked = await env.dispatcher.execute(parent, { role, prompt: 'Conflicting edit.', scope },
+    undefined, confirmedBackgroundExec('pending-conflict'))
+  assert.equal(blocked.code, 'SCOPE_CONFLICT')
+  assert.equal(env.host.starts.length, 1, 'no redispatch while cancellation is pending')
+  assert.equal((await cancel('repeat-after-turn')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal(interrupts.length, 1)
+  assert.equal((await last()).state, 'running')
+  assert.deepEqual(notices, [])
+  agents.add(createLiveChildAgent(childId).child)
+  assert.deepEqual(review(), [], 'a replacement Agent cannot inherit the pending status')
+  agents.add(live.child)
+  const original = live.child.session
+  live.child.session = { ...original }
+  assert.deepEqual(review(), [], 'a replacement Session cannot inherit the pending status')
+  live.child.session = original
+  original.header.parentSession = 'foreign'
+  assert.deepEqual(review(), [])
+  original.header.parentSession = parent.id
+  agents.remove(childId)
+  assert.deepEqual(review(), expected, 'host teardown may remove the agent before releasing its slot')
+  events.endEvent('aborted')
+  assert.deepEqual(review(), [])
+  gate.resolve({ stopReason: 'aborted' })
+  await waitFor(() => notices.length === 1, 'paired settlement')
+  assert.equal((await last()).state, 'cancelled')
+  assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+  expectScopeAvailable(env.registry, scope, 'verified termination')
+})
+
+for (const change of ['unverified end', 'another turn', 'replacement run']) {
+  test(`first-turn pending review rejects ${change}`, async t => {
+    const { env, parent, live, commit, cancel, events, gate } = await runningForCancel(t)
+    assert.equal((await cancel('stop-original')).status, 'pending')
+    if (change === 'unverified end') live.child.session.readEvents = async () => []
+    commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+    if (change === 'another turn') commit('turn/start', { turn: 2 })
+    if (change === 'replacement run') events.startEvent({ runId: 'new-run' })
+    await Promise.resolve()
+    assert.deepEqual(env.dispatcher.runningTaskReview(parent), [])
+    events.endEvent('aborted')
+    gate.resolve({ stopReason: 'aborted' })
+  })
+}
+
+test('unmounting the communication source before settlement never puts sibling IDs back into the notice', async t => {
+  const { env, parent, receipt, notices, last, gate, events, commit } = await runningForCancel(t)
+  const tracker = createProgressTracker(env.ctx)
+  t.after(tracker.dispose)
+  parent.ctx = {
+    systemPrompt: { getContextOrder: () => 120, context: () => () => {} },
+    subagents: { namesOf: () => ({ self: 'lead' }) },
+  }
+  const mounted = registerCommunicationContext(parent, {
+    mode: 'parent', route: 'native', runningTaskReview: () => env.dispatcher.runningTaskReview(parent),
+  })
+  assert.ok(mounted.mounted)
+  const gateB = deferred()
+  env.ctx.subagents.startActivation = createSubagents(env.events, parent.session.id, gatedActivationHost(gateB)).api.startActivation
+  const b = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix B.', scope: ['src/b.js'] },
+    undefined, confirmedBackgroundExec('disable-before-settlement'))
+  assert.equal(b.status, 'accepted')
+  assert.notEqual(b.childId, receipt.childId)
+  assert.match(b.message, /Reviewable siblings at handoff: 1\./)
+  assert.ok(!b.message.includes(receipt.childId))
+  mounted.dispose()
+  gateB.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fixed B.' }] })
+  await waitFor(() => notices.length === 1, 'settlement after unmount')
+  const notice = noticeText(notices[0])
+  assert.ok(!notice.includes(receipt.childId))
+  assert.ok(notice.includes(`Child: ${b.childId}\nTask: ${b.taskId}\nAttempt: ${b.attemptId}`))
+  assert.ok(notice.endsWith('Final text:\nFixed B.'))
+  assert.equal(env.dispatcher.readBackgroundResult(parent, b.taskId).text, 'Fixed B.')
+  assert.deepEqual((await env.events.preStep(parent, notices)).messages, notices)
+  assert.equal((await last()).state, 'running')
+  commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  events.endEvent('completed')
+  gate.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fixed A.' }] })
+  await waitFor(() => notices.length === 2, 'remaining child settled')
+})
+
+test('mounted review: one live list per request, even when a settlement arrives with a stale sibling count', async t => {
+  const { env, parent, receipt, notices, cancel, interrupts, gate, commit, events, last } = await runningForCancel(t)
+  const tracker = createProgressTracker(env.ctx)
+  t.after(tracker.dispose)
+  const record = committedSession(env.events, parent.session)
+  parent.ctx = {
+    systemPrompt: { getContextOrder: () => 120, context: () => () => {} },
+    subagents: { namesOf: () => ({ self: 'lead' }) },
+  }
+  const mounted = registerCommunicationContext(parent, {
+    mode: 'parent', route: 'native', runningTaskReview: () => env.dispatcher.runningTaskReview(parent),
+  })
+  assert.equal(mounted.mounted, true)
+  t.after(mounted.dispose)
+  const gateB = deferred()
+  env.ctx.subagents.startActivation = createSubagents(env.events, parent.session.id, gatedActivationHost(gateB)).api.startActivation
+  const b = await env.dispatcher.execute(parent, { role: 'fixer', prompt: 'Fix B.', scope: ['src/b.js'] },
+    undefined, confirmedBackgroundExec('mounted-b'))
+  assert.equal(b.status, 'accepted', b.code)
+  const summary = 'Reviewable siblings at handoff: 1.'
+  assert.ok(b.message.endsWith(summary))
+  assert.ok(!b.message.includes(receipt.childId))
+  assert.match(b.message, /best effort and not guaranteed.*does not authorize re-dispatching/)
+  assert.ok(Buffer.byteLength(summary) < 40)
+  t.diagnostic(`Handoff: prior 477 B of repeated policy alone -> ${Buffer.byteLength(summary)} B total (one sibling); policy removed from receipts and settlement`)
+  const [first] = (await env.events.preStep(parent)).messages
+  assert.ok(first.content[0].text.includes(`fixer (childId: ${receipt.childId}) ${receipt.attemptId}`))
+  record('user/message', first)
+  assert.deepEqual((await env.events.preStep(parent)).messages, [])
+  gateB.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Fixed B.' }] })
+  await waitFor(() => notices.length === 1, 'settlement queued')
+  const notice = noticeText(notices[0])
+  assert.ok(notice.includes(summary))
+  assert.ok(!notice.includes(receipt.childId))
+  assert.match(notice, /Attempt: a1\nRoute: p\/m1/)
+  assert.ok(notice.endsWith('Final text:\nFixed B.'))
+  assert.equal(env.dispatcher.readBackgroundResult(parent, b.taskId).text, 'Fixed B.')
+  assert.equal((await cancel('stop-during-handoff')).status, 'pending')
+  const { messages } = await env.events.preStep(parent, [notices[0]])
+  assert.equal(messages.length, 2)
+  assert.equal(messages[0], notices[0])
+  assert.equal(noticeText(messages[0]), notice, 'never rewrite the reserved notice')
+  const pending = messages[1].content[0].text
+  assert.match(pending, /可审查列表已空/)
+  assert.match(pending, /取消待确认，勿重复/)
+  assert.equal(pending.split(receipt.childId).length, 2)
+  assert.doesNotMatch(pending, /可审查：|已完成|已释放|已结束|无未结/)
+  record('user/message', messages[1])
+  assert.deepEqual((await env.events.preStep(parent)).messages, [])
+  expectScopeConflict(env.registry, ['src/a.js'], 'pending is not settlement')
+  assert.equal((await last()).state, 'running')
+  assert.equal(interrupts.length, 1)
+  commit('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  events.endEvent('aborted')
+  gate.resolve({ stopReason: 'aborted' })
+  await waitFor(() => notices.length === 2, 'verified cancellation')
+  assert.equal((await last()).state, 'cancelled')
+  assert.deepEqual((await env.events.preStep(parent)).messages, [], 'no second empty review')
+})
 
 for (const review of ['current', 'stale', 'throws']) {
   test(`P2: settled fixer handoff: ${review}`, async t => {

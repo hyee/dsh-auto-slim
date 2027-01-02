@@ -386,7 +386,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   let guidance = guidanceOf(text, names)
   assert.ok(routeCalls.length >= 1)
   assert.equal(routeCalls[0].length, 0)
-  assert.ok(guidance.endsWith('\nReview: native'))
+  assert.doesNotMatch(guidance, /Review:/)
   assertParentCommon(guidance)
   assertCompleteArgs(guidance)
   assert.ok(guidance.includes('the native slim_auto_orchestrator tool'))
@@ -398,8 +398,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const ptcText = refreshedPtc.contexts.find(entry => entry.name === 'subagent:identity').text
   const ptcGuidance = guidanceOf(ptcText, names)
   assert.equal(identityPart(ptcText), identityHeader(names))
-  assert.ok(ptcGuidance.endsWith('\nReview: ptc'))
-  assert.ok(!ptcGuidance.includes('Review: native'))
+  assert.doesNotMatch(ptcGuidance, /Review:/)
   assertParentCommon(ptcGuidance)
   assertCompleteArgs(ptcGuidance)
   const inspectResult = 'inspect(await tools.slim_auto_orchestrator({intent: "result", taskId}))'
@@ -450,7 +449,7 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   const unavailableText = host.refreshContext(assembled, parent).contexts.find(entry => entry.name === 'subagent:identity').text
   assert.equal(unavailableText, fallbackText)
   assert.ok(!unavailableText.includes('Review:'))
-  assert.deepEqual(reviewRoutes, ['native', 'ptc'])
+  assert.deepEqual(reviewRoutes, [], 'no route reads the running list during context assembly')
 
   route = COMMUNICATION_ROUTES.NATIVE
   const definition = host.definitionsFor(parent)[0]
@@ -460,6 +459,44 @@ test('parent route is truthful and re-evaluates on refresh without toolStep', ()
   assert.ok(guidanceOf(directWithToolStep, names).includes('the native slim_auto_orchestrator tool'))
   assert.equal(routeCalls.at(-1).length, 0)
   result.dispose()
+})
+
+test('90 roster changes leave the whole runtime context stable; real route changes still refresh it', t => {
+  const host = createHost()
+  const names = { self: 'lead' }
+  const agent = host.createAgent({ label: 'changing-roster', names })
+  let route = 'ptc', index = 0, reads = 0
+  const handle = registerCommunicationContext(agent, {
+    mode: 'parent', route: () => route,
+    runningTaskReview() {
+      reads++
+      return [{ state: 'running', role: 'explorer', childId: `child-${index}`, attemptId: 'a1' }]
+    },
+  })
+  t.after(handle.dispose)
+  assert.ok(handle.mounted)
+  const assembly = host.assemble(agent)
+  const baseline = assembly.contexts[1].text
+  assert.match(baseline, /inside run_code, call tools.slim_auto_orchestrator/)
+  let previous, updates = 0, fixedBytes = 0
+  for (; index < 90; index++) {
+    const { contexts } = host.refreshContext(assembly, agent)
+    assert.deepEqual(contexts, assembly.contexts, 'no replacement dynamic context either')
+    if (contexts[1].text !== previous) {
+      previous = contexts[1].text
+      updates++
+      fixedBytes += Buffer.byteLength(guidanceOf(previous, names))
+    }
+  }
+  assert.equal(reads, 0)
+  assert.equal(updates, 1)
+  assert.equal(fixedBytes, Buffer.byteLength(guidanceOf(baseline, names)))
+  t.diagnostic(`90 steps: fixed PTC guidance bytes ${fixedBytes * 90} -> ${fixedBytes}; identity changes including first render: 90 -> ${updates}`)
+  route = 'native'
+  const refreshed = host.refreshContext(assembly, agent)
+  assert.notEqual(refreshed.contexts[1].text, baseline)
+  assert.match(refreshed.contexts[1].text, /the native slim_auto_orchestrator tool/)
+  assert.equal(reads, 0)
 })
 
 test('static parent routes and omitted route stay conditional and never guess', () => {

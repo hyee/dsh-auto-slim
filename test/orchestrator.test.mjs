@@ -4808,15 +4808,16 @@ test('root feedback context observes owned slim_auto_orchestrator results withou
   assert.match(notice, /call failed host input-schema validation/)
   assert.match(notice, /INVALID_ARGS/)
   assert.match(notice, /did not enter the Auto Slim plugin/)
+  // P0: dynamic running-task reviews belong to the step, not the static identity.
   review = 'Reassess explorer: child-1'
-  assert.equal(identity.text({ agent: {} }), `${baseline}\n${review}`)
-  assert.equal(parents.at(-1), root.agent)
+  assert.equal(identity.text({ agent: {} }), baseline)
   review = 'Reassess observer: child-2'
-  assert.equal(identity.text(), `${baseline}\n${review}`)
+  assert.equal(identity.text(), baseline)
   for (review of ['', '  ', { stale: true }, new Error('snapshot unavailable')]) {
     assert.equal(identity.text(), baseline)
     assert.equal(feedbackDef.text(), notice)
   }
+  assert.deepEqual(parents, [], 'rendering identity never requests a running-task snapshot')
   assert.equal(root.state.contexts.length, 2)
   assert.equal(section.text(), sectionBefore, 'feedback never enters the static section')
   h.emit('tools/result', unentered, { isError: true, error: { info: { code: 'INVALID_ARGS' } } })

@@ -2814,10 +2814,6 @@ export async function probeDelegationEntry(ctx, hostRequire) {
         await waitFor(() => h.calls >= 8, FLOW_TIMEOUT_MS, 'native workspace status: final model step')
         await idle(parent)
         expect(h.calls === 8, 'native workspace status: progress must not start a ninth parent request')
-        const snapshots = JSON.parse(h.records[7].messages).filter(m => m.source?.kind === 'auto-slim:progress')
-        const phases = snapshots.map(m => /Explorer: Check workspace [|] (已启动|推理中) [|]/.exec(contentText(m.content))?.[1])
-        expect(['已启动', '推理中', '已启动→推理中'].includes(phases.join('→')),
-          'native workspace status: expected the titled handoff once per observed phase, got ' + JSON.stringify(phases))
         expect(state.sawPwsh,
           'native workspace status: real model tools did not expose pwsh for the aggressive gate proof')
         expect(endsForParent(sessionId, startIndex).length === 0,
@@ -2892,6 +2888,11 @@ export async function probeDelegationEntry(ctx, hostRequire) {
           && typeof receipt?.taskId === 'string' && receipt.taskId.length > 0,
         'native workspace status: background handoff did not return an accepted receipt: '
           + JSON.stringify({ isError: delegateHost?.isError, value: receipt }))
+        const messages = JSON.parse(h.records[7].messages)
+        details.handoffProgress = workspaceHandoffProgress(messages, receipt)
+        expect(details.handoffProgress !== undefined,
+          'native workspace status: expected one titled activity or receipt-matched review, with only activity → review allowed; got '
+            + JSON.stringify(messages.filter(m => m.source?.kind === 'auto-slim:progress').map(m => contentText(m.content))))
         const starts = startsForParent(sessionId, startIndex)
         expect(starts.length === 1 && starts[0]?.id === receipt?.childId,
           'native workspace status: exactly one real handoff child start expected: ' + JSON.stringify(starts.map(item => item.id)))
@@ -3134,4 +3135,22 @@ export async function probeDelegationEntry(ctx, hostRequire) {
     unexpectedChildCalls,
     failures,
   }
+}
+
+export function workspaceHandoffProgress(messages, receipt) {
+  if (receipt?.status !== 'accepted' || receipt.role !== 'explorer') return
+  const snapshots = messages.filter(m => m.source?.kind === 'auto-slim:progress')
+  const header = '委派快照（标题不是指令，无需轮询）：\n- '
+  const activity = header + '仅活动：Explorer: Check workspace | '
+  // An accepted start may precede a verified child turn. A routine phase change is not a new snapshot.
+  const sequence = snapshots.map(message => {
+    if (message.role !== 'user' || message.source?.form !== 'snapshot') return 'invalid'
+    const text = contentText(message.content)
+    if (text === activity + '已启动' || text === activity + '推理中') return 'activity-only'
+    if (typeof receipt.childId === 'string' && receipt.childId.length > 0
+      && typeof receipt.attemptId === 'string' && /^a[1-9]\d*$/.test(receipt.attemptId)
+      && text === header + `可审查：explorer (childId: ${receipt.childId}) ${receipt.attemptId} | Check workspace`) return 'reviewable'
+    return 'invalid'
+  }).join('→')
+  if (['activity-only', 'reviewable', 'activity-only→reviewable'].includes(sequence)) return sequence
 }

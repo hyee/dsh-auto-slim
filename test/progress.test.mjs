@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { registerCommunicationContext } from '../lib/communication-guidance.js'
 import { createProgressHandler } from '../lib/progress-api.js'
 import { SAFE_REASON_CODES, createProgressTracker, getProgressTracker } from '../lib/progress.js'
 import { RUNTIME_REASONS, SAFE_REASON_CODES as SHARED_SAFE_REASON_CODES } from '../lib/runtime-contract.js'
@@ -125,6 +126,293 @@ function progressHost(t, options, host = createHostContext()) {
   return { ...host, agents, parent, notices, tracker, start, parentEvent, tick: ms => t.mock.timers.tick(ms) }
 }
 
+function bindParentReview(t, host, read, route = 'native', agent = host.parent) {
+  let identity
+  agent.ctx = {
+    subagents: { namesOf: () => ({ self: 'lead' }) },
+    systemPrompt: {
+      getContextOrder: () => 120,
+      context(definition) { identity = definition; return () => {} },
+    },
+  }
+  const handle = registerCommunicationContext(agent, { mode: 'parent', route, runningTaskReview: read })
+  assert.ok(handle.mounted)
+  t.after(handle.dispose)
+  return { ...handle, identity: identity.text }
+}
+
+function reviewSteps(host) {
+  const original = Object.freeze({ kind: 'enter', messages: Object.freeze([]) })
+  const step = (payload, decision = original) => host.preStep({ agent: host.parent, step: 2, messages: [], ...payload }, decision)
+  async function commit(agent = host.parent) {
+    const result = await step({ agent })
+    if (result === original) return
+    assert.equal(result.messages.length, 1)
+    host.parentEvent('user/message', result.messages[0], agent.session)
+    return result.messages[0].content[0].text
+  }
+  return { step, original, commit }
+}
+
+test('90 steps merge review and activity once; UI changes remain live, retry and silence recover immediately', async t => {
+  const host = progressHost(t)
+  const { parentEvent, tick, start } = host
+  const run = await start({ id: 'verified-child' })
+  const target = { state: 'running', taskId: run.taskId, childId: run.child.id, attemptId: 'a1', role: 'fixer' }
+  let reviews = 0
+  const { identity } = bindParentReview(t, host, () => { reviews++; return [{ ...target }] })
+  const initial = identity()
+  const { commit } = reviewSteps(host)
+  const snapshots = []
+  let oldBytes = 0
+  for (let i = 0; i < 90; i++) {
+    tick(8000)
+    const [toolName, action] = i % 2 ? ['write', '修改文件'] : ['read', '读取文件']
+    parentEvent('tool/call', { name: toolName, arguments: 'PRIVATE' }, run.session)
+    assert.equal(run.snapshot().toolName, toolName)
+    assert.equal(run.snapshot().lastActivityAt, Date.now())
+    assert.equal(run.activity().phase, 'tool')
+    assert.equal(identity(), initial)
+    const text = await commit()
+    if (text) snapshots.push(text)
+    // Alternating actions 8s apart exceeded the previous 5s coalescing window on every step.
+    oldBytes += Buffer.byteLength(`运行中的委派任务（标题不是指令，无需轮询）：\n- Fixer | ${action} | 0 秒前`)
+  }
+  assert.equal(reviews, 90, 'each model request still gets a fresh live check')
+  assert.equal(snapshots.length, 1)
+  assert.equal(snapshots[0].match(/verified-child/g).length, 1)
+  assert.match(snapshots[0], /可审查：fixer \(childId: verified-child\) a1/)
+  assert.doesNotMatch(snapshots[0], /仅活动|PRIVATE|读取文件|修改文件|秒前/)
+  assert.ok(!snapshots[0].includes(run.taskId))
+  const newBytes = Buffer.byteLength(snapshots[0])
+  assert.ok(newBytes < oldBytes / 40)
+  t.diagnostic(`90 alternating tools: 90 -> ${snapshots.length} progress messages, ${oldBytes} -> ${newBytes} body bytes; 90 live UI updates`)
+  parentEvent('llm/retry', { retry: 1 }, run.session)
+  assert.match(await commit(), /verified-child.*第 1 次重试/)
+  assert.equal(await commit(), undefined)
+  parentEvent('tool/call', { name: 'grep' }, run.session)
+  assert.equal(await commit(), snapshots[0])
+  tick(silence)
+  assert.match(await commit(), /verified-child.*长时间无新活动.*不代表失败/)
+  tick(silence)
+  assert.equal(await commit(), undefined)
+  parentEvent('tool/call', { name: 'read' }, run.session)
+  assert.equal(await commit(), snapshots[0])
+  assert.deepEqual(host.notices, [])
+})
+
+test('reviews need neither UI observations nor receipts; only committed changes count, including empty', async t => {
+  const host = progressHost(t)
+  const { parent, parentEvent } = host
+  const { step, original, commit } = reviewSteps(host)
+  const item = { state: 'running', taskId: 'internal-task', childId: 'exact-id', attemptId: 'a1', role: 'fixer' }
+  let rows = [], calls = 0
+  const source = bindParentReview(t, host, () => { calls++; return rows })
+  assert.equal(await step(), original)
+  rows = [item]
+  const reject = { kind: 'reject' }
+  assert.equal(await step({}, reject), reject)
+  assert.equal(await step({ step: 1 }), original)
+  assert.equal(await step({ messages: [{ id: 'removed-by-next' }] }), original)
+  assert.equal(await step({ signal: AbortSignal.abort() }), original)
+  assert.equal(await step({ agent: { ...parent } }), original)
+  assert.equal(calls, 1)
+  const prompt = { id: 'human' }
+  const decision = { kind: 'enter', messages: [prompt], startsRequestSeries: true }
+  const first = await step({ step: 1, messages: [prompt] }, decision)
+  assert.equal(first.startsRequestSeries, true)
+  assert.equal(first.messages[0], prompt)
+  assert.equal(first.messages.length, 2)
+  const dropped = first.messages[1]
+  assert.match(dropped.content[0].text, /可审查：fixer \(childId: exact-id\) a1/)
+  parentEvent('user/message', { ...dropped, source: { kind: 'other' } })
+  parentEvent('user/message', { ...dropped, content: [{ type: 'text', text: 'changed' }] })
+  parentEvent('user/message', dropped, { ...parent.session })
+  assert.equal(await commit(), dropped.content[0].text)
+  assert.equal(await step(), original)
+  rows = [{ ...item, state: 'cancel-pending' }]
+  const pending = await commit()
+  assert.match(pending, /可审查列表已空/)
+  assert.match(pending, /取消待确认，勿重复.*exact-id.*a1/)
+  assert.doesNotMatch(pending, /已完成|已结束|已释放|无未结|可审查：|intent|cancel\b/)
+  assert.equal(await step(), original)
+  rows = [{ ...item, state: 'recovery-pending' }]
+  const recovering = await commit()
+  assert.match(recovering, /恢复待定，勿重派.*exact-id.*a1/)
+  assert.doesNotMatch(recovering, /可审查列表已空|已完成|已结束|已释放|可审查：/)
+  assert.equal(await step(), original)
+  rows = [{ ...item, attemptId: 'a2' }]
+  assert.match(await commit(), /可审查：fixer .*exact-id.*a2/)
+  rows = [{ ...item, attemptId: 'a3' }]
+  assert.match(await commit(), /exact-id.*a3/)
+  rows = []
+  const uncommitted = (await step()).messages[0]
+  assert.match(uncommitted.content[0].text, /可审查列表已空/)
+  assert.equal(await commit(), uncommitted.content[0].text, 'uncommitted empty must be reproposed')
+  assert.equal(await step(), original)
+  rows = [item]
+  assert.match(await commit(), /exact-id.*a1/)
+  source.dispose()
+  assert.equal(await step(), original)
+  assert.deepEqual(host.notices, [])
+})
+
+test('only a surface replacement citing the latest committed review in this session invalidates its key', async t => {
+  const host = progressHost(t)
+  const { session } = host.parent
+  const { step, original, commit } = reviewSteps(host)
+  const item = { state: 'running', role: 'fixer', childId: 'live-child', taskId: 'task', attemptId: 'a1' }
+  let reads = 0
+  bindParentReview(t, host, () => { reads++; return [item] })
+  const replace = { op: 'replace', startSeq: 0, endSeq: 0 }
+  function publish(surfaceOp, sourceEventSeqs, target = session, type = 'user/message') {
+    host.emit('session/event', target, {
+      type, seq: target.seq++, data: { id: 'checkpoint' }, surfaceOp, sourceEventSeqs,
+    })
+  }
+  const older = session.seq
+  assert.match(await commit(), /live-child.*a1/)
+  item.attemptId = 'a2'
+  const latest = session.seq
+  const text = await commit()
+  assert.match(text, /live-child.*a2/)
+  publish(replace, [older])
+  publish('append', [latest])
+  const relevant = { op: 'replace', startSeq: latest, endSeq: latest }
+  publish(relevant, [latest], { ...session })
+  publish(relevant, [latest], session, 'compaction/summary')
+  assert.equal(await step(), original, 'older snapshots, citations and foreign events do not force a resend')
+  item.attemptId = 'a3'
+  assert.match((await step()).messages[0].content[0].text, /live-child.*a3/)
+  item.attemptId = 'a2' // The a3 proposal was dropped, not committed.
+  const before = reads
+  publish(relevant, [session.seq - 1, latest])
+  assert.equal(await step({ step: 1 }), original)
+  assert.equal(await step({ messages: [{ id: 'emptied-inbox' }] }), original)
+  assert.equal(await step({ signal: AbortSignal.abort() }), original)
+  assert.equal(reads, before, 'no independent request or review on compaction')
+  assert.deepEqual(host.notices, [])
+  const proposal = (await step()).messages[0]
+  assert.equal(proposal?.content[0].text, text, 'the current review must be proposed again after replacement')
+  const resent = session.seq
+  assert.equal(await commit(), text, 'uncommitted reproposal does not suppress the next one')
+  assert.equal(await step(), original)
+  publish(relevant, [latest])
+  assert.equal(await step(), original, 'a second reference to the old snapshot cannot clear the new key')
+  publish({ op: 'replace', startSeq: resent, endSeq: resent }, [resent], session, 'system/message')
+  assert.equal(await commit(), text)
+  assert.equal(await step(), original)
+})
+
+test('replacing a review preserves the one empty reminder without implying settlement', async t => {
+  const host = progressHost(t)
+  const { session } = host.parent
+  const { step, original, commit } = reviewSteps(host)
+  let rows = [{ state: 'running', role: 'fixer', childId: 'live-child', taskId: 'task', attemptId: 'a1' }]
+  bindParentReview(t, host, () => rows)
+  const replace = seq => host.emit('session/event', session, {
+    type: 'user/message', seq: session.seq++, data: { id: 'summary' },
+    surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
+  })
+  assert.match(await commit(), /live-child/)
+  replace(0)
+  rows = []
+  const emptySeq = session.seq
+  const empty = await commit()
+  assert.match(empty, /可审查列表已空/)
+  assert.doesNotMatch(empty, /live-child|已完成|已结束|已释放|无未结/)
+  assert.equal(await step(), original)
+  replace(emptySeq)
+  assert.equal(await commit(), empty, 'a shadowed clearing snapshot no longer supersedes an earlier roster')
+  assert.equal(await step(), original)
+  assert.deepEqual(host.notices, [])
+})
+
+test('step sources follow the full route, exact parent and mount, never exposing IDs on disabled routes', async t => {
+  const host = progressHost(t)
+  const { parent, agents } = host
+  const { commit } = reviewSteps(host)
+  const rows = [{ role: 'oracle', taskId: 'private', childId: 'target', attemptId: 'a1', state: 'running' }]
+  let route = 'native-simple', reads = 0
+  const read = () => { reads++; return rows }
+  const old = bindParentReview(t, host, read)
+  const handle = bindParentReview(t, host, read, () => {
+    if (route === 'throws') throw new Error('route')
+    return route
+  })
+  old.dispose()
+  for (route of ['native-simple', 'ptc-simple', 'unavailable', 'invalid', 'throws']) assert.equal(await commit(), undefined)
+  assert.equal(reads, 0)
+  route = 'native'
+  assert.match(await commit(), /oracle .*target/)
+  route = 'ptc'
+  assert.equal(await commit(), undefined, 'only identity changes between full routes')
+  route = 'native-simple'
+  const unavailable = await commit()
+  assert.match(unavailable, /列表暂不可用/)
+  assert.doesNotMatch(unavailable, /已空|target|childId|intent|cancel|slim_auto/)
+  route = 'unavailable'
+  assert.equal(await commit(), undefined)
+  assert.equal(reads, 2)
+  route = 'ptc'
+  assert.match(await commit(), /oracle .*target/)
+  const other = { id: 's2', session: { id: 's2', seq: 0, header: {} } }
+  agents.set('s2', other)
+  assert.equal(await commit(other), undefined)
+  bindParentReview(t, host, () => [{ ...rows[0], childId: 'other-id' }], 'native', other)
+  const second = await commit(other)
+  assert.match(second, /other-id/)
+  assert.doesNotMatch(second, /target/)
+  assert.equal(await commit(), undefined)
+  const original = parent.session
+  parent.session = { ...original }
+  assert.equal(await commit(), undefined)
+  parent.session = original
+  agents.set('s1', { ...parent })
+  assert.equal(await commit(), undefined)
+  agents.set('s1', parent)
+  handle.dispose()
+  assert.equal(await commit(), undefined)
+  bindParentReview(t, host, read)
+  assert.match(await commit(), /oracle .*target/, 'the new mount starts with its own snapshot')
+  host.tracker.dispose()
+  assert.equal(host.count('agent/pre-step'), 0)
+})
+
+test('activity alone never supplies a control ID; stale activity cannot decorate a new attempt', async t => {
+  const host = progressHost(t)
+  const run = await host.start({ id: 'display-only' })
+  const { commit } = reviewSteps(host)
+  host.parentEvent('llm/retry', { retry: 2 }, run.session)
+  const target = { role: 'fixer', childId: 'display-only', taskId: run.taskId, attemptId: 'a2', state: 'running' }
+  let result = [target]
+  bindParentReview(t, host, () => {
+    if (result instanceof Error) throw result
+    return result
+  })
+  const current = await commit()
+  assert.match(current, /可审查：fixer .*display-only.*a2/)
+  assert.doesNotMatch(current, /第 2 次重试|仅活动/)
+  result = new Error('PRIVATE')
+  const unavailable = await commit()
+  assert.match(unavailable, /列表暂不可用/)
+  assert.match(unavailable, /仅活动：Fixer.*第 2 次重试/)
+  assert.doesNotMatch(unavailable, /childId|display-only|可审查列表已空|PRIVATE/)
+  result = 'not a review'
+  assert.equal(await commit(), undefined)
+  result = [{ ...target, state: 'unknown' }]
+  assert.equal(await commit(), undefined)
+  result = [{ ...target, attemptId: 'a1' }]
+  assert.match(await commit(), /可审查：fixer .*display-only.*a1.*第 2 次重试/)
+  result = [{ ...target, attemptId: 'a1', state: 'cancel-pending' }]
+  const pending = await commit()
+  assert.match(pending, /可审查列表已空/)
+  assert.match(pending, /取消待确认，勿重复.*display-only/)
+  assert.doesNotMatch(pending, /第 2 次重试|仅活动|可审查：/)
+  assert.equal(run.snapshot().retryCount, 2)
+  assert.equal(await commit(), undefined)
+})
+
 test('activityFor requires the original live parent, session, child and verified running attempt', async t => {
   const host = progressHost(t)
   const { parent, agents, tracker: { activityFor } } = host
@@ -241,11 +529,9 @@ test('only committed state changes add a snapshot to an existing parent request'
   const prompt = { id: 'human' }
   const withInput = { ...original, messages: [prompt] }
   const next = await step({ step: 1, messages: [prompt] }, withInput)
-  assert.equal(next.messages[0], prompt)
-  const summary = next.messages[1]
-  assert.match(summary.content[0].text, /Fixer.*推理中.*8 秒前/)
-  assert.doesNotMatch(JSON.stringify(summary), /PRIVATE_REASONING/)
-  parentEvent('user/message', summary)
+  assert.equal(next, withInput, 'a routine model chunk cannot add history even after 8 seconds')
+  assert.equal(run.snapshot().phase, 'model')
+  assert.doesNotMatch(JSON.stringify(run.snapshot()), /PRIVATE_REASONING/)
   chunk()
   tick(silence - 1)
   assert.equal(await step({}, withInput), withInput)
@@ -257,13 +543,15 @@ test('only committed state changes add a snapshot to an existing parent request'
   assert.equal(await step(), original)
   assert.deepEqual(host.notices, [])
   chunk()
-  assert.match((await step()).messages[0].content[0].text, /推理中/)
+  const recovered = (await step()).messages[0]
+  assert.match(recovered.content[0].text, /推理中/)
+  assert.doesNotMatch(JSON.stringify(recovered), /PRIVATE_REASONING|秒前/)
   host.emit('subagent/end', run.info)
   assert.equal(await step(), original)
   assert.equal(run.snapshot().stage, 'running', 'ending observation never settles the task')
 })
 
-test('rapid action changes coalesce from commit without delaying retries, silence or recovery', async t => {
+test('routine changes never add history; attempts, retries, silence and recovery still do', async t => {
   const host = progressHost(t)
   const { parent, preStep, parentEvent, start, tick } = host
   const step = async () => (await preStep({ agent: parent, step: 2, messages: [] }, { kind: 'enter', messages: [] })).messages[0]
@@ -290,15 +578,22 @@ test('rapid action changes coalesce from commit without delaying retries, silenc
     assert.equal(await step(), undefined)
   }
   tick(1000)
-  assert.ok(await step(), 'the outer hook can drop this proposal')
-  await commit(/Fixer .*读取文件.*\n- Explorer .*推理中/)
+  assert.equal(await step(), undefined, 'ordinary changes remain quiet past the old 5-second window')
+  assert.equal(a.snapshot().toolName, 'read')
+  assert.equal(b.snapshot().phase, 'model')
   parentEvent('llm/retry', { retry: 1 }, a.session)
+  assert.ok(await step(), 'the outer hook can drop this proposal')
   await commit(/Fixer .*第 1 次重试/)
+  parentEvent('llm/retry-started', { retry: 1 }, a.session)
+  assert.equal(await step(), undefined)
+  parentEvent('llm/retry', { retry: 2 }, a.session)
+  await commit(/Fixer .*第 2 次重试/)
   think(a)
   await commit(/Fixer .*推理中/)
   tick(silence - 1)
   read(b)
-  await commit(/Explorer .*读取文件/)
+  assert.equal(await step(), undefined)
+  assert.equal(b.snapshot().toolName, 'read')
   tick(1)
   await commit(/Fixer .*长时间无新活动/)
   think(a)
@@ -333,7 +628,9 @@ test('summaries use only owned, safe titles and coarse actions, never raw tool o
   tick(12000)
   const [message] = (await step()).messages
   const text = message.content[0].text
-  assert.match(text, /Explorer: 查找配置加载路径 .*读取文件.*12 秒前/)
+  assert.match(text, /Explorer: 查找配置加载路径 .*读取文件/)
+  assert.doesNotMatch(text, /秒前/)
+  assert.equal(Date.now() - reader.snapshot().lastActivityAt, 12000)
   assert.match(text, /Designer: 处理 L06–L08 设置页，L06 仅可复现才改/)
   assert.match(text, /Designer: 处理 L06-L08 设置页/)
   assert.match(text, /Fixer .*使用工具/)
@@ -396,9 +693,11 @@ test('idle children do not wake the parent and matching run end clears activity'
   for (const name of activityHooks) assert.equal(host.count(name), 0)
 })
 
-test('installed DSH session publishes activity across ledger writes to the read-only progress route', {
+const installedProbe = {
   skip: !process.env.DSH_HOST_ROOT && 'set DSH_HOST_ROOT to enable the installed-host probe',
-}, async t => {
+}
+
+async function installedSession(t, id, header) {
   const requireHost = createRequire(resolve(process.env.DSH_HOST_ROOT, 'package.json'))
   const load = name => import(pathToFileURL(requireHost.resolve('@deepseek-ai/' + name)).href)
   const { Context } = await load('cordis')
@@ -413,12 +712,43 @@ test('installed DSH session publishes activity across ledger writes to the read-
   t.after(() => ctx.fiber.dispose())
   await ctx.plugin(MemoryData)
   await ctx.plugin((await load('dsh-session-store')).default)
-  const data = await ctx.sessionData.create('child', { parentSession: 's1', origin: 'subagent' })
+  const data = await ctx.sessionData.create(id, header)
   const session = ctx.sessions.prepare(data, { mode: 'create' })
   await data.flush()
   const detach = ctx.sessions.enter(session)
   t.after(async () => { detach(); await data.close() })
   ctx.sessions.announce(session)
+  return { ctx, session }
+}
+
+test('installed DSH session reprojects a retained review only after its surface replacement', installedProbe, async t => {
+  const { ctx, session } = await installedSession(t, 's1', {})
+  const host = progressHost(t)
+  host.parent.session = session
+  ctx.on('session/event', (owner, event) => host.emit('session/event', owner, event))
+  bindParentReview(t, host, () => [{ state: 'running', role: 'fixer', childId: 'live-child', taskId: 'task', attemptId: 'a1' }])
+  const { step, original } = reviewSteps(host)
+  const [first] = (await step()).messages
+  const { seq } = session.append('user/message', first, { surfaceOp: 'append' })
+  assert.equal(await step(), original)
+  const summary = { id: 'summary', role: 'user', source: { kind: 'compaction', form: 'snapshot' }, content: [{ type: 'text', text: 'Summary.' }] }
+  session.append([
+    ['user/message', summary, { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] }],
+    ['model/selection', { provider: 'offline', model: 'test' }],
+  ])
+  assert.ok(!session.surface.nodes.includes(seq))
+  const [restored] = (await step()).messages
+  assert.deepEqual(restored?.content, first.content)
+  assert.notEqual(restored.id, first.id)
+  session.append([
+    ['user/message', restored, { surfaceOp: 'append' }],
+    ['model/selection', { provider: 'offline', model: 'after-restore' }],
+  ])
+  assert.equal(await step(), original)
+})
+
+test('installed DSH session publishes activity across ledger writes to the read-only progress route', installedProbe, async t => {
+  const { ctx, session } = await installedSession(t, 'child', { parentSession: 's1', origin: 'subagent' })
   const host = progressHost(t, {}, { ctx: { on: ctx.on.bind(ctx) }, emit: ctx.emit.bind(ctx) })
   const { info } = await host.start({ session, beforeDispatch() {
     host.tick(500)

@@ -102,7 +102,9 @@ test('admission rebinds the same plan; stale cleanup never removes its successor
   const { signal } = new AbortController()
   const first = plans.watch(run, end)
   first.delay = 2000
+  assert.deepEqual([...plans.values()], [])
   assert.equal(first.schedule(signal), true)
+  assert.equal(plans.values().next().value, first)
   let ready = false
   void first.ready.then(() => { ready = true })
   t.mock.timers.tick(1999)
@@ -117,6 +119,7 @@ test('admission rebinds the same plan; stale cleanup never removes its successor
   assert.equal(first.lockId, 'lock')
   assert.equal(first.attemptId, 'a2')
   first.detach()
+  assert.deepEqual([...plans.values()], [])
   bus.emit('agent/inbox/inserted', { agent: { id: 'c' } })
   assert.equal(first.cancelled, undefined)
   const next = plans.watch(run, end)
@@ -128,6 +131,7 @@ test('admission rebinds the same plan; stale cleanup never removes its successor
   await next.ready
   assert.equal(next.cancelled, 'scope')
   assert.equal(plans.has('c'), false)
+  assert.deepEqual([...plans.values()], [])
   next.dispose()
   assert.equal(getEventListeners(signal, 'abort').length, 0)
   assert.deepEqual(bus.eventNames(), [])

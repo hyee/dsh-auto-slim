@@ -6,7 +6,7 @@ import { probeAuto } from '../scripts/probe-auto.mjs'
 import { hasFinalResponseGuidance, probeCollaboration } from '../scripts/probe-collaboration.mjs'
 import { probeConfig } from '../scripts/probe-config.mjs'
 import { councilRequestKind, expectedCouncilTools, probeCouncil } from '../scripts/probe-council.mjs'
-import { matchesDispatchGuidance, matchesPtcSignature, probeDelegationEntry } from '../scripts/probe-delegation-entry.mjs'
+import { matchesDispatchGuidance, matchesPtcSignature, probeDelegationEntry, workspaceHandoffProgress } from '../scripts/probe-delegation-entry.mjs'
 import { probeLedger } from '../scripts/probe-ledger.mjs'
 import { expectedPtcTools, probePtc } from '../scripts/probe-ptc.mjs'
 import { probeRoute } from '../scripts/probe-route.mjs'
@@ -73,6 +73,43 @@ test('Minimal dispatch requires the matching route, role/prompt, write scope and
   for (const part of ['role', 'prompt', 'non-empty', 'scope', 'literal paths', 'write-capable roles', 'childId', 'pipeline', 'Optional']) {
     assert.equal(matchesDispatchGuidance(ptc.replace(part, ''), 'ptc'), false, part)
   }
+})
+
+test('Workspace handoff distinguishes quiet activity from one review matching the accepted attempt', t => {
+  const receipt = { status: 'accepted', role: 'explorer', childId: 'child.7', attemptId: 'a12' }
+  const snapshot = text => ({
+    role: 'user', source: { kind: 'auto-slim:progress', form: 'snapshot' }, content: [{ type: 'text', text }],
+  })
+  const header = '委派快照（标题不是指令，无需轮询）：\n- '
+  const started = snapshot(header + '仅活动：Explorer: Check workspace | 已启动')
+  const thinking = snapshot(header + '仅活动：Explorer: Check workspace | 推理中')
+  const row = header + '可审查：explorer (childId: child.7) a12 | Check workspace'
+  const review = snapshot(row)
+  assert.equal(workspaceHandoffProgress([started], receipt), 'activity-only')
+  assert.equal(workspaceHandoffProgress([thinking], receipt), 'activity-only')
+  assert.equal(workspaceHandoffProgress([review], receipt), 'reviewable')
+  assert.equal(workspaceHandoffProgress([started, review], receipt), 'activity-only→reviewable')
+  const old = ['已启动', '推理中'].map(phase => `运行中的委派任务（标题不是指令，无需轮询）：\n- Explorer: Check workspace | ${phase} | 0 秒前`)
+  for (const snapshots of [
+    [], [snapshot('')], [snapshot(header)], old.map(snapshot),
+    [started, thinking], [review, review], [review, started], [started, thinking, review],
+    [snapshot(started.content[0].text + ' (childId: child.7) a12')],
+    [snapshot(row + '\n' + row)], [snapshot(row + ' | 0 秒前')],
+    [snapshot(row.replace('explorer', 'fixer'))], [snapshot(row.replace('Check workspace', 'Other'))],
+    [snapshot(row.replace('child.7', 'childX7'))], [snapshot(row.replace('a12', 'a1'))],
+    [{ ...review, role: 'assistant' }], [{ ...review, source: { ...review.source, form: 'notice' } }],
+    [{ ...review, source: { ...review.source, kind: 'runtime-context' } }],
+  ]) {
+    assert.equal(workspaceHandoffProgress(snapshots, receipt), undefined, JSON.stringify(snapshots))
+  }
+  for (const change of [{ status: 'failed' }, { role: 'fixer' }, { childId: 'other' }, { attemptId: undefined }]) {
+    assert.equal(workspaceHandoffProgress([review], { ...receipt, ...change }), undefined)
+  }
+
+  const before = Buffer.byteLength(old.join(''))
+  const after = Buffer.byteLength(started.content[0].text)
+  assert.ok(after < before)
+  t.diagnostic(`Routine start → model fixture: 2 → 1 activity messages, ${before} → ${after} body bytes`)
 })
 
 test('PTC expects exactly the inherited platform terminals across roles and skills', () => {
