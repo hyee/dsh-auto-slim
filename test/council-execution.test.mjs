@@ -6,7 +6,7 @@ import { markChildAttachFailure } from '../lib/child-lifecycle.js'
 import { createAutoDecisionTracker } from '../lib/auto-decision-tracker.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { createTaskLedger, stableTaskId } from '../lib/task-ledger.js'
-import { buildChildPermissionTableGuidance } from '../lib/roles.js'
+import { buildChildPermissionTableGuidance, READ_ONLY_TOOL_GUIDANCE } from '../lib/roles.js'
 
 const CWD = '/repo'
 
@@ -694,6 +694,39 @@ test('capacity recovery admits waiting seats promptly in seat order', async () =
   assert.equal(result.seats.every(entry => entry.status === 'completed'), true)
 })
 
+test('hosting a seat wakes the queue when external capacity was freed during its startup', async t => {
+  const finish = deferred(), betaStarted = deferred()
+  const progress = []
+  const env = createEnvironment({
+    config: councilSnapshot({
+      useMain: true,
+      synthesizer: null,
+      admissionWaitMs: 1000,
+      seats: { gamma: seat({ enabled: false }) },
+    }),
+    onProgress: ({ role, stage }) => progress.push([role, stage]),
+    host: {
+      limit: 2,
+      initialRunning: 1,
+      start({ label, childId }) {
+        // The host already counts alpha, but its handle has not reached the gate yet.
+        if (label === 'council-alpha') env.host.freeExternal()
+        if (label === 'council-beta') betaStarted.resolve()
+        return heldActivation(childId, finish, label)
+      },
+    },
+  })
+  t.after(() => env.council.dispose())
+  const pending = env.council.execute(env.parent, { question: 'capacity freed during startup' })
+  await withTimeout(betaStarted.promise, 'beta admission while alpha is running')
+  assert.equal(env.host.running, 2)
+  finish.resolve()
+  assert.equal((await pending).status, 'ready_for_main')
+  assert.deepEqual(progress, [['councillor-beta', 'waiting'], ['councillor-beta', 'starting']])
+  assert.deepEqual(env.host.starts.map(spec => spec.label), ['council-alpha', 'council-beta'])
+  assert.equal(env.host.maxRunning, 2)
+})
+
 test('the admission deadline does not interrupt seats that are already running', async () => {
   const env = createEnvironment({
     config: councilSnapshot({
@@ -1097,6 +1130,8 @@ test('independent checks are single-flight and reuse evidence before the final s
   assert.match(initial, /already cited by a seat or the caller.*Never seek new evidence/)
   assert.match(initial, /Do not share reports, synthesize, claim consensus or give a verdict/)
   assert.match(initial, /claim \| cited source \| observed evidence \| supported, refuted or unverified/)
+  assert.match(initial, /only concise, non-empty evidence notes for the delta/)
+  assert.match(initial, /Repeated citations are not proof.*Never infer a test ran or passed/)
   assert.match(initial, /shared citation/)
   assert.match(initial, /"seatId":"gamma","text":"gamma claim at A:1"/)
   assert.doesNotMatch(initial, /failed raw attempt|last opinion|new claim at B:2|All seats have settled|FINAL GUIDE|## Council Response/)
@@ -1130,6 +1165,11 @@ test('independent checks are single-flight and reuse evidence before the final s
   }
   for (const spec of env.host.starts) {
     if (spec.label === 'council-verification' || spec.label === 'council-synthesis') {
+      assert.equal(spec.prompt[0].text.split(buildChildPermissionTableGuidance()).length - 1, 1)
+      assert.ok(spec.prompt[0].text.includes(READ_ONLY_TOOL_GUIDANCE))
+      assert.match(spec.prompt[0].text, /one-way reports.*leave decisions to the parent.*never wait for a reply/)
+      assert.match(spec.prompt[0].text, /minimum traceable evidence.*Omit process narration, restatements and unrelated data/)
+      assert.match(spec.prompt[0].text, /frequency.*trigger conditions.*available evidence.*unknown.*rare, marginal issues.*never omit/)
       assert.match(spec.prompt[0].text, /read-only: no writing or edits.*LSP tools or tests/)
       assert.match(spec.prompt[0].text, /No other messaging or delegation/)
       const claim = env.registry.calls.claim.find(entry => entry.childId === spec.childId)
@@ -1141,6 +1181,11 @@ test('independent checks are single-flight and reuse evidence before the final s
   }
   assert.deepEqual(reports, [])
   assert.equal(roles.filter(r => r.role === 'council').length, 3)
+  for (const { childId, taskId } of env.ledger.records.observes.filter(item => item.state === 'running')) {
+    const { stage } = env.ledger.records.begins.find(item => item.taskId === taskId)
+    assert.deepEqual(env.registry.inner.identityOf(childId), { taskId, stage })
+  }
+  assert.ok(env.registry.calls.reserve.every(input => !Object.hasOwn(input, 'requestId')))
   const begins = env.ledger.records.begins.filter(item => item.role === 'council')
   assert.deepEqual(begins.map(item => item.stage), ['council-verification', 'council-verification', 'council-synthesis'])
   assert.equal(new Set(begins.map(item => item.taskId)).size, 3)
@@ -1515,6 +1560,7 @@ test('an over-limit synthesis input is refused explicitly and never truncated', 
   assert.ok(refused.inputLimit.estimatedTokens > 120)
   assert.match(refused.message, /cannot be fully synthesized/i)
   assert.match(refused.message, /Nothing was truncated/i)
+  assert.doesNotMatch(refused.message, /originals remain in seats/i)
   assert.equal(refused.seats.every(entry => entry.text.length === 500), true)
   assert.equal(refused.seats.every(entry => entry.attemptHistory[0].text.length === 500), true)
 

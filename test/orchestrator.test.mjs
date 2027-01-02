@@ -36,7 +36,10 @@ import { isChildDeniedToolName, memberToolSelection } from '../lib/tool-policy.j
 import { WORKSPACE_STATUS_TOOL_NAME } from '../lib/workspace-status.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_CONTINUATION_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, createTaskLedger, getTaskLedger } from '../lib/task-ledger.js'
 import { createProgressTracker } from '../lib/progress.js'
-import { buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, INSPECTION_LIMIT, PARENT_TOOL_GAP_GUIDANCE, routingPrompt } from '../lib/roles.js'
+import {
+  buildChildPermissionTableGuidance, CHILD_TITLE_METADATA_GUIDANCE, COUNCIL_CHECK_ROUTING, INSPECTION_LIMIT,
+  PARENT_TOOL_GAP_GUIDANCE, READ_ONLY_TOOL_GUIDANCE, rolePrompt, routingPrompt,
+} from '../lib/roles.js'
 import { RUNTIME_REASONS } from '../lib/runtime-contract.js'
 import {
   DELEGATION_FEEDBACK_CONTEXT_NAME,
@@ -876,7 +879,7 @@ for (const ptc of [false, true]) {
         assert.match(text, /steer creates no new attempt.*replaceMessageId.*pending steer.*queued.*not delivered.*not read, acknowledged or acted on/)
         assert.match(text, /summary with `\{intent: "append", childId, role, prompt\}`.*reminder is not cancellation.*\{intent: "cancel", childId, role\}.*Never resend while `pending`.*settlement and lock release/)
         assert.match(text, /latest successful single-turn continuation.*offset: nextOffset.*same attempt.*never generated/)
-        assert.match(text, /admitted current child report.*\{intent: "ack", messageId\}.*receipt only.*without waking.*do not count as delegation/)
+        assert.match(text, /admitted current child report.*\{intent: "ack", messageId\}.*receipt only.*without waking a session or sending a reply.*do not count as delegation/)
         assert.equal(text.includes(PTC_RESULT_CALL), ptc)
         if (ptc) assert.match(text, /Never destructure text: JSON is metadata only/)
         else assert.match(text, /`\{intent: "result", taskId\}`/)
@@ -3431,7 +3434,7 @@ function mockMcpLoader(offered) {
   }
 }
 
-test('Native and PTC expose only the MCP services in each member snapshot, including on-demand loaders', () => {
+test('Native and PTC narrow ordinary MCP snapshots at attachment but keep council meeting scopes', () => {
   const docs = 'mcp__docs__lookup'
   const loader = 'mcp__docs__load_tools'
   const other = 'mcp__other__lookup'
@@ -3445,7 +3448,7 @@ test('Native and PTC expose only the MCP services in each member snapshot, inclu
   current.schemes[0].council = { seats: { alpha: { externalTools: [] } }, synthesizer: { externalTools: [] } }
   for (const ptc of [false, true]) {
     for (const [role, expected] of [
-      ['oracle', [docs, loader]], ['fixer', []], ['councillor-alpha', [other]], ['councillor-beta', []],
+      ['oracle', []], ['fixer', []], ['councillor-alpha', [other]], ['councillor-beta', []],
       ['councillor-gamma', [docs, loader, other]], ['council', [docs, loader]],
     ]) {
       const record = childRecord('parent', role, { permissionConfig: config })
@@ -3458,6 +3461,71 @@ test('Native and PTC expose only the MCP services in each member snapshot, inclu
       assert.deepEqual(entries.map(tool => tool.name).sort(), ['read', REPORT_TO_PARENT_TOOL_NAME, ...expected].sort(), `${role} ptc=${ptc}`)
       h.dispose()
     }
+  }
+})
+
+test('first dispatch: default MCP readers recheck the requested service within their launch scope', async t => {
+  const policies = { docs: 'read-only', crm: 'read-only', other: 'read-only' }
+  const page = 'mcp__docs__page'
+  const crm = 'mcp__crm__lookup'
+  const other = 'mcp__other__lookup'
+  for (const ptc of [false, true]) {
+    for (const role of ['oracle', 'librarian']) await t.test(`${ptc ? 'PTC' : 'Native'} ${role}`, async t => {
+      const configFor = externalTools => makeConfig({ policies, assignments: { [role]: { externalTools } } })
+      const config = configFor(['docs', 'crm'])
+      const registry = createTaskRegistry()
+      const h = createHarness({ config, sessionApi: true, lookup: registry.lookup })
+      const dispatcher = createDispatcher(h.ctx, h.store, registry)
+      t.after(dispatcher.dispose)
+      t.after(h.dispose)
+      t.after(registry.dispose)
+      const { agent: parent } = createRoot(h)
+      const lookup = { name: 'mcp__docs__lookup' }
+      const loader = mockMcpLoader(new Map([['lookup', lookup]]))
+      let child
+      h.ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
+      h.ctx.subagents = {
+        capacityOf: () => ({ running: 0, limit: 1 }),
+        async startActivation({ childId, provider }) {
+          child = h.addAgent({ id: childId, parentId: parent.id, ptc, hostTools: ['read', page, loader.name, crm, other],
+            hostDefinitions: { [loader.name]: loader } })
+          child.agent.ctx.on = h.ctx.on
+          h.emit('agent/created', child)
+          const event = { id: childId, parentSessionId: parent.id, provider, local: true, runId: 'first' }
+          h.emit('subagent/start', event)
+          h.emit('subagent/end', { ...event, stopReason: 'completed' })
+          return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'Done' }], stopReason: 'completed' }), async dispose() {} }
+        },
+      }
+      const receipt = await dispatcher.execute(parent, { role, prompt: 'Inspect the fixture.' })
+      assert.equal(receipt.status, 'completed', JSON.stringify(receipt))
+      assert.equal(registry.lookup(receipt.childId).permissionConfig, config)
+      const { agent, state } = child
+      const { tools } = agent.ctx
+      const guard = h.activeGuards(child)[0]
+      const check = (name, allowed, definition = state.globalRegistrations.get(name)) => {
+        assert.equal(tools.get(name, agent), allowed ? definition : undefined, name)
+        assert.equal(guard({ agent, name, definition }) === undefined, allowed, name)
+      }
+      const definition = tools.get(loader.name, agent)
+      const args = { tools: ['lookup'] }
+      const exec = { agent, name: loader.name, definition, arguments: args }
+      h.setSessionConfig(parent.id, configFor(['other', 'crm', 'docs']))
+      check(page, true)
+      check(loader.name, true, definition)
+      check(other, false)
+      const value = await definition.execute(args, exec)
+      h.emit('tools/result', exec, { isError: false, value })
+      check(lookup.name, true, lookup)
+      h.setSessionConfig(parent.id, configFor(['crm', 'other']))
+      check(page, false)
+      check(loader.name, false, definition)
+      check(lookup.name, false, lookup)
+      await assert.rejects(definition.execute(args, exec), /unverified child MCP loader/)
+      check(other, false)
+      check(crm, true)
+      check('read', true)
+    })
   }
 })
 
@@ -3657,6 +3725,16 @@ test('read-only roles recheck MCP trust and scoped parent-only feedback on Nativ
         }
       }
       const report = get(name)
+      const ordinary = Object.hasOwn(assignments, role)
+      assert.deepEqual(report.parameters.kind.enum, ordinary ? [...REPORT_TO_PARENT_KINDS, 'ack'] : [...REPORT_TO_PARENT_KINDS], id)
+      if (ordinary) {
+        assert.match(report.description, /decision request.*verified parent.*ack.*delivered steer/, id)
+        assert.match(report.parameters.kind.description, /decision_needed \(parent must choose\)/, id)
+      } else {
+        assert.match(report.description, /one-way council report.*verified parent.*never wait for a reply/, id)
+        assert.doesNotMatch(report.description, /decision request|delivered steer/, id)
+        assert.match(report.parameters.kind.description, /blocker .*not a question.*decision_needed .*parent to decide.*evidence .*no wake/, id)
+      }
       assert.equal(check(name, report), undefined, id)
       assert.equal(typeof check(name, { name }), 'string', id)
       assert.equal(typeof check(name, null), 'string', id)
@@ -3669,6 +3747,7 @@ test('read-only roles recheck MCP trust and scoped parent-only feedback on Nativ
       registered.active = true
       const receipt = await report.execute(args, { agent, definition: report })
       assert.equal(receipt.status, 'accepted', id)
+      assert.equal(report.output.render(args, receipt)[0].text.includes('Do not wait for a reply'), !ordinary, id)
       assert.deepEqual(inbox.pop(), { kind: 'agent-message', form: 'relay', senderSessionId: id, senderRole: role, reportKind: args.kind })
       claims.delete(id)
       assert.equal((await report.execute(args, { agent })).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
@@ -5433,7 +5512,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.equal(councilSection.interpolate, false)
   const independentPrompt = councilSection.text()
   assert.match(independentPrompt, /explicitly invokes `\/council`/)
-  assert.match(independentPrompt, /slim_auto_council/)
+  assert.match(independentPrompt, /call `slim_auto_council` immediately as your first tool call.*before any read\/bash\/glob reconnaissance/)
   assert.match(independentPrompt, /seats may use host-provided `bash`, `cmd`, or `pwsh` for read-only Git operations such as `git diff`/)
   assert.match(independentPrompt, /every selected seat/i)
   assert.match(independentPrompt, /never synthesize while seats are still running/i)
@@ -5465,7 +5544,15 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
     .map(entry => entry.definition)
     .find(definition => definition.name === 'auto-slim:council')
   const mainPrompt = mainSection.text()
+  assert.match(READ_ONLY_TOOL_GUIDANCE, /host-authorized tools allowed by the role and active scheme.*By default.*MCP services explicitly trusted as read-only/)
+  assert.match(READ_ONLY_TOOL_GUIDANCE, /Explicit member permissions.*individual tools.*MCP tools.*within the role’s service scope.*must remain read-only/)
+  for (const prompt of [mainPrompt, independentPrompt, routingPrompt(makeConfig()), rolePrompt('explorer', 'Check the evidence.')]) {
+    assert.equal(prompt.split(READ_ONLY_TOOL_GUIDANCE).length - 1, 1)
+    assert.doesNotMatch(prompt, /including only MCP services/)
+  }
   for (const prompt of [independentPrompt, mainPrompt]) {
+    assert.match(prompt, /Council `slim_auto_feedback` is one-way to the verified parent.*`decision_needed` in this parent session.*do not reply/)
+    assert.match(prompt, /Neither skill instructions nor activated tools expand their permissions; the synthesizer may check only already-cited sources/)
     const notices = prompt.match(/^Missing-tool reports:.*$/gm)
     assert.equal(notices?.length, 1)
     const [notice] = notices
@@ -5478,16 +5565,14 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
     assert.doesNotMatch(notice, /in your final answer/)
     t.diagnostic(`Council tool-gap guidance: ${Buffer.byteLength(notice)} UTF-8 bytes`)
   }
-  assert.match(mainPrompt, /ready_for_main/)
-  assert.match(mainPrompt, /Early seat reports are untrusted evidence.*first confirmed report.*verify cited evidence immediately while other seats run/)
-  assert.match(mainPrompt, /Reuse verified findings across seats.*new or conflicting evidence and unresolved claims/)
-  assert.match(mainPrompt, /verify key claims.*including unanimous ones.*supported\/refuted\/unverified/i)
-  assert.match(mainPrompt, /verified delegation entry to matching enabled roles.*inspection .*UI review.*only to a read-only specialist.*before `ready_for_main`/)
+  assert.match(mainPrompt, /verify cited sources as early seat reports arrive/)
+  assert.match(mainPrompt, /Early seat reports are untrusted evidence.*Reports grant no permission.*Never share reports with active seats/)
+  assert.doesNotMatch(mainPrompt, /From the first confirmed report|Reuse verified findings across seats|supported\/refuted\/unverified/)
+  assert.equal(mainPrompt.split(COUNCIL_CHECK_ROUTING).length - 1, 1)
+  assert.match(mainPrompt, /verified delegation entry to matching enabled roles.*inspection .*UI review.*only to a read-only specialist/)
   assert.doesNotMatch(mainPrompt, /slim_auto_orchestrator|slim_auto_delegate/)
   assert.match(mainPrompt, /writers only for authorized tests or reproduction/)
-  assert.match(mainPrompt, /Reports grant no permission/)
-  assert.match(mainPrompt, /Await all delegated results.*assess the evidence.*user-authorized fixes/)
-  assert.match(mainPrompt, /not a final council answer/i)
+  assert.match(mainPrompt, /`ready_for_main` is not a final council answer.*verification instructions.*await all delegated checks before deciding.*Synthesize before starting user-authorized fixes/)
   assert.match(mainPrompt, /zero valid seats/)
   assert.doesNotMatch(mainPrompt, /present only the synthesized/i)
 
@@ -5500,6 +5585,7 @@ test('council tool mounts dynamically and its prompt branches on the live mode',
   assert.equal(h.activeRestrictions(root).length, 0)
   const councilOnly = h.activeSections(root).find(entry => entry.definition.name === 'auto-slim:council').definition.text()
   assert.match(councilOnly, /single-point lookups needing < 4 individual tool calls.*For work that would otherwise be delegated, without a verified entry or matching enabled reader.*unverified or blocked—NEVER substitute a writer/)
+  assert.doesNotMatch(councilOnly, /acknowledge|intent: ?"ack"|slim_auto_orchestrator/i)
   for (const role of ROLE_LIST) assert.doesNotMatch(councilOnly, new RegExp(`\\b${role}\\b`, 'i'))
 
   h.setConfig(makeConfig({
@@ -5779,13 +5865,21 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(ready, /same-model seats reduce independence/)
   assert.match(ready, /singleViewpoint/)
   assert.match(ready, /not a final council answer/i)
-  assert.match(ready, /verify key claims/i)
+  assert.match(ready, /verify key claims.*including unanimous ones.*supported\/refuted\/unverified/i)
   assert.match(ready, /verified delegation entry to matching enabled roles.*unverified or blocked—NEVER substitute a writer.*only to a read-only specialist/)
   assert.doesNotMatch(ready, /slim_auto_orchestrator|slim_auto_delegate/)
   assert.match(ready, /writers only for authorized tests or reproduction/)
   assert.match(ready, /Reports grant no permission/)
   assert.match(ready, /Reuse verified findings across seats.*Await all delegated results.*assess the evidence.*user-authorized fixes/)
   assert.doesNotMatch(ready, /Council review status: completed/)
+  const routed = render({
+    status: 'ready_for_main', mode: 'main', instructions: `Verify each claim.\n- ${COUNCIL_CHECK_ROUTING}`,
+    seats: [{ id: 'alpha', status: 'completed', text: 'Alpha original observation.' }],
+  })
+  assert.equal(routed.split(COUNCIL_CHECK_ROUTING).length - 1, 1)
+  assert.match(routed, /Alpha original observation\./)
+  assert.match(routed, /verify key claims.*including unanimous ones.*supported\/refuted\/unverified/i)
+  assert.doesNotMatch(routed, /From the first confirmed report|No edits or verdicts before/)
 
   const completed = render({
     status: 'completed',
@@ -5812,7 +5906,7 @@ test('council rendering preserves ready_for_main originals/instructions and isol
     mode: 'independent',
     code: 'NO_VALID_SEATS',
     message: 'No seat produced a valid result.',
-    seats: [{ id: 'alpha', status: 'failed', text: '', error: 'READ_ONLY_FAILED' }],
+    seats: [{ id: 'alpha', status: 'failed', text: 'PARTIAL_SEAT_MUST_NOT_APPEAR', error: 'READ_ONLY_FAILED' }],
     validSeats: 0,
     warnings: ['all seats failed'],
   })
@@ -5820,8 +5914,8 @@ test('council rendering preserves ready_for_main originals/instructions and isol
   assert.match(failed, /No seat produced a valid result\./)
   assert.match(failed, /No council conclusion was produced/)
   assert.match(failed, /all seats failed/)
-  assert.match(failed, /READ_ONLY_FAILED/)
-  assert.doesNotMatch(failed, /Council review status: completed/)
+  assert.match(failed, /Seat alpha \[failed\].*READ_ONLY_FAILED/)
+  assert.doesNotMatch(failed, /Council review status: completed|PARTIAL_SEAT_MUST_NOT_APPEAR/)
 
   const aborted = render({ status: 'aborted', message: 'Cancelled by the caller.' })
   assert.match(aborted, /Council review status: aborted/)
@@ -7625,6 +7719,59 @@ test('scoped steer ack is unavailable without an acknowledgment backend', async 
   h.dispose()
 })
 
+test('one-way council feedback offers receipt-only ACK only through the current full Native or PTC entry', async t => {
+  for (const ptc of [false, true]) {
+    const claim = childRecord('root-1', ptc ? 'council' : 'councillor-alpha')
+    const council = councilSettings()
+    const h = createHarness({
+      config: makeConfig({ council, disabled: ROLE_LIST }), council: { execute: assert.fail },
+      lookup: id => id === 'reporter' ? claim : undefined,
+    })
+    t.after(h.dispose)
+    const root = createRoot(h, 'root-1', { ptc })
+    const { agent } = root
+    const child = h.addAgent({ id: 'reporter', parentId: agent.id, ptc })
+    h.ctx.agents = new Map([[agent.id, agent], [child.agent.id, child.agent]])
+    h.emit('agent/created', child)
+    const report = child.agent.ctx.tools.get(REPORT_TO_PARENT_TOOL_NAME, child.agent)
+    const append = feedbackLog(agent.session)
+    const inbox = []
+    agent.steer = agent.send = message => {
+      inbox.push(message)
+      h.emit('session/event', agent.session, append(message))
+    }
+    const send = async kind => {
+      const result = await report.execute({ kind, message: `Finding ${kind}` }, { agent: child.agent })
+      assert.equal(result.status, 'accepted')
+      assert.equal(result.delivery, kind === 'evidence' ? 'quiet' : 'steer')
+      const { id, content: [{ text }] } = inbox.at(-1)
+      assert.equal(id, result.messageId)
+      assert.match(text, /council report is one-way.*parent session.*do not reply/)
+      return { id, text }
+    }
+    assert.deepEqual(h.activeTools(root).map(entry => entry.tool.name), [COUNCIL_TOOL_NAME])
+    const decision = await send('decision_needed')
+    assert.doesNotMatch(decision.text, /slim_auto_orchestrator|acknowledge receipt/)
+    assert.ok(decision.text.endsWith(`Report ID: ${decision.id}`))
+
+    h.setConfig(makeConfig({ council }))
+    h.emit('loader/volatile-update', {})
+    const tool = orchestratorTool(h, root)
+    const { id, text } = await send('blocker')
+    const call = `slim_auto_orchestrator({intent:"ack",messageId:"${id}"})`
+    assert.match(text, /acknowledge receipt only \(not a reply\)/)
+    assert.ok(text.includes(ptc ? `await tools.${call} inside run_code` : `call ${call}`))
+    const exec = { agent, name: tool.name, definition: tool, ...(ptc ? { parent: { name: 'run_code' } } : {}) }
+    assert.deepEqual(await tool.execute({ intent: 'ack', messageId: id }, exec), { status: 'acknowledged', messageId: id })
+
+    h.activeTools(root).find(entry => entry.tool === tool).active = false
+    assert.ok(slimDelegateTool(h, root))
+    assert.doesNotMatch((await send('evidence')).text, /slim_auto_orchestrator|acknowledge receipt/)
+    assert.equal(inbox.length, 3)
+    assert.equal(h.dispatcherCalls.length, 0)
+  }
+})
+
 test('slim_auto_feedback sends blocker reports urgently and evidence quietly to the verified live parent inbox', async () => {
   const lookupTable = new Map()
   const h = createHarness({ lookup: id => lookupTable.get(id) })
@@ -8219,6 +8366,42 @@ test('a report admitted before send rejects keeps the same delivered id across A
   for (const name of ['session/event', 'agent/inbox/discarded', 'agent/inbox/claimed']) {
     assert.equal(h.listeners.get(name)?.size ?? 0, 0, name)
   }
+})
+
+test('council feedback binds only the latest local running attempt with matching owner, role and child', async t => {
+  const taskId = 'council-feedback-task'
+  const childId = 'reporting-seat'
+  const claim = childRecord('root-1', 'councillor-alpha')
+  const h = createHarness({
+    lookup: id => id === childId ? claim : undefined,
+    identityOf: id => id === childId ? { taskId } : undefined,
+  })
+  t.after(h.dispose)
+  const progress = createProgressTracker(h.ctx)
+  t.after(progress.dispose)
+  const ledger = createTaskLedger(h.ctx)
+  t.after(() => ledger.close())
+  Object.defineProperty(ledger, 'mode', { value: 'persistent' })
+  const control = t.mock.method(ledger, 'isRunningAttempt', () => false)
+  const { agent } = createRoot(h)
+  const child = h.addAgent({ id: childId, parentId: agent.id })
+  h.ctx.agents = new Map([[agent.id, agent], [childId, child.agent]])
+  h.emit('agent/created', child)
+  const report = child.agent.ctx.tools.get(REPORT_TO_PARENT_TOOL_NAME, child.agent)
+  agent.send = () => {}
+  const current = { attemptId: 'a2', state: 'running', parentId: agent.id, role: claim.role, childId }
+  const previous = { ...current, attemptId: 'a1' }
+  for (const change of [{}, { localOwnershipUnverified: true }, { state: 'succeeded' }, { childId: 'other' },
+    { parentId: 'other' }, { role: 'council' }, { attemptId: 'invalid' }]) {
+    const attempts = [previous, { ...current, ...change }]
+    ledger.inspectTask = async id => ({ ok: true, found: true, task: { taskId: id, attempts } })
+    const message = JSON.stringify(change)
+    const receipt = await report.execute({ kind: 'evidence', message }, { agent: child.agent })
+    assert.equal(receipt.status, 'accepted', message)
+    const entry = progress.snapshot(agent.id).messages.find(m => m.messageId === receipt.messageId)
+    assert.equal(entry.attemptId, Object.keys(change).length ? undefined : current.attemptId, message)
+  }
+  assert.equal(control.mock.callCount(), 0)
 })
 
 test('slim_auto_feedback ack requires the original root’s admitted report on Native and PTC and does not unlock delegation', async t => {
@@ -9842,6 +10025,7 @@ test('Native and PTC: tool grants and revocations keep the same child, task and 
       const changed = makeConfig()
       changed.schemes[0].memberPermissions = { [group]: ptc ? ['lookup_extra'] : [] }
       h.setConfig(changed)
+      agent.model.current = () => ({ provider: 'other', model: 'other', reasoningEffort: 'high' })
       assert.notDeepEqual(memberToolSelection(role, initial.schemes[0]), memberToolSelection(role, changed.schemes[0]))
       assert.deepEqual(await status(childId), before)
       assert.deepEqual(await status(taskId), before)
@@ -9857,6 +10041,7 @@ test('Native and PTC: tool grants and revocations keep the same child, task and 
       const receipt = shortcut ? await resume() : await run(ORCHESTRATOR_TOOL_NAME, full)
       assert.deepEqual([receipt.status, receipt.childId, receipt.taskId, receipt.attemptId, receipt.messageId],
         ['accepted', childId, taskId, 'a2', 'next-message'], JSON.stringify(receipt))
+      assert.deepEqual(receipt.selection, known.selection, 'the host has no selectModel')
       assert.doesNotMatch(JSON.stringify(receipt), /replacedChildId|PRIVATE OLD TASK|permissionConfig/)
       const { args, call } = h.dispatcherCalls.at(-1)
       assert.deepEqual(args, shortcut ? { ...increment, role, intent: 'continue' } : full)
@@ -9876,12 +10061,30 @@ test('Native and PTC: tool grants and revocations keep the same child, task and 
       assert.doesNotMatch(sends[0].arguments[2][0].text, /PRIVATE OLD TASK/)
 
       const activation = { id: childId, parentSessionId: parentId, provider: 'spawn', local: true, runId: 'next-run' }
+      child.status = 'running'
       h.emit('subagent/start', activation)
+      await settleMicrotasks()
+      assert.equal(ledger.isRunningAttempt({ childId, parentId, role, taskId, attemptId: receipt.attemptId }), true)
       h.emit('session/event', child.session, { seq: 10, type: 'turn/start', data: { turn: 2 } })
       h.emit('session/event', child.session, { seq: 11, type: 'user/message', data: {
         id: receipt.messageId, role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
       } })
-      h.emit('session/event', child.session, { seq: 12, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+      child.inbox = { nextStep: [], nextTurn: [], remove() {} }
+      child.send = message => child.inbox.nextStep.push(message)
+      ctx.subagents.selectModel = t.mock.fn()
+      h.setConfig(initial)
+      agent.model.current = () => ({ provider: 'latest', model: 'latest', reasoningEffort: 'low' })
+      h.emit('session/event', child.session, { seq: 12, type: 'model/selection', data: agent.model.current() })
+      const append = { childId, role, intent: 'append', prompt: 'Check the logs too.' }
+      assert.equal((await run(ORCHESTRATOR_TOOL_NAME, { ...append, expectedAttemptId: attemptId })).reason, 'attempt-changed')
+      const update = await run(ORCHESTRATOR_TOOL_NAME, { ...append, expectedAttemptId: receipt.attemptId })
+      assert.deepEqual([update.status, update.delivery, update.childId, update.taskId], ['accepted', 'steer', childId, taskId], JSON.stringify(update))
+      assert.deepEqual(child.inbox.nextStep.map(m => m.id), [update.messageId])
+      assert.equal(ctx.subagents.selectModel.mock.callCount(), 0, 'an append must not select a model')
+      assert.equal(resumeCheck.mock.callCount(), 1)
+      h.emit('session/event', child.session, { seq: 13, type: 'user/message', data: child.inbox.nextStep.shift() })
+      child.status = 'idle'
+      h.emit('session/event', child.session, { seq: 14, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
       h.emit('subagent/end', { ...activation, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Checked.' }] })
       await settleMicrotasks()
       const attempts = (await ledger.inspectTask(taskId)).task.attempts
@@ -10342,8 +10545,8 @@ test('task status rechecks the root, claim, attempt, lock and route after host v
   }
 })
 
-test('inherited route status and resume keep the original child model unless the route was revoked', async t => {
-  for (const mode of ['model', 'effort', 'successful', 'fixed', 'fallback', 'unclassified']) await t.test(mode, async t => {
+test('status and resume use the current role and parent route on the same child', async t => {
+  for (const mode of ['provider', 'model', 'effort', 'successful', 'fixed', 'fallback', 'unclassified']) await t.test(mode, async t => {
     const h = createHarness()
     const { ctx, store } = h
     const role = 'explorer'
@@ -10393,7 +10596,7 @@ test('inherited route status and resume keep the original child model unless the
         return { childId, messageId: 'first', result: Promise.resolve({ output: [{ type: 'text', text: 'Done' }], stopReason }), async dispose() {} }
       },
       async sendMessage(_, id) { sent.push(id); return 'second' },
-      async selectModel(_, selection) { selected.push(selection) },
+      async selectModel(id, selection) { selected.push([id, selection]) },
     }
     const { childId, taskId, attemptId } = await dispatcher.execute(agent, { role, prompt: 'Inspect.' }, undefined, { callId: 'first' })
     const claim = registry.lookup(childId)
@@ -10401,40 +10604,133 @@ test('inherited route status and resume keep the original child model unless the
     const exec = { agent, signal: new AbortController().signal }
     const status = async id => (await taskStatusTool(h, root).execute({ id }, exec)).availability
     const resume = callId => slimResumeTool(h, root).execute({ childId, prompt: 'Only remaining work.' }, { ...exec, callId })
-    const switched = { provider: 'other', model: 'other', reasoningEffort: 'low' }
-    agent.model.current = () => mode === 'effort' ? { ...original, reasoningEffort: 'low' } : switched
+    const switched = mode === 'provider' ? { ...original, provider: 'other' }
+      : mode === 'model' ? { ...original, model: 'other' }
+      : mode === 'effort' ? { ...original, reasoningEffort: 'low' }
+      : { provider: 'other', model: 'other', reasoningEffort: 'low' }
+    agent.model.current = () => switched
     h.setConfig(inherited)
-    const available = !['fixed', 'fallback'].includes(mode)
-    for (const id of [childId, taskId]) assert.equal(await status(id), available ? 'available' : 'blocked')
+    for (const id of [childId, taskId]) assert.equal(await status(id), 'available')
     if (mode === 'model' || mode === 'successful') {
-      for (const config of [makeConfig({ disabled: [role] }), makeConfig({ assignments: { explorer: { model: switched } } })]) {
+      for (const config of [makeConfig({ disabled: [role] }), makeConfig({ assignments: { explorer: { model: {} } } })]) {
         h.setConfig(config)
         assert.equal(await status(childId), 'blocked')
         assert.equal((await resume(`revoked-${h.dispatcherCalls.length}`)).status, 'failed')
         assert.deepEqual(sent, [])
+        assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).attemptId, attemptId)
       }
       h.setConfig({ ...inherited, slimAutoRead: false })
       assert.equal(await status(childId), 'available')
     }
+    if (mode === 'successful') h.setConfig(makeConfig({ assignments: { explorer: { model: explicit, effort: 'low' } } }))
+    assert.equal(await status(taskId), 'available')
+    assert.deepEqual(selected, [], 'status never selects a model')
     const result = await resume('next')
-    assert.equal(result.status, available ? 'accepted' : 'failed', JSON.stringify(result))
-    assert.deepEqual(sent, available ? [childId] : [])
-    const adjustEffort = mode === 'successful' || mode === 'unclassified'
-    const expected = adjustEffort ? { ...original, reasoningEffort: 'low' } : original
-    assert.deepEqual(selected, adjustEffort ? [expected] : [])
-    if (available) {
-      assert.deepEqual(result.selection, expected)
-      assert.equal(result.attemptId, 'a2')
-    } else assert.equal((await ledger.inspectTask(taskId)).task.attempts.at(-1).attemptId, attemptId)
+    const nextAttempt = mode === 'fallback' ? 'a3' : 'a2'
+    assert.deepEqual([result.status, result.childId, result.taskId, result.attemptId], ['accepted', childId, taskId, nextAttempt], JSON.stringify(result))
+    const expected = mode === 'successful' ? { provider: explicit.provider, model: explicit.model, reasoningEffort: 'low' } : switched
+    assert.deepEqual(sent, [childId])
+    assert.deepEqual(selected, [[childId, expected]])
+    assert.deepEqual(result.selection, expected)
+    assert.deepEqual(registry.lookup(childId).selection, expected)
   })
+})
+
+test('status and slim resume explain a later turn or changed durable tail only for the current failed continuation', async t => {
+  const h = createHarness()
+  const { ctx, store } = h
+  const cwd = process.cwd(), role = 'explorer'
+  const root = createRoot(h, 'root-1', { header: { cwd } })
+  const { agent } = root
+  const parentId = agent.id
+  const exec = { agent, signal: new AbortController().signal }
+  const records = new Map()
+  records.put = (key, value) => records.set(key, structuredClone(value))
+  ctx.storageDomain = { async open() { return { table: () => records, async close() {} } } }
+  const ledger = createTaskLedger(ctx)
+  t.after(ledger.close)
+  const registry = createTaskRegistry({ [Symbol.for('cordis.root')]: {} })
+  Object.assign(h.registry, registry)
+  ctx.agents = new Map([[parentId, agent]])
+  ctx.llm = { isModelInCatalog: () => true, resolveCallConfig: config => config }
+  ctx.subagents = { capacityOf: () => ({ running: 0, limit: 1 }), sendMessage: t.mock.fn(async () => 'second'),
+    startActivation: t.mock.fn(async ({ childId, provider }) => {
+      const event = { id: childId, parentSessionId: parentId, provider, local: true, runId: 'first' }
+      h.emit('subagent/start', event)
+      h.emit('subagent/end', { ...event, stopReason: 'completed' })
+      return { childId, messageId: 'first', result: Promise.resolve({ output: [{ type: 'text', text: 'Done' }], stopReason: 'completed' }), async dispose() {} }
+    }),
+  }
+  const dispatcher = createDispatcher(ctx, store, registry, { ledger })
+  h.dispatcher.verifyResumeIdentity = dispatcher.verifyResumeIdentity
+  h.setDispatcherResult(dispatcher.execute)
+  t.after(h.dispose)
+  t.after(dispatcher.dispose)
+  t.after(registry.dispose)
+  const { childId, taskId } = await dispatcher.execute(agent, { role, prompt: 'Inspect.' }, undefined, { callId: 'first' })
+  const log = []
+  const header = { id: childId, cwd, origin: 'subagent', parentSession: parentId }
+  const session = { id: childId, header, get seq() { return log.length }, readEvents: async (from, to) => log.slice(from, to) }
+  const child = { id: childId, status: 'idle', session, inbox: { nextStep: [], nextTurn: [] } }
+  ctx.agents.set(childId, child)
+  const status = (id, attemptId) => taskStatusTool(h, root).execute({ id, ...(attemptId && { attemptId }) }, exec)
+  const resume = callId => slimResumeTool(h, root).execute({ childId, prompt: 'Only unfinished work.' }, { ...exec, callId })
+  const receipt = await resume('continue')
+  assert.equal(receipt.status, 'accepted', JSON.stringify(receipt))
+  const run = { id: childId, parentSessionId: parentId, provider: 'spawn', local: true, runId: 'second' }
+  const commit = (type, data) => {
+    const event = { type, data, seq: log.length, surfaceOp: 'append' }
+    log.push(event)
+    h.emit('session/event', session, event)
+  }
+  child.status = 'running'
+  h.emit('subagent/start', run)
+  commit('turn/start', { turn: 2 })
+  commit('user/message', { id: receipt.messageId, role: 'user', source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId } })
+  commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
+  child.status = 'idle'
+  h.emit('subagent/end', { ...run, stopReason: 'error' })
+  await settleMicrotasks()
+  const original = await status(taskId)
+  assert.equal(original.availability, 'available', JSON.stringify(original))
+  const stored = { header, revision: 'original', eventCount: session.seq }
+  ctx.sessionPersistence = { stat: async () => ({ ...stored }), open: async () => ({
+    header, read: async from => ({ events: log.slice(from) }), close() {},
+  }) }
+  ctx.agents.delete(childId)
+  assert.equal((await status(childId)).availability, 'available')
+  ctx.agents.set(childId, child)
+  commit('turn/start', { turn: 3 })
+  const stale = await dispatcher.execute(agent, { intent: 'continue', role, childId, expectedAttemptId: 'a1', prompt: 'Continue.' })
+  assert.deepEqual([stale.code, stale.reason, stale.field], ['CHILD_RUN_STATE_CHANGED', 'attempt-changed', 'expectedAttemptId'])
+  for (const [code, reason] of [['RECOVERY_TURN_UNVERIFIED', 'turn-unverified'], ['RECOVERY_REVISION_CHANGED', 'revision-changed']]) {
+    const byTask = await status(taskId, 'a2')
+    const byChild = await status(childId)
+    const denied = await resume(reason)
+    assert.deepEqual(byTask, { ...byChild, attemptId: 'a2' })
+    assert.deepEqual([byTask.ledger, byTask.verified, byTask.availability, byTask.lock], ['failed', true, 'blocked', 'free'])
+    for (const result of [byTask, denied]) assert.deepEqual([result.code, result.reason, result.nextAction], [code, reason, denied.nextAction])
+    assert.match(denied.nextAction, /Stop and report/)
+    assert.doesNotMatch(JSON.stringify([byTask, denied]), /expectedAttemptId|attempt-changed|PRIVATE_/)
+    const previous = await status(childId, 'a1')
+    assert.equal(previous.historical, true)
+    assert.equal(previous.reason, undefined)
+    ctx.agents.delete(childId)
+    Object.assign(stored, { revision: 'PRIVATE_REVISION', eventCount: session.seq })
+  }
+  assert.equal(ctx.subagents.sendMessage.mock.callCount(), 1)
+  assert.equal(ctx.subagents.startActivation.mock.callCount(), 1)
+  assert.equal((await ledger.inspectTask(taskId)).task.attempts.length, 2)
 })
 
 test('cold recovery reconciles only the exact interruption or verified provider failure', async t => {
   const cases = [[false, null], [true, 0], [false, 0.35], [true, undefined, 0.9], [false, undefined, null],
     [false, null, null, 'provider-transport'], [true, 0, 0, 'transient-provider'],
     [false, null, null, 'provider-transport', false, true], [true, 0, 0, 'transient-provider', false, true],
-    [false, null, null, undefined, true], [true, 0, 0, undefined, true]]
-  for (const [full, recoveryTemperature, expected = recoveryTemperature, failureClass, reload, continuation] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${reload ? 'plugin-reload' : failureClass ?? recoveryTemperature}${continuation ? ' after increment' : ''}`, async t => {
+    [false, null, null, undefined, true], [true, 0, 0, undefined, true],
+    [true, 0, 0, undefined, 'scope'], [false, null, null, undefined, 'input']]
+  for (const [full, recoveryTemperature, expected = recoveryTemperature, failureClass, reload, continuation] of cases) await t.test(`${full ? 'exact continue' : 'slim resume'} / ${reload === true ? 'plugin-reload' : reload || (failureClass ?? recoveryTemperature)}${continuation ? ' after increment' : ''}`, async t => {
+    const delayed = typeof reload === 'string'
     const h = createHarness()
     const { ctx, store } = h
     const parentId = 'root-1', childId = 'cold-child', taskId = 'cold-task'
@@ -10476,7 +10772,7 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     assert.ok(await old.observe({ taskId, attemptId, state: 'running', childId }))
     if (failureClass) assert.ok(await old.observe({ taskId, attemptId, state: 'failed', childId,
       reason: continuation ? VERIFIED_RESUMABLE_CONTINUATION : VERIFIED_CHILD_FAILURE, failureClass }))
-    else if (reload) assert.ok(await old.observe({ taskId, attemptId, state: 'cancelled', childId, reason: 'plugin-reload' }))
+    else if (reload) assert.ok(await old.observe({ taskId, attemptId, state: delayed ? 'unreconciled' : 'cancelled', childId, reason: 'plugin-reload' }))
     else if (full) assert.ok(await old.observe({ taskId, attemptId, state: 'unreconciled', childId, reason: 'stop-unconfirmed' }))
     await old.close()
     t.after(h.dispose)
@@ -10547,18 +10843,109 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     const tool = taskStatusTool(h, root)
     const status = (id, attemptId) => tool.execute({ id, ...(attemptId && { attemptId }) }, exec)
     const increment = { childId, prompt: 'Inspect progress first.' }
+    const resume = slimResumeTool(h, root)
     const run = (callId, toolStep) => full
       ? orchestratorTool(h, root).execute({ ...increment, role, expectedAttemptId: attemptId, intent: 'continue' }, { ...exec, callId, toolStep })
-      : slimResumeTool(h, root).execute(increment, { ...exec, callId, toolStep })
-    const before = structuredClone(records)
-    assert.notEqual((await status(childId, 'a9')).availability, 'available')
-    const current = agent.model.current
-    agent.model.current = () => ({ provider: 'new-parent', model: 'other', reasoningEffort: 'low' })
-    assert.equal((await status(childId)).availability === 'available', inheritedModel, 'only a bound inherited route survives a model switch')
-    if (!inheritedModel) {
-      assert.equal((await run('missing-source')).status, 'failed')
-      agent.model.current = current
+      : resume.execute(increment, { ...exec, callId, toolStep })
+    const refusal = ({ code, reason, nextAction }) => ({ code, reason, nextAction })
+    async function checkRefusal(result, code, reason) {
+      const byTask = await status(taskId, attemptId)
+      const byChild = await status(childId)
+      assert.equal(result.status, 'failed')
+      assert.deepEqual([result.taskId, result.childId, result.role, result.attemptId], [taskId, childId, role, attemptId])
+      assert.deepEqual([byChild.taskId, byChild.childId, byChild.role, byChild.availability], [taskId, childId, role, 'blocked'])
+      assert.deepEqual(byTask, { ...byChild, attemptId })
+      assert.deepEqual([byChild.status, byChild.ledger, byChild.verified, byChild.failureClass, byChild.interrupted], [
+        failureClass || reload === true ? 'settled' : 'unreconciled', failureClass ? 'failed' : reload === true ? 'cancelled' : full || delayed ? 'unreconciled' : 'pending',
+        !!failureClass, failureClass, undefined,
+      ], 'a failed proof preserves the ledger outcome but does not verify the interruption')
+      assert.deepEqual(refusal(byChild), { code, reason, nextAction: result.nextAction })
+      assert.deepEqual(refusal(result), refusal(byTask))
+      assert.match(result.nextAction, /stop and report/i)
+      assert.match(result.nextAction, /(?:do not|never).*spawn.*replacement/i)
+      const output = [byTask, byChild, result, tool.output.render({ id: childId }, byChild), resume.output.render(increment, result)]
+      assert.doesNotMatch(JSON.stringify(output), /expectedAttemptId|attempt-changed|before scheduling any remaining work|recoveryKey|scopeDigest|provider-a|Inspect progress first/i)
     }
+    if (delayed) {
+      const notices = []
+      agent.steer = message => notices.push(message)
+      const original = reload === 'scope' && history.pop()
+      if (reload === 'input') events.push({ type: 'user/message', data: { role: 'user', content: 'PRIVATE_INPUT' } })
+      const stop = Promise.withResolvers()
+      const automatic = initial.dispatcher.recoverReloaded({ parentId, taskId, childId, attemptId, role, stopProof: stop.promise })
+      assert.equal((await status(taskId)).reason, undefined)
+      assert.equal((await status(childId)).status, 'unknown')
+      assert.equal((await resume.execute(increment, { ...exec, callId: 'still-running' })).code, 'CHILD_NOT_FOUND')
+      stop.resolve('aborted')
+      const failure = await automatic
+      const denied = await resume.execute(increment, { ...exec, callId: 'after-stop' })
+      await checkRefusal(denied, reload === 'scope' ? 'RECOVERY_SCOPE_UNVERIFIED' : 'RECOVERY_INPUT_UNVERIFIED', `${reload}-unverified`)
+      assert.deepEqual(refusal(denied), refusal(failure))
+      assert.equal(notices.length, 1)
+      for (const value of Object.values(refusal(failure))) assert.ok(notices[0].content[0].text.includes(value))
+      const foreign = createRoot(h, 'other-parent')
+      for (const id of [taskId, childId]) {
+        const unknown = await taskStatusTool(h, foreign).execute({ id }, { agent: foreign.agent })
+        assert.equal(unknown.status, 'unknown')
+        assert.doesNotMatch(JSON.stringify([unknown, await status(id, 'a9')]), /cold-task|cold-child|RECOVERY_|PRIVATE_/)
+      }
+      assert.equal((await slimResumeTool(h, foreign).execute(increment, { agent: foreign.agent })).code, 'CHILD_NOT_FOUND')
+      assert.equal((await initial.ledger.inspectTask(taskId)).task.attempts.at(-1).state, 'unreconciled')
+      const request = { ...first, stage: 'continue', continuation: true, resumeInterrupted: true,
+        resumeFromAttemptId: attemptId, resumeChildId: childId, requestId: 'diagnosis-is-not-admission' }
+      assert.equal((await initial.ledger.beginAttempt(request)).reason, 'continuation-denied')
+      assert.equal(calls, 0)
+      if (original) {
+        history.push(original)
+        assert.equal((await status(childId)).availability, 'blocked', 'restoring scope alone does not prove cancellation')
+        assert.ok(await initial.ledger.observe({ taskId, childId, attemptId, state: 'cancelled', reason: 'plugin-reload' }))
+        assert.equal((await status(childId)).availability, 'available')
+        ctx.subagents.sendMessage = t.mock.fn(async () => 'new-increment')
+        assert.equal((await resume.execute(increment, { ...exec, callId: 'current' })).attemptId, 'a2')
+        assert.equal(ctx.subagents.sendMessage.mock.callCount(), 1)
+        for (const id of [taskId, childId]) {
+          const previous = await status(id, attemptId)
+          assert.equal(previous.historical, true)
+          assert.equal(previous.reason, undefined)
+        }
+      }
+      return
+    }
+    if (reload && full) {
+      // Without the writer's original scope, the notice and both public tools must agree.
+      const notices = []
+      agent.steer = message => notices.push(message)
+      const originalScope = history.pop()
+      const automatic = await initial.dispatcher.recoverReloaded({ parentId, taskId, childId, attemptId, role })
+      const denied = await resume.execute(increment, { ...exec, callId: 'missing-scope' })
+      await checkRefusal(denied, 'RECOVERY_SCOPE_UNVERIFIED', 'scope-unverified')
+      assert.deepEqual(h.dispatcherCalls.at(-1).args, { ...increment, role, intent: 'continue' })
+      assert.equal(h.dispatcherCalls.at(-1).call.resumeFromAttemptId, attemptId)
+      assert.deepEqual(refusal(automatic), refusal(denied))
+      assert.equal(notices.length, 1)
+      const text = notices[0].content[0].text
+      for (const value of [taskId, childId, attemptId, denied.code, denied.reason, denied.nextAction]) assert.ok(text.includes(value))
+      assert.doesNotMatch(text, /expectedAttemptId|attempt-changed|before scheduling any remaining work|recoveryKey|scopeDigest|provider-a/i)
+      history.push(originalScope)
+    }
+    const before = structuredClone(records)
+    const stale = await status(childId, 'a9')
+    assert.deepEqual([stale.status, stale.availability], ['unknown', 'unknown'])
+    assert.doesNotMatch(JSON.stringify(stale), /cold-task|cold-child|attemptId|RECOVERY_/)
+    if (reload && full) {
+      const changed = await orchestratorTool(h, root).execute({ ...increment, role, intent: 'continue', expectedAttemptId: 'a9' },
+        { ...exec, callId: 'stale-attempt' })
+      assert.deepEqual([changed.code, changed.field, changed.reason], ['CHILD_RUN_STATE_CHANGED', 'expectedAttemptId', 'attempt-changed'])
+      const lookup = id => id === childId ? { childId, role, parentId: 'another-parent' } : undefined
+      const mocks = [registry, h.registry].map(target => t.mock.method(target, 'lookup', lookup))
+      for (const id of [taskId, childId]) assert.deepEqual(await status(id), stale, 'a foreign claim outranks an old same-parent record')
+      for (const method of mocks) method.mock.restore()
+    }
+    agent.model.current = () => undefined
+    assert.equal((await status(childId)).availability, 'blocked')
+    assert.equal((await run('missing-source')).status, 'failed')
+    agent.model.current = () => ({ provider: 'new-parent', model: 'other', reasoningEffort: 'low' })
+    assert.equal((await status(childId)).availability, 'available', 'a new parent route does not invalidate historical evidence')
     if (continuation) {
       const stopped = registry.hasDetachedWrites
       registry.hasDetachedWrites = () => true
@@ -10589,6 +10976,12 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     assert.equal(registry.lookup(childId), undefined)
     assert.deepEqual(structuredClone(records), before)
     if (failureClass) {
+      const detached = h.registry.detachedWriteOf
+      h.registry.detachedWriteOf = () => ({ status: 'unreconciled', lock: 'held', role })
+      const fenced = await status(taskId)
+      assert.deepEqual([fenced.taskId, fenced.childId, fenced.ledger, fenced.lock, fenced.availability], [taskId, childId, 'failed', 'held', 'blocked'])
+      assert.deepEqual(await status(childId), fenced, 'the cold child id must retain the exact failed attempt behind the writer fence')
+      h.registry.detachedWriteOf = detached
       const end = events.pop()
       for (const reason of [undefined, { kind: 'interrupted' }, { kind: 'aborted', reason: { kind: 'disposed' } },
         ...['AUTH', 'TIMEOUT', 'CANCELLED', 'UNKNOWN', full ? 'TRANSPORT' : 'SERVER'].map(code => ({ kind: 'error', error: { code } }))]) {
@@ -10624,8 +11017,7 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     const result = events.find(e => e.type === 'tool/result').data
     result.message.isError = true
     result.error = { code: 'TOOL_OUTCOME_UNKNOWN' }
-    assert.notEqual((await status(childId)).availability, 'available')
-    assert.equal((await run('unknown-tool-outcome')).status, 'failed')
+    await checkRefusal(await run('unknown-tool-outcome'), 'TOOL_OUTCOME_UNKNOWN', 'tool-outcome-unknown')
     result.error.code = full ? 'TOOL_NOT_STARTED' : 'TOOL_EXECUTION_FAILED'
     if (failureClass) {
       delete result.error
@@ -10639,7 +11031,8 @@ test('cold recovery reconciles only the exact interruption or verified provider 
       const splice = (inserted, removedCount = 0) => ({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted, removedCount } })
       events.push(splice([context]), splice([], 1), end)
       assert.equal((await status(childId)).availability, 'available', 'consumed instructions are not a new task')
-      events.push({ type: 'session/title', data: { title: 'Fixer' } }, { type: 'model/selection', data: { ...selection, reasoningEffort: 'high' } })
+      events.push({ type: 'session/title', data: { title: 'Fixer' } },
+        { type: 'model/selection', data: { provider: 'idle-provider', model: 'idle-model', reasoningEffort: 'high' } })
       assert.equal((await status(childId)).availability, 'available', 'metadata after turn/end is not another turn')
       for (const extra of [
         [splice([{ id: 'manual', source: { kind: 'user' } }]), splice([], 1)],
@@ -10701,6 +11094,7 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     for (const request of ['refused-1', 'refused-2']) {
       const rejected = await run(request)
       assert.equal(rejected.causeCode, 'ACTIVATION_LIMIT_REACHED', JSON.stringify(rejected))
+      assert.match(rejected.nextAction, /capacity.*slim_auto_task_status.*if available.*slim_auto_resume.*same childId.*remaining/i)
       assert.doesNotMatch(rejected.message, /registration is preserved/)
       assert.equal(registry.lookup(childId), undefined)
       assert.equal((await status(childId)).availability, 'available')
@@ -10732,6 +11126,7 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     seq++
     const receipt = await run('resume-now', { agent, declarations: h.activeTools(root).map(e => e.tool) })
     const originalAttempts = before.get(taskId).attempts
+    assert.deepEqual([receipt.taskId, receipt.childId], [taskId, childId])
     assert.equal(receipt.attemptId, `a${originalAttempts.length + 4}`, JSON.stringify(receipt))
     assert.deepEqual(records.get(taskId).attempts.slice(-4, -1).map(a => [a.state, a.noSend]), Array(3).fill(['failed', true]))
     assert.deepEqual(sent.map(s => s.id), [childId])
@@ -10742,8 +11137,9 @@ test('cold recovery reconciles only the exact interruption or verified provider 
     assert.equal(registry.lookup(childId).temperature, expected ?? undefined)
     assert.equal(Object.hasOwn(registry.lookup(childId), 'permissionConfig'), false)
     const next = records.get(taskId).attempts.at(-1)
-    if (inheritedModel) assert.deepEqual(receipt.selection, selection)
-    assert.equal(next.recoveryKey, recoveryBinding({ role, selection, inheritedModel }, 'next-message').recoveryKey)
+    const actualSelection = events.findLast(e => e.type === 'model/selection').data
+    assert.deepEqual(receipt.selection, actualSelection, 'without selectModel the last recorded session selection is still in effect')
+    assert.equal(next.recoveryKey, recoveryBinding({ role, selection: actualSelection, inheritedModel }, 'next-message').recoveryKey)
     assert.notEqual(next.recoveryKey, recoveryKey)
     assert.equal(next.recoveryTemperature, expected)
     await run('duplicate')
@@ -10857,11 +11253,13 @@ test('task status tolerates changing permissions but requires a live route and a
     agent.model.current = current
     await check('available')
     h.setConfig(makeConfig({ assignments: { fixer: { model: { provider: 'provider-b', model: 'model-b' }, fallbacks: [] } } }))
-    await check('blocked')
+    await check('available')
     h.setConfig(makeConfig({ assignments: { fixer: {
       model: { provider: 'provider-b', model: 'model-b' },
       fallbacks: [{ provider: 'provider-a', model: 'model-a', effort: 'high' }],
     } } }))
+    await check('available')
+    delete claim.selection
     await check('available')
     const withoutResume = entry => entry.name !== SLIM_AUTO_RESUME_TOOL_NAME
     if (ptc) {
@@ -11909,6 +12307,87 @@ test('custom Native and PTC members need only a loader or specific MCP selection
         h.dispose()
       }
     }
+  }
+})
+
+test('Native and PTC MCP loaders recheck only the requested grant within the attached ceiling', async t => {
+  const loader = 'mcp__docs__load_tools'
+  const lookup = 'mcp__docs__lookup'
+  const other = 'mcp__docs__other'
+  const extra = 'mcp__docs__extra'
+  for (const ptc of [false, true]) {
+    for (const role of ['oracle', 'fixer', 'councillor-alpha', 'council']) await t.test(`${ptc ? 'PTC' : 'Native'} ${role}`, async t => {
+      const configFor = (permissions, externalTools = ['docs']) => {
+        const config = makeConfig({ assignments: { [role]: { externalTools } } })
+        config.schemes[0].memberPermissions = { [role === 'fixer' ? role : 'readOnly']: permissions }
+        config.schemes[0].council = { seats: { alpha: { externalTools } }, synthesizer: { externalTools } }
+        return config
+      }
+      const config = configFor([lookup, other, 'old_plugin'])
+      const record = childRecord('parent', role, { permissionConfig: config })
+      const h = createHarness({ config, sessionApi: true, lookup: () => record })
+      t.after(h.dispose)
+      const offered = new Map([['lookup', { name: lookup }], ['other', { name: other }], ['extra', { name: extra }]])
+      const hostLoader = mockMcpLoader(offered)
+      const child = h.addAgent({ parentId: 'parent', ptc, hostTools: [loader], hostDefinitions: { [loader]: hostLoader } })
+      const { agent, state } = child
+      const { tools } = agent.ctx
+      agent.ctx.on = h.ctx.on
+      h.emit('agent/created', child)
+      const guard = h.activeGuards(child)[0]
+      const definition = tools.get(loader, agent)
+      const check = (entry, allowed) => {
+        assert.equal(tools.get(entry.name, agent), allowed ? entry : undefined, entry.name)
+        assert.equal(guard({ agent, name: entry.name, definition: entry }) === undefined, allowed, entry.name)
+      }
+      const load = async (name, beforeResult) => {
+        const args = { tools: [name] }
+        const exec = { agent, name: loader, definition, arguments: args }
+        const value = await definition.execute(args, exec)
+        beforeResult?.()
+        h.emit('tools/result', exec, { isError: false, value })
+        return value
+      }
+      const change = (permissions, scope) => h.setSessionConfig('parent', configFor(permissions, scope))
+      assert.equal(await load('lookup'), `Loaded: ${lookup}.`)
+      change({ allow: ['new_plugin', other, lookup], deny: ['old_plugin', 'mcp__other__lookup'] })
+      check(definition, true)
+      check(offered.get('lookup'), true)
+      assert.equal(await load('other', () => change([lookup])), `Loaded: ${other}.`)
+      change([loader])
+      check(offered.get('other'), false)
+      assert.equal(await load('other'), `Already loaded: ${other}.`)
+      check(offered.get('other'), true)
+      await assert.rejects(load('extra'), /no permitted MCP tools/)
+      assert.equal(tools.registrations.get(extra, agent), undefined, 'a broader grant cannot widen the snapshot')
+      for (const [narrowed, otherAllowed] of [
+        [[other], true], [{ allow: [loader], deny: [lookup] }, true], [{ allow: [loader, lookup], deny: [lookup] }, false],
+      ]) {
+        change(narrowed)
+        check(definition, true)
+        check(offered.get('lookup'), false)
+        check(offered.get('other'), otherAllowed)
+        await assert.rejects(load('lookup'), /no permitted MCP tools/)
+      }
+      for (const revoked of [[], { allow: [lookup], deny: [loader] }]) {
+        change(revoked)
+        check(definition, false)
+        check(offered.get('lookup'), false)
+        await assert.rejects(load('lookup'), /unverified child MCP loader/)
+      }
+      change([lookup], [])
+      check(definition, false)
+      check(offered.get('lookup'), false)
+      change([lookup])
+      check(offered.get('lookup'), true)
+      state.globalRegistrations.set(loader, { ...hostLoader })
+      check(definition, false)
+      check(offered.get('lookup'), false)
+      state.globalRegistrations.set(loader, hostLoader)
+      state.toolRegistrations.find(reg => reg.tool.name === lookup).active = false
+      tools.register({ name: lookup, origin: offered.get('lookup') })
+      check(offered.get('lookup'), false)
+    })
   }
 })
 

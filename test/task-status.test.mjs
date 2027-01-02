@@ -136,8 +136,32 @@ test('a verified plugin-reload cancellation is resumable instead of unreconciled
   const waiting = buildTaskStatusView({ ...reload, resumable: false })
   assert.deepEqual([waiting.status, waiting.verified, waiting.availability], ['settled', false, 'blocked'])
   assert.match(waiting.nextAction, /plugin reload.*child session is preserved/i)
+  assert.match(waiting.nextAction, /Stop and report.*Do not automatically spawn a replacement child/)
+  assert.doesNotMatch(waiting.nextAction, /before scheduling any remaining work/)
   assert.doesNotMatch(waiting.nextAction, /Do not resume|unreconciled/)
 
   const unknown = buildTaskStatusView({ ...reload, verifiedCancellation: false, recoverableCancellation: false })
   assert.deepEqual([unknown.status, unknown.availability], ['unreconciled', 'blocked'])
+})
+
+test('a current owned recovery refusal blocks continuation without upgrading the underlying ledger evidence', () => {
+  const recoveryFailure = { reason: 'scope-unverified', code: 'PRIVATE_CODE', message: 'PRIVATE_MESSAGE', nextAction: 'PRIVATE_ACTION' }
+  const reload = { ...failed, ledger: 'cancelled', recoverableCancellation: true, resumable: false }
+  for (const [base, status, verified] of [[reload, 'settled', false],
+    [{ ...failed, failureClass: 'transient-provider' }, 'settled', true],
+    [{ ...failed, ledger: 'unreconciled' }, 'unreconciled', false],
+    [{ ...failed, ledger: 'pending', localOwnershipUnverified: true }, 'unreconciled', false]]) {
+    const view = buildTaskStatusView({ ...base, recoveryFailure })
+    assert.deepEqual([view.status, view.verified, view.availability, view.failureClass], [status, verified, 'blocked', base.failureClass])
+    assert.deepEqual([view.code, view.reason], ['RECOVERY_SCOPE_UNVERIFIED', 'scope-unverified'])
+    assert.match(view.nextAction, /Stop and report.*Do not automatically spawn a replacement child/)
+    assert.doesNotMatch(renderTaskStatus(view)[0].text, /PRIVATE_|expectedAttemptId|attempt-changed/)
+  }
+  for (const base of [{ ...failed, owned: false }, { ...failed, historical: true }, { ...failed, lock: 'held' },
+    { ...failed, previousWriter: true }, terminal, { ...failed, ledger: 'cancelled', verifiedCancellation: true }]) {
+    assert.deepEqual(buildTaskStatusView({ ...base, recoveryFailure }), buildTaskStatusView(base))
+  }
+  for (const reason of ['PRIVATE_REASON', '__proto__']) {
+    assert.deepEqual(buildTaskStatusView({ ...reload, recoveryFailure: { reason } }), buildTaskStatusView(reload))
+  }
 })

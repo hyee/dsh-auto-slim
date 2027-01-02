@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { createCouncil } from '../lib/council.js'
+import { COUNCIL_CHECK_ROUTING } from '../lib/roles.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 
 const QUESTION = 'What does add(2, 3) return under the provided implementation?'
@@ -147,6 +148,8 @@ function assertMainHandoff(result, { seatIds, validSeats, singleOpinion, sameMod
   assert.equal(typeof result.instructions, 'string')
   assert.ok(result.instructions.length > 0)
   assert.match(result.instructions, /`seats`/)
+  assert.equal(result.instructions.split(COUNCIL_CHECK_ROUTING).length - 1, 1)
+  assert.doesNotMatch(result.instructions, /start verifying as soon as|first valid report is confirmed|while other seats run/i)
   assert.equal(Object.hasOwn(result, 'text'), false)
   assert.equal(Object.hasOwn(result, 'synthesizer'), false)
   assert.equal(result.seats.every(entry => Array.isArray(entry.attemptHistory)), true)
@@ -336,7 +339,7 @@ test('main receives early reports in arrival order but a wrong majority never tr
     ])
     assert.match(result.instructions, /List consensus and disagreements/i)
     assert.match(result.instructions, /evidence, not vote count.*even unanimous.*discriminating tests/i)
-    assert.match(result.instructions, /first valid report is confirmed.*while other seats run.*never share reports with active seats/i)
+    assert.match(result.instructions, /never share reports with active seats/i)
     assert.match(result.instructions, /carry forward early checks.*across seats, including paraphrases/i)
     assert.match(result.instructions, /never recheck the same claim against the same citation.*only new claims or evidence, contradictions and still-unverified items/i)
     assert.equal(reports.length, 2)

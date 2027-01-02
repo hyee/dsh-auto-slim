@@ -2013,12 +2013,13 @@ test('a default continuation reuses the same child without a historical tool sna
   }
 })
 
-test('continuation refuses when the role route or effort no longer matches the child selection', async () => {
+test('continuation selects the current route and effort on the same child', async t => {
   const env = environment({
     config: makeConfig({
       explorer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'high' }),
     }),
   })
+  t.after(env.dispatcher.dispose)
   seedEndedChild(env.registry, {
     childId: 'child-old',
     role: 'explorer',
@@ -2029,29 +2030,136 @@ test('continuation refuses when the role route or effort no longer matches the c
     role: 'explorer', childId: 'child-old', prompt: 'increment',
   })
 
-  assert.equal(result.status, 'failed')
-  assert.equal(result.code, 'CHILD_ROUTE_CHANGED')
-  assert.match(result.message, /start a new full task/i)
-  assert.equal(env.host.sends.length, 0)
+  const expected = { provider: 'p', model: 'm2', reasoningEffort: 'high' }
+  assert.deepEqual([result.status, result.childId, result.selection], ['accepted', 'child-old', expected])
+  assert.deepEqual(env.host.selects.map(s => [s.childId, s.selection]), [['child-old', expected]])
+  assert.deepEqual(env.registry.lookup('child-old').selection, expected)
+  assert.deepEqual(env.host.sends.map(s => s.childId), ['child-old'])
   assert.equal(env.host.starts.length, 0)
   assert.equal(env.registry.calls.reserve.length, 0)
   assert.equal(env.registry.calls.finish.length, 0)
 })
 
-test('continuation skips other-model routes before effort resolution and keeps a compatible fallback', async () => {
+test('continuation rolls a selected model back when the current role is disabled before send', async t => {
+  const original = { provider: 'p', model: 'old', reasoningEffort: 'low' }
+  const next = { provider: 'q', model: 'current' }
+  const config = enabled => makeConfig({ explorer: assignment({ model: next, enabled }) })
+  const env = environment({ config: config(true), host: {
+    selectModel() { env.store.current = () => config(false) },
+  } })
+  t.after(env.dispatcher.dispose)
+  const childId = 'existing'
+  seedEndedChild(env.registry, { childId, selection: original })
+  const claim = env.registry.lookup(childId)
+  const result = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: 'increment' })
+  assert.equal(result.code, 'ROLE_DISABLED')
+  assert.deepEqual(env.host.selects.map(call => call.selection), [next, original])
+  assert.equal(env.registry.lookup(childId), claim)
+  assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+  assert.deepEqual(env.host.starts, [])
+  assert.deepEqual(env.host.sends, [])
+})
+
+test('continuation resolves candidates in current order and can switch to a different fallback', async () => {
   const env = environment({ config: makeConfig({
     explorer: assignment({ model: { provider: 'p', model: 'm2' }, effort: 'dynamic',
-      fallbacks: [{ provider: 'p', model: 'm1', effort: 'low' }] }),
-  }) })
+      fallbacks: [{ provider: 'q', model: 'm3', effort: 'high', temperature: 0.25 }, { provider: 'p', model: 'm1', effort: 'low' }] }),
+  }), llm: { catalog: (_, model) => model !== 'm2' } })
   seedEndedChild(env.registry, {
     childId: 'child-compatible', role: 'explorer',
     selection: { provider: 'p', model: 'm1', reasoningEffort: 'low' },
   })
   const result = await env.dispatcher.execute(env.parent, { role: 'explorer', childId: 'child-compatible', prompt: 'increment' })
   assert.equal(result.status, 'accepted')
+  assert.deepEqual(env.llm.catalogCalls.map(c => c.model), ['m2', 'm3'])
+  assert.deepEqual(result.selection, { provider: 'q', model: 'm3', reasoningEffort: 'high' })
+  assert.deepEqual(env.host.selects.map(s => s.selection), [result.selection])
+  assert.equal(env.registry.lookup(result.childId).temperature, 0.25)
   assert.equal(env.host.sends.length, 1)
   assert.equal(env.host.starts.length, 0)
   await env.dispatcher.dispose()
+})
+
+test('continuation without selectModel verifies and reports the actual session route, not the preferred route', async t => {
+  const stored = { provider: 'p', model: 'old', reasoningEffort: 'low' }
+  const current = { provider: 'q', model: 'live', reasoningEffort: 'medium' }
+  for (const mode of ['registered', 'live', 'unavailable']) await t.test(mode, async t => {
+    const agents = createAgentsService()
+    const childId = `existing-${mode}`
+    const child = agents.add(createLiveChildAgent(childId, { status: 'idle' }).child)
+    if (mode === 'live') child.model = { current: () => current }
+    const env = environment({ agents, config: makeConfig({ explorer: assignment({ effort: 'high' }) }),
+      llm: { catalog: () => mode !== 'unavailable' } })
+    t.after(env.dispatcher.dispose)
+    delete env.ctx.subagents.selectModel
+    seedEndedChild(env.registry, { childId, selection: stored })
+    const result = await env.dispatcher.execute(env.parent, { intent: 'continue', role: 'explorer', childId, prompt: 'increment' })
+    const actual = mode === 'live' ? current : stored
+    assert.deepEqual(env.llm.catalogCalls, [{ provider: actual.provider, model: actual.model }])
+    assert.deepEqual(env.host.selects, [])
+    assert.deepEqual(env.host.starts, [])
+    if (mode === 'unavailable') {
+      assert.deepEqual([result.status, result.code], ['failed', 'UNKNOWN_MODEL'])
+      assert.match(result.message, /p\/old.*not in the model catalog/)
+      assert.deepEqual(env.host.sends, [])
+      assert.deepEqual(env.registry.calls.resume, [])
+      return
+    }
+    assert.deepEqual([result.status, result.childId, result.selection], ['accepted', childId, actual])
+    assert.deepEqual(env.registry.lookup(childId).selection, actual)
+    assert.deepEqual(env.host.sends.map(send => send.childId), [childId])
+  })
+})
+
+test('registered cold continuation uses the host next selection for switching, rollback and receipts', async t => {
+  const registered = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  for (const mode of ['switch', 'effort', 'already current', 'no select', 'rollback', 'query failed']) await t.test(mode, async t => {
+    const childId = 'cold'
+    const stored = mode === 'effort' ? { ...registered, reasoningEffort: 'high' } : { provider: 'q', model: 'm2', reasoningEffort: 'high' }
+    const desired = mode === 'already current' ? stored : registered
+    let actual = mode === 'query failed' ? registered : stored
+    const applied = []
+    const env = environment({ agents: createAgentsService(), config: makeConfig({ explorer: assignment({
+      model: { provider: desired.provider, model: desired.model }, effort: desired.reasoningEffort,
+    }) }), host: {
+      selectModel(id, selection) { actual = selection; return selection },
+      send() {
+        applied.push(actual)
+        if (mode === 'rollback') throw Object.assign(new Error('not delivered'), { name: 'SubagentError', code: 'CONTINUATION_UNAVAILABLE' })
+        return 'message-1'
+      },
+    } })
+    t.after(env.dispatcher.dispose)
+    seedEndedChild(env.registry, { childId, selection: registered })
+    if (mode === 'no select') delete env.ctx.subagents.selectModel
+    const header = { id: childId, origin: 'subagent', parentSession: env.parent.session.id }
+    env.ctx.sessionPersistence = { stat: async () => ({ header }) }
+    const reads = []
+    let disposed = 0
+    env.ctx.sessionQuery = { async observeSession(id, { signal }) {
+      reads.push([id, signal.aborted])
+      if (mode === 'query failed') throw new Error('no projection available')
+      return { header, projections: { values: { modelSelection: { next: actual } } }, [Symbol.dispose]() { disposed++ } }
+    } }
+    const result = await env.dispatcher.execute(env.parent, { role: 'explorer', childId, prompt: 'increment', intent: 'continue' })
+    const expected = mode === 'no select' ? stored : desired
+    assert.deepEqual(applied, [expected])
+    assert.deepEqual(env.host.sends.map(s => s.childId), [childId])
+    assert.deepEqual(env.host.starts, [])
+    assert.deepEqual(env.llm.catalogCalls, [{ provider: expected.provider, model: expected.model }])
+    assert.deepEqual(reads, [[childId, false]])
+    assert.equal(disposed, mode === 'query failed' ? 0 : 1)
+    if (mode === 'rollback') {
+      assert.equal(result.causeCode, 'CONTINUATION_UNAVAILABLE')
+      assert.deepEqual(env.host.selects.map(s => s.selection), [desired, stored])
+      assert.deepEqual(actual, stored)
+      assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    } else {
+      assert.deepEqual(env.host.selects.map(s => s.selection), ['switch', 'effort'].includes(mode) ? [desired] : [])
+      assert.deepEqual([result.status, result.childId, result.selection], ['accepted', childId, actual])
+      assert.deepEqual(env.registry.lookup(childId).selection, actual)
+    }
+  })
 })
 
 test('continuation reports CHILD_CONTINUATION_UNAVAILABLE when the host refuses and does not respawn', async () => {
@@ -3967,7 +4075,7 @@ test('B05: an effort-only change selects the new strength on the same child befo
   assert.equal(env.events.total(), 0)
 })
 
-test('B05: a provider or model change is refused before selecting, registering, or sending', async () => {
+test('B05: a provider or model change alone selects the new route on the same locked writer', async t => {
   for (const changed of [
     { provider: 'q', model: 'm1' },
     { provider: 'p', model: 'm2' },
@@ -3979,6 +4087,7 @@ test('B05: a provider or model change is refused before selecting, registering, 
       fixer: assignment({ model: changed, effort: 'low' }),
     })
     const env = environment({ configs: [oldConfig, newConfig] })
+    t.after(env.dispatcher.dispose)
     const first = await env.dispatcher.execute(env.parent, {
       role: 'fixer',
       prompt: 'first task',
@@ -3988,21 +4097,50 @@ test('B05: a provider or model change is refused before selecting, registering, 
     const childId = first.childId
     const before = env.registry.inner.lookup(childId)
 
-    const refused = await env.dispatcher.execute(env.parent, {
+    const continued = await env.dispatcher.execute(env.parent, {
       role: 'fixer',
       childId,
       prompt: 'continue on a different route',
     })
-    assert.equal(refused.status, 'failed', JSON.stringify(changed))
-    assert.equal(refused.code, 'CHILD_ROUTE_CHANGED', JSON.stringify(changed))
-    assert.match(refused.message, /provider|model|permission/i)
-    assert.match(refused.message, /start a new full task/i)
-    assert.equal(env.host.selects.length, 0)
-    assert.equal(env.host.sends.length, 0)
-    assert.equal(env.registry.calls.resume.length, 0)
-    assert.deepEqual(env.registry.inner.lookup(childId), before)
+    const selection = { ...changed, reasoningEffort: 'low' }
+    assert.deepEqual([continued.status, continued.childId, continued.taskId], ['accepted', childId, first.taskId])
+    assert.deepEqual(continued.selection, selection)
+    assert.deepEqual(env.host.selects.map(s => [s.childId, s.selection, s.authority]), [[childId, selection, { kind: 'ancestor', agent: env.parent }]])
+    assert.deepEqual(env.host.sends.map(send => send.childId), [childId])
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.registry.calls.resume.length, 1)
+    assert.notEqual(env.registry.inner.lookup(childId).taskId, before.taskId)
+    assert.deepEqual(env.registry.lookup(childId).selection, selection)
+    expectScopeConflict(env.registry, ['src'], 'changed model on the original scope')
     assert.equal(guardWrite(env.registry, 'parent-1', 'src/file.js'), undefined)
   }
+})
+
+test('B05: a real model switch failure and a confirmed unsent increment preserve the old route and scope', async t => {
+  const old = { provider: 'p', model: 'm1', reasoningEffort: 'low' }
+  const current = { provider: 'q', model: 'm2' }
+  for (const failedAt of ['select', 'send']) await t.test(failedAt, async t => {
+    const env = environment({ configs: [effortConfigs().low, makeConfig({ fixer: assignment({ model: current }) })],
+      host: {
+        selectModel() {
+          if (failedAt === 'select') throw Object.assign(new Error('model denied'), { code: 'MODEL_UNAVAILABLE' })
+        },
+        send() { throw Object.assign(new Error('rejected'), { name: 'SubagentError', code: 'CONTINUATION_UNAVAILABLE' }) },
+      } })
+    t.after(env.dispatcher.dispose)
+    const { childId } = await env.dispatcher.execute(env.parent, { role: 'fixer', prompt: 'first', scope: ['src'] })
+    const before = env.registry.lookup(childId)
+    const result = await env.dispatcher.execute(env.parent, { role: 'fixer', childId, prompt: 'continue' })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.causeCode, failedAt === 'select' ? 'MODEL_UNAVAILABLE' : 'CONTINUATION_UNAVAILABLE')
+    assert.deepEqual(env.host.selects.map(s => s.selection), failedAt === 'select' ? [current] : [current, old])
+    assert.equal(env.host.sends.length, failedAt === 'select' ? 0 : 1)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.registry.lookup(childId), before)
+    assert.deepEqual(before.selection, old)
+    assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    expectScopeAvailable(env.registry, ['src'], 'proven unsent route change')
+  })
 })
 
 test('B05: a failed effort selection rolls the continuation back to the previous identity and selection', async () => {
@@ -9662,12 +9800,19 @@ test('dispatcher dispose marks a slow accepted background child as plugin-reload
 
 for (const [mode, title] of [
   ['clean', 'a new generation resumes the same idle child after a clean plugin-dispose handoff'],
-  ['inherited', 'plugin-reload recovers the original inherited model after the parent switches models'],
+  ['inherited', 'plugin-reload selects the current inherited model on the same stored child'],
   ['interrupt', 'repeat reload after reclaim but before send does not strand a writer'],
+  ['switched-interrupt', 'repeat reload after a model switch restores the selection before reclaiming the same writer'],
+  ['switched-rollback', 'repeat reload with a failed selection rollback retires the unsent writer and reports once'],
+  ['switched-superseded', 'repeat reload with a failed selection rollback never reports over a newer attempt'],
   ['ambiguous', 'ambiguous reload delivery reports the actual attempt and does not replay the handoff'],
+  ['not-delivered', 'a confirmed reload send refusal preserves the safe host cause without replaying the task'],
+  ['proof', 'reload refusal preserves exact scope evidence across inspection, manual resume and a slow consumer'],
+  ['revision', 'reload checks the stored revision again after admission and rolls back only proven no-send'],
 ]) test(title, async t => {
   const storage = createTaskLedgerStorage()
-  const ledger = createRecordingLedger(t, { storageDomain: storage.facility })
+  const failedRollback = mode === 'switched-rollback' || mode === 'switched-superseded'
+  const ledger = createRecordingLedger(t, { storageDomain: storage.facility, notifications: failedRollback })
   const cwd = mkdtempSync(join(tmpdir(), 'slim-reload-recovery-'))
   const scope = [join(cwd, 'src')]
   mkdirSync(scope[0])
@@ -9678,7 +9823,7 @@ for (const [mode, title] of [
     type: 'tool/call',
     data: { name: 'slim_auto_delegate', arguments: JSON.stringify({ role: 'fixer', scope }) },
   }]
-  const inherited = mode === 'inherited'
+  const inherited = mode === 'inherited' || mode === 'switched-interrupt' || failedRollback
   const config = makeConfig({ fixer: assignment(inherited ? { model: 'inherit', effort: 'inherit' } : {}) })
   parent.session.requestHeader = () => ({ config: parent.model.current() })
   const gate = deferred()
@@ -9725,17 +9870,28 @@ for (const [mode, title] of [
   const recoveryRegistry = { registryRoot: {} }
   const notices = []
   parent.steer = message => notices.push(message)
-  const next = environment({ parent, config: { ...config, slimAutoRead: false }, ledger: mode === 'ambiguous' ? ledger.real : ledger, agents, registry: recoveryRegistry,
-    host: mode === 'ambiguous' ? { send() { throw new Error('receipt unavailable after send') } } : {},
+  const next = environment({ parent, config: { ...config, slimAutoRead: false }, ledger: ['ambiguous', 'proof'].includes(mode) ? ledger.real : ledger, agents, registry: recoveryRegistry,
+    host: mode === 'ambiguous' ? { send() { throw new Error('receipt unavailable after send') } }
+      : mode === 'not-delivered' ? { send() { throw Object.assign(new Error('PRIVATE_HOST'), { name: 'SubagentError', code: 'ACTIVATION_LIMIT_REACHED' }) } } : {},
   })
   next.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  const appended = []
+  if (inherited) {
+    const select = next.ctx.subagents.selectModel
+    next.ctx.subagents.selectModel = async (...args) => {
+      const data = await select(...args)
+      if (failedRollback && data.model === selection.model) throw new Error('PRIVATE_ROLLBACK')
+      appended.push({ seq: 5 + appended.length, type: 'model/selection', data })
+      return data
+    }
+  }
   next.ctx.sessionPersistence = {
-    async stat() { return { revision: 'reload-revision', eventCount: 5 } },
+    async stat() { return { revision: `reload-revision-${appended.length}`, eventCount: 5 + appended.length } },
     async open(id) {
       return {
         header: { id, parentSession: parent.session.id, origin: 'subagent', cwd },
         inheritedEventCount: 0,
-        async read() {
+        async read(from) {
           return { events: [
             { seq: 0, type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
             { seq: 1, type: 'model/selection', data: selection },
@@ -9743,7 +9899,8 @@ for (const [mode, title] of [
             { seq: 3, type: 'user/message', data: { id: 'child-task-message', role: 'user',
               source: { kind: 'agent-message', form: 'relay', senderSessionId: parent.session.id } } },
             { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } } },
-          ] }
+            ...appended,
+          ].slice(from) }
         },
         async close() {},
       }
@@ -9751,7 +9908,89 @@ for (const [mode, title] of [
   }
   t.after(async () => { await next.dispatcher.dispose() })
 
-  if (mode === 'interrupt') {
+  if (mode === 'proof') {
+    const [{ childId, taskId, role, attemptId }] = handoffs
+    const args = { childId, role, prompt: 'Continue only the remaining increment.', intent: 'continue' }
+    const resume = callId => next.dispatcher.execute(parent, args, undefined, { callId, resumeFromAttemptId: attemptId })
+    const read = parent.session.readEvents
+    const stat = next.ctx.sessionPersistence.stat
+    parent.session.readEvents = async () => [] // tools.execute outside a model step has no parent tool/call.
+    const before = structuredClone(storage.records)
+    const inspect = id => next.dispatcher.inspectInterrupted(parent, id, undefined, attemptId)
+    const proof = await inspect(childId)
+    assert.equal(proof.ok, false)
+    assert.deepEqual(await inspect(taskId), proof)
+    assert.equal(proof.recoverableCancellation, true)
+    assert.deepEqual([proof.failure.code, proof.failure.reason], ['RECOVERY_SCOPE_UNVERIFIED', 'scope-unverified'])
+    assert.match(proof.failure.nextAction, /Stop and report.*Do not automatically spawn a replacement child/)
+    assert.deepEqual(await resume('no-parent-scope'), proof.failure)
+    assert.deepEqual(await next.dispatcher.execute(parent, { ...args, expectedAttemptId: attemptId }), proof.failure)
+    const stale = await next.dispatcher.execute(parent, { ...args, expectedAttemptId: 'a99' })
+    assert.deepEqual([stale.code, stale.reason, stale.field], ['CHILD_RUN_STATE_CHANGED', 'attempt-changed', 'expectedAttemptId'])
+    assert.equal(await next.dispatcher.inspectInterrupted(parent, childId, undefined, 'a99'), undefined)
+    assert.equal(await next.dispatcher.inspectInterrupted(createParent({ id: 'other' }), childId), undefined)
+    assert.equal(await inspect('missing'), undefined)
+    next.ctx.sessionPersistence.stat = async () => { throw new Error('PRIVATE_SESSION_PATH') }
+    const unavailable = await resume('offline')
+    assert.equal(unavailable.reason, 'session-unavailable')
+    assert.doesNotMatch(JSON.stringify([unavailable, proof]), /PRIVATE_|expectedAttemptId|attempt-changed|recoveryKey|scopeDigest/)
+    next.ctx.sessionPersistence.stat = stat
+    assert.deepEqual(storage.records, before, 'read-only proof and preflight refusals do not write the ledger')
+    assert.equal(next.registry.calls.reserve.length, 0)
+    assert.deepEqual(next.host.sends, [])
+    assert.deepEqual(next.host.starts, [])
+
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const context = { [Symbol.for('cordis.root')]: {} }
+    const scopeRead = deferred()
+    parent.session.readEvents = () => scopeRead.promise
+    const finished = deferred()
+    t.after(subscribeReloadHandoffs(context, async ([handoff], signal) => {
+      const result = await next.dispatcher.recoverReloaded(handoff, signal)
+      finished.resolve(result)
+      return result
+    }, next.dispatcher.reportReloadIssue))
+    publishReloadHandoffs(context, handoffs)
+    await advanceRecovery(t, 10_001)
+    assert.deepEqual(notices, [], 'the consumer owns this handoff; a timer cannot publish an interim outcome')
+    scopeRead.resolve([])
+    const failure = await finished.promise
+    assert.deepEqual([failure.code, failure.reason, failure.nextAction], [proof.failure.code, proof.failure.reason, proof.failure.nextAction])
+    await next.dispatcher.recoverReloaded(handoffs[0])
+    await next.dispatcher.reportReloadIssue(handoffs[0], 'reload-consumer-failed')
+    assert.equal(notices.length, 1)
+    const text = noticeText(notices[0])
+    for (const line of [`Code: ${failure.code}`, `Reason: ${failure.reason}`, `Next action: ${failure.nextAction}`]) assert.ok(text.includes(line), text)
+    assert.doesNotMatch(text, /reload-in-progress|expectedAttemptId|attempt-changed|slim_auto_resume/)
+    assert.deepEqual((await ledger.real.listNotifications(parent.session.id)).map(f => [f.kind, f.attemptId]), [['recovery-failure', attemptId]])
+    assert.equal(next.registry.lookup(childId), undefined)
+    assert.deepEqual(next.host.sends, [])
+    parent.session.readEvents = read
+    assert.equal((await inspect(childId)).ok, true)
+    const resumed = await resume('scope-restored')
+    assert.deepEqual([resumed.status, resumed.childId, resumed.attemptId], ['accepted', childId, 'a2'])
+    assert.deepEqual(next.registry.calls.reserve[0].scope, scope)
+    assert.deepEqual(next.host.sends.map(s => s.childId), [childId])
+    assert.deepEqual(next.host.starts, [])
+    assert.equal(notices.length, 1, 'the plugin does not publish a success for an accepted increment')
+    return
+  }
+  if (mode === 'revision') {
+    const { childId } = accepted
+    const stat = next.ctx.sessionPersistence.stat
+    next.ctx.sessionPersistence.stat = () => next.registry.activeTaskIdOf(childId) ? { revision: 'PRIVATE_NEW_REVISION' } : stat()
+    const failed = await next.dispatcher.recoverReloaded(handoffs[0])
+    assert.deepEqual([failed.code, failed.reason], ['RECOVERY_REVISION_CHANGED', 'revision-changed'])
+    assert.deepEqual(next.host.sends, [])
+    assert.deepEqual(next.host.starts, [])
+    assert.equal(next.registry.lookup(childId), undefined)
+    assert.equal((await ledger.inspectTask(accepted.taskId)).task.attempts.at(-1).noSend, true)
+    assert.equal(notices.length, 1)
+    assert.match(noticeText(notices[0]), /Code: RECOVERY_REVISION_CHANGED\nReason: revision-changed/)
+    assert.doesNotMatch(JSON.stringify([notices, failed]), /PRIVATE_|attempt-changed|expectedAttemptId/)
+    return
+  }
+  if (mode === 'interrupt' || mode === 'switched-interrupt' || failedRollback) {
     const writing = deferred()
     const proceed = deferred()
     const observe = ledger.observe
@@ -9760,6 +9999,10 @@ for (const [mode, title] of [
       if (input.attemptId === 'a2' && input.state === 'admitted') {
         writing.resolve()
         await proceed.promise
+      }
+      if (mode === 'switched-superseded' && input.attemptId === 'a2' && input.state === 'failed') {
+        const { taskId, parentId, role } = handoffs[0]
+        await ledger.beginAttempt({ taskId, parentId, role, retry: true, requestId: ledger.begins.at(-1).requestId })
       }
       return ok
     }
@@ -9773,20 +10016,59 @@ for (const [mode, title] of [
     await disposing
     next.registry.inner.dispose()
     assert.equal(next.host.sends.length, 0)
-    assert.equal((await ledger.inspectTask(accepted.taskId)).task.attempts.at(-1).noSend, true)
     assert.equal(next.registry.inner.releaseDetachedWriters(), true, 'no activation exists for a rolled back reservation')
-    assert.equal(result.code, 'RELOAD_NOT_STARTED')
     const successor = environment({ parent, config, ledger, agents, registry: recoveryRegistry })
     t.after(successor.dispatcher.dispose)
     successor.ctx.workingDirectory = next.ctx.workingDirectory
     successor.ctx.sessionPersistence = next.ctx.sessionPersistence
+    if (failedRollback) {
+      assert.deepEqual(next.host.selects.map(s => s.selection), [parent.model.current(), selection])
+      assert.deepEqual(appended.map(e => e.data), [parent.model.current()])
+      const attempts = (await ledger.inspectTask(accepted.taskId)).task.attempts
+      assert.deepEqual([attempts[1].state, attempts[1].childId, attempts[1].noSend], ['failed', undefined, undefined])
+      assert.equal(ledger.observes.at(-1).reason, 'continuation-not-sent')
+      assert.deepEqual(next.dispatcher.takeReloadHandoffs(), [])
+      assert.equal((await successor.dispatcher.recoverReloaded(handoffs[0])).status, 'duplicate')
+      assert.deepEqual(successor.host.sends, [])
+      assert.deepEqual(successor.host.starts, [])
+      if (mode === 'switched-superseded') {
+        assert.equal(attempts.at(-1).attemptId, 'a3')
+        assert.deepEqual(notices, [])
+        return
+      }
+      assert.deepEqual([result.status, result.attemptId, result.effortRollbackFailed], ['failed', firstAttemptId, true])
+      assert.equal(notices.length, 1)
+      assert.match(noticeText(notices[0]), /Attempt: a1\nCode: DISPATCHER_DISPOSED[\s\S]*could not be restored/)
+      assert.deepEqual((await ledger.listNotifications(parent.session.id)).map(f => [f.kind, f.attemptId]), [['recovery-failure', firstAttemptId]])
+      assert.doesNotMatch(JSON.stringify([result, notices]), /PRIVATE_|RELOAD_NOT_STARTED|slim_auto_resume/)
+      return
+    }
+    assert.deepEqual(appended.map(e => e.data), inherited ? [parent.model.current(), selection] : [])
+    assert.equal((await ledger.inspectTask(accepted.taskId)).task.attempts.at(-1).noSend, true)
+    assert.equal(result.code, 'RELOAD_NOT_STARTED')
     const resumed = await successor.dispatcher.recoverReloaded(handoffs[0])
     assert.equal(resumed.status, 'accepted', JSON.stringify(resumed))
+    assert.deepEqual(resumed.selection, inherited ? parent.model.current() : selection)
     assert.equal(resumed.attemptId, 'a3')
     assert.deepEqual(successor.host.sends.map(call => call.childId), [accepted.childId])
     return
   }
   const recovered = await withTimeout(next.dispatcher.recoverReloaded(handoffs[0]), 'automatic reload recovery')
+  if (mode === 'not-delivered') {
+    assert.deepEqual([recovered.code, recovered.reason, recovered.causeCode], ['CHILD_CONTINUATION_UNAVAILABLE', 'not-delivered', 'ACTIVATION_LIMIT_REACHED'])
+    assert.equal(notices.length, 1)
+    const text = noticeText(notices[0])
+    assert.match(text, /Code: CHILD_CONTINUATION_UNAVAILABLE\nReason: not-delivered[\s\S]*ACTIVATION_LIMIT_REACHED/)
+    assert.ok(text.includes(`Next action: ${recovered.nextAction}`))
+    assert.match(recovered.nextAction, /capacity.*slim_auto_task_status.*if available.*slim_auto_resume.*same childId.*remaining/i)
+    assert.doesNotMatch(text, /Stop and report/)
+    assert.doesNotMatch(JSON.stringify([recovered, notices]), /PRIVATE_|expectedAttemptId|attempt-changed/)
+    assert.equal(next.host.sends.length, 1)
+    assert.equal(next.host.starts.length, 0)
+    assert.equal(next.registry.lookup(accepted.childId), undefined)
+    assert.equal((await ledger.inspectTask(accepted.taskId)).task.attempts.at(-1).noSend, true)
+    return
+  }
   if (mode === 'ambiguous') {
     assert.deepEqual([recovered.code, recovered.attemptId], ['TASK_UNRECONCILED', 'a2'])
     assert.equal((await next.dispatcher.recoverReloaded(handoffs[0])).status, 'duplicate')
@@ -9800,11 +10082,13 @@ for (const [mode, title] of [
     return
   }
   assert.equal(recovered.status, 'accepted', JSON.stringify(recovered))
+  assert.deepEqual(notices, [], 'the host owns the settlement for a successful continuation')
   assert.equal(recovered.childId, accepted.childId)
   assert.equal(recovered.attemptId, 'a2')
-  assert.deepEqual(recovered.selection, selection)
-  assert.deepEqual(next.host.selects, [])
-  assert.deepEqual(next.registry.lookup(accepted.childId).selection, selection)
+  const expected = inherited ? parent.model.current() : selection
+  assert.deepEqual(recovered.selection, expected)
+  assert.deepEqual(next.host.selects.map(s => [s.childId, s.selection]), inherited ? [[accepted.childId, expected]] : [])
+  assert.deepEqual(next.registry.lookup(accepted.childId).selection, expected)
   assert.equal(next.host.starts.length, 0, 'automatic recovery never spawns a new child')
   assert.equal(next.host.sends.length, 1)
   assert.equal(next.host.sends[0].childId, accepted.childId)
@@ -9860,6 +10144,224 @@ for (const [mode, title] of [
   assert.deepEqual(third.registry.calls.reserve[0].scope, scope)
   assert.equal((await third.dispatcher.recoverReloaded(again)).status, 'duplicate')
   assert.equal(third.host.sends.length, 1)
+})
+
+async function reloadedOracles(t, ids, dispatcherOptions) {
+  const ledger = createRecordingLedger(t, { storageDomain: createTaskLedgerStorage().facility, notifications: true })
+  const parent = createParent()
+  const parentId = parent.session.id
+  const role = 'oracle'
+  const env = environment({ parent, agents: new Map([[parentId, parent]]), ledger, config: makeConfig({ oracle: assignment() }), dispatcherOptions })
+  t.after(env.dispatcher.dispose)
+  const handoffs = ids.map(childId => ({ parentId, childId, taskId: `task-${childId}`, role, attemptId: 'a1' }))
+  for (const handoff of handoffs) {
+    const { taskId, childId } = handoff
+    const begun = await ledger.beginAttempt({ taskId, parentId, role, stage: 'spawn', requestId: taskId, revision: 1, scopeKeys: [] })
+    assert.equal(begun.ok, true)
+    assert.equal(await ledger.observe({ ...handoff, state: 'dispatched', recoveryKey: stableTaskId(role, 'p', 'm1', childId) }), true)
+    assert.equal(await ledger.observe({ ...handoff, state: 'cancelled', reason: RUNTIME_REASONS.PLUGIN_RELOAD }), true)
+  }
+  env.ctx.workingDirectory = { get: session => session.header.cwd, host: () => undefined }
+  env.ctx.sessionPersistence = {
+    stat: async () => ({ revision: 'original', eventCount: 5 }),
+    open: async id => ({
+      header: { id, origin: 'subagent', parentSession: parentId, cwd: CWD }, inheritedEventCount: 0,
+      read: async () => ({ events: [
+        { seq: 0, type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
+        { seq: 1, type: 'model/selection', data: { provider: 'p', model: 'm1' } },
+        { seq: 2, type: 'turn/start', data: { turn: 1 } },
+        { seq: 3, type: 'user/message', data: initialMessage(id, parentId) },
+        { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } } },
+      ] }),
+      close() {},
+    }),
+  }
+  return { env, handoffs, ledger }
+}
+
+test('reload reports its own unsent increment after a failed rollback, never a newer attempt', async t => {
+  for (const mode of ['revision', 'not-delivered', 'superseded', 'manual']) await t.test(mode, async t => {
+    const { env, handoffs: [handoff], ledger } = await reloadedOracles(t, ['one'])
+    const { parentId, taskId, childId, role } = handoff
+    const notices = []
+    env.parent.steer = message => notices.push(message)
+    env.store.current = () => makeConfig({ oracle: assignment({ model: { provider: 'p', model: 'm2' } }) })
+    const switches = []
+    env.ctx.subagents.selectModel = async (id, selection) => {
+      switches.push(selection.model)
+      if (selection.model === 'm1') throw new Error('PRIVATE_ROLLBACK')
+    }
+    const send = t.mock.method(env.ctx.subagents, 'sendMessage', async () => {
+      throw Object.assign(new Error('PRIVATE_HOST'), { name: 'SubagentError', code: 'ACTIVATION_LIMIT_REACHED' })
+    })
+    if (mode === 'revision') {
+      const stat = env.ctx.sessionPersistence.stat
+      env.ctx.sessionPersistence.stat = () => env.registry.activeTaskIdOf(childId) ? { revision: 'different' } : stat()
+    }
+    if (mode === 'superseded') {
+      const observe = ledger.observe
+      ledger.observe = async input => {
+        const ok = await observe(input)
+        if (input.state === 'failed') await ledger.beginAttempt({ taskId, parentId, role, retry: true, requestId: ledger.begins.at(-1).requestId })
+        return ok
+      }
+    }
+    const failure = mode === 'manual'
+      ? await env.dispatcher.execute(env.parent, { role, childId, prompt: 'Continue.', intent: 'continue' },
+        undefined, { callId: 'manual', resumeFromAttemptId: handoff.attemptId })
+      : await env.dispatcher.recoverReloaded(handoff)
+    const attempts = (await ledger.inspectTask(taskId)).task.attempts
+    assert.deepEqual([attempts[1].attemptId, attempts[1].state, attempts[1].childId, attempts[1].noSend], ['a2', 'failed', undefined, undefined])
+    assert.deepEqual(switches, ['m2', 'm1'])
+    assert.equal(env.registry.lookup(childId), undefined)
+    assert.equal((await env.dispatcher.recoverReloaded(handoff)).status, 'duplicate')
+    assert.equal(send.mock.callCount(), mode === 'revision' ? 0 : 1)
+    assert.deepEqual(env.host.starts, [])
+    if (mode === 'manual') {
+      assert.match(failure.message, /start a new full task/)
+      assert.doesNotMatch(failure.nextAction ?? '', /Stop and report/)
+      assert.deepEqual(notices, [])
+      return
+    }
+    if (mode === 'superseded') {
+      assert.equal(attempts.at(-1).attemptId, 'a3')
+      assert.deepEqual(notices, [])
+      return
+    }
+    assert.equal(notices.length, 1)
+    const text = noticeText(notices[0])
+    assert.deepEqual([failure.status, failure.taskId, failure.childId, failure.role, failure.attemptId], ['failed', taskId, childId, role, 'a1'])
+    assert.equal(failure.effortRollbackFailed, true)
+    assert.deepEqual((await ledger.real.listNotifications(parentId)).map(f => [f.kind, f.attemptId]), [['recovery-failure', 'a1']])
+    assert.match(text, mode === 'revision' ? /Code: RECOVERY_REVISION_CHANGED\nReason: revision-changed/ : /Code: CHILD_CONTINUATION_UNAVAILABLE[\s\S]*ACTIVATION_LIMIT_REACHED/)
+    assert.ok(text.includes(`Next action: ${failure.nextAction}`))
+    assert.match(text, /could not be restored/)
+    assert.match(failure.nextAction, /Stop and report/)
+    assert.doesNotMatch(JSON.stringify([failure, notices]), /PRIVATE_|slim_auto_resume/)
+  })
+})
+
+test('a reload capacity refusal is recoverable only for a known full slot, not an unavailable check', async t => {
+  for (const mode of ['full', 'unknown']) await t.test(mode, async t => {
+    const { env, handoffs: [handoff], ledger } = await reloadedOracles(t, ['one'])
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const notices = []
+    env.parent.steer = message => notices.push(message)
+    env.ctx.subagents.capacityOf = () => mode === 'full' ? { limit: 1, running: 1 } : undefined
+    const pending = env.dispatcher.recoverReloaded(handoff)
+    if (mode === 'full') {
+      await advanceRecovery(t)
+      await advanceRecovery(t, 999)
+      assert.deepEqual(notices, [])
+      await advanceRecovery(t, 1)
+    }
+    const result = await pending
+    const text = noticeText(notices[0])
+    assert.equal(result.code, mode === 'full' ? 'NO_CAPACITY' : 'CAPACITY_UNAVAILABLE')
+    if (mode === 'full') assert.deepEqual([result.causeCode, result.timedOut, result.waitedMs], ['CAPACITY_WAIT_TIMEOUT', true, 1000])
+    assert.ok(text.includes(`Code: ${result.code}\nReason: ${result.reason}`))
+    assert.ok(text.includes(`Next action: ${result.nextAction}`))
+    assert.match(result.nextAction, mode === 'full' ? /capacity.*slim_auto_task_status.*if available.*slim_auto_resume.*same childId.*remaining/i : /Stop and report/)
+    assert.equal(notices.length, 1)
+    assert.equal(ledger.begins.length, 1)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(env.host.starts, [])
+  })
+})
+
+test('reload waits before reclaiming the original child and checks for cancellation or intervening work', async t => {
+  for (const mode of ['released', 'cancel', 'new input']) await t.test(mode, async t => {
+    const { env, handoffs: [handoff], ledger } = await reloadedOracles(t, ['one'])
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const controller = new AbortController()
+    const notices = []
+    env.parent.steer = message => notices.push(message)
+    let running = 1
+    env.ctx.subagents.capacityOf = () => ({ running, limit: 1 })
+    const eventsBefore = env.events.total()
+    const pending = env.dispatcher.recoverReloaded(handoff, controller.signal)
+    await advanceRecovery(t)
+    assert.equal(env.registry.lookup(handoff.childId), undefined)
+    assert.deepEqual(env.registry.calls.reserve, [])
+    assert.equal(ledger.begins.length, 1)
+    assert.deepEqual(notices, [])
+    if (mode === 'cancel') {
+      controller.abort()
+      await advanceRecovery(t)
+      assert.equal(env.events.total(), eventsBefore)
+    } else if (mode === 'new input') {
+      env.ctx.sessionPersistence.stat = async () => ({ revision: 'changed', eventCount: 6 })
+      const open = env.ctx.sessionPersistence.open
+      env.ctx.sessionPersistence.open = async id => {
+        const handle = await open(id)
+        const { events } = await handle.read()
+        events.push({ seq: 5, type: 'user/message', data: initialMessage('new') })
+        return { ...handle, read: async from => ({ events: events.slice(from) }) }
+      }
+    }
+    running = 0
+    emitRun(env, 'subagent/end', { runId: 'external', childId: 'other', stopReason: 'completed' })
+    const result = await pending
+    await advanceRecovery(t, 10_000)
+    assert.equal(result.status, mode === 'released' ? 'accepted' : mode === 'cancel' ? 'aborted' : 'failed')
+    assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'released' ? [handoff.childId] : [])
+    assert.deepEqual(env.host.starts, [])
+    assert.equal(ledger.begins.length, mode === 'released' ? 2 : 1)
+    if (mode !== 'new input') assert.deepEqual(notices, [])
+  })
+})
+
+test('reload shares the ordinary capacity queue limit and deadline without displacing a waiter', async t => {
+  const { env, handoffs: [handoff], ledger } = await reloadedOracles(t, ['one'], { capacityWaitMs: 37, maxCapacityQueue: 1 })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  env.ctx.subagents.capacityOf = () => ({ running: 1, limit: 1 })
+  const pending = env.dispatcher.recoverReloaded(handoff)
+  await advanceRecovery(t)
+  await advanceRecovery(t, 36)
+  const other = await env.dispatcher.execute(env.parent, { role: 'oracle', prompt: 'Other read.' }, undefined, EXEC_INFO.spawn('other'))
+  assert.equal(other.code, 'CAPACITY_QUEUE_FULL')
+  await advanceRecovery(t, 1)
+  const result = await pending
+  assert.deepEqual([result.code, result.causeCode, result.waitedMs], ['NO_CAPACITY', 'CAPACITY_WAIT_TIMEOUT', 37])
+  assert.deepEqual(env.registry.calls.reserve, [])
+  assert.equal(ledger.begins.length, 1)
+  assert.deepEqual(env.host.sends, [])
+})
+
+test('parallel reloads of unscoped Oracle children reserve distinct requests for the same prompt', async t => {
+  const { env, handoffs, ledger } = await reloadedOracles(t, ['one', 'two'])
+  const results = await Promise.all(handoffs.map(item => env.dispatcher.recoverReloaded(item)))
+  assert.deepEqual(results.map(r => r.code ?? r.status), ['accepted', 'accepted'])
+  assert.deepEqual(results.map(r => [r.childId, r.taskId, r.attemptId]), handoffs.map(h => [h.childId, h.taskId, 'a2']))
+  assert.deepEqual(env.host.sends.map(s => s.childId).sort(), ['one', 'two'])
+  assert.deepEqual(env.host.starts, [])
+  assert.equal(new Set(env.registry.calls.reserve.map(r => r.prompt)).size, 1)
+  assert.deepEqual(env.registry.calls.reserve.map(r => r.requestId).sort(), ledger.begins.filter(b => b.continuation).map(b => b.requestId).sort())
+  assert.equal((await env.dispatcher.recoverReloaded(handoffs[0])).status, 'duplicate')
+  assert.equal(env.host.sends.length, 2)
+})
+
+test('superseded interrupted proof reports an attempt argument error only for an explicit guard', async t => {
+  for (const mode of ['explicit', 'internal', 'unguarded']) await t.test(mode, async t => {
+    const { env, handoffs: [handoff] } = await reloadedOracles(t, ['one'])
+    const { childId, role, attemptId } = handoff
+    const open = env.ctx.sessionPersistence.open
+    let winner
+    env.ctx.sessionPersistence.open = async (...args) => {
+      env.ctx.sessionPersistence.open = open
+      winner = await env.dispatcher.recoverReloaded(handoff)
+      return open(...args)
+    }
+    const result = await env.dispatcher.execute(env.parent, {
+      intent: 'continue', childId, role, prompt: 'Continue.', ...(mode === 'unguarded' ? {} : { expectedAttemptId: attemptId }),
+    }, undefined, mode === 'internal' ? { resumeFromAttemptId: attemptId } : {})
+    assert.equal(winner.status, 'accepted')
+    assert.deepEqual([result.code, result.reason, result.field], mode === 'explicit'
+      ? ['CHILD_RUN_STATE_CHANGED', 'attempt-changed', 'expectedAttemptId']
+      : ['RECOVERY_SUPERSEDED', 'attempt-superseded', undefined])
+    assert.deepEqual(env.host.sends.map(s => s.childId), [childId])
+    assert.equal(env.registry.calls.reserve.length, 1)
+  })
 })
 
 test('reload cause does not depend on the caller already holding a background receipt', async t => {
@@ -9947,7 +10449,7 @@ test('late continuation end releases only the matching writer after the old disp
 })
 
 test('a delayed reload stop reconciles the old spawn only after both host proofs', async t => {
-  for (const mode of ['parent', 'user', 'superseded']) await t.test(mode, async t => {
+  for (const mode of ['parent', 'user', 'input', 'scope', 'superseded', 'completed', 'error', 'unconfirmed']) await t.test(mode, async t => {
     const root = {}
     const context = { [Symbol.for('cordis.root')]: root }
     const closing = deferred()
@@ -9976,21 +10478,26 @@ test('a delayed reload stop reconciles the old spawn only after both host proofs
     const batch = old.dispatcher.takeReloadHandoffs()
     assert.equal((await prior.inspectTask(taskId)).task.attempts[0].state, 'unreconciled')
     await prior.close()
-    const ledger = createRecordingLedger(t, { storageDomain: storage.facility })
+    const notices = []
+    parent.steer = message => notices.push(message)
+    if (mode === 'scope') parent.session.readEvents = async () => []
+    const ledger = createRecordingLedger(t, { storageDomain: storage.facility, notifications: true })
     const agents = new Map([[parent.session.id, parent]])
     const next = environment({ parent, config, ledger, agents, registry })
     t.after(next.dispatcher.dispose)
     next.ctx.workingDirectory = { get: s => s.header.cwd, host: () => undefined }
     const cause = mode === 'user' ? 'user' : 'parent'
+    const stopReason = mode === 'completed' || mode === 'error' ? mode : 'aborted'
     next.ctx.sessionPersistence = {
-      stat: async () => ({ revision: 'r1', eventCount: 5 }),
+      stat: async () => ({ revision: 'r1', eventCount: mode === 'input' ? 6 : 5 }),
       open: async id => ({ header: { id, parentSession: parent.session.id, origin: 'subagent', cwd },
         inheritedEventCount: 0, close() {}, read: async () => ({ events: [
           { type: 'subagent/descriptor', data: { provider: 'spawn', mode: 'continuable' } },
           { type: 'model/selection', data: { provider: 'p', model: 'm1' } },
           { type: 'turn/start', data: { turn: 1 } },
           { type: 'user/message', data: initialMessage('child-task-message', parent.session.id) },
-          { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: cause } } } },
+          ...(mode === 'input' ? [{ type: 'user/message', data: { role: 'user', content: 'PRIVATE_INPUT' } }] : []),
+          { type: 'turn/end', data: { turn: 1, reason: stopReason === 'aborted' ? { kind: 'aborted', reason: { kind: cause } } : { kind: stopReason } } },
         ].map((e, seq) => ({ ...e, seq })) }) }),
     }
     if (mode === 'superseded') {
@@ -10003,10 +10510,21 @@ test('a delayed reload stop reconciles the old spawn only after both host proofs
       return result
     }))
     publishReloadHandoffs(context, batch)
-    gate.resolve({ stopReason: 'aborted', output: [] })
+    gate.resolve({ stopReason, output: [] })
     await settle()
     assert.equal(next.registry.inner.hasDetachedWrites(), true)
     assert.equal(next.host.sends.length, 0)
+    assert.equal(await next.dispatcher.inspectInterrupted(parent, childId), undefined)
+    assert.deepEqual(notices, [])
+    if (mode === 'unconfirmed') {
+      closing.reject(new Error('PRIVATE_DISPOSE'))
+      await settle()
+      assert.equal(next.registry.inner.hasDetachedWrites(), true)
+      assert.equal((await ledger.findInterrupted(parent.session.id, taskId, attemptId)).reloadRefusal, undefined)
+      assert.deepEqual(next.host.sends, [])
+      assert.deepEqual(next.host.starts, [])
+      return
+    }
     closing.resolve()
     await waitFor(() => !next.registry.inner.hasDetachedWrites(), 'exact stop')
     await settle(15)
@@ -10022,6 +10540,22 @@ test('a delayed reload stop reconciles the old spawn only after both host proofs
       assert.equal(after.length, 1)
       assert.notEqual(after[0].recoverableCancellation, true)
       if (mode === 'superseded') assert.equal(after[0].state, 'succeeded')
+      else {
+        assert.equal(after[0].state, 'unreconciled')
+        const reason = { input: 'input-unverified', scope: 'scope-unverified' }[mode] ?? 'reload-outcome-unverified'
+        assert.equal(consumed[0].reason, reason)
+        assert.equal(notices.length, 1)
+        assert.ok(noticeText(notices[0]).includes(`Reason: ${reason}`))
+        const proof = await next.dispatcher.inspectInterrupted(parent, taskId, undefined, attemptId)
+        assert.equal(proof?.failure?.reason, reason)
+        assert.deepEqual(await next.dispatcher.inspectInterrupted(parent, childId), proof)
+        assert.equal(await next.dispatcher.inspectInterrupted(createParent({ id: 'foreign' }), childId), undefined)
+        assert.equal(await next.dispatcher.inspectInterrupted(parent, taskId, undefined, 'a9'), undefined)
+        assert.deepEqual(await next.dispatcher.execute(parent, { role: 'fixer', childId, intent: 'continue', prompt: 'Continue.' },
+          undefined, { callId: 'delayed-refusal', resumeFromAttemptId: attemptId }), proof.failure)
+        assert.doesNotMatch(JSON.stringify([proof, notices]), /PRIVATE_|attempt-changed|expectedAttemptId|scopeDigest|recoveryKey/)
+        assert.deepEqual(next.host.sends, [])
+      }
     }
     assert.equal(next.host.starts.length, 0)
   })
@@ -10163,7 +10697,7 @@ test('reload warnings reserve one intent per attempt and kind; an ambiguous send
   const commit = committedSession(next.events, parent.session)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(wakes, 2, 'wake without reinserting the pending notice after reload')
-  await next.dispatcher.reportReloadIssue(owner, 'reload-unclaimed')
+  await next.dispatcher.reportReloadIssue(owner, 'stop-unconfirmed')
   assert.equal(calls.length, 1)
   assert.equal(parent.inbox.nextTurn.shift(), message)
   const states = async () => (await reopened.listNotifications(owner.parentId)).map(f => [f.kind, f.state])
@@ -10178,8 +10712,11 @@ test('reload warnings reserve one intent per attempt and kind; an ambiguous send
   parent.status = 'running'
   parent.steer = message => { calls.push(message); commit('user/message', message); throw new Error('after commit') }
   for (let i = 0; i < 2; ++i) assert.equal((await next.dispatcher.recoverReloaded(owner)).code, 'RELOAD_UNVERIFIED')
+  await next.dispatcher.reportReloadIssue(owner, 'reload-unclaimed')
   assert.equal(calls.length, 2)
   assert.deepEqual(await states(), [['interruption', 'delivered'], ['recovery-failure', 'delivered']])
+  assert.match(noticeText(calls[1]), /Code: RELOAD_UNVERIFIED\nReason: reload-attempt-unverified/)
+  assert.match(noticeText(calls[1]), /Next action: Stop and report.*Do not automatically spawn a replacement child/)
   assert.match(noticeText(calls[1]), /slim_auto_task_status once with \{"id":"interrupted","attemptId":"a1"\}/)
 })
 
@@ -10211,6 +10748,40 @@ test('reload notifications reject a replaced parent and only use the closed-gene
   await report('after-close')
   assert.equal(notices.length, 1)
   assert.match(noticeText(notices[0]), /Task: after-close/)
+  assert.match(noticeText(notices[0]), /Code: RELOAD_UNCLAIMED\nReason: reload-unclaimed/)
+  assert.match(noticeText(notices[0]), /Next action: Stop and report.*Do not automatically spawn a replacement child/)
+})
+
+test('an unclaimed reload and a failed consumer each publish one terminal reason, not an in-progress warning', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const consumer of [false, true]) {
+    const context = { [Symbol.for('cordis.root')]: {} }
+    const notices = []
+    const parent = createParent({ steer: message => notices.push(message) })
+    const env = environment({ parent, agents: new Map([[parent.session.id, parent]]) })
+    t.after(env.dispatcher.dispose)
+    const handoff = { taskId: 'reload-task', childId: 'child', attemptId: 'a1', role: 'explorer', parentId: parent.session.id }
+    const outcome = deferred()
+    if (consumer) t.after(subscribeReloadHandoffs(context, () => outcome.promise, env.dispatcher.reportReloadIssue))
+    publishReloadHandoffs(context, [handoff, handoff], env.dispatcher.reportReloadIssue)
+    await advanceRecovery(t, 10_001)
+    if (consumer) {
+      assert.deepEqual(notices, [])
+      outcome.reject(new Error('PRIVATE_CONSUMER_ERROR'))
+      await advanceRecovery(t)
+    }
+    await env.dispatcher.recoverReloaded(handoff)
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].source.kind, 'auto-slim:interruption')
+    assert.equal(notices[0].source.stopReason, undefined)
+    const text = noticeText(notices[0])
+    assert.match(text, /This is not settlement/)
+    assert.match(text, consumer ? /Code: RELOAD_CONSUMER_FAILED\nReason: reload-consumer-failed/ : /Code: RELOAD_UNCLAIMED\nReason: reload-unclaimed/)
+    assert.match(text, /Next action: Stop and report.*Do not automatically spawn a replacement child/)
+    assert.doesNotMatch(text, /PRIVATE_|reload-in-progress|expectedAttemptId|attempt-changed/)
+    assert.deepEqual(env.host.sends, [])
+    assert.deepEqual(env.host.starts, [])
+  }
 })
 
 test('a failed automatic reload recovery sends the waiting parent an explicit notice', async t => {
@@ -10234,7 +10805,10 @@ test('a failed automatic reload recovery sends the waiting parent an explicit no
   assert.match(text, /Child: missing-child/)
   assert.match(text, /Task: missing-task/)
   assert.match(text, /Attempt: a1/)
-  assert.match(text, /slim_auto_resume/)
+  assert.match(text, /Code: RELOAD_UNVERIFIED\nReason: reload-attempt-unverified/)
+  assert.ok(text.includes(`Next action: ${failed.nextAction}`))
+  assert.match(text, /Stop and report.*Do not automatically spawn a replacement child/)
+  assert.doesNotMatch(text, /slim_auto_resume|expectedAttemptId|attempt-changed/)
   assert.equal(notices[0].source.kind, 'subagent-settled')
   assert.equal(notices[0].source.stopReason, 'aborted')
 })
@@ -11488,7 +12062,7 @@ test('a live Agent send failure fails the steer cleanly, removes its withdrawal 
 })
 
 async function runningForCancel(t, {
-  role = 'fixer', noStart = false, noTurn = false, ledgerOptions, capacity, onMessageProgress, beforeReceipt, recordEvent,
+  role = 'fixer', noStart = false, noTurn = false, ledgerOptions, registry, capacity, onMessageProgress, beforeReceipt, recordEvent,
   workingDirectory, scope = ['src/a.js'], config = role === 'fixer' ? writeConfig() : makeConfig({ [role]: assignment(), fixer: assignment() }),
 } = {}) {
   const gate = deferred()
@@ -11502,7 +12076,7 @@ async function runningForCancel(t, {
   const first = initialMessage('first-message', parent.id)
   const cancel = (callId, agent = parent, patch = {}) => env.dispatcher.execute(agent,
     { intent: 'cancel', role, childId: live.child.id, ...patch }, undefined, EXEC_INFO.spawn(callId))
-  const env = environment({ parent, agents, ledger, onMessageProgress, recordEvent, config, host: {
+  const env = environment({ parent, agents, ledger, registry, onMessageProgress, recordEvent, config, host: {
     capacity,
     async start(spec, tools) {
       events = tools
@@ -11935,7 +12509,15 @@ test('cold recovery verifies the stored owner and rejects intervening activation
     await advanceRecovery(t, 1)
     assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), false)
     assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'idle' ? [childId] : [])
-    if (mode !== 'missing revision') assert.deepEqual(notices, [], 'never publish the obsolete attempt over a new owner or a new input')
+    const refusal = { 'wrong parent': 'session-identity-unverified', revision: 'revision-changed',
+      'missing revision': 'revision-unverified', 'late tail': 'history-unverified' }[mode]
+    if (refusal) {
+      assert.equal(notices.length, 1)
+      const text = noticeText(notices[0])
+      assert.ok(text.includes(`Reason: ${refusal}`), text)
+      assert.match(text, /Attempt: a1[\s\S]*Next action: Stop and report.*Do not automatically spawn a replacement child/)
+      assert.doesNotMatch(text, /attempt-changed|expectedAttemptId|other-parent|disposed child/)
+    } else assert.deepEqual(notices, [], 'never publish the obsolete attempt over a new owner or a new input')
     if (mode === 'idle' || mode === 'late tail') {
       assert.deepEqual(reads, [childId, childId, childId], 'before waiting, on resume and after admission')
       assert.equal(env.registry.calls.resume[0].role, role)
@@ -11944,6 +12526,51 @@ test('cold recovery verifies the stored owner and rejects intervening activation
     } else assert.equal(ledger.begins.length, 1)
     await env.dispatcher.dispose()
     assert.equal(env.events.total(), 0)
+  })
+})
+
+test('cold recovery checks the stored activity after a model switch, even if a live selection event was observed', async t => {
+  for (const mode of ['metadata', 'new input', 'restored model', 'restored effort', 'restored input', 'restored gap']) await t.test(mode, async t => {
+    const { env, agents, parent, gate, events, commit, live, receipt: { childId }, ledger } = await runningForCancel(t)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const session = live.child.session
+    const header = { id: childId, origin: 'subagent', parentSession: parent.id }
+    const stored = []
+    env.ctx.sessionPersistence = {
+      stat: async () => ({ header, revision: `r${stored.length}`, eventCount: 3 + stored.length }),
+      open: async () => ({ header, read: async from => ({ events: stored.filter(e => e.seq >= from) }), close() {} }),
+    }
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+    agents.remove(childId)
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    const next = mode === 'restored effort' ? { ...env.host.starts[0].agentOptions, reasoningEffort: 'high' } : { provider: 'q', model: 'current' }
+    env.store.current = () => makeConfig({ fixer: assignment({ model: { provider: next.provider, model: next.model }, effort: next.reasoningEffort }) })
+    const select = env.ctx.subagents.selectModel
+    env.ctx.subagents.selectModel = async (...args) => {
+      const selection = await select(...args)
+      if (mode.startsWith('restored')) {
+        // Cold selectModel restores a temporary Agent, without subagent/start, and releases it before returning.
+        const restored = agents.add(createLiveChildAgent(childId, { status: 'idle', header }).child)
+        const event = { seq: session.seq + stored.length, type: 'model/selection', data: selection }
+        restored.session.seq = event.seq + 1
+        env.events.emit('session/event', restored.session, event)
+        stored.push(mode === 'restored gap' ? { ...event, seq: event.seq + 1 } : event)
+        if (mode === 'restored input') stored.push({ seq: restored.session.seq, type: 'user/message', data: initialMessage('other') })
+        agents.remove(childId)
+      } else {
+        stored.push(commit('model/selection', selection))
+        if (mode === 'new input') stored.push({ seq: session.seq, type: 'user/message', data: initialMessage('other') })
+      }
+      return selection
+    }
+    await advanceRecovery(t, 500)
+    const resumed = ['metadata', 'restored model', 'restored effort'].includes(mode)
+    assert.deepEqual(env.host.sends.map(s => s.childId), resumed ? [childId] : [])
+    assert.deepEqual(env.host.selects.map(s => s.selection), resumed ? [next] : [next, env.host.starts[0].agentOptions])
+    assert.equal(env.host.starts.length, 1)
+    if (!resumed) assert.equal(ledger.observes.at(-1).noSend, true)
   })
 })
 
@@ -11978,30 +12605,42 @@ test('cold recovery requires the failed turn at the durable tail even with a sta
   })
 })
 
-test('recovery watches for cold takeover while the first failure is being recorded', async t => {
-  for (const mode of ['model', 'project', 'inserted', 'claimed', 'start']) await t.test(mode, async t => {
+test('cold recovery ignores metadata but observes new work while the first failure is being recorded', async t => {
+  for (const mode of ['model', 'metadata', 'input', 'project', 'inserted', 'claimed', 'start']) await t.test(mode, async t => {
     const blocked = deferred()
-    const { env, parent, agents, gate, events, ledger, commit, receipt: { childId }, notices } = await runningForCancel(t, {
+    const { env, parent, agents, gate, events, ledger, commit, live, receipt: { childId }, notices } = await runningForCancel(t, {
       ledgerOptions: { async observe(input, real) {
         if (input.state === 'failed') await blocked.promise
         return real.observe(input)
       } },
     })
     t.mock.timers.enable({ apis: ['setTimeout'] })
-    env.ctx.sessionPersistence = { stat: async id => ({ header: { id, origin: 'subagent', parentSession: parent.id }, revision: 'new', eventCount: 3 }) }
+    env.ctx.sessionPersistence = { stat: async id => ({ header: { id, origin: 'subagent', parentSession: parent.id }, revision: 'new', eventCount: live.child.session.seq }) }
     commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 408, providerRetryAfterMs: 500 } } })
     agents.remove(childId)
     events.endEvent('error')
     gate.resolve({ stopReason: 'error', output: [] })
     await advanceRecovery(t)
     assert.equal(ledger.observes.at(-1).state, 'failed')
-    if (mode === 'model') env.events.emit('session/event', { id: childId }, { type: 'model/selection', data: { model: 'other' } })
+    if (mode === 'model') commit('model/selection', { provider: 'p', model: 'other' })
+    else if (mode === 'metadata') commit('session/title', { title: 'Only a title' })
+    else if (mode === 'input') commit('user/message', initialMessage('different-input'))
     else if (mode === 'project') env.events.emit('session/event', parent.session, { type: 'workspace-root/change' })
     else if (mode === 'start') emitRun(env, 'subagent/start', { childId, runId: 'manual' })
     else env.events.emit(`agent/inbox/${mode}`, { agent: { id: childId }, message: initialMessage('manual') })
     blocked.resolve()
     await advanceRecovery(t)
     await advanceRecovery(t, 500)
+    if (mode === 'model' || mode === 'metadata') {
+      assert.deepEqual(env.host.sends.map(s => s.childId), [childId])
+      assert.deepEqual(env.host.selects.map(s => s.selection), mode === 'model' ? [env.host.starts[0].agentOptions] : [])
+      assert.equal(ledger.begins.length, 2)
+      assert.deepEqual(notices, [])
+      settleContinuationRun(env, { childId, messageId: 'message-1', runId: 'recovered', turn: 2 })
+      await advanceRecovery(t)
+      assert.equal(env.events.total(), 0)
+      return
+    }
     assert.deepEqual(env.host.sends, [])
     assert.deepEqual(notices, [])
     assert.equal(ledger.begins.length, 1)
@@ -12056,14 +12695,18 @@ test('automatic recovery survives member tool updates during a run or backoff', 
   }
 })
 
-test('automatic recovery keeps the inherited child model and effort across a parent switch during backoff', async t => {
+test('automatic recovery selects the current parent model and effort after backoff despite real metadata events', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const parent = createParent()
   parent.session.requestHeader = () => ({ config: parent.model.current() })
+  let commit
   const env = environment({ parent, agents: createAgentsService(), ledger: createRecordingLedger(t),
     config: makeConfig({ explorer: assignment({ effort: 'inherit', model: 'inherit' }) }),
-    host: { start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'),
-      { status: 504, providerRetryAfterMs: 500 }) },
+    host: { start: (spec, tools) => providerFailure(env, spec, tools, (append, live) => {
+      commit = append
+      live.setStatus('idle')
+    }, { status: 504, providerRetryAfterMs: 500 }),
+    selectModel(id, selection) { commit('model/selection', selection); return selection } },
   })
   t.after(env.dispatcher.dispose)
   env.ctx.agents.add(parent)
@@ -12071,16 +12714,58 @@ test('automatic recovery keeps the inherited child model and effort across a par
   await advanceRecovery(t)
   const original = parent.model.current()
   parent.model.current = () => ({ provider: 'new', model: 'different', reasoningEffort: 'low' })
+  commit('session/title', { title: 'Updated' })
+  assert.equal(env.dispatcher.isRecoveryPending(parent, env.host.starts[0].childId, 'a1'), true)
   await advanceRecovery(t, 500)
   const result = await job
   assert.equal(result.status, 'accepted')
-  assert.deepEqual(result.selection, original)
-  assert.deepEqual(env.llm.configCalls, [original, original])
-  assert.deepEqual(env.host.selects, [])
+  assert.deepEqual(result.selection, parent.model.current())
+  assert.deepEqual(env.llm.configCalls, [original, parent.model.current()])
+  assert.deepEqual(env.host.selects.map(s => [s.childId, s.selection]), [[result.childId, result.selection]])
+  assert.deepEqual(env.registry.lookup(result.childId).selection, result.selection)
   assert.deepEqual(env.host.sends.map(s => s.childId), [env.host.starts[0].childId])
 })
 
-test('recovery retains the confirmed child effort and temperature while the parent changes effort', async t => {
+test('automatic recovery preserves a confirmed send refusal and failed selection rollback', async t => {
+  for (const wait of [0, 10_000]) await t.test(wait ? 'result' : 'background notice', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const notices = []
+    const ledger = createRecordingLedger(t)
+    const env = environment({ parent: createParent({ steer: message => notices.push(message) }), agents: createAgentsService(), ledger,
+      host: {
+        start: (spec, tools) => providerFailure(env, spec, tools, (_, live) => live.setStatus('idle'), { status: 504, providerRetryAfterMs: 500 }),
+        selectModel(id, selection) { if (selection.model === 'm1') throw new Error('PRIVATE_ROLLBACK') },
+        send() { throw Object.assign(new Error('PRIVATE_HOST'), { name: 'SubagentError', code: 'ACTIVATION_LIMIT_REACHED' }) },
+      },
+    })
+    t.after(env.dispatcher.dispose)
+    env.ctx.agents.add(env.parent)
+    const job = env.dispatcher.execute(env.parent, { role: 'explorer', prompt: 'Read.' }, undefined, confirmedBackgroundExec('rollback', wait))
+    await advanceRecovery(t)
+    env.store.current = () => makeConfig({ explorer: assignment({ model: { provider: 'p', model: 'm2' } }) })
+    await advanceRecovery(t, 500)
+    const result = await job
+    assert.deepEqual(env.host.selects.map(s => s.selection.model), ['m2', 'm1'])
+    assert.equal(env.host.sends.length, 1)
+    assert.equal(env.host.starts.length, 1)
+    assert.equal(env.registry.lookup(result.childId), undefined)
+    const attempt = (await ledger.inspectTask(result.taskId)).task.attempts.at(-1)
+    assert.deepEqual([attempt.attemptId, attempt.state, attempt.noSend], ['a2', 'failed', undefined])
+    if (wait) {
+      assert.deepEqual([result.status, result.attemptId, result.code, result.reason, result.causeCode, result.effortRollbackFailed],
+        ['failed', 'a1', 'CHILD_CONTINUATION_UNAVAILABLE', 'not-delivered', 'ACTIVATION_LIMIT_REACHED', true])
+      assert.deepEqual(notices, [])
+    } else {
+      assert.equal(result.status, 'accepted')
+      assert.equal(notices.length, 1)
+      assert.match(noticeText(notices[0]), /Attempt: a1[\s\S]*Code: CHILD_CONTINUATION_UNAVAILABLE[\s\S]*Reason: not-delivered/)
+    }
+    assert.match(wait ? result.message : noticeText(notices[0]), /ACTIVATION_LIMIT_REACHED[\s\S]*could not be restored/)
+    assert.doesNotMatch(JSON.stringify([result, notices]), /PRIVATE_|slim_auto_resume|start a new full task/)
+  })
+})
+
+test('recovery uses current inherited effort and the fixed role temperature', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const parent = createParent()
   parent.session.requestHeader = () => ({ config: parent.model.current() })
@@ -12097,11 +12782,11 @@ test('recovery retains the confirmed child effort and temperature while the pare
   await advanceRecovery(t, 500)
   const result = await job
   assert.equal(result.status, 'accepted')
-  assert.deepEqual(env.host.selects, [])
+  assert.deepEqual(env.host.selects.map(s => s.selection), [result.selection])
   assert.deepEqual(env.host.sends.map(s => s.childId), [result.childId])
-  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'high' })
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'low' })
   assert.equal(env.registry.calls.resume[0].temperature, 0.3)
-  assert.deepEqual(env.llm.configCalls.map(c => c.reasoningEffort), ['high', 'high'])
+  assert.deepEqual(env.llm.configCalls.map(c => c.reasoningEffort), ['high', 'low'])
 })
 
 test('recovery of unscoped legacy writers allows reads but never completed writes', async t => {
@@ -12169,7 +12854,7 @@ test('aborting the initial wait cancels the pending delay without reporting a co
 })
 
 test('reload during automatic recovery preflight reports only the original verified failure', async t => {
-  for (const mode of ['before begin', 'after begin', 'cancel', 'takeover']) await t.test(mode, async t => {
+  for (const mode of ['before begin', 'after begin', 'cancel', 'new turn']) await t.test(mode, async t => {
     const blocked = deferred()
     const { env, live, gate, events, ledger, commit, receipt, cancel, interrupts, notices, last } = await runningForCancel(t, {
       ledgerOptions: { notifications: true, storageDomain: createTaskLedgerStorage().facility,
@@ -12194,7 +12879,7 @@ test('reload during automatic recovery preflight reports only the original verif
       assert.equal(ledger.begins[1]?.continuation, true)
       assert.equal((await last()).state, mode === 'after begin' ? 'planned' : 'failed')
       if (mode === 'cancel') assert.equal((await cancel('cancel-preflight')).code, 'RECOVERY_CANCELLED')
-      if (mode === 'takeover') commit('turn/start', { turn: 2 })
+      if (mode === 'new turn') commit('turn/start', { turn: 2 })
     } finally {
       const disposing = env.dispatcher.dispose()
       blocked.resolve()
@@ -12204,7 +12889,7 @@ test('reload during automatic recovery preflight reports only the original verif
     assert.equal(env.host.starts.length, 1)
     assert.deepEqual(env.host.sends, [])
     assert.deepEqual(interrupts, [])
-    if (mode === 'cancel' || mode === 'takeover') return assert.deepEqual(notices, [])
+    if (mode === 'cancel' || mode === 'new turn') return assert.deepEqual(notices, [])
     if (mode === 'after begin') assert.equal((await last()).noSend, true)
     assert.equal(notices.length, 1)
     assert.equal(notices[0].source.stopReason, 'error')
@@ -12247,8 +12932,8 @@ test('reload during an automatic recovery send never reports the original failur
   })
 })
 
-test('automatic recovery rechecks the original route, not tool settings, after admission waits', async t => {
-  for (const mode of ['cancel', 'takeover', 'capacity', 'disabled role', 'removed route', 'tools only']) await t.test(mode, async t => {
+test('automatic recovery rechecks real activity and role enablement, not configuration differences after admission', async t => {
+  for (const mode of ['cancel', 'input', 'capacity', 'disabled role', 'disabled and full', 'removed route', 'tools only', 'model event']) await t.test(mode, async t => {
     const blocked = deferred()
     let running = 0
     const { env, parent, live, gate, events, ledger, commit, receipt: { childId }, cancel, interrupts, notices } = await runningForCancel(t, {
@@ -12276,12 +12961,14 @@ test('automatic recovery rechecks the original route, not tool settings, after a
       assert.equal((await cancel('wrong-role', parent, { role: 'explorer' })).code, 'CHILD_RUN_STATE_CHANGED')
       cancelled = await cancel('cancel-admission')
       assert.equal((await cancel('repeat')).code, 'CHILD_RUN_STATE_CHANGED')
-    } else if (mode === 'takeover') commit('model/selection', { model: 'manual' })
+    } else if (mode === 'input') commit('user/message', initialMessage('new-input'))
+    else if (mode === 'model event') commit('model/selection', { provider: 'p', model: 'different' })
     else if (mode === 'capacity') running = 1
     else {
       const config = structuredClone(env.store.current())
       const scheme = config.schemes.find(s => s.id === config.activeScheme)
-      if (mode === 'disabled role') scheme.specialists.fixer.enabled = false
+      if (mode === 'disabled and full') running = 1
+      if (mode === 'disabled role' || mode === 'disabled and full') scheme.specialists.fixer.enabled = false
       if (mode === 'removed route') scheme.specialists.fixer.model = { provider: 'p', model: 'other' }
       if (mode === 'tools only') scheme.memberPermissions = { fixer: [] }
       env.store.current = () => config
@@ -12290,10 +12977,12 @@ test('automatic recovery rechecks the original route, not tool settings, after a
     await advanceRecovery(t)
     assert.deepEqual(interrupts, [])
     assert.equal(env.host.starts.length, 1)
-    assert.deepEqual(env.host.sends.map(send => send.childId), mode === 'tools only' ? [childId] : [])
-    if (mode === 'tools only') {
+    const accepted = ['tools only', 'removed route', 'model event'].includes(mode)
+    assert.deepEqual(env.host.sends.map(send => send.childId), accepted ? [childId] : [])
+    if (accepted) {
       assert.equal(env.registry.activeTaskIdOf(childId), lock)
       assert.deepEqual(env.registry.calls.rollback, [])
+      assert.deepEqual(notices, [])
       settleContinuationRun(env, { childId, messageId: 'message-1', runId: 'recovered', turn: 2 })
       await advanceRecovery(t)
       assert.equal(env.registry.activeTaskIdOf(childId), undefined)
@@ -12303,12 +12992,74 @@ test('automatic recovery rechecks the original route, not tool settings, after a
       assert.equal(cancelled.code, 'RECOVERY_CANCELLED')
       assert.equal(cancelled.attemptId, 'a2')
     }
-    if (mode !== 'capacity') assert.deepEqual(notices, [])
+    if (mode === 'cancel' || mode === 'input') assert.deepEqual(notices, [])
+    else {
+      assert.equal(notices.length, 1)
+      const text = noticeText(notices[0])
+      assert.match(text, mode === 'capacity' ? /Code: NO_CAPACITY[\s\S]*Reason: no-capacity/ : /Code: ROLE_ROUTE_UNAVAILABLE[\s\S]*Reason: route-unavailable/)
+      if (mode === 'capacity') {
+        assert.match(text, /Attempt: a1[\s\S]*Next action: .*capacity.*slim_auto_task_status.*if available.*slim_auto_resume.*same childId.*remaining/i)
+        assert.doesNotMatch(text, /Stop and report/)
+      } else assert.match(text, /Attempt: a1[\s\S]*Next action: Stop and report.*Do not automatically spawn a replacement child/)
+      assert.doesNotMatch(text, /attempt-changed|expectedAttemptId/)
+    }
     assert.deepEqual(env.registry.calls.rollback, [{ id: lock }])
     assert.equal(env.registry.lookup(childId), original)
     assert.equal(env.registry.activeTaskIdOf(childId), undefined)
     assert.deepEqual(ledger.observes.filter(o => o.noSend).map(o => [o.attemptId, o.state]), [['a2', 'failed']])
     assert.equal(env.events.total(), 0)
+  })
+})
+
+test('automatic recovery waits once without a write lock and never replays after cancellation, input or timeout', async t => {
+  for (const mode of ['released', 'timeout', 'cancel', 'input', 'overlap', 'replaced']) await t.test(mode, async t => {
+    let running = 0
+    const { env, parent, live, gate, events, ledger, commit, receipt, cancel, notices, interrupts } = await runningForCancel(t, {
+      capacity: () => ({ running, limit: 1 }),
+    })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let version = 1
+    scopeFiles(env, () => Uint8Array.of(version))
+    const { childId, attemptId } = receipt
+    commit('turn/end', { turn: 1, reason: { kind: 'error', error: { status: 503, providerRetryAfterMs: 500 } } })
+    live.setStatus('idle')
+    events.endEvent('error')
+    gate.resolve({ stopReason: 'error', output: [] })
+    await advanceRecovery(t)
+    running = 1
+    await advanceRecovery(t, 500)
+    await advanceRecovery(t, 999)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), true)
+    assert.equal(env.registry.activeTaskIdOf(childId), undefined)
+    assert.deepEqual(env.registry.calls.resume, [])
+    assert.equal(ledger.begins.length, 1)
+    assert.deepEqual(notices, [])
+    assert.deepEqual(env.host.sends, [])
+    if (mode === 'timeout') await advanceRecovery(t, 1)
+    if (mode === 'cancel') assert.equal((await cancel('cancel-queued')).code, 'RECOVERY_CANCELLED')
+    if (mode === 'input') commit('user/message', initialMessage('new-work'))
+    if (mode === 'overlap') expectScopeAvailable(env.registry, ['src'], 'writer while queued')
+    if (mode === 'replaced') env.ctx.agents.add({ ...live.child })
+    else if (mode !== 'released') {
+      await advanceRecovery(t)
+      assert.equal(env.events.total(), 0, 'the ended wait releases its listeners immediately')
+    }
+    version++
+    running = 0
+    emitRun(env, 'subagent/end', { runId: 'external', childId: 'other', stopReason: 'completed' })
+    await advanceRecovery(t)
+    await advanceRecovery(t, 10_000)
+    assert.equal(env.dispatcher.isRecoveryPending(parent, childId, attemptId), false)
+    assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'released' ? [childId] : [])
+    assert.equal(ledger.begins.length, mode === 'released' ? 2 : 1)
+    assert.equal(env.host.starts.length, 1)
+    assert.deepEqual(interrupts, [])
+    if (mode === 'released') assert.match(env.host.sends[0].content[0].text, /modified "src\/a\.js"/)
+    if (mode === 'timeout') {
+      assert.equal(notices.length, 1)
+      assert.match(noticeText(notices[0]), /Attempt: a1[\s\S]*Code: NO_CAPACITY[\s\S]*capacity.*slim_auto_task_status.*slim_auto_resume.*same childId/i)
+    } else if (mode === 'overlap') assert.match(noticeText(notices[0]), /Reason: scope-conflict/)
+    else assert.deepEqual(notices, [])
   })
 })
 
@@ -12318,7 +13069,7 @@ test('recovery cannot take a slot reserved or queued for another local spawn', a
     let running = 0
     const blocked = deferred()
     const ledger = createRecordingLedger(t, { async observe(input, real) {
-      if (mode === 'reserved' && input.state === 'admitted' && input.taskId !== ledger.begins[0].taskId) await blocked.promise
+      if (mode !== 'sending' && input.state === 'admitted' && input.taskId !== ledger.begins[0].taskId) await blocked.promise
       return real.observe(input)
     } })
     const env = environment({ agents: createAgentsService(), ledger, host: {
@@ -12337,14 +13088,15 @@ test('recovery cannot take a slot reserved or queued for another local spawn', a
     await advanceRecovery(t)
     running = 0
     if (mode !== 'sending') await advanceRecovery(t, 500)
-    const starts = env.host.starts.length
-    blocked.resolve()
     if (mode === 'queued') emitRun(env, 'subagent/end', { runId: 'other', childId: 'external', stopReason: 'completed' })
     await advanceRecovery(t)
     assert.deepEqual(env.host.sends.map(s => s.childId), mode === 'sending' ? [childId] : [])
     if (mode !== 'sending') assert.equal(ledger.begins.some(b => b.continuation), false)
-    assert.equal(starts, 1)
+    assert.equal(env.host.starts.length, 1)
+    blocked.resolve()
     assert.equal((await other).status, 'completed')
+    await advanceRecovery(t)
+    assert.deepEqual(env.host.sends.map(s => s.childId), [childId])
     assert.equal(env.host.starts.length, 2)
   })
 })
@@ -12395,7 +13147,7 @@ test('pending recovery can be cancelled or superseded without interrupting a set
       assert.equal(reads, 2)
       assert.equal(pending(), true)
       if (mode.startsWith('cancel')) assert.equal((await cancel('cancel-sampling')).code, 'RECOVERY_CANCELLED')
-      else expectScopeAvailable(env.registry, ['src'], 'takeover during file read')
+      else expectScopeAvailable(env.registry, ['src'], 'overlapping write during file read')
       assert.equal(pending(), false)
       sampling.resolve(Uint8Array.of(2))
     } else if (mode === 'dispose') await env.dispatcher.dispose()
@@ -12416,7 +13168,7 @@ test('pending recovery can be cancelled or superseded without interrupting a set
     assert.equal(pending(), false)
     assert.deepEqual(interrupts, [])
     assert.equal(env.host.starts.length, 1)
-    assert.equal(env.host.sends.length, mode === 'resume' ? 1 : 0)
+    assert.equal(env.host.sends.length, mode === 'resume' || mode === 'removed route' ? 1 : 0)
     if (mode === 'resume') assert.match(env.host.sends[0].content[0].text, /My manual increment/)
     if (mode === 'dispose') {
       assert.equal(notices.length, 1)
@@ -12426,9 +13178,15 @@ test('pending recovery can be cancelled or superseded without interrupting a set
         'automatic continuation was not sent']) assert.ok(text.includes(line), text)
       assert.deepEqual((await ledger.inspectTask(receipt.taskId)).task.attempts.map(a => a.state), ['failed'])
     }
-    if (['resume', 'attempt', 'new turn'].includes(mode)) assert.deepEqual(notices, [])
-    if (mode === 'removed route') assert.equal((await ledger.inspectTask(receipt.taskId)).task.attempts.at(-1).noSend, true)
-    else if (!['resume', 'continue rollback'].includes(mode)) assert.equal(ledger.begins.length, 1)
+    if (['resume', 'attempt', 'new turn', 'cancel', 'cancel while sampling', 'continue rollback'].includes(mode)) assert.deepEqual(notices, [])
+    if (mode === 'removed route') {
+      assert.deepEqual(env.host.selects.map(s => [s.childId, s.selection]), [[childId, { provider: 'p', model: 'other' }]])
+      assert.equal(env.host.sends[0].childId, childId)
+      assert.deepEqual(notices, [])
+      const attempt = (await ledger.inspectTask(receipt.taskId)).task.attempts.at(-1)
+      assert.equal(attempt.attemptId, 'a2')
+      assert.equal(attempt.noSend, undefined)
+    } else if (!['resume', 'continue rollback'].includes(mode)) assert.equal(ledger.begins.length, 1)
   })
 })
 
@@ -13406,6 +14164,7 @@ test('cancel no-op, wrong end and result alone keep protection until one late ve
 
 test('cancel with an immediate aborted end and failed terminal write replays as unreconciled', async t => {
   const { env, parent, cancel, events, gate, ledger, notices } = await runningForCancel(t, {
+    capacity: () => ({ running: 0, limit: 1 }),
     ledgerOptions: { async observe(input, real) { return input.state === 'cancelled' ? false : real.observe(input) } },
   })
   assert.equal((await cancel('abort')).status, 'pending')
@@ -13418,6 +14177,65 @@ test('cancel with an immediate aborted end and failed terminal write replays as 
   assert.equal(notices.length, 0)
   assert.deepEqual([replay.status, replay.code, replay.taskStatus, replay.priorCode],
     ['duplicate', 'TASK_UNRECONCILED', 'unreconciled', 'TASK_LEDGER_PERSISTENCE'])
+  await verifyCapacityAfterFailedWrite(env, parent)
+})
+
+async function verifyCapacityAfterFailedWrite(env, parent) {
+  env.store.current = () => makeConfig({ explorer: assignment() })
+  env.ctx.subagents.startActivation = async ({ childId }) => {
+    const run = { childId, runId: 'reader' }
+    emitRun(env, 'subagent/start', run)
+    emitRun(env, 'subagent/end', { ...run, stopReason: 'completed' })
+    return settledActivation(childId, 'done')
+  }
+  const reader = await env.dispatcher.execute(parent, { role: 'explorer', prompt: 'Read B.' }, undefined, EXEC_INFO.spawn('reader'))
+  assert.equal(reader.status, 'completed', reader.code)
+  expectScopeConflict(env.registry, ['src/a.js'], 'failed write still holds original scope')
+}
+
+test('cancelled continuation releases capacity but not its scope after a matched end and failed terminal write', async t => {
+  const context = await runningForCancel(t, {
+    capacity: () => ({ running: 0, limit: 1 }),
+    ledgerOptions: { async observe(input, real) { return input.state === 'cancelled' ? false : real.observe(input) } },
+  })
+  const { env, parent, cancel, ledger } = context
+  const { run, commit } = await continueForCancel(context, true)
+  assert.equal((await cancel('abort')).status, 'pending')
+  commit('turn/end', { turn: 2, reason: { kind: 'aborted' } })
+  emitRun(env, 'subagent/end', { ...run, stopReason: 'aborted' })
+  await waitFor(() => ledger.observes.some(o => o.attemptId === 'a2' && o.state === 'unreconciled'), 'failed write')
+  await verifyCapacityAfterFailedWrite(env, parent)
+})
+
+test('cancel with a late matching end and failed terminal write retains only the current scope across freeze', async t => {
+  for (const frozen of [false, true]) await t.test(frozen ? 'end after freeze' : 'end before freeze', async t => {
+    const { env, parent, gate, events, ledger, cancel, last, receipt, notices } = await runningForCancel(t, {
+      registry: { registryRoot: {} }, capacity: () => ({ running: 0, limit: 1 }),
+      ledgerOptions: { async observe(input, real) { return input.state === 'cancelled' ? false : real.observe(input) } },
+    })
+    const registry = env.registry.inner
+    const lock = registry.activeTaskIdOf(receipt.childId)
+    assert.equal((await cancel('late')).status, 'pending')
+    gate.resolve({ stopReason: 'aborted' })
+    await waitFor(() => ledger.observes.some(o => o.state === 'unreconciled'), 'result before end')
+    if (frozen) registry.freeze()
+    events.endEvent('aborted', { runId: 'other' })
+    if (frozen) assert.equal(registry.hasDetachedWrites(), true)
+    else expectScopeConflict(env.registry, ['src/a.js'], 'result alone')
+    events.endEvent('aborted')
+    await waitFor(() => ledger.observes.some(o => o.state === 'cancelled'), 'late cancellation write')
+    assert.equal((await last()).state, 'unreconciled')
+    assert.equal(registry.activeTaskIdOf(receipt.childId), lock)
+    assert.deepEqual(notices, [])
+    if (!frozen) {
+      await verifyCapacityAfterFailedWrite(env, parent)
+      registry.freeze()
+    }
+    await env.dispatcher.dispose()
+    registry.dispose()
+    assert.equal(registry.releaseDetachedWriters(), true, 'the exact writer stopped even though the task was not reconciled')
+    assert.deepEqual(env.dispatcher.takeReloadHandoffs(), [])
+  })
 })
 
 test('cancel uses the matching end received during the unreconciled write for both replay and notice', async t => {
@@ -13859,44 +14677,52 @@ test('same-child rescue cannot use a replaced live session, later turn or a stal
     undefined, { callId, resumeFromAttemptId: 'a2' })
   const session = child.session
   child.session = { ...session, seq: session.seq }
-  assert.equal((await resume('replaced')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await resume('replaced')).code, 'RECOVERY_IDENTITY_UNVERIFIED')
   child.session = session
   agents.remove(childId)
   const stored = { header: { ...session.header, id: childId }, revision: 'durable', eventCount: session.seq - 1 }
   env.ctx.sessionPersistence = { stat: async () => stored }
-  assert.equal((await resume('stale')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await resume('stale')).code, 'RECOVERY_HISTORY_UNVERIFIED')
   stored.eventCount = session.seq
   agents.add(child)
   commit('turn/start', { turn: 3 })
-  assert.equal((await resume('newer')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await resume('newer')).code, 'RECOVERY_TURN_UNVERIFIED')
   assert.equal(env.host.sends.length, 1)
   agents.remove(childId)
   stored.eventCount = session.seq
-  assert.equal((await resume('newer-disk')).code, 'CHILD_RUN_STATE_CHANGED')
+  assert.equal((await resume('newer-disk')).code, 'RECOVERY_HISTORY_UNVERIFIED')
 })
 
-test('same-child rescue retains an inherited model across a successful increment and a failed increment', async t => {
+test('same-child rescue selects the new parent route after each increment and accepts live selection events', async t => {
   const context = await runningForCancel(t, { config: makeConfig({ fixer: assignment({ model: 'inherit', effort: 'inherit' }) }) })
   const { env, parent, receipt: { childId, role } } = context
   const original = parent.model.current()
   parent.model.current = () => ({ ...original, model: 'other-parent-model' })
+  const second = parent.model.current()
   parent.session.requestHeader = () => ({ config: parent.model.current() })
   const { run, commit, live } = await continueForCancel(context, true)
-  assert.deepEqual(env.registry.lookup(childId).selection, original)
+  assert.deepEqual(env.registry.lookup(childId).selection, second)
   commit('turn/end', { turn: 2, reason: { kind: 'error', error: { status: 504 } } })
   live.setStatus('idle')
   emitRun(env, 'subagent/end', { ...run, stopReason: 'error' })
   await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
+  commit('session/title', { title: 'Status change' })
+  const select = env.ctx.subagents.selectModel
+  env.ctx.subagents.selectModel = async (...args) => {
+    const data = await select(...args)
+    commit('model/selection', data)
+    return data
+  }
   parent.model.current = () => ({ provider: 'new', model: 'different', reasoningEffort: 'low' })
   const result = await env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Finish only the missing work.' },
     undefined, { callId: 'rescue-inherited', resumeFromAttemptId: 'a2' })
   assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a3', childId])
-  assert.deepEqual(result.selection, original)
-  assert.deepEqual(env.host.selects.map(s => s.selection), [original], 'only the ordinary increment changed effort')
+  assert.deepEqual(result.selection, parent.model.current())
+  assert.deepEqual(env.host.selects.map(s => s.selection), [second, result.selection])
   assert.deepEqual(env.host.sends.map(s => s.childId), [childId, childId])
 })
 
-test('same-child rescue retains the failed continuation route without changing the stored revision', async t => {
+test('same-child rescue accepts a stored selection append and uses current effort and temperature', async t => {
   const context = await runningForCancel(t)
   const { env, parent, agents, receipt: { childId, role } } = context
   const config = temperature => makeConfig({ fixer: assignment({
@@ -13912,9 +14738,13 @@ test('same-child rescue retains the failed continuation route without changing t
   await waitFor(() => env.registry.calls.finish.length === 2, 'failed increment')
   assert.equal((await context.last()).resumableFailure, true)
   const stored = { header: { ...child.session.header, id: childId }, revision: 'original', eventCount: child.session.seq }
-  env.ctx.sessionPersistence = { stat: async () => ({ ...stored }) }
-  env.ctx.subagents.selectModel = async (_id, selection) => {
-    // A cold selectModel appends model/selection. Restoring the setting cannot undo the append.
+  env.ctx.sessionPersistence = { stat: async () => ({ ...stored }), open: async () => ({
+    header: stored.header, read: async from => ({ events: await child.session.readEvents(from) }), close() {},
+  }) }
+  const select = env.ctx.subagents.selectModel
+  env.ctx.subagents.selectModel = async (...args) => {
+    const selection = await select(...args)
+    commit('model/selection', selection)
     stored.revision = `changed-${++stored.eventCount}`
     return selection
   }
@@ -13922,10 +14752,11 @@ test('same-child rescue retains the failed continuation route without changing t
   env.store.current = () => config(0.8)
   const result = await env.dispatcher.execute(parent, { intent: 'continue', childId, role, prompt: 'Continue remaining work.' },
     undefined, { callId: 'rescue-same-tail', resumeFromAttemptId: 'a2' })
-  assert.equal(stored.revision, 'original')
-  assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a3', childId])
-  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'high' })
-  assert.equal(env.registry.calls.resume.at(-1).temperature, 0.3)
+  assert.equal(stored.revision, `changed-${child.session.seq}`)
+  assert.deepEqual([result.status, result.attemptId, result.childId], ['accepted', 'a3', childId], JSON.stringify(result))
+  assert.deepEqual(result.selection, { provider: 'p', model: 'm1', reasoningEffort: 'low' })
+  assert.deepEqual(env.host.selects.map(call => call.selection.reasoningEffort), ['high', 'low'])
+  assert.equal(env.registry.calls.resume.at(-1).temperature, 0.8)
   assert.equal(env.host.sends.length, 2)
 })
 
@@ -17814,42 +18645,55 @@ test('a role disabled while queued is refused before reservation and releases it
   assert.equal((await withTimeout(execute(), 'released permit')).status, 'completed')
 })
 
-test('spawn and pipeline recheck the effective role after preflight without rejudging or trying stale fallbacks', async t => {
-  for (const change of ['permissions', 'pipeline permissions', 'prompt', 'temperature', 'disabled', 'failed route']) await t.test(change, async t => {
-    const original = makeConfig({ fixer: assignment({ fallbacks: [{ provider: 'p', model: 'backup' }] }) })
+test('spawn and pipeline keep one route snapshot while rechecking guidance, role and authorization after preflight', async t => {
+  for (const change of ['permissions', 'pipeline permissions', 'prompt', 'model', 'temperature', 'auto', 'effort', 'disabled', 'disabled role', 'failed route']) await t.test(change, async t => {
+    const original = makeConfig({ fixer: assignment({ effort: change === 'auto' ? 'dynamic' : 'default',
+      fallbacks: [{ provider: 'p', model: 'backup' }] }) })
     original.schemes[0].memberPermissions = { fixer: ['read', 'write'] }
     const latest = structuredClone(original)
     const role = latest.schemes[0].specialists.fixer
     latest.schemes[0].memberPermissions = { fixer: ['read'] }
     if (change === 'prompt') role.prompt = 'changed guidance'
+    if (change === 'model') role.model = 'inherit'
+    if (change === 'effort') role.effort = 'high'
+    if (change === 'auto') latest.auto.timeoutMs = 1234
     if (change === 'temperature') role.model.temperature = 0.5
     if (change === 'disabled') latest.enabled = false
+    if (change === 'disabled role') role.enabled = false
     if (change === 'failed route') role.fallbacks = []
     const store = createSessionStore(original)
     const ledger = createRecordingLedger(t)
     const env = environment({ store, ledger, host: { capacity: () => ({ running: 0, limit: 1 }) }, llm: {
-      catalog() {
+      catalog(_, model) {
         store.overrides.set('parent-1', latest)
-        return change !== 'failed route'
+        return change !== 'failed route' || model === 'backup'
       },
     } })
+    if (change === 'auto') env.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } })
     t.after(() => env.dispatcher.dispose())
     const task = { role: 'fixer', prompt: 'Check A.' }
     const args = change === 'pipeline permissions' ? { pipeline: [task] } : task
     const result = await env.dispatcher.execute(env.parent, { ...args, scope: ['src/a.js'] })
-    assert.equal(env.llm.catalogCalls.length, 1)
-    assert.equal(env.llm.configCalls.length, change === 'failed route' ? 0 : 1)
-    assert.equal(ledger.begins.length, 1)
-    if (change.endsWith('permissions')) {
+    const fallback = change === 'failed route'
+    assert.deepEqual(env.llm.catalogCalls.map(c => c.model), fallback ? ['m1', 'backup'] : ['m1'])
+    assert.equal(env.llm.configCalls.length, 1)
+    assert.equal(ledger.begins.length, fallback ? 2 : 1)
+    const refused = { disabled: 'ROLE_CONFIG_DISABLED', 'disabled role': 'ROLE_DISABLED', prompt: 'CHILD_ROUTE_CHANGED' }[change]
+    if (!refused) {
       assert.equal(result.status, 'completed')
       assert.equal(env.registry.inner.lookup(result.childId).permissionConfig.schemes, latest.schemes)
       assert.equal(env.host.starts.length, 1)
+      assert.equal(env.host.starts[0].agentOptions.model, fallback ? 'backup' : 'm1')
+      assert.equal(env.registry.calls.claim[0].inheritedModel, false)
+      assert.equal(env.registry.calls.claim[0].temperature, undefined)
+      if (change === 'effort') assert.equal(env.host.starts[0].agentOptions.reasoningEffort, undefined)
+      if (fallback) assert.equal(ledger.observes.find(o => o.attemptId === 'a1' && o.state === 'failed').reason, 'UNKNOWN_MODEL')
     } else {
-      assert.equal(result.code, change === 'disabled' ? 'ROLE_CONFIG_DISABLED' : 'CHILD_ROUTE_CHANGED')
+      assert.equal(result.code, refused)
       assert.equal(env.registry.calls.claim.length, 0)
       assert.equal(env.host.starts.length, 0)
       assert.equal(ledger.observes.at(-1).state, 'failed')
-      if (change !== 'failed route') assert.equal(ledger.observes.at(-1).noSend, true)
+      assert.equal(ledger.observes.at(-1).noSend, true)
       assert.equal(env.registry.calls.finish[0].status, 'failed')
     }
   })
@@ -20093,10 +20937,10 @@ test('exact continuation atomically excludes a second checked caller before judg
   assert.equal(env.host.sends.length, 0)
   release.resolve(false)
   const pair = await Promise.all([one, two])
-  assert.equal(pair.filter(result => result.code === 'CHILD_ROUTE_CHANGED').length, 1)
+  assert.equal(pair.filter(result => result.code === 'UNKNOWN_MODEL').length, 1)
   const saved = await inspectTask(first.taskId)
   assert.deepEqual(saved.task.attempts.map(({ state, noSend }) => [state, noSend]), [['succeeded', undefined], ['failed', true]])
-  assert.equal((await execute('a2', pair[0].code === 'CHILD_ROUTE_CHANGED' ? 'exact-continue-a' : 'exact-continue-b')).code,
+  assert.equal((await execute('a2', pair[0].code === 'UNKNOWN_MODEL' ? 'exact-continue-a' : 'exact-continue-b')).code,
     'REQUEST_IDENTITY_CONFLICT')
   env.llm.isModelInCatalog = isModelInCatalog
   const continued = await execute('a1', 'exact-continue-after-unsent')

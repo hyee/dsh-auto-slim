@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { interruptedEvidence, interruptedScope, recoveryBinding, storedRecoveryTail, verifiedContinuationFailure } from '../lib/interrupted-recovery.js'
+import { interruptedEvidence, interruptedScope, isRecoveryActivity, recoveryBinding, storedRecoveryTail, verifiedContinuationFailure } from '../lib/interrupted-recovery.js'
 import { makeCwd, resolvePhysicalPath } from '../lib/path-identity.js'
 import { ROLE_IDS } from '../lib/roles.js'
 import { VERIFIED_CHILD_FAILURE, VERIFIED_RESUMABLE_CONTINUATION, stableTaskId } from '../lib/task-ledger.js'
@@ -28,35 +28,59 @@ test('cold recovery keeps the same child across changed or missing member tool s
     assert.deepEqual(recoveryBinding({ role, selection, permissionConfig: limited }, message.id), binding, role)
     assert.deepEqual(recoveryBinding({ role, selection }, message.id), binding, role)
     assert.deepEqual(interruptedEvidence(events, { ...attempt, role, ...binding }, 'root'), {
-      parentId: 'root', childId: 'child', role, taskId: 'task', selection, temperature: null,
+      ok: true, known: { parentId: 'root', childId: 'child', role, taskId: 'task', selection, temperature: null },
     })
   }
 })
 
 test('cold history binds one consumed relay to its owner, role, route and failed turn', () => {
   const evidence = history => interruptedEvidence(history, attempt, 'root')
-  for (const extra of [
-    { type: 'agent/inbox/spliced', data: { inserted: [message] } }, { type: 'user/message', data: message },
-    { type: 'turn/start', data: { turn: 2 } }, { type: 'tool/call', data: { turn: 1, callId: 'open' } },
-    { type: 'model/selection', data: { ...selection, model: 'changed' } },
-    { type: 'model/selection', data: { ...selection, provider: 'changed' } },
-  ]) assert.equal(evidence([...events, { ...extra, seq: 5 }]), undefined)
-  assert.equal(evidence(events.slice(0, -1)), undefined)
-  assert.equal(interruptedEvidence(events, { ...attempt, failureClass: 'denied' }, 'root'), undefined)
-  assert.equal(interruptedEvidence(events, attempt, 'foreign'), undefined)
-  assert.equal(interruptedEvidence(events, { ...attempt, role: 'designer' }, 'root'), undefined)
-  assert.equal(interruptedEvidence(events, { ...attempt, ...recoveryBinding(claim, 'other-message') }, 'root'), undefined)
+  for (const [extra, reason] of [
+    [{ type: 'agent/inbox/spliced', data: { inserted: [message] } }, 'input-unverified'],
+    [{ type: 'user/message', data: message }, 'input-unverified'],
+    [{ type: 'turn/start', data: { turn: 2 } }, 'input-unverified'],
+    [{ type: 'tool/call', data: { turn: 1, callId: 'open' } }, 'turn-unverified'],
+  ]) assert.deepEqual(evidence([...events, { ...extra, seq: 5 }]), { ok: false, reason })
+  for (const changed of [{ ...selection, model: 'changed' }, { ...selection, provider: 'changed' }]) {
+    const switched = { type: 'model/selection', data: changed, seq: 5 }
+    assert.deepEqual(evidence([...events, switched]).known.selection, changed)
+    assert.deepEqual(evidence(events.with(1, { ...switched, seq: 1 })), { ok: false, reason: 'binding-unverified' })
+    assert.deepEqual(evidence([...events.with(1, { ...switched, seq: 1 }), { ...events[1], seq: 5 }]),
+      { ok: false, reason: 'binding-unverified' }, 'a later selection cannot repair the original relay proof')
+  }
+  assert.deepEqual(evidence(events.slice(0, -1)), { ok: false, reason: 'turn-unverified' })
+  assert.deepEqual(interruptedEvidence(events, { ...attempt, failureClass: 'denied' }, 'root'), { ok: false, reason: 'turn-unverified' })
+  assert.deepEqual(interruptedEvidence(events, attempt, 'foreign'), { ok: false, reason: 'input-unverified' })
+  const mismatch = { ok: false, reason: 'binding-unverified' }
+  assert.deepEqual(interruptedEvidence(events, { ...attempt, role: 'designer' }, 'root'), mismatch)
+  assert.deepEqual(interruptedEvidence(events, { ...attempt, ...recoveryBinding(claim, 'other-message') }, 'root'), mismatch)
   const legacy = stableTaskId('["fixer",null,[],true]', selection.provider, selection.model, message.id)
-  assert.equal(interruptedEvidence(events, { ...attempt, recoveryKey: legacy }, 'root'), undefined)
+  assert.deepEqual(interruptedEvidence(events, { ...attempt, recoveryKey: legacy }, 'root'), mismatch)
 })
 
 test('cold history proves the original inheritance from the existing binding, not the role or current parent', () => {
   const inherited = { ...attempt, ...recoveryBinding({ ...claim, inheritedModel: true }, message.id) }
   assert.notEqual(inherited.recoveryKey, attempt.recoveryKey)
   const proof = (entry, history = events) => interruptedEvidence(history, entry, 'root')
-  assert.equal(proof(inherited).inheritedModel, true)
-  assert.equal(proof({ ...attempt, inheritedModel: true }).inheritedModel, undefined)
-  assert.equal(proof(inherited, [...events, { type: 'model/selection', data: { ...selection, model: 'other' } }]), undefined)
+  assert.equal(proof(inherited).known.inheritedModel, true)
+  assert.equal(proof({ ...attempt, inheritedModel: true }).known.inheritedModel, undefined)
+  const latest = { ...selection, model: 'other' }
+  const changed = proof(inherited, [...events, { seq: 5, type: 'model/selection', data: latest }])
+  assert.equal(changed.known.inheritedModel, true)
+  assert.deepEqual(changed.known.selection, latest)
+  assert.deepEqual(proof(inherited, events.with(1, { ...events[1], data: latest })), { ok: false, reason: 'binding-unverified' })
+})
+
+test('only actual recovery activity, not selection or session metadata, supersedes a settled task', () => {
+  for (const type of ['model/selection', 'session/title', 'permission/change']) assert.equal(isRecoveryActivity({ type }), false)
+  for (const type of ['turn/start', 'step/start', 'tool/call', 'assistant/message', 'workspace-root/change']) {
+    assert.equal(isRecoveryActivity({ type }), true)
+  }
+  const notice = { source: { kind: 'model-selection', form: 'notice' } }
+  for (const [data, expected] of [[notice, false], [message, true]]) {
+    assert.equal(isRecoveryActivity({ type: 'user/message', data }), expected)
+    assert.equal(isRecoveryActivity({ type: 'agent/inbox/spliced', data: { inserted: [data] } }), expected)
+  }
 })
 
 test('cold continuation rescue requires a distinct relay in a later, completed failed turn', () => {
@@ -67,12 +91,13 @@ test('cold continuation rescue requires a distinct relay in a later, completed f
     { ...end, data: { ...end.data, turn: 2 } }]
   const check = (history, tail = target) => interruptedEvidence([...prefix, ...history, ...tail].map((e, seq) => ({ ...e, seq })),
     continuation, 'root')
-  assert.ok(check(prior))
-  assert.equal(check([]), undefined, 'a continuation cannot be the first turn')
-  assert.equal(check(prior.slice(0, -1)), undefined, 'previous turn is open')
-  assert.equal(check(events.slice(2)), undefined, 'duplicate message id')
-  assert.equal(check(prior, target.slice(0, -1)), undefined)
-  assert.equal(check(prior, [...target, { type: 'turn/start', data: { turn: 3 } }]), undefined)
+  assert.equal(check(prior).ok, true)
+  const unverified = { ok: false, reason: 'turn-unverified' }
+  assert.deepEqual(check([]), unverified, 'a continuation cannot be the first turn')
+  assert.deepEqual(check(prior.slice(0, -1)), unverified, 'previous turn is open')
+  assert.deepEqual(check(events.slice(2)), unverified, 'duplicate message id')
+  assert.deepEqual(check(prior, target.slice(0, -1)), unverified)
+  assert.deepEqual(check(prior, [...target, { type: 'turn/start', data: { turn: 3 } }]), { ok: false, reason: 'input-unverified' })
 })
 
 function continuationProof({ cwd, scope = 'src', beforeTurn = [], tools = [] }) {
@@ -156,18 +181,18 @@ test('a plugin-reload cancellation accepts only an aborted parent/disposed turn'
   const reload = { ...attempt, state: 'cancelled', reason: RUNTIME_REASONS.PLUGIN_RELOAD }
   const ending = reason => [...events.slice(0, -1), { ...end, data: { ...end.data, reason } }]
   for (const kind of ['parent', 'disposed']) {
-    assert.ok(interruptedEvidence(ending({ kind: 'aborted', reason: { kind } }), reload, 'root'))
+    assert.equal(interruptedEvidence(ending({ kind: 'aborted', reason: { kind } }), reload, 'root').ok, true)
   }
   for (const reason of [
     { kind: 'aborted', reason: { kind: 'user' } },
     { kind: 'error', error: { status: 503 } },
   ]) {
-    assert.equal(interruptedEvidence(ending(reason), reload, 'root'), undefined)
+    assert.deepEqual(interruptedEvidence(ending(reason), reload, 'root'), { ok: false, reason: 'reload-outcome-unverified' })
   }
   const ordinaryCancel = { ...reload, reason: 'aborted' }
-  assert.equal(
+  assert.deepEqual(
     interruptedEvidence(ending({ kind: 'aborted', reason: { kind: 'parent' } }), ordinaryCancel, 'root'),
-    undefined,
+    { ok: false, reason: 'turn-unverified' },
   )
 })
 
@@ -182,12 +207,12 @@ test('reload accepts consumed parent steers but rejects unclaimed, cancelled or 
     return [splice({ inserted: [item] }), splice({ removedCount: 1 }), { type: 'user/message', data: item }]
   }
   const [queued, removed, consumed] = steer('A')
-  assert.ok(proof([...steer('A'), ...steer('B')]))
+  assert.equal(proof([...steer('A'), ...steer('B')]).ok, true)
   for (const bad of [[queued], [queued, removed], [consumed], [queued, consumed, removed],
     [queued, splice({ removedCount: 1, outcome: 'canceled' }), consumed],
     [...steer('A'), ...steer('A')], steer(message.id),
     [queued, removed, { ...consumed, data: { ...consumed.data, source: { ...message.source, senderSessionId: 'other' } } }]]) {
-    assert.equal(proof(bad), undefined)
+    assert.deepEqual(proof(bad), { ok: false, reason: 'input-unverified' })
   }
 })
 
@@ -201,7 +226,8 @@ test('reload requires closed, matching native and nested calls, not successful t
     { type: 'tool/call', data: root }, { type: 'tool/ptc-dispatch-start', data: inner },
     ...(delta ? [{ type: 'tool/ptc-dispatch', data: { ...inner, ...delta } }] : []),
     { type: 'tool/result', data: result }, last].map((e, seq) => ({ ...e, seq })), reload, 'root')
-  assert.ok(check({ isError: true, error: { code: 'UNSUPPORTED' } }))
+  assert.equal(check({ isError: true, error: { code: 'UNSUPPORTED' } }).ok, true)
   for (const bad of [null, { parentCallId: 'wrong' }, { rootCallId: 'wrong' }, { subCallId: 'wrong' },
-    { name: 'unknown' }, { error: { code: 'TOOL_OUTCOME_UNKNOWN' } }]) assert.equal(check(bad), undefined)
+    { name: 'unknown' }]) assert.deepEqual(check(bad), { ok: false, reason: 'tool-call-unverified' })
+  assert.deepEqual(check({ error: { code: 'TOOL_OUTCOME_UNKNOWN' } }), { ok: false, reason: 'tool-outcome-unknown' })
 })

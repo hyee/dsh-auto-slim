@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { allowsRouteFallback, allowsSameChildRecovery, verifiedRecoveryTools } from '../lib/recovery-eligibility.js'
+import { allowsRouteFallback, allowsSameChildRecovery, continuationRoutes, verifiedRecoveryTools } from '../lib/recovery-eligibility.js'
 
 const turn = { number: 1, message: { seq: 1 }, end: { seq: 7 } }
 const call = { verified: true, ptc: false, id: 'root', turn: 1, step: 2 }
@@ -11,6 +11,21 @@ const events = Object.freeze([
   { ...nested, seq: 4, start: false, success: true },
   { ...call, seq: 5, start: false, success: true },
 ].map(Object.freeze))
+
+test('continuation candidates follow the active role and parent regardless of historical route provenance', () => {
+  const current = { provider: 'new', model: 'today' }
+  const parent = { model: { current: () => current } }
+  const selection = { provider: 'old', model: 'yesterday', reasoningEffort: 'low' }
+  const fallback = { provider: 'backup', model: 'next', effort: 'high' }
+  const fixer = { enabled: true, model: 'inherit', effort: 'inherit', fallbacks: [fallback] }
+  const config = { activeScheme: 'a', schemes: [{ id: 'a', specialists: { fixer } }] }
+  for (const inheritedModel of [true, false]) {
+    const routes = continuationRoutes(config, parent, { role: 'fixer', selection, inheritedModel })
+    assert.deepEqual(routes, [{ ...current, effort: 'inherit' }, fallback])
+  }
+  fixer.enabled = false
+  assert.throws(() => continuationRoutes(config, parent, { role: 'fixer', selection }), { code: 'ROLE_DISABLED' })
+})
 
 test('rechecking frozen tool evidence never annotates or reuses call state', () => {
   assert.equal(verifiedRecoveryTools(turn, events), true)

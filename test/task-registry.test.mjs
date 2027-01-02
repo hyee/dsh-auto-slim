@@ -601,6 +601,46 @@ test('same-root reload refuses managed writes even outside the old scope and obs
   assert.equal(unrelated.guard(execFor('write', { file_path: gap }, 'old-child')), undefined)
 })
 
+test('a stop confirmed before freeze releases the writer only after cleanup drains', () => {
+  const ctx = { [Symbol.for('cordis.root')]: {} }
+  const old = createTaskRegistry(ctx)
+  const handle = reserveFor(old)
+  claimFor(old, handle, 'writer')
+  old.confirmWriterStopped(handle.id, 'writer')
+  // The terminal ledger write is still pending when teardown freezes admission.
+  assert.equal(old.activeTaskIdOf('writer'), handle.id)
+  old.freeze()
+  const next = createTaskRegistry(ctx)
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  assert.equal(handle.finish('completed'), true)
+  assert.equal(old.releaseDetachedWriters(), false)
+  old.dispose()
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  old.releaseDetachedWriters()
+  assert.ok(reserveFor(next))
+})
+
+test('a pre-freeze stop cannot transfer to another lock, child or generation', () => {
+  const ctx = { [Symbol.for('cordis.root')]: {} }
+  const old = createTaskRegistry(ctx)
+  const first = reserveFor(old)
+  claimFor(old, first, 'writer')
+  old.confirmWriterStopped(first.id, 'writer')
+  first.finish('completed')
+  const current = old.resume('writer', { parentId: 'parent-1', role: 'fixer', prompt: 'Continue' })
+  const next = createTaskRegistry(ctx)
+  old.confirmWriterStopped(first.id, 'writer')
+  old.confirmWriterStopped(current.id, 'other-child')
+  next.confirmWriterStopped(current.id, 'writer')
+  old.freeze()
+  current.finish('completed')
+  old.dispose()
+  assert.equal(old.releaseDetachedWriters(), false)
+  assert.throws(() => reserveFor(next), { code: 'WRITES_UNRECONCILED' })
+  old.confirmWriterStopped(current.id, 'writer')
+  assert.ok(reserveFor(next))
+})
+
 test('a fully drained generation releases only its own detached writer fence', () => {
   const root = Symbol.for('cordis.root')
   const hostRoot = {}

@@ -84,7 +84,54 @@ test('a late consumer failure uses only the current reporter even after an old u
   off()
 })
 
-test('a deadline warning is not repeated through the publisher after unsubscribe', async t => {
+test('a slow successful consumer keeps its reservation without a queue notice', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ctx = { [ROOT]: {} }
+  const notices = []
+  const report = (_, reason) => notices.push(reason)
+  const gate = Promise.withResolvers()
+  const signals = []
+  const retire = subscribeReloadHandoffs(ctx, (_, signal) => {
+    signals.push(signal)
+    return gate.promise
+  }, report)
+  publishReloadHandoffs(ctx, [handoff()], report)
+  t.mock.timers.tick(10_001)
+  assert.deepEqual(notices, [])
+  assert.equal(signals[0].aborted, false)
+  retire()
+  const off = subscribeReloadHandoffs(ctx, (_, signal) => signals.push(signal), report)
+  publishReloadHandoffs(ctx, [handoff()], report)
+  gate.resolve({ status: 'accepted' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signals.length, 1)
+  assert.deepEqual(notices, [])
+  assert.equal(cancelReloadHandoff(ctx, 'parent-1', 'child-1', 'fixer'), undefined)
+  off()
+})
+
+test('a slow explicit refusal is reported only by the dispatcher', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const ctx = { [ROOT]: {} }
+  const notices = []
+  const report = (_, reason) => notices.push(['queue', reason])
+  const gate = Promise.withResolvers()
+  const off = subscribeReloadHandoffs(ctx, async () => {
+    await gate.promise
+    notices.push(['dispatcher', 'RELOAD_UNVERIFIED'])
+    return { status: 'failed', code: 'RELOAD_UNVERIFIED' }
+  }, report)
+  publishReloadHandoffs(ctx, [handoff()], report)
+  t.mock.timers.tick(10_000)
+  assert.deepEqual(notices, [])
+  gate.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(notices, [['dispatcher', 'RELOAD_UNVERIFIED']])
+  assert.equal(cancelReloadHandoff(ctx, 'parent-1', 'child-1', 'fixer'), undefined)
+  off()
+})
+
+test('a late pre-send refusal reports unclaimed once through the publisher after unsubscribe', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const ctx = { [ROOT]: {} }
   const notices = []
@@ -92,11 +139,11 @@ test('a deadline warning is not repeated through the publisher after unsubscribe
   publishReloadHandoffs(ctx, [handoff()], (_, reason) => notices.push(['publisher', reason]))
   const off = subscribeReloadHandoffs(ctx, () => gate.promise, (_, reason) => { notices.push(['current', reason]) })
   t.mock.timers.tick(10_000)
-  assert.deepEqual(notices, [['current', 'reload-in-progress']])
+  assert.deepEqual(notices, [])
   off()
   gate.resolve({ code: 'RELOAD_NOT_STARTED' })
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(notices, [['current', 'reload-in-progress']])
+  assert.deepEqual(notices, [['publisher', 'reload-unclaimed']])
   assert.equal(cancelReloadHandoff(ctx, 'parent-1', 'child-1', 'fixer'), undefined)
 })
 
@@ -112,7 +159,7 @@ test('a first failure after unsubscribe still wakes the publisher', async () => 
   assert.deepEqual(notices, [['publisher', 'reload-consumer-failed']])
 })
 
-test('a deadline warning survives a new subscription without suppressing a different attempt', async t => {
+test('a late failure reaches the new reporter once without suppressing a different attempt', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const ctx = { [ROOT]: {} }
   const notices = []
@@ -121,6 +168,7 @@ test('a deadline warning survives a new subscription without suppressing a diffe
   const retire = subscribeReloadHandoffs(ctx, () => gate.promise, report('first'))
   publishReloadHandoffs(ctx, [handoff()])
   t.mock.timers.tick(10_000)
+  assert.deepEqual(notices, [])
   retire()
   const off = subscribeReloadHandoffs(ctx, async () => { throw new Error('next failed') }, report('next'))
   gate.reject(new Error('late failure'))
@@ -128,7 +176,7 @@ test('a deadline warning survives a new subscription without suppressing a diffe
   publishReloadHandoffs(ctx, [{ ...handoff(), attemptId: 'a2' }])
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(notices, [
-    ['first', 'a1', 'reload-in-progress'],
+    ['next', 'a1', 'reload-consumer-failed'],
     ['next', 'a2', 'reload-consumer-failed'],
   ])
   off()
@@ -140,9 +188,11 @@ test('a missing successor or a full queue produces a bounded, non-settlement war
   const notices = []
   publishReloadHandoffs(ctx, Array.from({ length: 65 }, (_, i) => handoff(`child-${i}`)),
     (_, reason) => notices.push(reason))
+  t.mock.timers.tick(9_999)
   assert.deepEqual(notices, ['reload-queue-full'])
-  t.mock.timers.tick(10_000)
+  t.mock.timers.tick(1)
   assert.equal(notices.filter(code => code === 'reload-unclaimed').length, 64)
+  assert.equal(notices.length, 65)
   const seen = []
   subscribeReloadHandoffs(ctx, batch => seen.push(...batch))
   assert.deepEqual(seen, [])

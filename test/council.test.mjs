@@ -3,8 +3,9 @@ import test from 'node:test'
 import { createCouncil, isInternalSelection } from '../lib/council.js'
 import { createTaskRegistry } from '../lib/task-registry.js'
 import { mountOrchestrator } from '../lib/orchestrator.js'
+import { createProgressTracker } from '../lib/progress.js'
 import { createTaskLedger } from '../lib/task-ledger.js'
-import { buildChildPermissionTableGuidance, CHILD_TOOL_GAP_GUIDANCE } from '../lib/roles.js'
+import { buildChildPermissionTableGuidance, CHILD_TOOL_GAP_GUIDANCE, READ_ONLY_TOOL_GUIDANCE } from '../lib/roles.js'
 
 const CWD = '/repo'
 
@@ -383,13 +384,28 @@ function environment({
   }
 }
 
-test('active seat and synthesis claims can deliver feedback only to the council parent', async () => {
+test('active seat and synthesis claims bind parent feedback and acknowledgments to the running council attempt', async () => {
   const messages = []
   const stale = []
+  const receipts = []
+  const running = new Map()
+  const rootTools = new Map()
+  const table = new Map()
+  table.put = async (key, value) => table.set(key, structuredClone(value))
+  const storageDomain = { open: async () => ({ table: () => table, async close() {} }) }
+  const ledger = createTaskLedger({ storageDomain }, {
+    onProgress(event) {
+      if (event.state === 'running') running.get(event.childId).resolve(event)
+    },
+  })
   const env = environment({
-    config: councilSnapshot({ useMain: false, synthesizer: seat(), seats: { gamma: seat({ enabled: false }) } }),
+    ledger,
+    config: {
+      ...councilSnapshot({ useMain: false, synthesizer: seat(), seats: { gamma: seat({ enabled: false }) } }),
+      activeScheme: 'test', schemes: [{ id: 'test', specialists: { explorer: seat() } }],
+    },
     host: {
-      async start({ childId }) {
+      start({ childId }) {
         const parentSession = env.parent.session.id
         let report, guard
         const tools = {
@@ -404,18 +420,45 @@ test('active seat and synthesis claims can deliver feedback only to the council 
         const exec = { agent, name: 'slim_auto_feedback', definition: report }
         assert.equal(guard(exec), undefined)
         const send = () => report.execute({ kind: 'evidence', message: 'Checked a cited source.' }, exec)
-        assert.equal((await send()).status, 'accepted')
         stale.push(send)
-        return settledActivation(childId, 'final answer')
+        // Only a running ledger attempt can prove the feedback's attempt id.
+        const ready = deferred()
+        running.set(childId, ready)
+        const result = withTimeout(ready.promise, 'running council attempt').then(async ({ taskId, attemptId }) => {
+          const receipt = await send()
+          const tool = rootTools.get('slim_auto_orchestrator')
+          const ack = await tool.execute({ intent: 'ack', messageId: receipt.messageId }, {
+            agent: env.parent, name: tool.name, definition: tool,
+          })
+          receipts.push({ childId, taskId, attemptId, receipt, ack })
+          return { output: [{ type: 'text', text: 'final answer' }], stopReason: 'completed' }
+        })
+        return { childId, result, async dispose() {} }
       },
     },
   })
+  env.ctx.storageDomain = storageDomain
+  const progress = createProgressTracker(env.ctx)
+  createTaskLedger(env.ctx, { onProgress: progress.onLedgerEvent })
   env.ctx.tools = { guard: () => () => {} }
+  env.parent.ctx = { tools: {
+    register(tool) { rootTools.set(tool.name, tool); return () => rootTools.delete(tool.name) },
+    getAll: () => [...rootTools.values()],
+  } }
   env.ctx.agents = {
     get: id => id === env.parent.session.id ? env.parent : undefined,
     list: () => [env.parent],
   }
-  env.parent.send = (message, target, wake) => messages.push({ role: message.source.senderRole, wake })
+  const log = []
+  const { session } = env.parent
+  session.seq = 0
+  session.readEvents = async (from, to) => log.slice(from, to)
+  env.parent.send = (message, target, wake) => {
+    messages.push({ role: message.source.senderRole, wake })
+    const event = { type: 'user/message', surfaceOp: 'append', seq: log.length, data: message }
+    session.seq = log.push(event)
+    env.events.emit('session/event', session, event)
+  }
   const unmount = mountOrchestrator(env.ctx, env.store, {
     registry: env.registry.inner, dispatcher: { execute() {} }, defineTool: definition => definition,
   })
@@ -424,13 +467,40 @@ test('active seat and synthesis claims can deliver feedback only to the council 
     assert.equal(result.status, 'completed', JSON.stringify(result))
     assert.deepEqual(messages.map(item => item.role).sort(), ['council', 'councillor-alpha', 'councillor-beta'])
     assert.ok(messages.every(item => item.wake === false))
+    assert.equal(ledger.mode, 'persistent')
+    assert.equal(receipts.length, 3)
+    const snapshot = progress.snapshot(session.id)
+    assert.equal(snapshot.messages.length, 3)
+    for (const { childId, taskId, attemptId, receipt, ack } of receipts) {
+      assert.equal(receipt.status, 'accepted')
+      assert.equal(receipt.deliveryState, 'delivered')
+      assert.deepEqual(ack, { status: 'acknowledged', messageId: receipt.messageId })
+      assert.equal(env.registry.inner.identityOf(childId).taskId, taskId)
+      assert.ok(snapshot.items.some(item => item.id === taskId))
+      const message = snapshot.messages.find(entry => entry.messageId === receipt.messageId)
+      assert.equal(message.itemId, taskId)
+      assert.equal(message.childId, childId)
+      assert.equal(message.direction, 'to-parent')
+      assert.equal(message.attemptId, attemptId)
+      assert.equal(message.state, 'acknowledged')
+    }
     for (const send of stale) assert.equal((await send()).code, 'FEEDBACK_CONTEXT_UNAVAILABLE')
     assert.equal(messages.length, 3)
   } finally {
     unmount()
     await env.council.dispose()
+    progress.dispose()
+    await ledger.close()
   }
 })
+
+function assertFindingRules(prompt) {
+  assert.match(prompt, /relevant findings directly.*minimum traceable evidence, impact and actionable next steps/)
+  assert.match(prompt, /Omit process narration, restatements and unrelated data/)
+  assert.match(prompt, /For each issue, assess frequency from actual trigger conditions and available evidence/)
+  assert.match(prompt, /qualitative estimate.*"unknown" rather than guess.*Skip frequency when no issue applies/)
+  assert.match(prompt, /rare, marginal issues briefly at lower priority.*never omit them or downplay severe consequences/)
+}
 
 test('main mode completes seats with verified events, ignores the independent synthesizer, and returns ready_for_main', async () => {
   const roles = []
@@ -483,6 +553,7 @@ test('main mode completes seats with verified events, ignores the independent sy
   assert.match(result.instructions, /under your current permissions/)
   assert.match(result.instructions, /no independent synthesizer was started for this council/)
   assert.match(result.instructions, /unsent seat tool-gap reports in user progress once, without internal identities or interrupting synthesis/)
+  assertFindingRules(result.instructions)
   assert.equal(result.instructions.includes(CHILD_TOOL_GAP_GUIDANCE), false)
   assert.equal(result.instructions.includes('independent Council synthesizer'), false)
   assert.equal(result.instructions.includes('only the host `read`'), false)
@@ -716,11 +787,15 @@ test('independent mode starts the read/grep/glob-bounded council synthesizer onl
 
   const seatPrompts = env.host.starts.slice(0, 3).map(spec => spec.prompt[0].text)
   for (const prompt of [...seatPrompts, synthPrompt]) {
+    assertFindingRules(prompt)
     assert.equal(prompt.split(buildChildPermissionTableGuidance()).length - 1, 1)
+    assert.equal(prompt.split(READ_ONLY_TOOL_GUIDANCE).length - 1, 1)
     assert.match(prompt, /For read-only analysis \(e\.g\. `git diff`\), you may use `bash`, `cmd`, or `pwsh` if available/)
     assert.match(prompt, /Load any host-available skill as needed/)
     assert.match(prompt, /host-authorized MCP services explicitly trusted as read-only/)
     assert.match(prompt, /`slim_auto_feedback` only for a mid-run `blocker`, `decision_needed`, or important `evidence` sent to your verified parent/)
+    assert.match(prompt, /one-way reports.*flag blockers.*leave decisions to the parent.*never wait for a reply/)
+    assert.match(prompt, /Note any pending decision in your final answer/)
     assert.match(prompt, /cannot target another seat, grant permission, or replace your final answer/)
     assert.match(prompt, /No other messaging or delegation/)
     assert.equal(prompt.split('[missing-tool:NAME]').length - 1, 1)

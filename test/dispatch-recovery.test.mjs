@@ -8,23 +8,92 @@ function fixture() {
   const ctx = { on(name, f) { bus.on(name, f); return () => bus.off(name, f) } }
   const registry = { watchRecoveryScope: (id, callback) => ctx.on(`scope:${id}`, callback) }
   const plans = createDispatchRecovery(ctx, registry)
-  const run = { role: 'fixer', childId: 'c', parentSession: { id: 'p' }, claim: {}, attemptId: 'a1' }
   const end = { type: 'turn/end', seq: 9, data: { turn: 1 } }
+  const session = { id: 'c', seq: end.seq + 1 }
+  const run = { role: 'fixer', childId: 'c', child: { session }, session, parentSession: { id: 'p' }, claim: {}, attemptId: 'a1' }
+  ctx.agents = new Map([[session.id, run.child]])
   return { bus, ctx, plans, run, end }
 }
 
-test('a takeover during the terminal write invalidates the original watch before scheduling', async () => {
+test('only the original turn end is ignored during the terminal write', async () => {
   const { bus, plans, run, end } = fixture()
   const plan = plans.watch(run, end)
   bus.emit('session/event', { id: 'c' }, end)
   assert.equal(plan.cancelled, undefined)
   bus.emit('session/event', { id: 'c' }, { ...end })
   await plan.ready
-  assert.equal(plan.cancelled, 'takeover')
+  assert.equal(plan.cancelled, 'superseded')
   assert.equal(plan.schedule(new AbortController().signal), false)
   assert.equal(plans.has('c'), false)
   plan.dispose()
   assert.deepEqual(bus.eventNames(), [])
+})
+
+test('continuous metadata and selections advance the same plan until new input arrives', () => {
+  const { bus, plans, run, end } = fixture()
+  const { session } = run
+  const plan = plans.watch(run, end)
+  const append = (type, data) => bus.emit('session/event', session, { type, seq: session.seq++, time: Date.now(), data })
+  const first = { provider: 'p', model: 'one' }
+  append('model/selection', first)
+  assert.equal(plan.seq, session.seq)
+  assert.equal(plan.selection, first)
+  plan.delay = 2000
+  assert.equal(plan.schedule(new AbortController().signal), true)
+  const high = { ...first, reasoningEffort: 'high' }
+  append('model/selection', high)
+  append('user/message', { source: { kind: 'model-selection', form: 'notice' } })
+  assert.equal(plan.selection, high)
+  const latest = { provider: 'q', model: 'two' }
+  append('model/selection', latest)
+  assert.equal(plan.seq, session.seq)
+  assert.equal(plan.selection, latest)
+  assert.equal(plans.get('c'), plan)
+  append('user/message', { role: 'user', source: { kind: 'agent-message', form: 'relay' } })
+  assert.equal(plan.cancelled, 'superseded')
+  assert.equal(plans.has('c'), false)
+  plan.dispose()
+})
+
+test('session replacement, gaps, workspace changes and new work still supersede recovery', () => {
+  const { bus, plans, run, end } = fixture()
+  const { session } = run
+  const selection = { type: 'model/selection', seq: session.seq, data: { provider: 'p', model: 'one' } }
+  for (const args of [
+    ['session/event', { ...session }, selection],
+    ['session/event', session, { ...selection, seq: session.seq + 1 }],
+    ['session/event', run.parentSession, { type: 'workspace-root/change' }],
+    ['session/event', session, { type: 'workspace-root/change', seq: session.seq }],
+    ['session/event', session, { type: 'turn/start', seq: session.seq }],
+    ['subagent/start', { id: 'c' }],
+    ['agent/inbox/inserted', { agent: { id: 'c' }, message: { role: 'user' } }],
+    ['agent/inbox/claimed', { agent: { id: 'c' }, message: { role: 'user' } }],
+  ]) {
+    const plan = plans.watch(run, end)
+    bus.emit(...args)
+    assert.equal(plan.cancelled, 'superseded', args[0])
+    assert.equal(plan.seq, end.seq + 1)
+    assert.equal(plan.selection, undefined)
+    plan.dispose()
+  }
+})
+
+test('cold metadata on a restored Session leaves the durable cursor for verification and does not mask new work', () => {
+  const { bus, ctx, plans, run, end } = fixture()
+  const plan = plans.watch(run, end)
+  ctx.agents.delete(run.childId)
+  const restored = { ...run.session }
+  const append = (type, data) => bus.emit('session/event', restored, { type, seq: restored.seq++, data })
+  append('session/title', { title: 'Updated' })
+  ctx.agents.set(run.childId, { session: restored })
+  append('model/selection', { provider: 'p', model: 'new' })
+  assert.equal(plan.cancelled, undefined)
+  assert.equal(plan.storedSeq, end.seq + 1)
+  assert.equal(plan.seq, restored.seq)
+  assert.equal(plan.selection, undefined, 'selection is read back from the durable tail')
+  append('user/message', { role: 'user' })
+  assert.equal(plan.cancelled, 'superseded')
+  plan.dispose()
 })
 
 test('admission rebinds the same plan; stale cleanup never removes its successor or watches its send', async t => {
@@ -74,7 +143,7 @@ test('failed subscriptions unwind and abort wakes only the pending plan', async 
   plan.schedule(controller.signal)
   controller.abort()
   await plan.ready
-  plan.cancel('takeover')
+  plan.cancel('superseded')
   assert.equal(plan.cancelled, 'aborted')
   assert.equal(plans.has('c'), false)
   plan.dispose()
